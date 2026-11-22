@@ -907,6 +907,15 @@ pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
             serde_json::json!({"tool_search": cfg.mcp_tool_search}),
         )
         .map_err(|e| e.to_string())?;
+    if cfg.dirs.user().join(crate::dsh::ENTRY).is_file() {
+        out = out.insert(
+            Entry::named("dsh-host")
+                .with(serde_json::json!({
+                    "provider": cfg.provider_name,
+                }))
+                .map_err(|e| e.to_string())?,
+        );
+    }
     if cfg.architecture_topology {
         out = out.enable("architecture-topology");
     }
@@ -2155,6 +2164,7 @@ fn compose_hosted(
     //
     // What IS registered here is what this crate owns: the coding discipline.
     let mut registry = catalog();
+    registry.register(Arc::new(crate::dsh::DshHost));
     registry.register(Arc::new(InjectProvider(providers.clone())));
     if let Some(control) = host.quality.clone() {
         registry.register(Arc::new(crate::quality::QualityPlugin {

@@ -372,6 +372,17 @@ impl ToolBox {
         Ok(())
     }
 
+    /// Withdraw a disconnected tool only while its registration is still current.
+    pub fn unregister_instance(&self, tool: &Arc<dyn Tool>) {
+        let mut tools = self.tools.write().expect("toolbox poisoned");
+        if tools
+            .get(tool.name())
+            .is_some_and(|mounted| Arc::ptr_eq(&mounted.tool, tool))
+        {
+            tools.remove(tool.name());
+        }
+    }
+
     pub fn unregister(&self, name: &str) {
         self.tools.write().expect("toolbox poisoned").remove(name);
     }

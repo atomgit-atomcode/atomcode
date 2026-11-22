@@ -240,6 +240,11 @@ impl LlmProvider for RecordingProvider {
             .find(|m| m.role == Role::User && !m.synthetic)
             .is_some_and(|m| m.text.starts_with("background "));
         let first = match last {
+            Some(m) if m.role == Role::User && m.text == "greet using DSH" => StreamEvent::ToolCall(ToolCall {
+                id: format!("call-{n}"),
+                name: "dsh_greet".into(),
+                arguments: serde_json::json!({"name":"Ada"}).to_string(),
+            }),
             Some(m) if backgrounding && m.role == Role::User => StreamEvent::ToolCall(ToolCall {
                 id: format!("call-{n}"),
                 name: "bash_start".into(),
@@ -8822,5 +8827,74 @@ async fn an_explicit_fork_keeps_an_automatic_fork_as_a_durable_return_point() {
         "automatic GC must retain the explicit return point"
     );
     drop(lease);
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Run with the pinned DSH bundle prepared by integrations/dsh-spike.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the pinned DSH bundle in DSH_P0_DIST"]
+async fn dsh_standalone_tool_runs_and_is_withdrawn_after_process_exit() {
+    let env = env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").expect("set DSH_P0_DIST"));
+    let root = env._home.path().join("dsh/runtime/0.2.2-rc.3");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::copy(dist.join("package.json"), root.join("package.json")).unwrap();
+    std::fs::copy(dist.join("lib/main.mjs"), root.join("lib/bundle.mjs")).unwrap();
+    std::fs::write(
+        root.join("lib/main.mjs"),
+        r#"import { existsSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+await import('./bundle.mjs')
+const armed = new URL('../kill-during-execution', import.meta.url)
+createInterface({ input: process.stdin }).on('line', line => {
+  if (JSON.parse(line).method === 'tool/execute' && existsSync(armed)) {
+    process.kill(process.pid, 'SIGKILL')
+  }
+})
+"#,
+    )
+    .unwrap();
+
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert!(recorder
+        .tools
+        .lock()
+        .unwrap()
+        .first()
+        .unwrap()
+        .iter()
+        .any(|n| n == "dsh_greet"));
+    assert!(recorder
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|m| m.role == Role::Tool && m.text.contains("Hello, Ada!")));
+    std::fs::write(root.join("kill-during-execution"), "").unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert!(recorder
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("DSH sidecar disconnected")));
+    assert!(!recorder
+        .tools
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|n| n == "dsh_greet"));
     runtime.handle.shutdown().await.unwrap();
 }

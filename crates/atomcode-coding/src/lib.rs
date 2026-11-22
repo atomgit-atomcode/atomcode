@@ -157,3 +157,5 @@ pub mod quality;
 
 #[cfg(test)]
 mod auxiliary_response_tests;
+
+mod dsh;

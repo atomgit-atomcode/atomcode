@@ -151,6 +151,7 @@ zstd = { version = "0.13", optional = true }
 tar = { version = "0.4", optional = true }
 
 [features]
+dsh = ["dep:tracing", "dep:anyhow", "dep:tokio-util", "tokio/process", "tokio/io-util"]
 default = ["provider", "tools"]
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level ATOMCODE_WIRE_DUMP.

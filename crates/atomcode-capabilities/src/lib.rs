@@ -74,6 +74,10 @@ pub use product_dirs::ProductDirs;
 /// `is_running_as_admin` mirror core's copies until core is retired (see module doc).
 pub mod process_utils;
 
+/// Multiplexed transport for the optional Node DSH host.
+#[cfg(feature = "dsh")]
+pub mod dsh;
+
 /// Bounded symbolic Git HEAD lookup for frontend display.
 pub mod git_branch;
 
