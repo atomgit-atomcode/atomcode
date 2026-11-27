@@ -598,6 +598,8 @@ WebUI automatically pages history near the top or bottom and stops at the histor
 > its built-in `atomgit_issue` tool. Reading issues is automatic; creating an
 > issue or adding, editing, or deleting comments still requires approval.
 >
+For DSH-enabled builds, see [how to install and trust a DSH package in the WebUI or CLI](site/docs/en/plugins.html#dsh-plugins).
+
 > **Plugin commands.** Beyond the built-ins above, plugins can register their own slash commands. For example, install the official channel plugin to get `/wechat` (shows the AtomCode WeChat community group QR code):
 >
 > ```text
