@@ -7,9 +7,26 @@ it('executes a standalone DSH tool from its admitted set and rejects released se
   const signal = new AbortController().signal
   const selection = await dispatch('tools/resolve', { modelSelection: { provider: 'atomcode', model: 'test' } }, signal)
   expect(selection.tools.map((tool: { name: string }) => tool.name)).toEqual(['dsh_greet'])
-  const call = { toolSetId: selection.toolSetId, callId: 'call-1', name: 'dsh_greet', arguments: { name: 'Ada' } }
-  const result = await dispatch('tool/execute', call, signal)
+  const call = { toolSetId: selection.toolSetId, callId: 'call-1', toolInstanceId: selection.tools[0].toolInstanceId, arguments: { name: 'Ada' } }
+  const prepared = await dispatch('tool/prepare', call, signal)
+  const result = await dispatch('tool/dispatch', prepared, signal)
   expect(JSON.stringify(result)).toContain('Hello, Ada!')
   await dispatch('tools/release', selection, signal)
-  await expect(dispatch('tool/execute', call, signal)).rejects.toThrow('Expired')
+  await expect(dispatch('tool/prepare', call, signal)).rejects.toThrow('Expired')
+})
+
+it('renders global prompt sections in DSH order and drops a disposed section', async () => {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const ctx = new Context()
+  try {
+    const dispatch = await createToolHost(ctx)
+    const signal = new AbortController().signal
+    ctx.systemPrompt.section({ name: 'second', order: 2, text: 'Second.' })
+    const remove = ctx.systemPrompt.section({ name: 'first', order: 1, text: 'First.' })
+    expect(await dispatch('prompt/sections', {}, signal)).toBe('First.\n\nSecond.')
+    remove()
+    expect(await dispatch('prompt/sections', {}, signal)).toBe('Second.')
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

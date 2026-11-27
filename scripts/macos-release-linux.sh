@@ -29,34 +29,10 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-VERSION="${ATOMCODE_VERSION:-}"
-if [ -z "$VERSION" ]; then
-    CARGO_VERSION=$(awk -F'"' '
-        /^\[workspace\.package\]/ { in_section = 1; next }
-        /^\[/ { in_section = 0 }
-        in_section && /^version *=/ { print $2; exit }
-    ' Cargo.toml)
-    if [ -n "$CARGO_VERSION" ]; then
-        VERSION="v${CARGO_VERSION}"
-    fi
-fi
+source scripts/stage-dsh-release.sh
+stage_dsh_release "${ATOMCODE_VERSION:-}"
 
-if [ -z "$VERSION" ]; then
-    echo "Could not determine version. Set ATOMCODE_VERSION=v1.2.3."
-    exit 1
-fi
 
-case "$VERSION" in
-    v[0-9]*) ;;
-    *)
-        echo "Refusing to release with non-vX.Y.Z version: '$VERSION'"
-        echo "Set ATOMCODE_VERSION=v1.2.3 if you really mean to."
-        exit 1
-        ;;
-esac
-
-DIST="${ROOT}/dist/${VERSION}"
-mkdir -p "$DIST"
 
 # ============== Interactive Menu ==============
 
@@ -227,4 +203,4 @@ shasum -a 256 atomcode-*linux-* 2>/dev/null | tee checksums-linux.txt
 
 echo ""
 echo "Done. Linux artifacts:"
-ls -lh atomcode-*linux-* checksums-linux.txt 2>/dev/null
+ls -lh atomcode-*linux-* checksums-linux.txt dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256 2>/dev/null

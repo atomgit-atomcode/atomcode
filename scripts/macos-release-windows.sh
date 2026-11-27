@@ -9,6 +9,8 @@
 #        rustup target add x86_64-pc-windows-gnu
 #   3. Windows x64 linker:
 #        brew install mingw-w64
+#      The standalone LLVM-MinGW toolchain also works from PATH; its x64
+#      compiler uses the matching x86_64-pc-windows-gnullvm Rust target.
 #
 # Optional Windows ARM64 support:
 #   1. Rust target:
@@ -37,6 +39,9 @@ ROOT="$(pwd)"
 if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
+
+source scripts/stage-dsh-release.sh
+stage_dsh_release "${ATOMCODE_VERSION:-}"
 
 # --- China mirror (rsproxy.cn by ByteDance) ---
 # When ATOMCODE_USE_MIRROR=1, set rustup + cargo to use the fast domestic mirror.
@@ -67,34 +72,7 @@ MIRROR_EOF
     fi
 fi
 
-VERSION="${ATOMCODE_VERSION:-}"
-if [ -z "$VERSION" ]; then
-    CARGO_VERSION=$(awk -F'"' '
-        /^\[workspace\.package\]/ { in_section = 1; next }
-        /^\[/ { in_section = 0 }
-        in_section && /^version *=/ { print $2; exit }
-    ' Cargo.toml)
-    if [ -n "$CARGO_VERSION" ]; then
-        VERSION="v${CARGO_VERSION}"
-    fi
-fi
 
-if [ -z "$VERSION" ]; then
-    echo "Could not determine version. Set ATOMCODE_VERSION=v1.2.3."
-    exit 1
-fi
-
-case "$VERSION" in
-    v[0-9]*) ;;
-    *)
-        echo "Refusing to release with non-vX.Y.Z version: '$VERSION'"
-        echo "Set ATOMCODE_VERSION=v1.2.3 if you really mean to."
-        exit 1
-        ;;
-esac
-
-DIST="${ROOT}/dist/${VERSION}"
-mkdir -p "$DIST"
 
 INCLUDE_DAEMON="${ATOMCODE_INCLUDE_DAEMON:-0}"
 CARGO_PKG_ARGS=(-p atomcode)
@@ -131,6 +109,12 @@ build_windows_x64() {
         echo "Missing x86_64-w64-mingw32-gcc."
         echo "Install it with: brew install mingw-w64"
         exit 1
+    fi
+
+    local compiler_version
+    compiler_version=$(x86_64-w64-mingw32-gcc --version)
+    if [[ "$compiler_version" == *"clang version"* ]]; then
+        target="x86_64-pc-windows-gnullvm"
     fi
 
     echo "[x64] Building ${target}..."
@@ -210,4 +194,4 @@ shasum -a 256 atomcode-*windows-*.exe | tee checksums-windows.txt
 
 echo ""
 echo "Done. Windows artifacts:"
-ls -lh atomcode-*windows-*.exe checksums-windows.txt
+ls -lh atomcode-*windows-*.exe checksums-windows.txt dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256
