@@ -91,6 +91,7 @@ pub mod subagent_tiers;
 mod todo;
 mod tool_intent;
 
+pub use atomcode_harness::commands::CommandAttachment;
 /// The image type carried by [`UserInput`] / [`ImagePreprocessor`], re-exported
 /// so driver crates can implement the hook without naming `atomcode_kernel`.
 pub use atomcode_kernel::message::ImageContent;
@@ -159,3 +160,8 @@ pub mod quality;
 mod auxiliary_response_tests;
 
 mod dsh;
+pub use dsh::browser_routes::{
+    dsh_browser_command, dsh_browser_exchange, dsh_browser_session, BrowserCommandRequest,
+    BrowserRouteRequest, BrowserSessionRequest,
+};
+pub use dsh::inventory::{dsh_browser_modules, dsh_packages, DshPackageStatus};

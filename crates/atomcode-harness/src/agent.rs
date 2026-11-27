@@ -499,6 +499,63 @@ pub enum BetweenTurns {
 #[derive(Default)]
 pub struct Inbox {
     queue: Mutex<VecDeque<InboxItem>>,
+    requested: Mutex<VecDeque<QueuedTurn>>,
+}
+
+/// A scoped input and the completion receipt for the turn that claims it.
+struct QueuedTurn {
+    steer: bool,
+    text: String,
+    running: Arc<Mutex<Option<CancellationToken>>>,
+    terminal: tokio::sync::oneshot::Sender<atomcode_kernel::event::StopReason>,
+}
+
+/// A receipt for exactly one locally requested turn. Dropping it withdraws
+/// the queued input or cancels only the token minted for its claimed turn.
+pub struct RequestedTurn {
+    agent: std::sync::Weak<Agent>,
+    running: Arc<Mutex<Option<CancellationToken>>>,
+    terminal: tokio::sync::oneshot::Receiver<atomcode_kernel::event::StopReason>,
+}
+
+impl RequestedTurn {
+    fn cancel(&self) {
+        if let Some(agent) = self.agent.upgrade() {
+            let mut queue = agent.inbox.requested.lock().unwrap();
+            if let Some(i) = queue
+                .iter()
+                .position(|item| Arc::ptr_eq(&item.running, &self.running))
+            {
+                let item = queue.remove(i).expect("queued turn");
+                let _ = item
+                    .terminal
+                    .send(atomcode_kernel::event::StopReason::Cancelled);
+                return;
+            }
+        }
+        if let Some(token) = self.running.lock().unwrap().take() {
+            token.cancel();
+        }
+    }
+
+    pub async fn wait(
+        mut self,
+        stop: CancellationToken,
+    ) -> Result<atomcode_kernel::event::StopReason, String> {
+        let result = tokio::select! {
+            biased;
+            result = &mut self.terminal => result,
+            _ = stop.cancelled() => { self.cancel(); (&mut self.terminal).await }
+        };
+        self.running.lock().unwrap().take();
+        result.map_err(|_| "member turn ended without a receipt".into())
+    }
+}
+
+impl Drop for RequestedTurn {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl Inbox {
@@ -570,6 +627,25 @@ impl Inbox {
             });
     }
 
+    pub(crate) fn claim_requested(
+        &self,
+        claimed: &mut Claimed,
+        continuing: bool,
+        turn: CancellationToken,
+    ) -> Option<tokio::sync::oneshot::Sender<atomcode_kernel::event::StopReason>> {
+        let mut queue = self.requested.lock().unwrap();
+        let at = queue.iter().position(|item| !continuing || item.steer)?;
+        let item = queue.remove(at)?;
+        // An input folded into another turn cannot take ownership of its token.
+        if !continuing {
+            *item.running.lock().unwrap() = Some(turn);
+        }
+        drop(queue);
+        claimed.message = Some(item.text);
+        claimed.injections.extend(self.claim_injections());
+        Some(item.terminal)
+    }
+
     /// Take one message and every injection queued ahead of or alongside it.
     ///
     /// Injections with no message behind them stay put: they are context, and
@@ -577,8 +653,13 @@ impl Inbox {
     /// second one becomes the next step rather than being merged into this one —
     /// the model should see them in the order they were sent.
     pub fn claim(&self) -> Claimed {
+        self.claim_for_step(false)
+    }
+
+    /// A continuing model step can claim context even without a new message.
+    pub(crate) fn claim_for_step(&self, continuing: bool) -> Claimed {
         let mut queue = self.queue.lock().expect("inbox poisoned");
-        if !queue.iter().any(|i| matches!(i, InboxItem::Message { .. })) {
+        if !continuing && !queue.iter().any(|i| matches!(i, InboxItem::Message { .. })) {
             return Claimed::default();
         }
         let mut claimed = Claimed::default();
@@ -629,8 +710,20 @@ impl Inbox {
     /// For a person's stop ([`Agent::stand_down`]): a message still waiting here
     /// would open the next turn the moment the stopped one ends.
     pub fn withdraw_messages(&self) -> Vec<InboxItem> {
-        let mut queue = self.queue.lock().expect("inbox poisoned");
         let mut taken = Vec::new();
+        for item in self.requested.lock().unwrap().drain(..) {
+            let _ = item
+                .terminal
+                .send(atomcode_kernel::event::StopReason::Cancelled);
+            taken.push(InboxItem::Message {
+                text: item.text,
+                origin: MessageOrigin::User,
+                images: vec![],
+                receipt: None,
+                context: None,
+            });
+        }
+        let mut queue = self.queue.lock().expect("inbox poisoned");
         queue.retain(|item| {
             if matches!(item, InboxItem::Message { .. }) {
                 taken.push(item.clone());
@@ -645,6 +738,9 @@ impl Inbox {
     /// Is there a message waiting — something that should wake or extend a turn?
     /// Whether a message from `origin` is waiting.
     pub fn waiting_from(&self, origin: MessageOrigin) -> bool {
+        if origin == MessageOrigin::User && !self.requested.lock().unwrap().is_empty() {
+            return true;
+        }
         self.queue
             .lock()
             .expect("inbox poisoned")
@@ -653,6 +749,13 @@ impl Inbox {
     }
 
     pub fn has_waking_input(&self) -> bool {
+        self.has_steering_input() || !self.requested.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn has_steering_input(&self) -> bool {
+        if self.requested.lock().unwrap().iter().any(|item| item.steer) {
+            return true;
+        }
         self.queue
             .lock()
             .expect("inbox poisoned")
@@ -661,7 +764,8 @@ impl Inbox {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("inbox poisoned").len()
+        let ordinary = self.queue.lock().expect("inbox poisoned").len();
+        ordinary + self.requested.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -685,6 +789,7 @@ pub struct Agent {
     cwd: Option<PathBuf>,
     parent: Option<String>,
     seed_len: usize,
+    resumed: bool,
     persist: bool,
     /// What was mounted for this agent alone, torn down when it is removed.
     world: Mutex<Vec<Disposable>>,
@@ -912,6 +1017,33 @@ impl Agent {
             .as_ref()
             .and_then(|weak| weak.upgrade());
         sender.is_some_and(|sender| sender.send(command).is_ok())
+    }
+
+    /// Queue a separate turn and follow its terminal through this agent’s existing pump.
+    pub fn request_turn(self: &Arc<Self>, text: String) -> RequestedTurn {
+        self.queue_requested(text, false)
+    }
+
+    /// Give the nearest model step an input. When idle it opens its own turn.
+    pub fn request_steer(self: &Arc<Self>, text: String) -> RequestedTurn {
+        self.queue_requested(text, true)
+    }
+
+    fn queue_requested(self: &Arc<Self>, text: String, steer: bool) -> RequestedTurn {
+        let (terminal, receipt) = tokio::sync::oneshot::channel();
+        let running = Arc::new(Mutex::new(None));
+        self.inbox.requested.lock().unwrap().push_back(QueuedTurn {
+            steer,
+            text,
+            running: running.clone(),
+            terminal,
+        });
+        self.woke();
+        RequestedTurn {
+            agent: Arc::downgrade(self),
+            running,
+            terminal: receipt,
+        }
     }
 
     /// Whether a pump drives this agent.
@@ -1155,6 +1287,9 @@ impl Agent {
     pub fn seed_len(&self) -> usize {
         self.seed_len
     }
+    pub fn was_resumed(&self) -> bool {
+        self.resumed
+    }
     pub fn persist(&self) -> bool {
         self.persist
     }
@@ -1271,6 +1406,7 @@ impl Agents {
             cwd: req.cwd,
             parent: req.parent,
             seed_len,
+            resumed: req.resume,
             persist: req.persist,
             world: Mutex::new(world),
             creation_error: Mutex::new(None),
@@ -1329,11 +1465,15 @@ impl Agents {
     /// by whoever owns the fibers mounted into it.
     /// Forget an agent and tear down what was mounted for it alone.
     pub fn remove(&self, id: AgentId) -> Option<Arc<Agent>> {
-        let removed = self
-            .agents
-            .write()
-            .expect("agent registry poisoned")
-            .remove(&id);
+        // A publisher that checked this incarnation while holding its log can
+        // finish notifying persistence before the session ID is reused.
+        let agent = self.get(id)?;
+        let removed = agent.session.with_publication(|| {
+            self.agents
+                .write()
+                .expect("agent registry poisoned")
+                .remove(&id)
+        });
         if let Some(agent) = &removed {
             let world: Vec<Disposable> =
                 std::mem::take(&mut *agent.world.lock().expect("agent world poisoned"));

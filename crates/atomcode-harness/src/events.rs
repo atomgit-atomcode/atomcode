@@ -305,6 +305,10 @@ impl Authorization {
 /// What one step was given, before it becomes model-visible history.
 #[derive(Clone, Debug)]
 pub struct StepDecision {
+    pub session_id: String,
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// Context to commit after the claimed message if this step enters.
+    pub appended: Vec<(String, crate::session::InjectionOrigin)>,
     pub turn: u64,
     /// 1-based index of this step within the turn.
     pub step: u32,
@@ -329,7 +333,7 @@ impl StepDecision {
     /// Nothing to say to the model. A first claim that ends up empty closes the
     /// turn rather than sending a request with no new input.
     pub fn is_empty(&self) -> bool {
-        self.message.is_none() && self.injections.is_empty()
+        self.message.is_none() && self.injections.is_empty() && self.appended.is_empty()
     }
 }
 
@@ -463,6 +467,11 @@ plexus_event!(
     /// An agent left the registry. Emitted on its own context after what was
     /// mounted for it alone is torn down; `status` is what it had then.
     AgentRemoved, "agent/removed", Emit, AgentChange
+);
+
+plexus_event!(
+    /// A mounted agent's command descriptors changed.
+    AgentCommandsChanged, "agent/commands-changed", Emit, AgentInfo
 );
 
 /// A description being put together. Each row that implements part of an agent

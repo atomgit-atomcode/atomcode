@@ -511,6 +511,10 @@ pub enum AgentEvent {
         kind: String,
         payload: serde_json::Value,
     },
+    /// The producer stopped waiting before the driver answered.
+    RequestWithdrawn {
+        id: RequestId,
+    },
     /// Per-LLM-call execution stats (perception side; mirrors the message sidecar).
     Usage(MessageMeta),
     /// Whole-conversation snapshot (reply to Snapshot command). Carries the

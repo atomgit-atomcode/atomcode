@@ -139,6 +139,13 @@ impl ProgressSink {
             source_id: Some(source_id.into()),
         }
     }
+    /// Bind a driver-provided (or silent) progress sink to the actual invocation.
+    pub fn for_call(mut self, id: &str) -> Self {
+        if self.source_id() != Some(id) {
+            self.source_id = Some(id.into());
+        }
+        self
+    }
     pub fn source_id(&self) -> Option<&str> {
         self.source_id.as_deref()
     }
@@ -204,7 +211,7 @@ impl ToolContext {
 /// sandbox contract above: treat all injected code as must-not-panic. A tool that
 /// can fail must return `ToolResult { is_error: true, .. }`, never panic.
 #[async_trait]
-pub trait Tool: Send + Sync {
+pub trait Tool: Send + Sync + std::any::Any {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> serde_json::Value;
@@ -531,6 +538,11 @@ mod tests {
     fn progress_sink_exposes_optional_source_identity() {
         let sink = ProgressSink::with_source_id("call-7", Arc::new(|_| {}));
         assert_eq!(sink.source_id(), Some("call-7"));
+        assert_eq!(sink.for_call("actual").source_id(), Some("actual"));
+        assert_eq!(
+            ProgressSink::noop().for_call("silent").source_id(),
+            Some("silent")
+        );
         assert_eq!(ProgressSink::new(Arc::new(|_| {})).source_id(), None);
         assert_eq!(ProgressSink::noop().source_id(), None);
     }

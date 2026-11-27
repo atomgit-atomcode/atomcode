@@ -554,7 +554,7 @@ fn load_roles(dirs: &[RoleDir]) -> Result<(Vec<Role>, Vec<(String, String)>), St
 /// no reason anyone could state.
 ///
 /// It is not a widening in a tree that did not ask for it: this list is
-/// resolved BY NAME against the parent's live catalog at spawn, so a tree
+/// resolved BY NAME against the parent's live catalog, so a tree
 /// without the `tool-web` row — which is off in `bundle::DEFAULTS`, and mounts
 /// nothing at all in offline mode — simply has no web tool to hand down. The
 /// child can reach exactly as far as its parent was allowed to.
@@ -1205,12 +1205,7 @@ impl TeamTool {
             .ctx()
             .service::<ToolsSvc>()
             .ok_or("the lead has no tool catalog")?;
-        let restricted = Arc::new(ToolBox::new());
-        for tool_name in tools_for(&role) {
-            if let Some(tool) = parent_tools.get(&tool_name) {
-                restricted.register(tool)?;
-            }
-        }
+        let restricted = Arc::new(ToolBox::restricted(parent_tools, tools_for(&role)));
         let told = Arc::new(Mutex::new(false));
         let prompts = Arc::new(crate::seams::PromptRegistry::new());
         prompts.contribute(

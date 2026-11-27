@@ -14,13 +14,13 @@ export function connect(input, output, dispatch) {
     output.write(JSON.stringify({ jsonrpc: '2.0', ...fields }) + '\n')
   }
 
-  function request(method, params, signal) {
+  function request(method, params, signal, { waitForCancellation = false, onProgress } = {}) {
     signal?.throwIfAborted()
     const id = 'js-' + ++sequence
     return new Promise((resolve, reject) => {
       function cancel() {
-        if (!outgoing.delete(id)) return
-        reject(signal.reason)
+        if (!outgoing.has(id)) return
+        if (!waitForCancellation) settle(signal.reason)
         send({ method: '$/cancelRequest', params: { id } })
       }
       function settle(error, value) {
@@ -29,7 +29,7 @@ export function connect(input, output, dispatch) {
         if (error) reject(error)
         else resolve(value)
       }
-      outgoing.set(id, settle)
+      outgoing.set(id, {settle, onProgress, signal})
       signal?.addEventListener('abort', cancel, { once: true })
       try {
         send({ id, method, params })
@@ -43,7 +43,7 @@ export function connect(input, output, dispatch) {
     if (closed) return
     closed = true
     const error = new Error('DSH transport closed')
-    for (const settle of outgoing.values()) settle(error)
+    for (const {settle} of outgoing.values()) settle(error)
     for (const controller of incoming.values()) controller.abort(error)
     reader.close()
   }
@@ -56,8 +56,13 @@ export function connect(input, output, dispatch) {
       incoming.get(params.id)?.abort()
       return
     }
+    if (method === '$/progress' && id === undefined) {
+      const call = outgoing.get(params.id)
+      if (call && !call.signal?.aborted) call.onProgress?.(params.value)
+      return
+    }
     if (method === undefined) {
-      outgoing.get(id)?.(message.error && new Error(message.error.message), message.result)
+      outgoing.get(id)?.settle(message.error && new Error(message.error.message), message.result)
       return
     }
     if (id === undefined || incoming.has(id)) throw new Error('Invalid DSH request id')

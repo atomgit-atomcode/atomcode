@@ -23,6 +23,24 @@ impl UsageRecordingProvider {
     }
 }
 
+// A caller may cancel by dropping the stream before its terminal event. Keep
+// the provider's last reported counters with the stream until either happens.
+struct ObservedUsage {
+    recorder: DetachedUsageRecorder,
+    tokens: TokenUsage,
+}
+
+impl Drop for ObservedUsage {
+    fn drop(&mut self) {
+        let cached = self.tokens.cached.min(self.tokens.prompt);
+        let _ = self.recorder.record(TokenBreakdown {
+            input: u64::from(self.tokens.prompt - cached),
+            output: u64::from(self.tokens.completion),
+            cached_input: u64::from(cached),
+        });
+    }
+}
+
 #[async_trait]
 impl LlmProvider for UsageRecordingProvider {
     fn model_name(&self) -> &str {
@@ -59,41 +77,20 @@ impl LlmProvider for UsageRecordingProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         let inner = self.inner.chat_stream(messages, tools, options).await?;
-        let recorder = self.recorder.clone();
-        let stream = futures::stream::unfold(
-            (inner, TokenUsage::default(), Some(recorder)),
-            |(mut stream, mut usage, mut recorder)| async move {
-                match stream.next().await {
-                    Some(event) => {
-                        if let StreamEvent::Usage(next) = &event {
-                            usage.merge_max(*next);
-                        }
-                        if matches!(event, StreamEvent::Done { .. }) {
-                            if let Some(recorder) = recorder.take() {
-                                let cached = usage.cached.min(usage.prompt);
-                                let _ = recorder.record(TokenBreakdown {
-                                    input: u64::from(usage.prompt.saturating_sub(cached)),
-                                    output: u64::from(usage.completion),
-                                    cached_input: u64::from(cached),
-                                });
-                            }
-                        }
-                        Some((event, (stream, usage, recorder)))
-                    }
-                    None => {
-                        if let Some(recorder) = recorder.take() {
-                            let cached = usage.cached.min(usage.prompt);
-                            let _ = recorder.record(TokenBreakdown {
-                                input: u64::from(usage.prompt.saturating_sub(cached)),
-                                output: u64::from(usage.completion),
-                                cached_input: u64::from(cached),
-                            });
-                        }
-                        None
-                    }
+        let usage = ObservedUsage {
+            recorder: self.recorder.clone(),
+            tokens: TokenUsage::default(),
+        };
+        let stream =
+            futures::stream::unfold((inner, Some(usage)), |(mut stream, mut usage)| async move {
+                let event = stream.next().await?;
+                match (&mut usage, &event) {
+                    (Some(observed), StreamEvent::Usage(next)) => observed.tokens.merge_max(*next),
+                    (_, StreamEvent::Done { .. }) => drop(usage.take()),
+                    _ => {}
                 }
-            },
-        );
+                Some((event, (stream, usage)))
+            });
         Ok(Box::pin(stream))
     }
 }
@@ -160,6 +157,42 @@ mod tests {
         assert_eq!(report.models[0].tokens.input, 14);
         assert_eq!(report.models[0].tokens.cached_input, 6);
         assert_eq!(report.models[0].tokens.output, 8);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_stream_records_only_the_usage_already_observed() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(SessionManager::with_root(dir.path()));
+        manager
+            .write_meta(&SessionMeta::new("parent", "/p", 1))
+            .unwrap();
+        let provider = UsageRecordingProvider::new(
+            Arc::new(Canned),
+            DetachedUsageRecorder::new(manager.clone(), "parent", "fast", "child-model"),
+        );
+        drop(
+            provider
+                .chat_stream(&[], &[], &ChatOptions::default())
+                .await
+                .unwrap(),
+        );
+        assert!(manager
+            .read_meta("parent")
+            .unwrap()
+            .detached_model_usage
+            .is_empty());
+        let mut stream = provider
+            .chat_stream(&[], &[], &ChatOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(stream.next().await, Some(StreamEvent::Usage(_))));
+        drop(stream);
+        let meta = manager.read_meta("parent").unwrap();
+        assert_eq!(meta.turn_count, 0);
+        let report = aggregate_session_cost(&meta);
+        assert_eq!(report.models[0].tokens.input, 7);
+        assert_eq!(report.models[0].tokens.cached_input, 3);
+        assert_eq!(report.models[0].tokens.output, 4);
     }
 
     #[test]

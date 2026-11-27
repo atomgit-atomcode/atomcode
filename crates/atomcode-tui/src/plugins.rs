@@ -70,6 +70,9 @@ impl Scope {
     }
 }
 
+/// Built-in source identifier; CC marketplace names contain only letters, digits, hyphens and underscores.
+pub const DSH_SOURCE: &str = "DSH/npm";
+
 /// Hook authorization is distinct from whether its entry points are compatible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookTrust {
@@ -96,6 +99,9 @@ pub struct PluginRow {
 impl PluginRow {
     /// 装它、卸它、取消它，用的都是这一个名字。
     pub fn id(&self) -> String {
+        if self.marketplace == DSH_SOURCE {
+            return format!("dsh:{}", self.name);
+        }
         format!("{}@{}", self.name, self.marketplace)
     }
 }
@@ -289,6 +295,8 @@ pub struct ScopeForm {
 /// 一个已经装上的插件能做的事。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PluginAction {
+    TrustDsh,
+    UntrustDsh,
     Trust,
     Untrust,
     /// 重新装一遍:先卸干净再装,这样市场那边改了什么都能跟上。
@@ -299,6 +307,8 @@ pub enum PluginAction {
 impl PluginAction {
     pub fn label(self) -> String {
         match self {
+            PluginAction::TrustDsh => t(Msg::DshTrustAction),
+            PluginAction::UntrustDsh => t(Msg::DshUntrustAction),
             PluginAction::Trust => t(Msg::PluginActionTrust),
             PluginAction::Untrust => t(Msg::PluginActionUntrust),
             PluginAction::Update => pt(PMsg::PluginActionUpdate),
@@ -309,6 +319,8 @@ impl PluginAction {
 
     pub fn about(self) -> String {
         match self {
+            PluginAction::TrustDsh => t(Msg::DshTrustAbout),
+            PluginAction::UntrustDsh => t(Msg::DshUntrustAbout),
             PluginAction::Trust => t(Msg::PluginActionTrustAbout),
             PluginAction::Untrust => t(Msg::PluginActionUntrustAbout),
             PluginAction::Update => t(Msg::PluginActionUpdateAbout),
@@ -330,6 +342,13 @@ pub struct PluginForm {
 
 impl PluginForm {
     pub fn actions(&self) -> Vec<PluginAction> {
+        if self.marketplace == DSH_SOURCE {
+            return match self.hook_trust {
+                Some(HookTrust::Trusted) => vec![PluginAction::UntrustDsh, PluginAction::Uninstall],
+                Some(HookTrust::Untrusted) => vec![PluginAction::TrustDsh, PluginAction::Uninstall],
+                _ => vec![PluginAction::Uninstall],
+            };
+        }
         let mut actions = Vec::new();
         match self.hook_trust {
             Some(HookTrust::Untrusted) => actions.push(PluginAction::Trust),
@@ -809,11 +828,11 @@ fn plugin_key(panel: &mut Panel, form: PluginForm, press: KeyPress) -> Step {
             let action = actions[form.at.min(actions.len() - 1)];
             panel.form = None;
             match action {
-                PluginAction::Trust => Step::Trust {
+                PluginAction::TrustDsh | PluginAction::Trust => Step::Trust {
                     plugin: form.plugin,
                     marketplace: form.marketplace,
                 },
-                PluginAction::Untrust => Step::Untrust {
+                PluginAction::UntrustDsh | PluginAction::Untrust => Step::Untrust {
                     plugin: form.plugin,
                     marketplace: form.marketplace,
                 },
@@ -1011,6 +1030,23 @@ pub trait Plugins: Send + Sync {
     async fn trust(&self, plugin: &str, marketplace: &str) -> Result<String, String>;
 
     async fn untrust(&self, plugin: &str, marketplace: &str) -> Result<String, String>;
+
+    async fn dsh_index(&self, _url: &str) -> Result<String, String> {
+        Err("DSH index unavailable".to_owned())
+    }
+
+    async fn dsh_install(
+        &self,
+        spec: &str,
+        scope: Scope,
+        registry: Option<String>,
+        builds: Vec<String>,
+    ) -> Result<String, String> {
+        if registry.is_some() || !builds.is_empty() {
+            return Err("DSH install options unavailable".to_owned());
+        }
+        self.install(spec, DSH_SOURCE, scope).await
+    }
 
     async fn add_market(&self, url: &str) -> Result<String, String>;
 
@@ -1230,6 +1266,30 @@ mod tests {
             Step::Untrust {
                 plugin: "hooks".into(),
                 marketplace: "official".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn dsh_package_trust_is_an_action_on_the_selected_npm_source() {
+        let mut row = plugin("@scope/tools", DSH_SOURCE, "", Some(Scope::User));
+        row.hook_trust = Some(HookTrust::Untrusted);
+        assert_eq!(row.id(), "dsh:@scope/tools");
+        let view = PluginsView::new(vec![row], vec![]);
+        let mut panel = Panel::new();
+        run(&view, &mut panel, &[press(Key::Enter)]);
+        let Some(Form::Plugin(form)) = &panel.form else {
+            panic!("missing package actions")
+        };
+        assert_eq!(
+            form.actions(),
+            [PluginAction::TrustDsh, PluginAction::Uninstall]
+        );
+        assert_eq!(
+            run(&view, &mut panel, &[press(Key::Enter)]),
+            Step::Trust {
+                plugin: "@scope/tools".into(),
+                marketplace: DSH_SOURCE.into(),
             }
         );
     }

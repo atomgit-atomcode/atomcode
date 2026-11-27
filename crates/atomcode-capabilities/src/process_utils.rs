@@ -72,6 +72,27 @@ impl JobHandle {
         }
     }
 
+    pub fn is_empty(&self) -> Result<bool, String> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(info.ActiveProcesses == 0)
+    }
+
     /// Let what the job's root left running outlive the job: clear
     /// `KILL_ON_JOB_CLOSE`, so closing the handle no longer kills it.
     ///
@@ -114,6 +135,69 @@ impl Drop for JobHandle {
             // dropped) or on an atomcode crash/kill.
             unsafe { CloseHandle(self.0) };
         }
+    }
+}
+
+/// Start a batch command only after its descendants are guaranteed to inherit
+/// the job. A failure drops the still-suspended, kill-on-drop child.
+#[cfg(windows)]
+pub(crate) fn spawn_batch_in_job(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, JobHandle)> {
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    let child = cmd
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .kill_on_drop(true)
+        .spawn()?;
+    let job = assign_child_to_kill_on_close_job(&child)
+        .ok_or_else(|| std::io::Error::other("could not contain suspended shell in a job"))?;
+    resume_initial_thread(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("missing shell PID"))?,
+    )?;
+    Ok((child, job))
+}
+
+// Stable Rust does not expose the primary thread handle. Before any program
+// code has run, find the suspended child's thread in the system snapshot.
+#[cfg(windows)]
+fn resume_initial_thread(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let raw = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(raw);
+                return match ResumeThread(thread.as_raw_handle()) {
+                    1 => Ok(()),
+                    u32::MAX => Err(std::io::Error::last_os_error()),
+                    _ => Err(std::io::Error::other(
+                        "unexpected shell thread suspend count",
+                    )),
+                };
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+        Err(std::io::Error::last_os_error())
     }
 }
 

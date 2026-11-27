@@ -269,27 +269,54 @@ impl SessionManager {
         if buffer.is_empty() {
             return Ok(());
         }
-        let path = self.events_path(id)?;
-        let mut file = retry_transient_file_access(|| open_append_file(&path))?;
-        retry_transient_file_access(|| {
-            fs2::FileExt::lock_exclusive(&file).map_err(|e| io_at(&path, e))
-        })?;
-        Self::drop_unterminated_tail(&mut file, &path)?;
-        let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
-            .unwrap_or(usize::MAX);
-        let next = current.saturating_add(buffer.len());
-        if next > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session events",
-                limit: MAX_JSONL_BYTES,
-                actual: next,
-            });
+        let extension = events.iter().any(|item| {
+            matches!(
+                item.event,
+                SessionEvent::ExtensionFact { .. }
+                    | SessionEvent::Injected {
+                        origin: InjectionOrigin::Extension { .. },
+                        ..
+                    }
+            )
+        });
+        let append = || {
+            let path = self.events_path(id)?;
+            let mut file = retry_transient_file_access(|| open_append_file(&path))?;
+            retry_transient_file_access(|| {
+                fs2::FileExt::lock_exclusive(&file).map_err(|e| io_at(&path, e))
+            })?;
+            Self::drop_unterminated_tail(&mut file, &path)?;
+            let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
+                .unwrap_or(usize::MAX);
+            let next = current.saturating_add(buffer.len());
+            if next > MAX_JSONL_BYTES {
+                return Err(SessionStoreError::TooLarge {
+                    kind: "session events",
+                    limit: MAX_JSONL_BYTES,
+                    actual: next,
+                });
+            }
+            // The handle also carries plain write access so a torn tail can be cut
+            // off; anchor the record at the end instead of trusting the cursor.
+            file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
+            if extension {
+                let mut meta = self.read_meta(id)?;
+                if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
+                    meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
+                    self.write_index_unlocked(&meta)?;
+                }
+            }
+            file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
+            drop(file);
+            Ok(())
+        };
+        // Reserve the reader version after preflight and before exposing any
+        // v16 bytes. Keep the index -> journal lock order used by mutations.
+        if extension {
+            self.with_meta_lock(id, append)?;
+        } else {
+            append()?;
         }
-        // The handle also carries plain write access so a torn tail can be cut
-        // off; anchor the record at the end instead of trusting the cursor.
-        file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
-        file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
-        drop(file);
         self.index_the_chosen_name(id, events);
         #[cfg(feature = "tools")]
         if follow_sidecar
@@ -1234,7 +1261,9 @@ impl SessionManager {
 
     fn write_index_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         let mut meta = meta.clone();
-        meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
+        meta.format_version = meta
+            .format_version
+            .max(atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION);
         let meta = &meta;
         super::manager::validate_meta(meta)?;
         let bytes = super::manager::serialize_pretty_bounded(
@@ -3416,7 +3445,7 @@ mod tests {
         // every runtime write after one an older build made.
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
         manager
             .update_meta("current", |meta| meta.format_version = 1)
@@ -3430,8 +3459,77 @@ mod tests {
             .unwrap();
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
+    }
+
+    #[test]
+    fn extension_facts_raise_only_their_own_reader_floor() {
+        verify_extension_floors(None);
+    }
+
+    #[test]
+    #[ignore = "requires an independently built v15 reader in DSH_V15_READER"]
+    fn v15_reader_resumes_plain_history_and_refuses_extension_sessions() {
+        let reader = std::env::var_os("DSH_V15_READER").expect("set DSH_V15_READER");
+        verify_extension_floors(Some(std::path::Path::new(&reader)));
+    }
+
+    fn verify_extension_floors(reader: Option<&std::path::Path>) {
+        for fact in [
+            SessionEvent::ExtensionFact {
+                ns: "dsh".into(),
+                turn: 0,
+                agent: "extended".into(),
+                fact_id: "receipt".into(),
+                origin: serde_json::json!({"listener":"startup"}),
+                event_type: "todo/write".into(),
+                data: serde_json::json!({"todos":[]}),
+            },
+            SessionEvent::Injected {
+                turn: 1,
+                text: "clock".into(),
+                origin: InjectionOrigin::Extension {
+                    namespace: "dsh".into(),
+                    id: "clock-msg".into(),
+                    source: serde_json::json!({"kind":"time-context"}),
+                },
+            },
+        ] {
+            check_extension_floor(fact, reader);
+        }
+    }
+
+    fn check_extension_floor(fact: SessionEvent, reader: Option<&std::path::Path>) {
+        let (dir, manager) = store();
+        let plain = created(&manager, "plain");
+        manager.append_events(&plain, &a_turn()).unwrap();
+        let extended = created(&manager, "extended");
+        let stale = manager.read_meta("extended").unwrap();
+        manager
+            .append_events(&extended, &[logged(1, 0, fact.clone())])
+            .unwrap();
+        manager.write_meta(&stale).unwrap();
+        for lease in [&plain, &extended] {
+            let snapshot = manager.project_snapshot(lease.id()).unwrap();
+            manager
+                .commit_native_runtime_mutation(lease, &snapshot, |_, _, _| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(manager.read_meta("plain").unwrap().format_version, 15);
+        assert_eq!(manager.read_meta("extended").unwrap().format_version, 16);
+        assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        drop((plain, extended));
+        if let Some(reader) = reader {
+            let status = std::process::Command::new(reader)
+                .arg(dir.path().join(BUCKET))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let lease = manager.acquire_lease("extended").unwrap();
+            manager.open_for_resume(&lease).unwrap();
+            assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        }
     }
 
     /// A journal an earlier build of this line kept under `sessions/harness/`

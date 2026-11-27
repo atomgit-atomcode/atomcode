@@ -339,6 +339,7 @@ mod tests {
             | C::Shutdown { .. }
             | C::Snapshot { .. }
             | C::ContextStats { .. }
+            | C::StoppableTurn { .. }
             | C::Mode { .. }
             | C::ModelSelection { .. }
             | C::CurrentTurnModel { .. }
@@ -349,6 +350,7 @@ mod tests {
             | C::McpTools { .. }
             | C::McpRows { .. }
             | C::McpDetail { .. }
+            | C::PluginCommands { .. }
             | C::ToolCatalog { .. }
             // The model a recap is written on: a read, and the recap is the
             // screen's alone — the model never reads it back.
@@ -363,6 +365,8 @@ mod tests {
             | C::WorkspaceChanges { .. }
             | C::PendingQuestions { .. }
             | C::TaskSpecs { .. } | C::FollowUp { .. } | C::ImportPatch { .. }
+            | C::InjectContext { .. }
+            | C::ApprovedMemberTurn { .. }
             | C::QuestionReplyFinished { .. } => Heard::Nothing,
         }
     }

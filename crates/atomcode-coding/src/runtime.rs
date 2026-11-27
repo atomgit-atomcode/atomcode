@@ -246,6 +246,22 @@ pub enum ReconfigureKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeGeneration(pub u64);
 
+#[derive(Debug, serde::Serialize)]
+pub struct PluginCommandListing {
+    #[serde(flatten)]
+    pub metadata: atomcode_harness::commands::ExternalCommandMetadata,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    pub description: String,
+    pub instance: String,
+}
+
+type BoundPluginCommands = (
+    Arc<atomcode_harness::agent::Agent>,
+    Vec<Arc<dyn atomcode_harness::commands::CatalogCommand>>,
+);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpStatusSnapshot {
     pub generation: RuntimeGeneration,
@@ -707,6 +723,12 @@ pub struct RuntimeRequest {
     pub snapshot: Option<Arc<SessionSnapshot>>,
 }
 
+/// An unresolved session request survives an ordinary foreground turn boundary.
+pub fn request_outlives_turn(kind: &str, payload: &serde_json::Value) -> bool {
+    (kind == APPROVAL_KIND && payload["request_scope"] == "session")
+        || atomcode_capabilities::tools::request_user_input::is_continued_question(kind, payload)
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuntimeTurnStats {
     pub last_usage: Option<MessageMeta>,
@@ -977,6 +999,49 @@ impl From<&str> for UserInput {
 /// runs from a front end — never a tool the model can reach.
 #[async_trait::async_trait]
 pub trait RuntimeCommands: Send + Sync {
+    /// Capture the generation and cancellation scope before asking the driver.
+    fn drive_admission(&self) -> Option<(u64, CancellationToken)> {
+        None
+    }
+    async fn cancel_followup(&self, _generation: u64, _owner: uuid::Uuid) -> Result<(), String> {
+        Err("DSH followup unavailable".into())
+    }
+    async fn inject_context(
+        &self,
+        _generation: u64,
+        _session: String,
+        _instance: Option<atomcode_harness::agent::AgentId>,
+        _text: String,
+        _stop: CancellationToken,
+    ) -> Result<(), String> {
+        Err("This host cannot inject DSH context".into())
+    }
+    async fn approved_member_turn(
+        &self,
+        _generation: u64,
+        _session: String,
+        _instance: atomcode_harness::agent::AgentId,
+        _text: String,
+        _steer: bool,
+        _stop: CancellationToken,
+        _runtime_stop: CancellationToken,
+        _admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        Err("Member followup unavailable".into())
+    }
+    async fn approved_followup(
+        &self,
+        _generation: u64,
+        _session: String,
+        _text: String,
+        _owner: uuid::Uuid,
+        _steer: bool,
+        _stop: CancellationToken,
+        _runtime_stop: CancellationToken,
+        _admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        Err("This host cannot drive a DSH followup".into())
+    }
     async fn quality_for_session(&self, _session: String, args: String) -> Result<String, String> {
         self.quality(args).await
     }
@@ -1168,7 +1233,33 @@ struct GenerationTaggedRuntimeEvent {
     event: CodingRuntimeEvent,
 }
 
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct FollowupWaiter {
+    admission: Option<oneshot::Sender<()>>,
+    steer: bool,
+    owner: uuid::Uuid,
+    stop: CancellationToken,
+    runtime_stop: CancellationToken,
+    terminal: oneshot::Sender<StopReason>,
+}
+
+impl FollowupWaiter {
+    fn await_steered_turn(mut self, receipt: atomcode_harness::agent::RequestedTurn) {
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = self.runtime_stop.cancelled() => StopReason::Cancelled,
+                _ = self.terminal.closed() => return,
+                result = receipt.wait(self.stop) => result.unwrap_or(StopReason::InternalError),
+            };
+            let _ = self.terminal.send(outcome);
+        });
+    }
+}
+
 struct RuntimeEventEmitter {
+    followup_terminal: Mutex<Option<(u64, FollowupWaiter)>>,
     raw: mpsc::UnboundedSender<CodingRuntimeEvent>,
     tagged: Option<mpsc::UnboundedSender<GenerationTaggedRuntimeEvent>>,
     generation: Arc<AtomicU64>,
@@ -1210,6 +1301,7 @@ impl RuntimeEventEmitter {
         generation: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            followup_terminal: Default::default(),
             raw,
             tagged,
             generation,
@@ -1313,6 +1405,24 @@ impl RuntimeEventEmitter {
     }
 
     fn send(&self, event: CodingRuntimeEvent) -> Result<(), ()> {
+        if let CodingRuntimeEvent::TurnFinished(completion) = &event {
+            let (id, outcome) = match completion {
+                TurnCompletion::Completed {
+                    turn_id, reason, ..
+                } => (*turn_id, *reason),
+                TurnCompletion::SnapshotUnavailable { turn_id, .. } => {
+                    (*turn_id, StopReason::InternalError)
+                }
+            };
+            if let Some((_, reply)) = self
+                .followup_terminal
+                .lock()
+                .unwrap()
+                .take_if(|(turn, _)| *turn == id)
+            {
+                let _ = reply.terminal.send(outcome);
+            }
+        }
         if let CodingRuntimeEvent::GoalChanged(progress) = &event {
             *self.latest_goal.lock().expect("goal projection poisoned") = Some(progress.clone());
         }
@@ -2275,6 +2385,7 @@ impl CodingRuntimeHandle {
                     extra_context: None,
                     from: None,
                     expected_session: None,
+                    followup_terminal: None,
                     done,
                 }
             }
@@ -2301,7 +2412,11 @@ impl CodingRuntimeHandle {
             }
             DriverCommand::Cancel => {
                 let (done, _result) = oneshot::channel();
-                CodingRuntimeControl::Cancel { generation, done }
+                CodingRuntimeControl::Cancel {
+                    generation,
+                    target: CancelTarget::Current,
+                    done,
+                }
             }
             DriverCommand::PauseGoal => {
                 let (done, _result) = oneshot::channel();
@@ -2426,6 +2541,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: None,
                 expected_session: Some(session),
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable);
@@ -2508,6 +2624,7 @@ impl CodingRuntimeHandle {
                 extra_context,
                 from: None,
                 expected_session: None,
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2534,6 +2651,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: Some(from),
                 expected_session: None,
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2559,6 +2677,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: Some(from),
                 expected_session: Some(expected_session),
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2682,7 +2801,31 @@ impl CodingRuntimeHandle {
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Cancel {
+                target: CancelTarget::Current,
                 generation: runtime_state_generation(state),
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// Read the exact turn eligible for a conversation stop at this generation.
+    pub async fn stoppable_turn(&self, generation: u64) -> Result<Option<u64>, RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::StoppableTurn { generation, done })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// Cancel only the turn named by a submit receipt. The owner checks both
+    /// fields before applying any cancellation side effects.
+    pub async fn cancel_turn(&self, generation: u64, turn: u64) -> Result<(), RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Cancel {
+                generation,
+                target: CancelTarget::Turn(turn),
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -3009,6 +3152,104 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let (provider, tasks) = result.await.map_err(|_| RuntimeError::Unavailable)??;
         Ok(crate::recap::generate_recap(provider, &snapshot.snapshot.messages, tasks).await)
+    }
+
+    async fn bound_plugin_commands(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+    ) -> Result<BoundPluginCommands, RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::PluginCommands {
+                session,
+                generation: generation.0,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    pub async fn plugin_commands(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+    ) -> Result<Vec<PluginCommandListing>, RuntimeError> {
+        let (_, commands) = self.bound_plugin_commands(session, generation).await?;
+        Ok(commands
+            .into_iter()
+            .filter_map(|c| {
+                let instance = c.external_instance()?;
+                let d = c.describe();
+                Some(PluginCommandListing {
+                    metadata: c.external_metadata(),
+                    name: d.name,
+                    description: d.summary,
+                    usage: d.usage,
+                    instance,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn run_plugin_command(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+        args: &str,
+    ) -> Result<String, RuntimeError> {
+        let (agent, command) = self
+            .bound_plugin_command(session, generation, name, instance)
+            .await?;
+        command
+            .run(agent, args)
+            .await
+            .map_err(RuntimeError::CommandRefused)
+    }
+
+    pub async fn run_plugin_command_with_receipt(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+        args: &str,
+        attachments: &[crate::CommandAttachment],
+    ) -> Result<atomcode_harness::commands::ExternalCommandExecution, RuntimeError> {
+        let (agent, command) = self
+            .bound_plugin_command(session, generation, name, instance)
+            .await?;
+        command
+            .run_external(agent, args, attachments)
+            .await
+            .map_err(RuntimeError::CommandRefused)
+    }
+
+    async fn bound_plugin_command(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+    ) -> Result<
+        (
+            Arc<atomcode_harness::agent::Agent>,
+            Arc<dyn atomcode_harness::commands::CatalogCommand>,
+        ),
+        RuntimeError,
+    > {
+        let (agent, commands) = self.bound_plugin_commands(session, generation).await?;
+        let command = commands
+            .into_iter()
+            .find(|c| {
+                c.describe().name == name && c.external_instance().as_deref() == Some(instance)
+            })
+            .ok_or_else(|| {
+                RuntimeError::CommandRefused("Plugin command changed or is unavailable".into())
+            })?;
+        Ok((agent, command))
     }
 
     /// What the model can call right now, what the person turned off, and what
@@ -4095,6 +4336,13 @@ pub struct RuntimeExit {
     pub forced: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum CancelTarget {
+    Current,
+    Followup(uuid::Uuid),
+    Turn(u64),
+}
+
 /// The runtime owner side of [`CodingRuntimeHandle`].
 ///
 /// This type intentionally hides the Tokio receiver so ownership stays singular.
@@ -4170,6 +4418,7 @@ pub enum CodingRuntimeControl {
         /// thing `input` cannot carry: whose words these are.
         from: Option<String>,
         expected_session: Option<String>,
+        followup_terminal: Option<FollowupWaiter>,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
     },
     Respond {
@@ -4188,8 +4437,32 @@ pub enum CodingRuntimeControl {
         generation: u64,
         done: oneshot::Sender<Result<RuntimeSnapshotReceipt, RuntimeError>>,
     },
+    InjectContext {
+        generation: u64,
+        session: String,
+        member: Option<atomcode_harness::agent::AgentId>,
+        text: String,
+        stop: CancellationToken,
+        done: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ApprovedMemberTurn {
+        generation: u64,
+        session: String,
+        instance: atomcode_harness::agent::AgentId,
+        text: String,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+        done: oneshot::Sender<Result<atomcode_harness::agent::RequestedTurn, RuntimeError>>,
+    },
+    StoppableTurn {
+        generation: u64,
+        done: oneshot::Sender<Result<Option<u64>, RuntimeError>>,
+    },
     Cancel {
         generation: u64,
+        target: CancelTarget,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
     PauseGoal {
@@ -4292,6 +4565,11 @@ pub enum CodingRuntimeControl {
         /// Whether the model is told (see [`crate::told`]).
         tell: bool,
         done: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    PluginCommands {
+        session: String,
+        generation: u64,
+        done: oneshot::Sender<Result<BoundPluginCommands, RuntimeError>>,
     },
     ToolCatalog {
         generation: u64,
@@ -4917,6 +5195,7 @@ fn spawn_runtime_owner_with_optional_agent(
         // Keep each request kind until its correlated response is delivered.
         // `request_user_input` image answers need runtime-owned preprocessing.
         let mut pending_requests = BTreeMap::new();
+        let mut session_requests = BTreeSet::new();
         let mut goal_questions = goal_questions::GoalQuestions::default();
         let mut pending_policy_intervention: Option<PolicyIntervention> = None;
         let mut snapshot_waiters: Vec<RuntimeSnapshotWaiter> = Vec::new();
@@ -5088,6 +5367,18 @@ fn spawn_runtime_owner_with_optional_agent(
                     pending.cancel().await;
                 }
             }
+            // Replacement and stop paths can close a requester before its
+            // withdrawal event arrives. Retire its card exactly once.
+            session_requests.retain(|id| {
+                if pending_requests.contains_key(id) {
+                    return true;
+                }
+                let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved {
+                    id: *id,
+                    kind: APPROVAL_KIND.into(),
+                });
+                false
+            });
             if goal_questions.generation != generation {
                 goal_questions = goal_questions::GoalQuestions {
                     generation,
@@ -6046,6 +6337,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         receipt: mut driver_receipt,
                         from,
                         expected_session,
+                        followup_terminal,
                         done,
                     }) => {
                         tracing::debug!(phase = "runtime_submit_received", generation = request_generation, process_id = std::process::id(), "request preparation timing");
@@ -6076,6 +6368,31 @@ fn spawn_runtime_owner_with_optional_agent(
                             tracing::warn!(generation, reason = "policy_intervention_pending", "runtime submit refused");
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
+                        }
+                        if let Some(waiter) = &followup_terminal {
+                            if waiter.terminal.is_closed() || waiter.stop.is_cancelled() || waiter.runtime_stop.is_cancelled() {
+                                let _ = done.send(Err(RuntimeError::Cancelled));
+                                continue;
+                            }
+                            if let Some(turn_id) = active_turn.filter(|_| waiter.steer && kernel_turn_open && held_turn.is_none() && terminal_reason.is_none() && pending_requests.is_empty() && persistence_failure.is_none() && !compaction_suspended) {
+                                let Some(target) = resources.as_ref().and_then(live_root_agent) else {
+                                    let _ = done.send(Err(RuntimeError::Unavailable));
+                                    continue;
+                                };
+                                let mut waiter = followup_terminal.expect("checked drive receipt");
+                                let turn = target.request_steer(input.text);
+                                if waiter.admission.take().is_some_and(|ack| ack.send(()).is_err()) {
+                                    let _ = done.send(Err(RuntimeError::Cancelled));
+                                    continue;
+                                }
+                                waiter.await_steered_turn(turn);
+                                let _ = done.send(Ok(SubmitReceipt::Steered { generation, turn_id }));
+                                continue;
+                            }
+                            if waiter.admission.is_some() || active_turn.is_some() || held_turn.is_some() || !pending_requests.is_empty() {
+                                let _ = done.send(Err(RuntimeError::Busy));
+                                continue;
+                            }
                         }
                         let prepared_command = if let Some((session, name)) = invocation {
                             let prepared = resources.as_ref().and_then(|r| r.harness_app.as_ref())
@@ -6286,6 +6603,9 @@ fn spawn_runtime_owner_with_optional_agent(
                                 turn_id: next_turn_id,
                             }
                         };
+                        if let (Some(reply), SubmitReceipt::Started {turn_id, ..}) = (followup_terminal, receipt) {
+                            *runtime_event_tx.followup_terminal.lock().unwrap() = Some((turn_id, reply));
+                        }
                         // A steer acknowledgement is only owed when the kernel will fold
                         // this input into a live turn. With the turn HELD the agent has no
                         // turn to fold into, so no `Steered` will ever arrive — and an
@@ -6546,7 +6866,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let Some(tx) = controls.submit_tx.upgrade() else { let _ = done.send(Err(RuntimeError::Unavailable)); continue; };
                             let (submitted, accepted) = oneshot::channel();
                             let expected_session = resources.as_ref().and_then(|r| r.parts.session.as_ref()).map(|s| s.id.clone());
-                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, done: submitted }).is_err() {
+                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             }
@@ -6578,13 +6898,14 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let _ = done.send(Err(RuntimeError::DeliveryFailed));
                             } else {
+                                session_requests.remove(&id);
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved {
                                     id,
                                     kind,
                                 });
                                 if pending_requests.keys().all(|id| goal_questions.continued.contains_key(id)) {
                                     controls.state.store(
-                                        runtime_phase_state(generation, RuntimePhase::InTurn),
+                                        runtime_phase_state(generation, if active_turn.is_some() { RuntimePhase::InTurn } else { RuntimePhase::Ready }),
                                         Ordering::Release,
                                     );
                                 }
@@ -6864,6 +7185,36 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                             Ok(serde_json::json!({"prompt":follow_up.as_ref().map(|p|p.prompt.as_str()),"current_task":follow_up.as_ref().is_some_and(|p|p.turn.is_some()),"new_session":follow_up.as_ref().and_then(|p|p.new_session.as_ref()),"execution_id":follow_up.as_ref().and_then(|p|p.new_session.as_ref()).map(|o|o.id.as_str())}))
+                        })();
+                        let _ = done.send(result);
+                    }
+                    Some(CodingRuntimeControl::InjectContext { generation: requested,session,member,text,stop,done }) => {
+                        let result = (|| {
+                            if done.is_closed() || requested != generation || stop.is_cancelled() || controls.stop_now().is_cancelled() || cancel_pending || persistence_failure.is_some() || !agent_available {
+                                return Err(RuntimeError::Cancelled);
+                            }
+                            let app = resources.as_ref().and_then(|r| r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let agents = app.context().service::<atomcode_harness::seams::AgentsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let target = match member {
+                                Some(id) => agents.get(id).filter(|a| a.parent().is_some() && a.persist()),
+                                None => agents.list().into_iter().find(|a| a.parent().is_none() && a.session_id()==session),
+                            }.filter(|a| a.session_id()==session).ok_or(RuntimeError::Unavailable)?;
+                            target.inject(text, atomcode_harness::session::InjectionOrigin::Reminder);
+                            Ok(())
+                        })();
+                        let _ = done.send(result);
+                    }
+                    Some(CodingRuntimeControl::ApprovedMemberTurn {generation: requested,session,instance,text,steer,stop,runtime_stop,admission,done}) => {
+                        let result = (|| {
+                            if done.is_closed() || requested != generation || stop.is_cancelled() || runtime_stop.is_cancelled() || controls.stop_now().is_cancelled() || cancel_pending || persistence_failure.is_some() || pending_policy_intervention.is_some() || !native_protocol || !agent_available {
+                                return Err(RuntimeError::Cancelled);
+                            }
+                            let app = resources.as_ref().and_then(|r|r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let agents = app.context().service::<atomcode_harness::seams::AgentsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let member = agents.get(instance).filter(|m|m.session_id()==session && m.parent().is_some() && m.persist() && m.is_driven()).ok_or(RuntimeError::Unavailable)?;
+                            let turn = if steer { member.request_steer(text) } else { member.request_turn(text) };
+                            if admission.is_some_and(|ack| ack.send(()).is_err()) { return Err(RuntimeError::Cancelled); }
+                            Ok(turn)
                         })();
                         let _ = done.send(result);
                     }
@@ -7173,10 +7524,31 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let _ = done.send(Ok(()));
                     }
+                    Some(CodingRuntimeControl::StoppableTurn { generation: requested, done }) => {
+                        let turn = if requested != generation { Err(RuntimeError::Unavailable) }
+                            else if cancel_pending || !pending_requests.is_empty() { Ok(None) }
+                            else { Ok(active_turn) };
+                        let _ = done.send(turn);
+                    }
                     Some(CodingRuntimeControl::Cancel {
                         generation: request_generation,
+                        target,
                         done,
                     }) => {
+                        if let CancelTarget::Turn(turn) = target {
+                            if request_generation != generation || active_turn != Some(turn) || cancel_pending || !pending_requests.is_empty() {
+                                let _ = done.send(Err(RuntimeError::CommandRefused("turn is no longer current".into())));
+                                continue;
+                            }
+                        }
+                        if let CancelTarget::Followup(owner) = target {
+                            // Pending approval was withdrawn at the requester. Only
+                            // a turn actually started by this sidecar may be stopped.
+                            if request_generation != generation || !runtime_event_tx.followup_terminal.lock().unwrap().as_ref().is_some_and(|(turn, waiter)| Some(*turn) == active_turn && waiter.owner == owner) {
+                                let _ = done.send(Ok(()));
+                                continue;
+                            }
+                        }
                         if request_generation == generation { background_jobs.reset(generation); follow_up = None; }
                         if request_generation == generation {
                             goal_questions.close(resources.as_ref(), &mut pending_requests, &runtime_event_tx);
@@ -7648,6 +8020,18 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let _ = done.send(Ok((provider, tasks)));
+                    }
+                    Some(CodingRuntimeControl::PluginCommands { generation: expected, session, done }) => {
+                        let commands = (|| {
+                            if expected != generation { return Err(RuntimeError::Busy); }
+                            let app = resources.as_ref().and_then(|r| r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let ctx = app.context();
+                            let agent = atomcode_harness::feed::Feed::find(&ctx, &session).filter(|agent| agent.parent().is_none()).ok_or(RuntimeError::Unavailable)?;
+                            let catalog = ctx.service::<atomcode_harness::seams::CommandsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let commands = catalog.external_for(&agent);
+                            Ok((agent, commands))
+                        })();
+                        let _ = done.send(commands);
                     }
                     Some(CodingRuntimeControl::ToolCatalog {
                         generation: request_generation,
@@ -9957,6 +10341,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 extra_context: None,
                                 from: None,
                                 expected_session: None,
+                                followup_terminal: None,
                                 done: started,
                             });
                             // Only spawn the quota fetch when it could actually change the cap:
@@ -10100,6 +10485,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 extra_context: None,
                                 from: None,
                                 expected_session: None,
+                                followup_terminal: None,
                                 done: started,
                             });
                         }
@@ -10371,6 +10757,16 @@ fn spawn_runtime_owner_with_optional_agent(
                                     AgentEvent::Usage(meta),
                                 ));
                             }
+                            AgentEvent::RequestWithdrawn { id } => {
+                                session_requests.remove(&id);
+                                if let Some(kind) = pending_requests.remove(&id) {
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved { id, kind });
+                                    if pending_requests.keys().all(|id| goal_questions.continued.contains_key(id)) && controls.state.load(Ordering::Acquire) == runtime_phase_state(generation, RuntimePhase::WaitingApproval) {
+                                        let phase = if active_turn.is_some() { RuntimePhase::InTurn } else { RuntimePhase::Ready };
+                                        controls.state.store(runtime_phase_state(generation, phase), Ordering::Release);
+                                    }
+                                }
+                            }
                             AgentEvent::Request { id, kind, payload } => {
                                 if kind == REQUEST_USER_INPUT_KIND && goal.as_ref().is_some_and(|state| state.active) {
                                     // Only ordinary questions have a foreground deadline.
@@ -10413,6 +10809,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     // teardown will fail it closed; never claim success for a
                                     // response that did not reach the kernel.
                                 }
+                                if kind == APPROVAL_KIND && request_outlives_turn(&kind, &payload) { session_requests.insert(id); }
                                 pending_requests.insert(id, kind.clone());
                                 controls.state.store(
                                     runtime_phase_state(
@@ -10628,7 +11025,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .or_else(|| cancel_pending.then_some(StopReason::Cancelled))
                                 {
                                     cancel_pending = false;
-                                    pending_requests.retain(|id, _| goal_questions.continued.contains_key(id));
+                                    pending_requests.retain(|id, _| session_requests.contains(id) || goal_questions.continued.contains_key(id));
                                     let stats = std::mem::take(&mut turn_stats);
                                     let turn_id = active_turn.unwrap_or_default();
                                     let mut completion_reason = reason;
@@ -10871,7 +11268,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         ),
                                     );
                                     controls.state.store(
-                                        runtime_phase_state(generation, RuntimePhase::Ready),
+                                        runtime_phase_state(generation, if pending_requests.keys().any(|id| !goal_questions.continued.contains_key(id)) {RuntimePhase::WaitingApproval} else {RuntimePhase::Ready}),
                                         Ordering::Release,
                                     );
                                 }
@@ -11269,11 +11666,20 @@ fn reject_runtime_control_with_error(
         CodingRuntimeControl::PendingPolicyIntervention { done } => {
             let _ = done.send(None);
         }
+        CodingRuntimeControl::InjectContext { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        CodingRuntimeControl::ApprovedMemberTurn { done, .. } => {
+            let _ = done.send(Err(error));
+        }
         CodingRuntimeControl::Submit { done, .. } => {
             let _ = done.send(Err(error));
         }
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
+        CodingRuntimeControl::PluginCommands { done, .. } => {
+            let _ = done.send(Err(error));
+        }
         CodingRuntimeControl::ToolCatalog { done, .. }
         | CodingRuntimeControl::SwitchTool { done, .. } => {
             let _ = done.send(Err(error));
@@ -11317,6 +11723,9 @@ fn reject_runtime_control_with_error(
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::ModelSelection { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        CodingRuntimeControl::StoppableTurn { done, .. } => {
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::Mode { done, .. } => {
@@ -13068,6 +13477,133 @@ fn reload_skills_live(runtime: &RuntimeResources) -> Result<usize, ()> {
 
 #[async_trait::async_trait]
 impl RuntimeCommands for CodingRuntimeHandle {
+    fn drive_admission(&self) -> Option<(u64, CancellationToken)> {
+        Some((
+            self.status().generation,
+            self.stop.lock().expect("stop poisoned").clone(),
+        ))
+    }
+
+    async fn cancel_followup(&self, generation: u64, owner: uuid::Uuid) -> Result<(), String> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Cancel {
+                generation,
+                target: CancelTarget::Followup(owner),
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        result
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn inject_context(
+        &self,
+        generation: u64,
+        session: String,
+        member: Option<atomcode_harness::agent::AgentId>,
+        text: String,
+        stop: CancellationToken,
+    ) -> Result<(), String> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::InjectContext {
+                generation,
+                session,
+                member,
+                text,
+                stop,
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        result
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())
+    }
+    async fn approved_member_turn(
+        &self,
+        generation: u64,
+        session: String,
+        instance: atomcode_harness::agent::AgentId,
+        text: String,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        let (done, receipt) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::ApprovedMemberTurn {
+                generation,
+                session,
+                instance,
+                text,
+                steer,
+                stop: stop.clone(),
+                runtime_stop: runtime_stop.clone(),
+                admission,
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        let turn = receipt
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())?;
+        tokio::select! {
+            biased;
+            _ = runtime_stop.cancelled() => Ok(StopReason::Cancelled),
+            result = turn.wait(stop) => result,
+        }
+    }
+
+    async fn approved_followup(
+        &self,
+        generation: u64,
+        session: String,
+        text: String,
+        owner: uuid::Uuid,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        let (terminal, finished) = oneshot::channel();
+        let (done, receipt) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Submit {
+                generation,
+                input: UserInput::from(text),
+                invocation: None,
+                receipt: None,
+                extra_context: None,
+                from: None,
+                expected_session: Some(session),
+                followup_terminal: Some(FollowupWaiter {
+                    admission,
+                    steer,
+                    owner,
+                    stop,
+                    runtime_stop,
+                    terminal,
+                }),
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        match receipt
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())?
+        {
+            SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. } => {
+                finished.await.map_err(|_| "runtime replaced".to_string())
+            }
+            _ => Err("followup did not start a new turn".into()),
+        }
+    }
+
     async fn quality_for_session(&self, session: String, args: String) -> Result<String, String> {
         CodingRuntimeHandle::quality_for_session(self, Some(session), args)
             .await
@@ -20107,6 +20643,52 @@ mod tests {
             } if snapshot.as_ref() == &kept
         ));
         assert_eq!(handle.status().phase, RuntimePhase::Ready);
+        kernel_events
+            .send(AgentEvent::TurnStarted { turn: None })
+            .unwrap();
+        while !matches!(
+            runtime_events.recv().await.expect("runtime open"),
+            CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. })
+        ) {}
+        let generation = handle.status().generation;
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), Some(2));
+        assert!(handle.stoppable_turn(generation + 1).await.is_err());
+        for (requested_generation, turn) in [(generation, 1), (generation + 1, 2)] {
+            assert!(matches!(
+                handle.cancel_turn(requested_generation, turn).await,
+                Err(RuntimeError::CommandRefused(_))
+            ));
+            assert!(kernel_commands.try_recv().is_err());
+            assert!(!handle.stop.lock().unwrap().is_cancelled());
+        }
+        kernel_events
+            .send(AgentEvent::Request {
+                id: 7,
+                kind: "test-question".into(),
+                payload: serde_json::Value::Null,
+            })
+            .unwrap();
+        while !matches!(
+            runtime_events.recv().await.expect("runtime open"),
+            CodingRuntimeEvent::Request(RuntimeRequest { id: 7, .. })
+        ) {}
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), None);
+        assert!(matches!(
+            handle.cancel_turn(generation, 2).await,
+            Err(RuntimeError::CommandRefused(_))
+        ));
+        assert!(kernel_commands.try_recv().is_err());
+        handle.respond(7, serde_json::Value::Null).await.unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Respond { id: 7, .. })
+        ));
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), Some(2));
+        handle.cancel_turn(generation, 2).await.unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Cancel)
+        ));
         handle.shutdown().await.unwrap();
     }
 

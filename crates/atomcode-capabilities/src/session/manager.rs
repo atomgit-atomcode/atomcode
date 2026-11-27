@@ -2462,6 +2462,16 @@ impl SessionManager {
     }
 
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
+        let mut kept;
+        let meta = if self.is_event_session(&meta.id) {
+            kept = meta.clone();
+            kept.format_version = kept
+                .format_version
+                .max(self.read_meta(&meta.id)?.format_version);
+            &kept
+        } else {
+            meta
+        };
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
         atomic_write(&self.meta_path(&meta.id)?, &bytes)
@@ -3818,7 +3828,8 @@ impl SessionManager {
             if events {
                 meta.format_version = meta
                     .format_version
-                    .max(atomcode_kernel::session::SESSION_FORMAT_VERSION);
+                    .max(original_meta.format_version)
+                    .max(atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION);
             }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {

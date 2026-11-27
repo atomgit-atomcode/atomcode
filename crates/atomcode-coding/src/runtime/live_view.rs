@@ -221,7 +221,7 @@ impl RuntimeLiveView {
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
                 );
                 if completed {
-                    self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if atomcode_capabilities::tools::request_user_input::is_continued_question(&request.kind, &request.payload)));
+                    self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if super::request_outlives_turn(&request.kind, &request.payload)));
                 }
                 self.events = self.pending.values().cloned().collect();
                 if matches!(
@@ -456,6 +456,50 @@ mod tests {
         );
         assert_eq!(view.sequence, Some(4));
         assert_eq!(view.snapshot.messages[0].text, "new base");
+    }
+
+    #[test]
+    fn an_unanswered_session_approval_survives_a_foreground_turn() {
+        let mut view = view();
+        view.observe(
+            &event(
+                1,
+                CodingRuntimeEvent::Request(RuntimeRequest {
+                    id: 9,
+                    kind: "approval".into(),
+                    payload: serde_json::json!({"request_scope":"session"}),
+                    snapshot: None,
+                }),
+            ),
+            None,
+        );
+        view.observe(
+            &event(
+                2,
+                CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                    turn_id: 1,
+                    reason: StopReason::Stopped,
+                    snapshot: Arc::new(SessionSnapshot::new(vec![])),
+                    stats: Default::default(),
+                }),
+            ),
+            None,
+        );
+        assert!(view.has_pending_blocking_request());
+        assert!(
+            matches!(&view.events[0].event, CodingRuntimeEvent::Request(request) if request.id == 9)
+        );
+        view.observe(
+            &event(
+                3,
+                CodingRuntimeEvent::RequestResolved {
+                    id: 9,
+                    kind: "approval".into(),
+                },
+            ),
+            None,
+        );
+        assert!(!view.has_pending_blocking_request());
     }
 
     #[test]

@@ -2,6 +2,9 @@
 //! slicing. Non-destructive ⇒ always `Safe`. Neutral core ported from the production
 //! reader, minus the coding enrichments (semantic skeleton, read_cache, file_store).
 
+#[cfg(feature = "dsh")]
+pub mod byte_request;
+
 use super::{err, looks_binary, not_found_hint, ok, ok_with_images, resolve_path};
 use async_trait::async_trait;
 use atomcode_kernel::message::ImageContent;
@@ -62,6 +65,12 @@ impl ReadFileTool {
             vision,
             world: Arc::new(crate::world::LocalFs::unfenced()),
         }
+    }
+
+    /// Check that a structured read will execute in the caller's filesystem.
+    #[cfg(feature = "dsh")]
+    pub fn uses_world(&self, world: &Arc<dyn crate::world::FileSystem>) -> bool {
+        Arc::ptr_eq(&self.world, world)
     }
 
     /// Read through `world` instead of the local disk.
@@ -365,6 +374,10 @@ impl Tool for ReadFileTool {
     }
     // read is non-destructive → risk() defaults to Safe.
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
+        #[cfg(feature = "dsh")]
+        if let Some(result) = byte_request::execute(self.world.as_ref(), args).await {
+            return result;
+        }
         let a: Args = match serde_json::from_str(args) {
             Ok(a) => a,
             Err(e) => {
@@ -432,8 +445,15 @@ impl Tool for ReadFileTool {
             ));
         }
 
-        let bytes = match self.world.read_bytes(&path).await {
-            Ok(b) => b,
+        let bytes = match self
+            .world
+            .read_bytes_bounded(&path, MAX_IN_MEMORY_BYTES)
+            .await
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return err("File grew beyond read_file's in-memory decoder limit during the read.")
+            }
             Err(e) => {
                 return err(format!(
                     "read_file: failed to read {}: {e}",
@@ -447,7 +467,7 @@ impl Tool for ReadFileTool {
             // message, instead of the "cannot display" text dead-end. Gated on
             // `self.vision` (model capability) AND a recognized image type AND a sane
             // size; anything else keeps the existing binary-text + recovery hint.
-            if self.vision && meta.len <= MAX_IMAGE_BYTES {
+            if self.vision && bytes.len() as u64 <= MAX_IMAGE_BYTES {
                 if image_media_type(&path).is_some() {
                     // Downscale/re-encode oversized images so a huge screenshot doesn't
                     // blow the per-request body (this image is re-sent on every turn).

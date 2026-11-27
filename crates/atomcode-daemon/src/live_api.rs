@@ -24,7 +24,10 @@ use std::sync::OnceLock;
 
 pub(crate) use crate::approval_mode::ApprovalMode;
 
-pub(crate) fn fallback_approval_decision(mode: ApprovalMode) -> PermissionDecision {
+pub(crate) fn fallback_approval_decision(mode: ApprovalMode, explicit: bool) -> PermissionDecision {
+    if explicit {
+        return PermissionDecision::Deny;
+    }
     match mode {
         // AcceptEdits auto-approval is implemented by WriteApprovalGate. Any
         // request that still reaches the driver requires a real approver
@@ -421,6 +424,42 @@ fn send_chat_runtime_error(
     ));
 }
 
+// Keep the native stream ordered while the HTTP driver is waiting for a person.
+// A requester can withdraw without cancelling the turn (for example a plugin signal).
+struct ChatRuntimeEvents {
+    source: atomcode_coding::runtime::CodingRuntimeEvents,
+    buffered: std::collections::VecDeque<CodingRuntimeEvent>,
+}
+
+impl ChatRuntimeEvents {
+    async fn recv(&mut self) -> Option<CodingRuntimeEvent> {
+        if let Some(event) = self.buffered.pop_front() {
+            return Some(event);
+        }
+        self.source.recv().await.map(|e| e.event)
+    }
+
+    async fn wait_for_withdrawal(&mut self, request: &atomcode_coding::RuntimeRequest) {
+        let outlives_turn =
+            atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload);
+        let closes = |event: &CodingRuntimeEvent| {
+            matches!(event, CodingRuntimeEvent::RequestResolved {id,..} if *id == request.id)
+                || matches!(event, CodingRuntimeEvent::RuntimeStopped(_))
+                || (!outlives_turn && matches!(event, CodingRuntimeEvent::TurnFinished(_)))
+        };
+        if self.buffered.iter().any(closes) {
+            return;
+        }
+        while let Some(envelope) = self.source.recv().await {
+            let done = closes(&envelope.event);
+            self.buffered.push_back(envelope.event);
+            if done {
+                return;
+            }
+        }
+    }
+}
+
 async fn await_chat_user_input_response(
     rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
     request_timeout: Option<std::time::Duration>,
@@ -440,6 +479,8 @@ async fn await_chat_user_input_response(
 /// (`None` = apply [`fallback_approval_decision`] for the selected mode). The kernel
 /// snapshot is written back to `conv` so the caller persists the completed turn.
 pub(crate) async fn run_chat_turn_v2(
+    active_chats: crate::ActiveChatRegistry,
+    operation_id: String,
     session_id: String,
     conv: Arc<Mutex<Vec<KernelMessage>>>,
     runtime_event_tx: mpsc::UnboundedSender<CodingRuntimeEvent>,
@@ -498,7 +539,7 @@ pub(crate) async fn run_chat_turn_v2(
     };
     let CodingRuntime {
         handle,
-        mut events,
+        events,
         task,
         ..
     } = runtime;
@@ -528,6 +569,14 @@ pub(crate) async fn run_chat_turn_v2(
         return;
     }
 
+    active_chats
+        .bind_runtime(&operation_id, &session_id, handle.clone())
+        .await;
+
+    let mut events = ChatRuntimeEvents {
+        source: events,
+        buffered: Default::default(),
+    };
     let mut cancelled = false;
     let final_messages = loop {
         let ev = tokio::select! {
@@ -538,7 +587,7 @@ pub(crate) async fn run_chat_turn_v2(
             }
             ev = events.recv() => ev,
         };
-        let Some(ev) = ev.map(|event| event.event) else {
+        let Some(ev) = ev else {
             send_chat_runtime_error(
                 &runtime_event_tx,
                 "coding runtime event stream closed before turn terminal",
@@ -555,15 +604,24 @@ pub(crate) async fn run_chat_turn_v2(
                     let _ = handle.respond(request.id, serde_json::Value::Null).await;
                     continue;
                 };
-                permission_routes.pending_call(&session_id, Some(&approval.call_id));
+                let explicit = request.payload["requires_explicit_approval"] == true;
+                let responder = perm_rx.as_mut().filter(|_| explicit || crate::approval_mode_requires_responder(approval_mode));
+                if responder.is_some() {
+                    permission_routes.pending_call(&session_id, Some(&approval.call_id));
+                }
                 // Capture identity before publishing: a fast HTTP client may consume
                 // the route as soon as it sees the projected permission event.
                 let expected_approval_id = permission_routes.approval_id(&session_id, &approval.call_id);
-                let interactive = perm_rx.is_some();
                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Request(request.clone()));
-                let mut answer = match &mut perm_rx {
-                    None => fallback_approval_decision(approval_mode).into(),
+                let mut answer = match responder {
+                    None => fallback_approval_decision(approval_mode, explicit).into(),
+                    Some(_) if expected_approval_id.is_none() => PermissionDecision::Deny.into(),
                     Some(rx) => tokio::select! {
+                        biased;
+                        _ = events.wait_for_withdrawal(&request) => {
+                            permission_routes.pending_call(&session_id, None);
+                            continue;
+                        }
                         // A request can already be queued when the outer loop
                         // observes cancellation. Its wait must still fail closed.
                         _ = cancel.cancelled() => {
@@ -571,7 +629,16 @@ pub(crate) async fn run_chat_turn_v2(
                             let _ = handle.cancel().await;
                             PermissionDecision::Deny.into()
                         }
-                        answer = rx.recv() => answer.unwrap_or(PermissionDecision::Deny.into()),
+                        answer = async {
+                            // A withdrawn route may already have enqueued its HTTP reply.
+                            while let Some(answer) = rx.recv().await {
+                                if answer.approval_id == expected_approval_id
+                                    && answer.call_id.as_deref() == Some(&approval.call_id) {
+                                    return answer;
+                                }
+                            }
+                            PermissionDecision::Deny.into()
+                        } => answer,
                     },
                 };
                 permission_routes.pending_call(&session_id, None);
@@ -582,9 +649,6 @@ pub(crate) async fn run_chat_turn_v2(
                         cancelled = true;
                         let _ = handle.cancel().await;
                     }
-                    answer = PermissionDecision::Deny.into();
-                } else if interactive && (answer.call_id.as_deref() != Some(approval.call_id.as_str())
-                    || expected_approval_id.is_none() || answer.approval_id != expected_approval_id) {
                     answer = PermissionDecision::Deny.into();
                 }
                 // "Always allow this MCP tool" is carried out by this runtime — the
@@ -628,6 +692,11 @@ pub(crate) async fn run_chat_turn_v2(
                 let answer = await_chat_user_input_response(rx, coding_cfg.request_timeout);
                 tokio::pin!(answer);
                 let value = tokio::select! {
+                    biased;
+                    _ = events.wait_for_withdrawal(&request) => {
+                        responders.unregister(&session_id, request.id);
+                        continue;
+                    }
                     _ = cancel.cancelled() => {
                         cancelled = true;
                         let _ = handle.cancel().await;
@@ -867,6 +936,9 @@ pub(crate) enum LiveWireEvent {
     PersistenceWarning { message: String },
     #[serde(rename = "permission_request")]
     PermissionRequest {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_scoped: bool,
         approval_id: String,
         tool_name: String,
         reason: String,
@@ -896,6 +968,8 @@ pub(crate) enum LiveWireEvent {
         /// Whether to offer the "type your own answer" row (single question). Default true.
         custom: bool,
     },
+    #[serde(rename = "permission_resolved")]
+    PermissionResolved { request_id: u64 },
     #[serde(rename = "user_input_resolved")]
     UserInputResolved { request_id: u64 },
     #[serde(rename = "policy_intervention")]
@@ -1044,6 +1118,8 @@ impl NativeLiveWireProjector {
                 if kind == atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
                 {
                     LiveWireEvent::UserInputResolved { request_id }
+                } else if kind == APPROVAL_KIND {
+                    LiveWireEvent::PermissionResolved { request_id }
                 } else {
                     return None;
                 }
@@ -1175,8 +1251,14 @@ impl NativeLiveWireProjector {
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok());
                     let approval_id = request.payload.get("approval_id")?.as_str()?.to_owned();
+                    let session_scoped = atomcode_coding::runtime::request_outlives_turn(
+                        &request.kind,
+                        &request.payload,
+                    );
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
                     LiveWireEvent::PermissionRequest {
+                        request_id: request.id,
+                        session_scoped,
                         approval_id,
                         tool_name: approval.tool,
                         reason: approval
@@ -2256,6 +2338,7 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "started",
+            "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,
             "provider": provider_name,
@@ -2267,6 +2350,7 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "steered",
+            "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,
             "provider": provider_name,
@@ -2320,8 +2404,68 @@ fn split_live_inputs(
 }
 
 /// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
-pub(crate) async fn live_stop() -> impl IntoResponse {
-    let accepted = crate::native_live::cancel_confirmed().await.is_ok();
+pub(crate) async fn live_stop(
+    axum::extract::Query(query): axum::extract::Query<LiveStreamQuery>,
+) -> impl IntoResponse {
+    let accepted = crate::native_live::cancel_confirmed(query.session_id.as_deref())
+        .await
+        .is_ok();
+    Json(serde_json::json!({ "accepted": accepted }))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveTurnStop {
+    session_id: String,
+    binding_id: String,
+    generation: u64,
+    turn_id: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveSessionScope {
+    session_id: String,
+}
+
+pub(crate) async fn live_stoppable_turn(
+    axum::extract::Query(query): axum::extract::Query<LiveSessionScope>,
+) -> impl IntoResponse {
+    use crate::live_hub::HubError;
+    use axum::http::StatusCode;
+    let (status, body) = match crate::native_live::stoppable_turn(&query.session_id).await {
+        Ok(Some((binding, turn_id))) => (
+            StatusCode::OK,
+            serde_json::json!({
+                "binding_id": binding.receipt_id(), "generation": binding.generation, "turn_id": turn_id
+            }),
+        ),
+        Ok(None) => (StatusCode::OK, serde_json::Value::Null),
+        Err(
+            HubError::StaleBinding | HubError::Unbound | HubError::RuntimeGenerationChanged { .. },
+        ) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"live session binding changed"}),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"live runtime unavailable"}),
+        ),
+    };
+    (
+        status,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+}
+
+pub(crate) async fn live_stop_turn(Json(target): Json<LiveTurnStop>) -> impl IntoResponse {
+    let accepted = crate::native_live::cancel_turn(
+        &target.session_id,
+        &target.binding_id,
+        target.generation,
+        target.turn_id,
+    )
+    .await
+    .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
 }
 
@@ -2976,7 +3120,7 @@ pub(crate) async fn live_command(
 /// 任一视图(手机 App「停止」/ webui / TUI)都可调用,先到先停。
 /// 返回 `{"cancelled": bool}`:false 表示当前没有运行中的 turn。
 pub(crate) async fn live_cancel(State(_state): State<AppState>) -> impl IntoResponse {
-    let cancelled = crate::native_live::cancel_confirmed().await.is_ok();
+    let cancelled = crate::native_live::cancel_confirmed(None).await.is_ok();
     Json(serde_json::json!({ "cancelled": cancelled }))
 }
 
@@ -3561,20 +3705,31 @@ mod tests {
 
     #[test]
     fn fallback_approval_is_closed_for_prompt_required_modes() {
+        for mode in [
+            ApprovalMode::Build,
+            ApprovalMode::Auto,
+            ApprovalMode::Plan,
+            ApprovalMode::AcceptEdits,
+        ] {
+            assert!(matches!(
+                fallback_approval_decision(mode, true),
+                PermissionDecision::Deny
+            ));
+        }
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Plan),
+            fallback_approval_decision(ApprovalMode::Plan, false),
             PermissionDecision::Deny
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::AcceptEdits),
+            fallback_approval_decision(ApprovalMode::AcceptEdits, false),
             PermissionDecision::Deny
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Build),
+            fallback_approval_decision(ApprovalMode::Build, false),
             PermissionDecision::AllowOnce
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Auto),
+            fallback_approval_decision(ApprovalMode::Auto, false),
             PermissionDecision::AllowOnce
         ));
     }
@@ -4356,6 +4511,223 @@ mod patch_upload_tests {
             .await
             .unwrap();
         assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PluginCommandTarget {
+    #[default]
+    Live,
+    Chat,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PluginCommandQuery {
+    session_id: String,
+    menu_id: Option<String>,
+    #[serde(default)]
+    target: PluginCommandTarget,
+}
+
+impl PluginCommandTarget {
+    async fn resolve(
+        &self,
+        state: &AppState,
+        session: &str,
+    ) -> Result<
+        (
+            atomcode_coding::RuntimeGeneration,
+            atomcode_coding::CodingRuntimeHandle,
+        ),
+        crate::live_hub::HubError,
+    > {
+        match self {
+            Self::Live => crate::native_live::plugin_command_target(session),
+            Self::Chat => state
+                .active_chats
+                .plugin_command_target(session)
+                .await
+                .ok_or(crate::live_hub::HubError::RuntimeUnavailable),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PluginCommandRequest {
+    #[serde(default, rename = "submittedAttachments")]
+    attachments: Vec<atomcode_coding::CommandAttachment>,
+    #[serde(default)]
+    receipt: bool,
+    #[serde(default)]
+    interactive: bool,
+    menu_id: Option<String>,
+    #[serde(default)]
+    target: PluginCommandTarget,
+    session_id: String,
+    name: String,
+    instance: String,
+    args: String,
+}
+
+impl PluginCommandRequest {
+    async fn run_text(
+        self,
+        handle: &atomcode_coding::CodingRuntimeHandle,
+        generation: atomcode_coding::RuntimeGeneration,
+    ) -> Result<String, atomcode_coding::RuntimeError> {
+        if self.attachments.is_empty() {
+            return handle
+                .run_plugin_command(
+                    self.session_id,
+                    generation,
+                    &self.name,
+                    &self.instance,
+                    &self.args,
+                )
+                .await;
+        }
+        handle
+            .run_plugin_command_with_receipt(
+                self.session_id,
+                generation,
+                &self.name,
+                &self.instance,
+                &self.args,
+                &self.attachments,
+            )
+            .await?
+            .into_text()
+            .map_err(atomcode_coding::RuntimeError::CommandRefused)
+    }
+}
+
+pub(crate) fn plugin_command_error(error: impl std::fmt::Debug) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({"error":format!("{error:?}")})),
+    )
+        .into_response()
+}
+
+pub(crate) async fn list_plugin_commands(
+    State(state): State<AppState>,
+    axum::extract::Query(req): axum::extract::Query<PluginCommandQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let target = match (&req.target, &req.menu_id) {
+        (PluginCommandTarget::Chat, Some(id)) => state
+            .active_chats
+            .menu_command_target(&req.session_id, id)
+            .await
+            .ok_or(crate::live_hub::HubError::RuntimeUnavailable),
+        (PluginCommandTarget::Live, Some(_)) => return plugin_command_error("wrong menu target"),
+        (_, None) => req.target.resolve(&state, &req.session_id).await,
+    };
+    let (generation, handle) = match target {
+        Ok(target) => target,
+        Err(error) => return plugin_command_error(error),
+    };
+    match handle.plugin_commands(req.session_id, generation).await {
+        Ok(commands) => Json(commands).into_response(),
+        Err(error) => plugin_command_error(error),
+    }
+}
+
+pub(crate) async fn run_plugin_command(
+    State(state): State<AppState>,
+    Extension(client_mode): Extension<atomcode_telemetry::SessionMode>,
+    Json(req): Json<PluginCommandRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.interactive
+        && (req.receipt
+            || !matches!(req.target, PluginCommandTarget::Chat)
+            || req.menu_id.is_none()
+            || !crate::client_interactive_permission(
+                client_mode,
+                state.enforce_token,
+                &state.bind_host,
+            ))
+    {
+        return plugin_command_error("interactive command unavailable");
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interaction = req
+        .interactive
+        .then(|| crate::command_menu::Interaction::new(tx.clone()));
+    let menu = if let Some(id) = &req.menu_id {
+        if !matches!(req.target, PluginCommandTarget::Chat) {
+            return plugin_command_error("wrong menu target");
+        }
+        match state
+            .active_chats
+            .claim_menu(&req.session_id, id, interaction)
+            .await
+        {
+            Some((generation, handle, cancel)) => Some((generation, handle, cancel.drop_guard())),
+            None => return plugin_command_error("command menu expired"),
+        }
+    } else {
+        None
+    };
+    let (generation, handle) = if let Some((generation, handle, _)) = &menu {
+        (*generation, handle.clone())
+    } else {
+        match req.target.resolve(&state, &req.session_id).await {
+            Ok(target) => target,
+            Err(error) => return plugin_command_error(error),
+        }
+    };
+    if req.interactive {
+        let cancel = menu.unwrap().2.disarm();
+        let guard = cancel.clone().drop_guard();
+        tokio::spawn(async move {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => serde_json::json!({"type":"error","error":"command cancelled"}),
+                result = req.run_text(&handle, generation) => match result {
+                    Ok(text) => serde_json::json!({"type":"result","text":text}),
+                    Err(error) => serde_json::json!({"type":"error","error":format!("{error:?}")}),
+                }
+            };
+            cancel.cancel();
+            let _ = tx.send(event);
+        });
+        let stream = futures::stream::unfold(Some((rx, guard)), |state| async move {
+            let (mut rx, guard) = state?;
+            let value = rx.recv().await?;
+            let terminal = matches!(value["type"].as_str(), Some("result" | "error"));
+            let event = Event::default().data(value.to_string());
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (!terminal).then_some((rx, guard)),
+            ))
+        });
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+    if req.receipt {
+        return match handle
+            .run_plugin_command_with_receipt(
+                req.session_id,
+                generation,
+                &req.name,
+                &req.instance,
+                &req.args,
+                &req.attachments,
+            )
+            .await
+        {
+            Ok(execution) => Json(execution).into_response(),
+            Err(error) => plugin_command_error(error),
+        };
+    }
+    match req.run_text(&handle, generation).await {
+        Ok(text) => Json(serde_json::json!({"text":text})).into_response(),
+        Err(error) => plugin_command_error(error),
     }
 }
 

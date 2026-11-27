@@ -28,6 +28,7 @@ fn _isolate_atomcode_home() {
 mod api_auth;
 mod api_codingplan;
 mod api_config;
+mod api_dsh;
 mod api_provider;
 mod api_provider_accounts;
 mod api_schedule;
@@ -61,6 +62,7 @@ pub use runtime_host::{
     coding_plan_rate_limit_source, coding_provider_factory, gather_plugin_skill_dirs,
     gather_plugin_skill_dirs_for, installed_plugin_hook_source,
 };
+mod command_menu;
 pub(crate) mod live_api;
 mod tool_images;
 // 远端那一侧的「模式」徽标就是这个值。启动器(新 tui 的共享)要能核对它确实跟着
@@ -521,7 +523,18 @@ pub(crate) static DAEMON_PROJECT: std::sync::Mutex<Option<ProjectStateStore>> =
 
 /// One admitted `/chat` operation. Aliases include both the persisted session id
 /// and the browser-generated request id so either client protocol can stop it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatOwner {
+    Turn,
+    Menu,
+    Command,
+}
+
 struct ActiveChatOperation {
+    menu_interaction: Option<command_menu::Interaction>,
+    owner: ChatOwner,
+    finished: CancellationToken,
+    runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
     session_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
@@ -562,7 +575,33 @@ impl ActiveChatRegistry {
         session_id: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
-        let mut index = self.inner.write().await;
+        self.reserve(session_id, request_id, ChatOwner::Turn).await
+    }
+
+    async fn reserve(
+        &self,
+        session_id: Option<&str>,
+        request_id: Option<&str>,
+        owner: ChatOwner,
+    ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
+        let mut index = loop {
+            let index = self.inner.write().await;
+            let existing = session_id
+                .and_then(|s| index.aliases.get(s))
+                .and_then(|id| index.operations.get(id));
+            if let Some(menu) = existing.filter(|op| {
+                let abandoned = op.owner != ChatOwner::Turn && op.cancellation.is_cancelled();
+                let preemptible = op.owner == ChatOwner::Menu && owner == ChatOwner::Turn;
+                op.session_id.as_deref() == session_id && (abandoned || preemptible)
+            }) {
+                let finished = menu.finished.clone();
+                menu.cancellation.cancel();
+                drop(index);
+                finished.cancelled().await;
+                continue;
+            }
+            break index;
+        };
         if session_id.is_some_and(|alias| index.aliases.contains_key(alias)) {
             return Err(ActiveChatAdmissionError::SessionBusy);
         }
@@ -584,6 +623,10 @@ impl ActiveChatRegistry {
         index.operations.insert(
             operation_id.clone(),
             ActiveChatOperation {
+                menu_interaction: None,
+                owner,
+                finished: CancellationToken::new(),
+                runtime: watch::channel(None).0,
                 session_id: session_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
@@ -618,6 +661,55 @@ impl ActiveChatRegistry {
             .aliases
             .insert(session_id.to_string(), operation_id.to_string());
         Ok(())
+    }
+
+    /// Publish the running owner's handle only under its canonical session.
+    async fn bind_runtime(
+        &self,
+        operation_id: &str,
+        session: &str,
+        handle: atomcode_coding::CodingRuntimeHandle,
+    ) -> bool {
+        let mut index = self.inner.write().await;
+        let Some(operation) = index.operations.get_mut(operation_id) else {
+            return false;
+        };
+        if operation.stopped || operation.session_id.as_deref() != Some(session) {
+            return false;
+        }
+        operation.runtime.send_replace(Some(handle));
+        true
+    }
+
+    async fn plugin_command_target(
+        &self,
+        session: &str,
+    ) -> Option<(
+        atomcode_coding::RuntimeGeneration,
+        atomcode_coding::CodingRuntimeHandle,
+    )> {
+        let (mut ready, cancelled) = {
+            let index = self.inner.read().await;
+            let operation = index.operations.get(index.aliases.get(session)?)?;
+            if operation.owner != ChatOwner::Turn
+                || operation.stopped
+                || operation.session_id.as_deref() != Some(session)
+            {
+                return None;
+            }
+            (
+                operation.runtime.subscribe(),
+                operation.cancellation.clone(),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => None,
+            result = ready.wait_for(Option::is_some) => {
+                let handle = result.ok()?.as_ref()?.clone();
+                Some((atomcode_coding::RuntimeGeneration(handle.status().generation), handle))
+            }
+        }
     }
 
     /// Mark and cooperatively cancel an operation addressed by either alias.
@@ -662,6 +754,7 @@ impl ActiveChatRegistry {
         let Some(operation) = index.operations.remove(operation_id) else {
             return false;
         };
+        operation.finished.cancel();
         for alias in operation.aliases {
             if index
                 .aliases
@@ -681,6 +774,7 @@ impl ActiveChatRegistry {
             .await
             .operations
             .values()
+            .filter(|operation| operation.owner == ChatOwner::Turn)
             .filter_map(|operation| operation.session_id.clone())
             .collect();
         sessions.sort();
@@ -2776,6 +2870,7 @@ struct SessionTranscript {
 /// every turn. Serves the inline timeline detail and lightweight navigation index.
 #[derive(Default, serde::Deserialize)]
 struct TranscriptQuery {
+    tool_call_id: Option<String>,
     turn_id: Option<u64>,
     turn_ids: Option<String>,
     #[serde(default)]
@@ -2786,6 +2881,13 @@ struct TranscriptQuery {
 
 impl TranscriptQuery {
     fn selected_turns(&self) -> Result<Vec<u64>, &'static str> {
+        if self
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || self.turn_ids.is_some() || self.turn_id.is_some())
+        {
+            return Err("Select one nonempty call ID or select turns");
+        }
         match (&self.turn_ids, self.turn_id) {
             (Some(_), Some(_)) => Err("Use turn_id or turn_ids, not both"),
             (None, one) => Ok(one.into_iter().collect()),
@@ -2870,8 +2972,14 @@ async fn get_session_transcript(
             )
             .join(&task_hash),
         );
-        let mut turns =
-            transcript_view::load(&manager, &task_id, &selected, query.detail, !query.summary)?;
+        let mut turns = transcript_view::load(
+            &manager,
+            &task_id,
+            &selected,
+            query.tool_call_id.as_deref(),
+            query.detail,
+            !query.summary,
+        )?;
         if query.summary {
             transcript_view::summarize(&mut turns);
         }
@@ -4351,6 +4459,9 @@ pub enum ChatEvent {
     ContextCompacting { active: bool },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
+    /// The kernel has started this turn and its session services are mounted.
+    #[serde(rename = "turn_started")]
+    TurnStarted,
     /// Exact provider/model resolved for this request.
     #[serde(rename = "runtime_info")]
     RuntimeInfo { provider: String, model: String },
@@ -4451,6 +4562,12 @@ pub enum ChatEvent {
         allow_all_bash: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
+    },
+    /// Retire only the browser card that represented this native approval.
+    #[serde(rename = "permission_resolved")]
+    PermissionResolved {
+        call_id: String,
+        approval_id: String,
     },
     /// The model asks the user a structured question. The browser answers through
     /// `/chat/user-input`, correlated by session and native request id.
@@ -4748,6 +4865,17 @@ mod chat_event_type_tests {
                 ..
             }] if session_id == "session-1" && call_id == "call-42" && tool_name == "bash"
         ));
+        let resolved = projector.project_runtime(
+            atomcode_coding::CodingRuntimeEvent::RequestResolved {
+                id: 42,
+                kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+            },
+            "session-1",
+        );
+        assert_eq!(
+            serde_json::to_value(&resolved[0]).unwrap(),
+            serde_json::json!({"type":"permission_resolved","call_id":"call-42","approval_id":approval_id})
+        );
     }
 
     #[test]
@@ -5212,6 +5340,7 @@ impl ArtifactDetector {
 }
 
 struct ChatRuntimeProjector {
+    approvals: HashMap<u64, (String, String)>,
     permission_routes: Option<permission_bridge::PermissionResponders>,
     summary_location: Option<(PathBuf, String)>,
     summary_count: Option<u64>,
@@ -5227,6 +5356,7 @@ struct ChatRuntimeProjector {
 impl Default for ChatRuntimeProjector {
     fn default() -> Self {
         Self {
+            approvals: HashMap::new(),
             permission_routes: None,
             summary_location: None,
             summary_count: None,
@@ -5281,6 +5411,17 @@ impl ChatRuntimeProjector {
         let mut output = match event {
             CodingRuntimeEvent::Agent(event) => self.project_agent(event),
             CodingRuntimeEvent::RequestResolved { id, kind } => {
+                if kind == atomcode_capabilities::tools::APPROVAL_KIND {
+                    return self
+                        .approvals
+                        .remove(&id)
+                        .map(|(call_id, approval_id)| ChatEvent::PermissionResolved {
+                            call_id,
+                            approval_id,
+                        })
+                        .into_iter()
+                        .collect();
+                }
                 if kind == atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
                 {
                     vec![ChatEvent::UserInputResolved { request_id: id }]
@@ -5317,6 +5458,8 @@ impl ChatRuntimeProjector {
                 }) else {
                     return Vec::new();
                 };
+                self.approvals
+                    .insert(request.id, (approval.call_id.clone(), approval_id.clone()));
                 vec![ChatEvent::PermissionRequest {
                     session_id: permission_session_id.to_string(),
                     approval_id: Some(approval_id),
@@ -5550,8 +5693,8 @@ impl ChatRuntimeProjector {
                 auto_resuming,
                 server_message,
             }],
-            Agent::TurnStarted { .. }
-            | Agent::ToolCallStreaming { .. }
+            Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
+            Agent::ToolCallStreaming { .. }
             | Agent::ToolBatchCompleted { .. }
             | Agent::Request { .. }
             | Agent::Snapshot { .. }
@@ -6010,14 +6153,8 @@ async fn process_chat_request(
             conv.push(Message::user_with_images(runtime_text, images));
         }
     }
-    // Interactive approval bridged over HTTP: interactive local clients (WebUI,
-    // channel, VSCode, JetBrains) in Build and Accept Edits modes route
-    // `/chat/permission`
-    // decisions back to the native runtime producer via `pending_permissions` (see
-    // the registration in the turn task below). Plan and Auto are explicit
-    // modes and never depend on an approver.
-    let registered_permission_responder =
-        interactive_permission && approval_mode_requires_responder(approval_mode);
+    // Explicit approval (including a plugin starting a turn) can arrive in any mode.
+    let registered_permission_responder = interactive_permission;
     // Native runtime observations stay native until this daemon driver projects
     // them to the HTTP ChatEvent wire model.
     let (runtime_event_tx, mut runtime_event_rx) = mpsc::unbounded_channel::<CodingRuntimeEvent>();
@@ -6118,6 +6255,8 @@ async fn process_chat_request(
         tokio::spawn(async move {
             CurrentContext::scope(tel_ctx, || async move {
                 live_api::run_chat_turn_v2(
+                    active_chats,
+                    operation_id,
                     runtime_session_id,
                     conv,
                     runtime_event_tx,
@@ -8363,6 +8502,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // Live session API (阶段②)
         .route("/live", get(live_api::live_stream))
         .route("/live/stop", post(live_api::live_stop))
+        .route(
+            "/live/stop-turn",
+            get(live_api::live_stoppable_turn).post(live_api::live_stop_turn),
+        )
         .route("/live/release", post(live_api::live_release))
         .route("/live/permission", post(live_api::live_permission))
         .route("/live/user-input", post(live_api::live_user_input))
@@ -8393,6 +8536,22 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             post(live_api::live_persona).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/chat/plugin-command-menu/answer",
+            post(command_menu::answer).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/chat/plugin-command-menu",
+            post(command_menu::open)
+                .delete(command_menu::close)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/live/plugin-commands",
+            get(live_api::list_plugin_commands)
+                .post(live_api::run_plugin_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
             "/live/spec",
             post(live_api::live_task_specs).layer(DefaultBodyLimit::max(4096)),
         )
@@ -8410,6 +8569,34 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // Skills API
         .route("/skills", get(get_skills))
+        .route(
+            "/plugins/dsh",
+            get(api_dsh::list)
+                .post(api_dsh::change)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/plugins/dsh/index",
+            post(api_dsh::index).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/plugins/dsh/runtime",
+            post(api_dsh::install_runtime).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/plugins/dsh/browser", get(api_dsh::browser))
+        .route(
+            "/plugins/dsh/browser/command",
+            post(api_dsh::browser_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/plugins/dsh/browser/session",
+            post(api_dsh::browser_session),
+        )
+        .route(
+            "/plugins/dsh/browser/exchange",
+            post(api_dsh::browser_exchange).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
         .route("/hooks", get(get_hooks))
         .route(
             "/hooks/test",
@@ -10298,6 +10485,27 @@ mod tests {
         assert_eq!(rows, vec![("user-srv", "disconnected")]);
         assert!(status.servers.iter().all(|row| row.tool_count.is_none()));
         assert_eq!(status.blocked, vec!["project-srv".to_string()]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn chat_waits_until_the_idle_menu_has_released_its_session() {
+        let registry = ActiveChatRegistry::default();
+        let menu = registry
+            .reserve(Some("session"), None, ChatOwner::Menu)
+            .await
+            .unwrap();
+        assert!(registry.active_session_ids().await.is_empty());
+        let replacement = registry.admit(Some("session"), Some("request"));
+        tokio::pin!(replacement);
+        tokio::select! {
+            _ = &mut replacement => panic!("turn acquired session before menu shutdown"),
+            _ = menu.cancellation.cancelled() => {}
+        }
+        assert!(registry.complete(&menu.operation_id).await);
+        let turn = replacement.await.unwrap();
+        assert!(!registry.complete(&menu.operation_id).await);
+        assert_eq!(registry.active_session_ids().await, ["session"]);
+        assert!(!turn.cancellation.is_cancelled());
     }
 
     #[tokio::test(flavor = "current_thread")]

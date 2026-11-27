@@ -79,6 +79,14 @@ impl Shell for PowerShell {
     fn describe(&self) -> String {
         format!("PowerShell {} on this machine", self.version)
     }
+    async fn spawn_batch(
+        &self,
+        command: &str,
+        options: &SpawnOptions,
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Arc<dyn Process>, SpawnError> {
+        super::bash::spawn_local_batch(self.command(command), options, stdin).await
+    }
     async fn spawn(
         &self,
         command: &str,
