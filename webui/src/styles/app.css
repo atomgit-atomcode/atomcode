@@ -2220,6 +2220,11 @@ body {
 /* === Turn-blocking interaction dock ===
    Approval, structured questions, and policy recovery take over the composer
    instead of covering the transcript with a full-screen modal. */
+/* The native decision remains reachable even under a viewport-sized plugin. */
+body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-shell-overlay {
+  visibility: hidden;
+}
+
 .interaction-dock-seat {
   width: 100%;
   min-width: 0;

@@ -1,3 +1,5 @@
+import type { DshCardAssets, PanelPlacement } from './components/DshToolCard';
+import { DshCardCatalog } from './components/DshCardCatalog';
 // Two-column layout: sidebar + chat, header with cwd breadcrumb + config.
 // VSCode design system: timeline messages, violet brand, floating input.
 
@@ -7,7 +9,7 @@ import { Chat } from './components/Chat';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
 import { Sidebar } from './components/Sidebar';
 import { Automation } from './components/Automation';
-import { ThemeDialog, LanguageDialog, RemoteAccessDialog, NotificationsDialog } from './components/SettingsDialogs';
+import { DshPluginsDialog, ThemeDialog, LanguageDialog, RemoteAccessDialog, NotificationsDialog } from './components/SettingsDialogs';
 import { ModelConfigDialog } from './components/ModelProviders';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
@@ -62,6 +64,12 @@ const BROWSE_ACTIVITY_POLL_MS = 3_000;
 
 export function App() {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [retainedWorkbenches,setRetainedWorkbenches] = useState<string[]>([]);
+  const retainWorkbench = useCallback((id:string,retain:boolean) => {
+    setRetainedWorkbenches(current => retain === current.includes(id) ? current :
+      retain ? [...current,id] : current.filter(owner => owner !== id));
+  },[]);
+  const [pluginRequest,setPluginRequest] = useState<import("./components/Workbench").PluginPanelRequest>();
   const [workbenchGitRequest, setWorkbenchGitRequest] = useState<{ sessionId: string; path: string; seq: number }>();
   const [workbenchFileRequest, setWorkbenchFileRequest] = useState<{ sessionId: string; path: string; seq: number }>();
   /** The browsed (historical) session whose read-only workspace is open. */
@@ -470,6 +478,7 @@ export function App() {
 
   // 删除会话：若删的是当前打开的会话，回到空白新对话。
   function handleSessionDeleted(id: string) {
+    retainWorkbench(id,false);
     if (browseSession?.id === id) setBrowseSession(null);
     if (id === sessionId) {
       setSessionId(null);
@@ -537,6 +546,14 @@ export function App() {
       setWorkbenchOpen(true);
     },
   }), [displayedSessionId, displayedCwd, browsing]);
+  const openPluginPanel = useCallback((owner: string, assets: DshCardAssets, id: string, params?: unknown, placement?:PanelPlacement, resource?:import("./components/DshToolCard").PanelResource) => {
+    if (browsing || owner !== sessionId || !assets.digest || !assets.generation) return;
+    setPluginRequest({sessionId:owner, seq:++workbenchRequestSeq, name:assets.name, id, params, ...placement, resource, digest:assets.digest, generation:assets.generation});
+    if (resource?.destination !== 'float') setWorkbenchOpen(true);
+  }, [browsing, sessionId]);
+  const finishPanelRequest = useCallback((seq:number) => {
+    setPluginRequest(request => request?.seq === seq ? undefined : request);
+  },[]);
   function restoreViewerFocus() {
     const opener = viewerOpener.current;
     viewerOpener.current = null;
@@ -615,6 +632,7 @@ export function App() {
   }
 
   return (
+    <DshCardCatalog sessionId={browseSession?.id ?? sessionId} busy={executionActive} onOpenPanel={openPluginPanel}>
     <div class="app" style={sidebarWidth === null ? undefined : { '--sidebar-width': `${sidebarWidth}px` }}>
       {/* ===== Full-height sidebar (通栏)：品牌 + 收起按钮在其顶部 ===== */}
       <Sidebar
@@ -797,7 +815,16 @@ export function App() {
           />
           </ArtifactWorkspaceProvider>
           </div>
-          {workbenchOpen && sessionId && <div style={{ display: browseSession ? 'none' : 'contents' }}><Workbench key={sessionId} session={sessionId} cwd={activeSession?.working_dir || cwd} gitRequest={workbenchGitRequest} fileRequest={workbenchFileRequest} onClose={() => { setWorkbenchOpen(false); restoreViewerFocus(); }} /></div>}
+          {Array.from(new Set([...retainedWorkbenches,...((workbenchOpen || pluginRequest?.sessionId === sessionId) && sessionId ? [sessionId] : [])])).map(owner => {
+            const foreground = owner === sessionId && !browseSession;
+            const expanded = foreground && workbenchOpen;
+            return <div key={owner} style={{display:foreground ? 'contents' : 'none'}}>
+              <Workbench session={owner} foreground={foreground} expanded={expanded} onPanelRequestHandled={finishPanelRequest} onRetainedSession={retainWorkbench} onExpand={() => setWorkbenchOpen(true)}
+                cwd={foreground ? activeSession?.working_dir || cwd : ''} pluginRequest={foreground ? pluginRequest : undefined}
+                gitRequest={foreground ? workbenchGitRequest : undefined} fileRequest={foreground ? workbenchFileRequest : undefined}
+                onClose={() => { setWorkbenchOpen(false); restoreViewerFocus(); }} />
+            </div>;
+          })}
           {browseSession && historyWorkbench === browseSession.id && <Workbench key={`read-only:${browseSession.id}`} readOnly
             session={browseSession.id} cwd={browseSession.working_dir || cwd} title={browseSession.name}
             gitRequest={historyRequest?.view === 'diff' ? historyRequest : undefined}
@@ -834,6 +861,7 @@ export function App() {
           onClose={() => setShowCwd(false)}
         />
       )}
+      {settingsSection === 'plugins' && <DshPluginsDialog onClose={() => setSettingsSection(null)} />}
       {settingsSection === 'theme' && (
         <ThemeDialog onClose={() => setSettingsSection(null)} />
       )}
@@ -870,5 +898,6 @@ export function App() {
         />
       )}
     </div>
+    </DshCardCatalog>
   );
 }

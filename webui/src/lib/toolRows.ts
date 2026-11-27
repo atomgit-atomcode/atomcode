@@ -20,9 +20,17 @@ export interface ToolRow {
   status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval';
   duration_ms?: number;
   output?: string;
+  dshPresentation?: import('../api').DshPresentation;
   images?: ImageData[];
   /** Ephemeral latest activity for a long-running tool. Replaced in place, never persisted. */
   progress?: string;
+}
+
+/** A card may read the display payload produced by its approved package revision. */
+export function presentationFor(tool: ToolRow, owner: string, digest?: string): unknown {
+  const receipt = tool.dshPresentation;
+  return tool.status === 'done' && digest && receipt?.owner === owner && receipt.digest === digest
+    ? receipt.meta : undefined;
 }
 
 /** One ordered conversation segment: a run of assistant text, one tool call, or a
