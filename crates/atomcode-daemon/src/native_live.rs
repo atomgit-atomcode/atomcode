@@ -173,14 +173,13 @@ pub fn replace_embedded_live_view(
     {
         return Err(HubError::StaleBinding);
     }
-    let next = hub_of(expected)?.replace_live_view_and(
-        expected,
-        view,
-        provider,
-        fingerprint,
-        control,
-        commit,
-    )?;
+    let hub = hub_of(expected)?;
+    let next = hub.replace_live_view_and(expected, view, provider, fingerprint, control, commit)?;
+    // The hub's binding now speaks for the new session, so the registry has to
+    // point that session at this hub — otherwise the events of the replaced
+    // runtime have nowhere to go and every one of them is refused as
+    // `Unbound`.
+    hubs().attach_replacing(&expected.session_id, &next.session_id, hub);
     *embedded = Some(next.clone());
     crate::live_set_working_dir(next.working_dir.clone());
     Ok(next)
@@ -678,7 +677,7 @@ pub fn replace_snapshot(
     // point that session at this hub. The old session id keeps its entry: a
     // late event carrying the old binding still finds the hub that owns it,
     // and the hub rejects it as stale on its own terms.
-    hubs().attach(&next.session_id, hub);
+    hubs().attach_replacing(&binding.session_id, &next.session_id, hub);
     let mut embedded = EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -700,7 +699,7 @@ pub fn commit_runtime_snapshot(
     let hub = hub_of(binding)?;
     let next = hub.commit_runtime_snapshot(binding, session_id, working_dir, snapshot)?;
     // As above: the hub now speaks for the new session.
-    hubs().attach(&next.session_id, hub);
+    hubs().attach_replacing(&binding.session_id, &next.session_id, hub);
     let mut embedded = EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner());
