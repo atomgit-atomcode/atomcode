@@ -1,0 +1,418 @@
+//! How many worker threads this process's Tokio runtime should get.
+//!
+//! **Why this is not "one per core, always".** Tokio's multi-thread runtime
+//! defaults its worker count to the core count. That is the right answer for a
+//! *single* instance: one turn runs several tools at once (a bash build next to
+//! a file read), and starving that costs real wall-clock time.
+//!
+//! But several people run several instances at once — one terminal window per
+//! project — and each instance is usually sitting in one turn. Measured on a
+//! 24-core machine with 8 instances open: 8 × 24 = 192 runnable threads on 24
+//! cores, every instance's worker stack (8 MB each) reserved. The scheduling
+//! contention is what makes the machine feel slow.
+//!
+//! So the worker count is **shared out among the instances**: each one takes
+//! its fair share of the cores. One instance still gets them all (nothing
+//! changes for the common case); eight instances get a third each, so the
+//! total is still one worker per core.
+//!
+//! **What this does not do.** It does not reduce the memory a long-running
+//! session accumulates (the facts the screen keeps drawing from). That is a
+//! different problem — see `docs/plans/2026-11-28-multi-instance-memory.md`.
+//! This is the thread half: the part that makes the machine *busy* rather than
+//! *full*.
+//!
+//! **Decided once, at startup.** A Tokio runtime's worker count cannot change
+//! after it is built, so this is a startup decision by construction — there is
+//! no second answer later, and no way to get a different one by asking again.
+
+use std::env;
+
+/// The environment variable that overrides the computed worker count.
+///
+/// An explicit answer beats a computed one: when someone has measured their
+/// own setup, guessing at their machine is not what they asked for. Parsed
+/// strictly — a value that is not a positive integer is ignored (and the
+/// computed count is used), so a typo in a shell profile cannot silently
+/// mean "zero workers".
+pub const WORKER_THREADS_ENV: &str = "ATOMCODE_WORKER_THREADS";
+
+/// The floor on worker threads.
+///
+/// Tokio needs at least two for its work-stealing to mean anything, and one
+/// would serialise the very parallelism this exists to preserve. Two is also
+/// the smallest count at which a busy instance still overlaps I/O with CPU
+/// work.
+const MIN_WORKERS: usize = 2;
+
+/// How this process's worker count was decided. Kept for the log line and for
+/// the tests; the number itself is all the runtime needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerPlan {
+    /// How many workers the runtime gets.
+    pub workers: usize,
+    /// Why — what the number came from. Printed once at startup so a person
+    /// wondering "why is this slow" can see the reason without a debugger.
+    pub reason: Reason,
+}
+
+/// Where a worker count came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// `ATOMCODE_WORKER_THREADS` said so.
+    Explicit,
+    /// The cores were split among the instances that are running.
+    SharedAmongInstances {
+        /// How many instances were found, including this one.
+        instances: usize,
+        /// How many cores the machine has.
+        cores: usize,
+    },
+    /// This process is a server, so it keeps the whole machine.
+    Server,
+    /// The instance count could not be determined, so the cores were not shared.
+    Unshared,
+}
+
+/// The subcommands that make this process a **server** rather than a client.
+///
+/// A server answers many clients and may be asked to do real work at any
+/// moment, so it keeps every core. A terminal is a client: it holds one turn
+/// at a time, so several of them can share.
+///
+/// The standalone `atomcode-daemon` binary is a separate program and never
+/// reaches this code — it builds its own runtime. These are the two
+/// subcommands of the CLI binary that serve rather than serve-one-person.
+const SERVER_SUBCOMMANDS: [&str; 2] = ["daemon", "webui"];
+
+/// The worker count for this process, read from the environment and the
+/// machine.
+///
+/// The order is: an explicit environment variable wins; then a server keeps
+/// the whole machine; otherwise the cores are split among the running
+/// instances. The last fallback — when the instance count cannot be
+/// determined — is to **not** share, because a failed probe must never cost
+/// someone a working program.
+pub fn plan() -> WorkerPlan {
+    plan_for(
+        env::var(WORKER_THREADS_ENV).ok().as_deref(),
+        std::thread::available_parallelism().map(|n| n.get()).ok(),
+        running_instances(),
+        is_server_invocation(),
+    )
+}
+
+/// The same decision, from parts that can be supplied — so the rules can be
+/// tested without depending on how many AtomCode processes happen to be
+/// running on the machine running the tests.
+pub fn plan_for(
+    explicit: Option<&str>,
+    cores: Option<usize>,
+    instances: Option<usize>,
+    server: bool,
+) -> WorkerPlan {
+    if let Some(workers) = explicit.and_then(parse_workers) {
+        return WorkerPlan {
+            workers,
+            reason: Reason::Explicit,
+        };
+    }
+    let Some(cores) = cores.filter(|cores| *cores > 0) else {
+        // No usable core count: one worker is the floor Tokio will run with.
+        return WorkerPlan {
+            workers: MIN_WORKERS,
+            reason: Reason::Unshared,
+        };
+    };
+    if server {
+        // A server is not one of several peers: it serves all of them. Sharing
+        // its cores with the terminals it serves would leave the machine short
+        // exactly when the server has work to do.
+        return WorkerPlan {
+            workers: cores,
+            reason: Reason::Server,
+        };
+    }
+    match instances.filter(|instances| *instances > 0) {
+        Some(instances) => {
+            // Split the cores among the instances, rounding UP so the total
+            // still covers the machine: with 24 cores and 8 instances each gets
+            // 3, and 8 × 3 = 24 — the whole machine, no more.
+            let per_instance = cores.div_ceil(instances).max(MIN_WORKERS);
+            WorkerPlan {
+                workers: per_instance.min(cores),
+                reason: Reason::SharedAmongInstances { instances, cores },
+            }
+        }
+        // Could not tell how many instances are running. Keep today's behaviour
+        // (one worker per core) rather than guessing: sharing on a wrong count
+        // would slow a single instance down for no reason.
+        None => WorkerPlan {
+            workers: cores,
+            reason: Reason::Unshared,
+        },
+    }
+}
+
+/// A positive worker count from an environment variable's text.
+///
+/// Strict on purpose. `"4"` is a count; `"4 "` and `"+4"` are not (a shell
+/// quote typo should not be silently accepted as a different number than the
+/// person wrote); `"0"`, `"-1"` and `"abc"` are not counts at all. A rejected
+/// value leaves the computed count in place.
+fn parse_workers(raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: usize = trimmed.parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+/// How many AtomCode instances are running on this machine, including this one.
+///
+/// Best effort by nature: the answer is a snapshot of a moment, and the
+/// processes it counts may exit before it is used. That is fine — the count
+/// only decides how many threads to reserve, and being off by one changes
+/// nothing anyone would notice.
+///
+/// The count is of *this product's* processes, matched by executable name. A
+/// different program that happens to be called `atomcode` would be counted;
+/// that is acceptable because the consequence is a slightly different worker
+/// count, not a wrong answer about anything.
+fn running_instances() -> Option<usize> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    let name = current_exe_name()?;
+    let count = system
+        .processes()
+        .values()
+        .filter(|process| {
+            let process_name = process.name().to_string_lossy();
+            strip_exe_suffix(&process_name).eq_ignore_ascii_case(&name)
+        })
+        .count();
+    (count > 0).then_some(count)
+}
+
+/// The name of this executable, without its directory or platform suffix.
+///
+/// Read at runtime rather than baked in at build time: this module lives in
+/// the library, which is compiled into more than one binary, and
+/// `CARGO_BIN_NAME` is only set for the binary target — in the library it is
+/// absent, and a name of "None" would match nothing and silently disable the
+/// sharing.
+///
+/// The daemon is a separate binary (`atomcode-daemon`) from the CLI
+/// (`atomcode`), so each counts only its own kind — a daemon does not divide
+/// the cores with the terminals, and vice versa.
+fn current_exe_name() -> Option<String> {
+    let path = std::env::current_exe().ok()?;
+    let file = path.file_name()?.to_str()?;
+    Some(strip_exe_suffix(file).to_ascii_lowercase())
+}
+
+/// The executable name without the platform's suffix.
+fn strip_exe_suffix(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// Whether this invocation makes the process a **server** rather than a client.
+///
+/// Read from the command line rather than from the parsed `Cli`, because the
+/// runtime is built before the arguments are parsed (the parser needs the
+/// runtime's locale, and the runtime needs to know how many workers it should
+/// have — so the command line is read directly, here).
+///
+/// The check is for a subcommand name appearing as its own argument. It does
+/// not try to understand the whole command line: the only thing it has to get
+/// right is "is this a server", and a false negative merely costs a server the
+/// shared cores (it keeps more than it needs), while a false positive would
+/// cost a terminal the cores it should have shared.
+fn is_server_invocation() -> bool {
+    server_subcommand_in(std::env::args().skip(1).collect())
+}
+
+/// Whether `args` name a server subcommand.
+fn server_subcommand_in(args: Vec<String>) -> bool {
+    args.iter()
+        .any(|arg| SERVER_SUBCOMMANDS.iter().any(|name| arg == name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan for a plain terminal: not a server, cores to share.
+    fn terminal(
+        explicit: Option<&str>,
+        cores: Option<usize>,
+        instances: Option<usize>,
+    ) -> WorkerPlan {
+        plan_for(explicit, cores, instances, false)
+    }
+
+    #[test]
+    fn one_instance_still_gets_every_core() {
+        let plan = terminal(None, Some(24), Some(1));
+        assert_eq!(plan.workers, 24);
+        assert_eq!(
+            plan.reason,
+            Reason::SharedAmongInstances {
+                instances: 1,
+                cores: 24
+            }
+        );
+    }
+
+    #[test]
+    fn eight_instances_share_the_cores() {
+        // 24 cores, 8 instances → 3 each; 8 × 3 = 24, the whole machine.
+        let plan = terminal(None, Some(24), Some(8));
+        assert_eq!(plan.workers, 3);
+        assert_eq!(
+            plan.reason,
+            Reason::SharedAmongInstances {
+                instances: 8,
+                cores: 24
+            }
+        );
+    }
+
+    #[test]
+    fn the_share_rounds_up_so_the_machine_is_still_covered() {
+        // 24 cores, 5 instances → ceil(24/5) = 5, and 5 × 5 = 25 ≥ 24.
+        let plan = terminal(None, Some(24), Some(5));
+        assert_eq!(plan.workers, 5);
+    }
+
+    #[test]
+    fn a_share_never_drops_below_two() {
+        // 24 cores, 100 instances → ceil(24/100) = 1, but one worker is
+        // below the floor.
+        let plan = terminal(None, Some(24), Some(100));
+        assert_eq!(plan.workers, MIN_WORKERS);
+    }
+
+    #[test]
+    fn a_share_never_exceeds_the_cores() {
+        // Two cores, one instance: the share is 2, which is the whole machine.
+        let plan = terminal(None, Some(2), Some(1));
+        assert_eq!(plan.workers, 2);
+    }
+
+    #[test]
+    fn an_explicit_value_wins_over_the_share() {
+        let plan = terminal(Some("6"), Some(24), Some(8));
+        assert_eq!(plan.workers, 6);
+        assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    #[test]
+    fn an_explicit_value_wins_even_when_the_instance_count_is_unknown() {
+        let plan = terminal(Some("6"), Some(24), None);
+        assert_eq!(plan.workers, 6);
+        assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    #[test]
+    fn an_unparsable_explicit_value_falls_back_to_the_share() {
+        for bad in ["", "  ", "abc", "0", "-1", "4.5", "+4", "4x", "1e3", "4 4"] {
+            let plan = terminal(Some(bad), Some(24), Some(8));
+            assert_eq!(
+                plan.workers, 3,
+                "{bad:?} should not have been accepted as a count"
+            );
+            assert_eq!(
+                plan.reason,
+                Reason::SharedAmongInstances {
+                    instances: 8,
+                    cores: 24
+                },
+                "{bad:?} should have fallen through to the computed count"
+            );
+        }
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_not_a_different_number() {
+        // `ATOMCODE_WORKER_THREADS="$(echo 4)"` arrives with a newline, and a
+        // shell that pads a value arrives with spaces. Those are the number
+        // the person wrote, so they are accepted — what must be rejected is a
+        // DIFFERENT number, not a differently-spelled one.
+        for spaced in ["4", " 4", "4 ", "\t4\n", " 4 "] {
+            let plan = terminal(Some(spaced), Some(24), Some(8));
+            assert_eq!(plan.workers, 4, "{spaced:?} should read as 4");
+            assert_eq!(plan.reason, Reason::Explicit);
+        }
+    }
+
+    #[test]
+    fn an_unknown_instance_count_keeps_todays_behaviour() {
+        // A failed probe must not cost a working program its threads.
+        let plan = terminal(None, Some(24), None);
+        assert_eq!(plan.workers, 24);
+        assert_eq!(plan.reason, Reason::Unshared);
+    }
+
+    #[test]
+    fn an_unknown_core_count_falls_back_to_the_floor() {
+        let plan = terminal(None, None, Some(8));
+        assert_eq!(plan.workers, MIN_WORKERS);
+        assert_eq!(plan.reason, Reason::Unshared);
+    }
+
+    #[test]
+    fn a_zero_core_count_is_not_a_core_count() {
+        let plan = terminal(None, Some(0), Some(8));
+        assert_eq!(plan.workers, MIN_WORKERS);
+        assert_eq!(plan.reason, Reason::Unshared);
+    }
+
+    #[test]
+    fn a_zero_instance_count_is_not_an_instance_count() {
+        // No instance found means the probe failed, not that the machine is
+        // empty — treating it as 1 would silently un-share the cores.
+        let plan = terminal(None, Some(24), Some(0));
+        assert_eq!(plan.workers, 24);
+        assert_eq!(plan.reason, Reason::Unshared);
+    }
+
+    #[test]
+    fn a_server_keeps_the_whole_machine() {
+        // A server serves every client, so sharing its cores with the
+        // terminals it serves would leave the machine short when it has work
+        // to do.
+        let plan = plan_for(None, Some(24), Some(8), true);
+        assert_eq!(plan.workers, 24);
+        assert_eq!(plan.reason, Reason::Server);
+    }
+
+    #[test]
+    fn an_explicit_value_still_wins_for_a_server() {
+        let plan = plan_for(Some("6"), Some(24), Some(8), true);
+        assert_eq!(plan.workers, 6);
+        assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    #[test]
+    fn the_server_subcommand_is_recognised() {
+        assert!(server_subcommand_in(vec!["daemon".into()]));
+        assert!(server_subcommand_in(vec![
+            "--port".into(),
+            "13456".into(),
+            "daemon".into()
+        ]));
+        assert!(server_subcommand_in(vec!["webui".into()]));
+    }
+
+    #[test]
+    fn an_ordinary_invocation_is_not_a_server() {
+        assert!(!server_subcommand_in(vec![]));
+        assert!(!server_subcommand_in(vec!["--continue".into()]));
+        assert!(!server_subcommand_in(vec!["resume".into(), "abc".into()]));
+        // A path that merely CONTAINS a server name is not the subcommand.
+        assert!(!server_subcommand_in(vec!["daemon-notes.txt".into()]));
+    }
+}
