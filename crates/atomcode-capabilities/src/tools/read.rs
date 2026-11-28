@@ -11,6 +11,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
+use crate::world::FileSystem;
+
 /// Hard safety ceiling for the current in-memory decoder. Default pagination
 /// controls model-visible output, but decoding still needs the complete file for
 /// UTF-8/GB18030 detection and codeintel. Refuse pathological inputs uniformly,
@@ -105,7 +107,14 @@ fn continuation_footer(
 /// pathologically long line to `MAX_LINE_LEN` chars. Shared by the single-range and
 /// multi-range paths so both prefix line numbers and truncate identically.
 fn render_line(n: usize, line: &str) -> String {
-    if line.chars().count() > MAX_LINE_LEN {
+    render_line_with(n, line, false)
+}
+
+/// [`render_line`], with `truncated` forcing the marker even when the captured
+/// prefix is shorter than `MAX_LINE_LEN` — the streaming reader drops the rest of
+/// a giant line before it can count the full length.
+fn render_line_with(n: usize, line: &str, truncated: bool) -> String {
+    if truncated || line.chars().count() > MAX_LINE_LEN {
         let head: String = line.chars().take(MAX_LINE_LEN).collect();
         format!("{n}\t{head}... (line truncated to {MAX_LINE_LEN} chars)\n")
     } else {
@@ -175,6 +184,245 @@ fn render_multi_range(file_path: &str, text: &str, total: usize, ranges: &[Range
         ));
     }
     out
+}
+
+/// Above this size, a read that names a window (`offset`/`limit`) streams through
+/// the world instead of loading the whole file. Below it the in-memory decoder is
+/// already cheap and keeps the encoding fallback simple.
+const WINDOW_STREAM_THRESHOLD_BYTES: u64 = 1024 * 1024;
+/// Bytes fetched per `read_at` call on the streaming path. Large enough that a
+/// 64 MiB file is a few hundred calls, small enough to bound the buffer.
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+/// Longest prefix kept for one line while streaming. The renderer only shows
+/// `MAX_LINE_LEN` characters, so four bytes per character is enough to tell a
+/// truncated line from a complete one.
+const MAX_LINE_BYTES: usize = MAX_LINE_LEN * 4;
+
+/// One streamed read's answer.
+enum StreamedPage {
+    /// The requested window, rendered exactly like the in-memory path.
+    Text(String),
+    /// The file starts with binary bytes. The caller decides between the image
+    /// path (which needs the whole file) and the text recovery hint.
+    Binary,
+    /// A line was not UTF-8. The caller falls back to the in-memory decoder so
+    /// GB18030 and the other legacy encodings keep working.
+    NotUtf8,
+}
+
+enum StreamLineError {
+    NotUtf8,
+    Io(String),
+}
+
+/// Reads one line at a time from a world that supports random reads. Memory stays
+/// bounded by `STREAM_CHUNK_BYTES` + `MAX_LINE_BYTES`: a line longer than
+/// `MAX_LINE_BYTES` is cut there and the rest is dropped up to its newline.
+struct LineScanner<'a> {
+    world: &'a dyn FileSystem,
+    path: &'a std::path::Path,
+    byte_offset: u64,
+    eof: bool,
+    buffer: Vec<u8>,
+    /// The current line already exceeded `MAX_LINE_BYTES`; drop bytes until its
+    /// terminating newline so one giant line cannot grow the buffer.
+    discarding: bool,
+    line_no: usize,
+}
+
+impl<'a> LineScanner<'a> {
+    fn new(world: &'a dyn FileSystem, path: &'a std::path::Path) -> Self {
+        Self {
+            world,
+            path,
+            byte_offset: 0,
+            eof: false,
+            buffer: Vec::new(),
+            discarding: false,
+            line_no: 0,
+        }
+    }
+
+    /// Next physical line, with `str::lines()` semantics: `\n` split, a trailing
+    /// `\r` removed, and a final unterminated line included. `None` at EOF.
+    async fn next_line(&mut self) -> Result<Option<(usize, String, bool)>, StreamLineError> {
+        loop {
+            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                let truncated = self.discarding;
+                self.discarding = false;
+                self.line_no += 1;
+                return self.decode(line, truncated).map(Some);
+            }
+
+            // No newline yet. Cap the pending line before reading more.
+            if self.buffer.len() > MAX_LINE_BYTES {
+                self.buffer.truncate(MAX_LINE_BYTES);
+                self.discarding = true;
+            }
+
+            if self.eof {
+                if self.buffer.is_empty() && !self.discarding {
+                    return Ok(None);
+                }
+                let line = std::mem::take(&mut self.buffer);
+                let truncated = self.discarding;
+                self.discarding = false;
+                self.line_no += 1;
+                return self.decode(line, truncated).map(Some);
+            }
+
+            let chunk = self
+                .world
+                .read_at(self.path, self.byte_offset, STREAM_CHUNK_BYTES)
+                .await
+                .map_err(|error| StreamLineError::Io(error.to_string()))?;
+            if chunk.is_empty() {
+                self.eof = true;
+                continue;
+            }
+            self.byte_offset = self
+                .byte_offset
+                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+
+            if self.discarding {
+                if let Some(position) = chunk.iter().position(|byte| *byte == b'\n') {
+                    // End the dropped line here, and keep the bytes after the
+                    // newline for the next one.
+                    self.buffer.push(b'\n');
+                    self.buffer.extend_from_slice(&chunk[position + 1..]);
+                }
+            } else {
+                self.buffer.extend_from_slice(&chunk);
+            }
+        }
+    }
+
+    fn decode(
+        &self,
+        line: Vec<u8>,
+        truncated: bool,
+    ) -> Result<(usize, String, bool), StreamLineError> {
+        match String::from_utf8(line) {
+            Ok(text) => Ok((self.line_no, text, truncated)),
+            // A truncated line may be cut in the middle of a multi-byte
+            // character. Keep the valid prefix; the marker already says the
+            // rest was dropped. A line that is invalid from its first byte is
+            // not UTF-8 at all — let the caller try the legacy decoder.
+            Err(error) if truncated => {
+                let valid = error.utf8_error().valid_up_to();
+                if valid == 0 {
+                    return Err(StreamLineError::NotUtf8);
+                }
+                let bytes = error.into_bytes();
+                Ok((
+                    self.line_no,
+                    String::from_utf8_lossy(&bytes[..valid]).into_owned(),
+                    true,
+                ))
+            }
+            Err(_) => Err(StreamLineError::NotUtf8),
+        }
+    }
+}
+
+/// Stream one `offset`/`limit` window without loading the file into memory.
+async fn stream_single_window(
+    world: &dyn FileSystem,
+    path: &std::path::Path,
+    display_path: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<StreamedPage, String> {
+    // Binary sniff first: only the first 8 KiB is needed, and a binary file
+    // must not be scanned as text.
+    let prefix = world
+        .read_at(path, 0, 8192)
+        .await
+        .map_err(|error| error.to_string())?;
+    if looks_binary(&prefix) {
+        return Ok(StreamedPage::Binary);
+    }
+
+    let start = offset.max(1);
+    let start_idx = start - 1;
+    let page_limit = limit.max(1);
+    let requested_end_idx = start_idx.saturating_add(page_limit);
+
+    let mut scanner = LineScanner::new(world, path);
+    let mut out = String::new();
+    let mut total = 0usize;
+    let mut end_idx = start_idx;
+    let mut stop_rendering = false;
+
+    loop {
+        let next = match scanner.next_line().await {
+            Ok(next) => next,
+            Err(StreamLineError::NotUtf8) => return Ok(StreamedPage::NotUtf8),
+            Err(StreamLineError::Io(error)) => return Err(error),
+        };
+        let Some((line_no, text, truncated)) = next else {
+            break;
+        };
+        total = line_no;
+        let index = line_no - 1;
+        if stop_rendering || index < start_idx || index >= requested_end_idx {
+            continue;
+        }
+
+        let rendered = render_line_with(line_no, &text, truncated);
+        let candidate_end = index + 1;
+        // `total` is unknown until EOF, so reserve the widest footer any total
+        // could produce. The real footer is never longer, so the output budget
+        // stays a real bound.
+        let footer_len =
+            continuation_footer(display_path, start, candidate_end, usize::MAX, page_limit)
+                .len()
+                .max(
+                    format!(
+                        "[Showing lines {start}-{candidate_end} of {} (end)]",
+                        usize::MAX
+                    )
+                    .len(),
+                );
+        if !out.is_empty()
+            && out
+                .len()
+                .saturating_add(rendered.len())
+                .saturating_add(footer_len)
+                > MAX_READ_OUTPUT_BYTES
+        {
+            // Keep scanning: `total` still has to be counted for the footer.
+            stop_rendering = true;
+            continue;
+        }
+        out.push_str(&rendered);
+        end_idx = candidate_end;
+    }
+
+    if start_idx >= total {
+        return Ok(StreamedPage::Text(format!(
+            "[no lines in requested range (start={start}, total={total})]"
+        )));
+    }
+    if end_idx < total {
+        out.push_str(&continuation_footer(
+            display_path,
+            start,
+            end_idx,
+            total,
+            page_limit,
+        ));
+    } else if start > 1 {
+        out.push_str(&format!(
+            "[Showing lines {start}-{end_idx} of {total} (end)]"
+        ));
+    }
+    Ok(StreamedPage::Text(out))
 }
 
 /// Cap on an image read back to a vision model: base64 inflates ~33% and every image
@@ -432,6 +680,47 @@ impl Tool for ReadFileTool {
             ));
         }
 
+        // A named window of a large file does not need the whole file. Stream it
+        // through the world when the world can seek; otherwise the in-memory
+        // path below stays the only correct option. `ranges` keeps that path in
+        // this first version.
+        let window_requested = !has_ranges && (a.offset.is_some() || a.limit.is_some());
+        if window_requested
+            && meta.len > WINDOW_STREAM_THRESHOLD_BYTES
+            && self.world.supports_random_read()
+        {
+            let offset = a.offset.unwrap_or(1);
+            let limit = a.limit.unwrap_or(DEFAULT_READ_LIMIT);
+            match stream_single_window(self.world.as_ref(), &path, &a.file_path, offset, limit)
+                .await
+            {
+                Ok(StreamedPage::Text(page)) => return ok(page),
+                Ok(StreamedPage::Binary) => {
+                    // The image path needs the bytes, but it is capped at
+                    // `MAX_IMAGE_BYTES`; everything else gets the hint without a
+                    // full read.
+                    let image = self.vision
+                        && meta.len <= MAX_IMAGE_BYTES
+                        && image_media_type(&path).is_some();
+                    if !image {
+                        return ok(format!(
+                            "Binary file ({} bytes), cannot display as text.{}",
+                            meta.len,
+                            binary_recovery_hint(&path, &a.file_path),
+                        ));
+                    }
+                }
+                // Legacy encodings still need the whole file: fall through.
+                Ok(StreamedPage::NotUtf8) => {}
+                Err(e) => {
+                    return err(format!(
+                        "read_file: failed to read {}: {e}",
+                        crate::pathnorm::to_display(&path)
+                    ))
+                }
+            }
+        }
+
         let bytes = match self.world.read_bytes(&path).await {
             Ok(b) => b,
             Err(e) => {
@@ -653,6 +942,244 @@ mod tests {
     use super::*;
     use atomcode_kernel::tool::ToolContext;
     use tokio_util::sync::CancellationToken;
+
+    use crate::world::{DirEntry, FileInfo, FileSystem, FsError, LocalFs};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Local disk with a counter on the primitive that loads a whole file. A
+    /// streamed window must never call it; a small file still may.
+    struct SpyWorld {
+        inner: LocalFs,
+        read_bytes_calls: AtomicUsize,
+    }
+
+    impl SpyWorld {
+        fn new(root: &std::path::Path) -> Self {
+            Self {
+                inner: LocalFs::new(root),
+                read_bytes_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FileSystem for SpyWorld {
+        fn describe(&self) -> String {
+            self.inner.describe()
+        }
+        fn root(&self) -> std::path::PathBuf {
+            self.inner.root()
+        }
+        async fn read_bytes(&self, path: &std::path::Path) -> Result<Vec<u8>, FsError> {
+            self.read_bytes_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_bytes(path).await
+        }
+        async fn read_at(
+            &self,
+            path: &std::path::Path,
+            offset: u64,
+            len: usize,
+        ) -> Result<Vec<u8>, FsError> {
+            self.inner.read_at(path, offset, len).await
+        }
+        fn supports_random_read(&self) -> bool {
+            true
+        }
+        async fn write_bytes(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), FsError> {
+            self.inner.write_bytes(path, bytes).await
+        }
+        async fn create_dir_all(&self, path: &std::path::Path) -> Result<(), FsError> {
+            self.inner.create_dir_all(path).await
+        }
+        async fn list(&self, path: &std::path::Path) -> Result<Vec<DirEntry>, FsError> {
+            self.inner.list(path).await
+        }
+        async fn info(&self, path: &std::path::Path) -> Result<FileInfo, FsError> {
+            self.inner.info(path).await
+        }
+        async fn canonicalize(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<std::path::PathBuf, FsError> {
+            self.inner.canonicalize(path).await
+        }
+    }
+
+    fn big_lines(count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("{n:06} abcdefghijklmnop\n"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn windowed_read_streams_and_matches_the_in_memory_path() {
+        let d = tempfile::tempdir().unwrap();
+        let body = big_lines(80_000); // ~1.9 MiB, above the stream threshold
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("big.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let args = r#"{"file_path":"big.txt","offset":70001,"limit":4}"#;
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+
+        assert!(!streamed.is_error, "{}", streamed.content);
+        assert_eq!(streamed.content, full.content);
+        assert!(streamed.content.contains("70001\t070001 abcdefghijklmnop"));
+        assert!(
+            streamed.content.contains("of 80000"),
+            "{}",
+            streamed.content
+        );
+        assert_eq!(
+            spy.read_bytes_calls.load(Ordering::SeqCst),
+            0,
+            "a streamed window must not load the whole file"
+        );
+    }
+
+    #[tokio::test]
+    async fn windowed_read_handles_crlf_and_an_unterminated_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for n in 1..=100_000 {
+            body.push_str(&format!("{n:06}\tvalue\r\n"));
+        }
+        body.push_str("last line without a newline");
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("crlf.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        for args in [
+            r#"{"file_path":"crlf.txt","offset":69999,"limit":3}"#,
+            r#"{"file_path":"crlf.txt","offset":70001,"limit":2}"#,
+        ] {
+            let streamed = ReadFileTool::with_world(false, world.clone())
+                .execute(args, &ctx(d.path()))
+                .await;
+            let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+            assert_eq!(streamed.content, full.content, "args: {args}");
+        }
+        assert!(spy.read_bytes_calls.load(Ordering::SeqCst) == 0);
+    }
+
+    #[tokio::test]
+    async fn windowed_read_truncates_a_giant_line_without_loading_it() {
+        let d = tempfile::tempdir().unwrap();
+        let mut body = String::from("first\n");
+        body.push_str(&"x".repeat(1024 * 1024));
+        body.push('\n');
+        body.push_str("after\n");
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("giant.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let args = r#"{"file_path":"giant.txt","offset":1,"limit":3}"#;
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        assert_eq!(streamed.content, full.content);
+        assert!(
+            streamed.content.contains("line truncated to 2000 chars"),
+            "{}",
+            streamed.content
+        );
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn windowed_read_falls_back_for_a_legacy_encoding() {
+        let d = tempfile::tempdir().unwrap();
+        let (line, _, failed) = encoding_rs::GB18030.encode("第一行\n");
+        assert!(!failed);
+        let mut body = Vec::new();
+        for _ in 0..200_000 {
+            body.extend_from_slice(&line);
+        }
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("gbk.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let r = ReadFileTool::with_world(false, world)
+            .execute(
+                r#"{"file_path":"gbk.txt","offset":2,"limit":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("2\t第一行"), "{}", r.content);
+        assert_eq!(
+            spy.read_bytes_calls.load(Ordering::SeqCst),
+            1,
+            "the legacy decoder needs the whole file"
+        );
+    }
+
+    #[tokio::test]
+    async fn windowed_read_of_binary_does_not_load_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let bytes = vec![0u8; 2 * 1024 * 1024];
+        std::fs::write(d.path().join("blob.bin"), &bytes).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let r = ReadFileTool::with_world(false, world)
+            .execute(
+                r#"{"file_path":"blob.bin","offset":1,"limit":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content
+                .starts_with(&format!("Binary file ({} bytes)", bytes.len())),
+            "{}",
+            r.content
+        );
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn windowed_read_past_eof_matches_the_in_memory_message() {
+        let d = tempfile::tempdir().unwrap();
+        let body = big_lines(70_000);
+        std::fs::write(d.path().join("big.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let args = r#"{"file_path":"big.txt","offset":999999,"limit":2}"#;
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        assert_eq!(streamed.content, full.content);
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_small_windowed_read_still_uses_the_in_memory_path() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("small.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let r = ReadFileTool::with_world(false, world)
+            .execute(
+                r#"{"file_path":"small.txt","offset":2,"limit":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(r.content.contains("2\ttwo"), "{}", r.content);
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 1);
+    }
 
     fn ctx(dir: &std::path::Path) -> ToolContext {
         ToolContext {
