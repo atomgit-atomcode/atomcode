@@ -315,6 +315,28 @@ pub trait FileSystem: Send + Sync {
         Ok(None)
     }
 
+    /// Read at most `len` bytes starting at byte `offset`. Returns fewer bytes
+    /// only at end of file.
+    ///
+    /// The default reads the whole file and slices it. That keeps every world
+    /// working without a new primitive, but it does not bound memory. A world
+    /// that can seek overrides this method and [`Self::supports_random_read`],
+    /// so a windowed read never has to load the whole file.
+    async fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        let bytes = self.read_bytes(path).await?;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// Whether [`Self::read_at`] avoids a full-file read. Callers use this to
+    /// choose a streaming path only where it actually bounds memory.
+    fn supports_random_read(&self) -> bool {
+        false
+    }
+
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
 
     /// Create `path` and every missing ancestor.
@@ -1369,6 +1391,28 @@ impl FileSystem for LocalFs {
         }
         let file = tokio::fs::File::open(path).await.map_err(FsError::io)?;
         count_reader_lines(file, max_bytes).await
+    }
+
+    async fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let path = self.resolve(path)?;
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_dir() => return Err(FsError::not_a_file(&path)),
+            Ok(_) => {}
+            Err(_) => return Err(FsError::not_found(&path)),
+        }
+        let mut file = tokio::fs::File::open(&path).await.map_err(FsError::io)?;
+        file.seek(std::io::SeekFrom::Start(offset))
+            .await
+            .map_err(FsError::io)?;
+        let mut buf = vec![0u8; len];
+        let read = file.read(&mut buf).await.map_err(FsError::io)?;
+        buf.truncate(read);
+        Ok(buf)
+    }
+
+    fn supports_random_read(&self) -> bool {
+        true
     }
 
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
@@ -2567,6 +2611,37 @@ mod bounded_line_tests {
         assert_eq!(
             count_reader_lines(bytes.as_slice(), 100_000).await.unwrap(),
             Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn read_at_matches_a_slice_and_stops_at_eof() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a"), b"0123456789").unwrap();
+        let world = LocalFs::new(root.path());
+        assert!(world.supports_random_read());
+        assert_eq!(world.read_at(Path::new("a"), 2, 3).await.unwrap(), b"234");
+        assert_eq!(world.read_at(Path::new("a"), 8, 99).await.unwrap(), b"89");
+        assert!(world
+            .read_at(Path::new("a"), 20, 3)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_at_refuses_paths_outside_the_world() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), b"secret").unwrap();
+        let world = LocalFs::new(root.path());
+        assert_eq!(
+            world
+                .read_at(&outside.path().join("secret"), 0, 6)
+                .await
+                .unwrap_err()
+                .kind,
+            FsErrorKind::Denied
         );
     }
 
