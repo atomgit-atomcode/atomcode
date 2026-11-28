@@ -37,6 +37,7 @@ pub mod approval_mode;
 mod commands;
 mod display_history;
 mod git_branch;
+pub mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
 pub mod live_hub;
