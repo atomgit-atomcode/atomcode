@@ -116,16 +116,24 @@ impl HubRegistry {
         state.current = Some(session.to_string());
     }
 
-    /// Point `session` at `hub`.
+    /// Point `session` at `hub`, carrying "current" over from `previous`.
     ///
     /// A runtime that switches sessions keeps its hub — the hub's own binding
     /// changes to the new session, but the view (the pending requests, the
     /// event stream, the clients watching it) is the same one. So the new
     /// session has to reach that hub, and the old session id no longer means
     /// a runtime of its own.
-    pub fn attach(&self, session: &str, hub: Arc<LiveViewHub>) {
+    ///
+    /// `previous` is the session the hub spoke for before the switch. If that
+    /// was the current one, the new session is now — the runtime did not stop
+    /// being the one this daemon is serving, it just moved to another
+    /// conversation.
+    pub fn attach_replacing(&self, previous: &str, session: &str, hub: Arc<LiveViewHub>) {
         let mut state = self.lock();
         state.hubs.insert(session.to_string(), hub);
+        if state.current.as_deref() == Some(previous) {
+            state.current = Some(session.to_string());
+        }
     }
 
     /// Forget `session`: its hub and its current-ness go with it.
