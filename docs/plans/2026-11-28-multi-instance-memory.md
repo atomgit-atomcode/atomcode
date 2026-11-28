@@ -232,37 +232,77 @@ tokio worker。旧的 26–35 里那 20 个 worker 就是被省掉的部分。
 终端互相分摊。（独立二进制 `atomcode-daemon` 自建运行时，本来就不受这条
 影响。）
 
+实测三个 daemon 实例同时跑（系统上另有 8 个旧实例）：每个 28–29 线程 =
+24 worker + 5 基础，私有内存 48 MB。**服务器在有别的实例占着机器时仍拿到
+全部核心**——这正是上面那条设计要的。
+
 启动开销：`--version` 连跑 5 次都是 50 ms（其中包含一次全进程扫描），
 **可忽略**——扫描不构成启动期的可感延迟。
 
-### 已知的一处判断修正
+### 一处判断修正
 
 第一版把 `ATOMCODE_WORKER_THREADS="4 "`（尾随空格）判为「不是个数」。**这是
 错的**：尾随空白来自 `$(...)` 是常见情形（`ATOMCODE_WORKER_THREADS="$(echo 4)"`
 会带回一个换行），拒绝它反而会坑人。真正该拒的是**另一个数**（`4.5`、`0`、
 `abc`、`+4`）。现在接受首尾空白，拒绝不同的数。
 
-第二片（还没做）：多窗口连同一个 daemon，两个窗口各跑各的会话；
-一个会话被两个窗口打开时明确拒绝；daemon 挂掉时 TUI 明确报错而不是静默
-退回本地。
+### 第二片（还没做）：TUI 客户端连 daemon
 
-### 已知的既有失败（与本改动无关）
+多窗口连同一个 daemon，两个窗口各跑各的会话；一个会话被两个窗口打开时明确
+拒绝；daemon 挂掉时 TUI 明确报错而不是静默退回本地。
+
+**daemon 侧的地基已经就位**（见上面「第三片」）。剩下的是客户端这一半：
+
+- `HostConnection` 的三个通道（`commands` / `events` / `control`）换成跨进程的。
+- 词汇不用新造：`AgentCommand` 与 `AgentEvent` 都是 `Serialize + Deserialize`
+  （`kernel/src/event.rs:162,354`，注释明写为跨进程设计），`HostCommand` /
+  `HostReply` / `HostEvent` 同样（`host-api/src/lib.rs:49,497,1426`）。
+- **daemon 现有的 `/live` SSE 流不能直接用**：它带的是**投影后**的形状
+  （`text` / `tool_start` / `tool_result` …，`live_api.rs:811`），而 TUI 消费的是
+  原始 `AgentEvent`。所以 TUI 客户端要一条新的 wire。
+
+### 已交付的三片
+
+| 片 | 治什么 | 提交 |
+|---|---|---|
+| worker 数按实例数共享 | 线程争抢（卡） | `29ba16fbf` |
+| TUI 读事实改为借用 | 每次读都深拷整个对话 | `b8b34291e` |
+| daemon 侧按会话分片 | 多个会话不能同时活着 | `ed5ce7d26` + `6ae54bf0d` |
+
+### 一处回归及其教训
+
+daemon 侧分片后，`tui_bg` 的 67 项里坏了 7 项，症状是
+`RuntimeRejected("Unbound")`——「共享的 runtime 打不开」。
+
+原因：`install_live_view` 换视图时会改写 binding 的 `session_id`，而注册表
+还指着旧会话，于是新 binding 按会话路由时找不到 hub，每个事件都被当作
+`Unbound` 拒掉。注册表因此要在换会话时把新会话指到同一个 hub。
+
+**教训**：按 session id 路由的东西，session id 变了就得重新指——绑定不是
+创建时定死的。这一点在 registry 的接口上体现为 `attach_replacing`（连同
+「当前」要不要跟着换）而不是 `attach`。
+
+### 已知的既有失败（与这些改动无关）
 
 `cargo nextest run -p atomcode` 在**干净树**上同样失败的两项，是既有问题，
-不是本改动引入的（用「暂存改动后重跑」验证过）：
+不是这些改动引入的（用「暂存改动后重跑」验证过）：
 
 - `browser_cmd::tests::old_bundled_browser_guidance_upgrades_but_local_edits_do_not`
 - `atomcode::acp_end_to_end additional_directories_round_trip_and_validation`
+
+`cargo nextest run -p atomcode-daemon` 同样有一项既有失败：
+`tests::daemon_hash_path_matches_shared_project_bucket_naming`（哈希值与未改动时
+一致）。
 
 对照数据（同一台机器、同样 `CARGO_BUILD_JOBS=4`）：
 
 | 树 | 测试数 | 耗时 | 失败 | 超时 |
 |---|---|---|---|---|
-| 干净树（无本改动） | 712 | 57.8 s | 2 | 0 |
-| 含本改动 | 725 | 60.1 s | 2 | 0 |
+| 干净树（无这些改动） | 712 | 57.8 s | 2 | 0 |
+| 含这些改动 | 729 | 72.0 s | 2 | 0 |
 
-多出的 13 项是 `worker_threads` 的新判据。**有一次跑出 168.9 s 且 1 项超时，
-那是机器上同时在跑 daemon 实测造成的负载**——重跑（无并发负载）即 60.1 s
-无超时。教训：量测试耗时时别同时干别的。
+多出的 17 项是新判据。**有一次跑出 168.9 s 且 1 项超时，那是机器上同时在跑
+daemon 实测造成的负载**——重跑（无并发负载）即 60.1 s 无超时。教训：量测试
+耗时时别同时干别的。
 
 
