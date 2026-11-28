@@ -705,6 +705,20 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgFailedTip { slot, title } => format!("background [{slot}] {title} stopped without finishing · /bg {slot} shows where").into(),
         Msg::BgSlotsFull { most } => format!("{most} sessions are already in the background — drop one first (/bg drop <N>)").into(),
 
+        // ── background jobs (`/work`: shell commands still going) ──
+        Msg::CmdAboutWork => "background jobs: the shell commands still running — list them, look at one, or drop it".into(),
+        Msg::CmdTakesWork => "[see <job> | drop <job>]".into(),
+        Msg::WorkUsage => "usage: /work · /work see <job> · /work drop <job>".into(),
+        Msg::WorkEmpty => "no background job is running".into(),
+        Msg::WorkRow { job_id, command, state } => format!("{job_id} · {state} · {command}").into(),
+        Msg::WorkStateRunning => "running".into(),
+        Msg::WorkStateExited { code } => format!("exited ({code})").into(),
+        Msg::WorkStateKilled => "stopped".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} is gone — its process tree was stopped").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} had already finished — there was nothing to stop").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
+
         // Content only, no instruction: the sentence that used to follow was a
         // decision made on the conversation's behalf, spoken in the person's own
         // voice. Whether to go through it now is that conversation's to make.

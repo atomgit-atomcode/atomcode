@@ -102,6 +102,21 @@ pub fn contribute_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
     let _ = ctx.effect(move || prompts.remove(&id));
 }
 
+/// What the person is told about the background jobs the shell row creates.
+///
+/// **Shared by both rows that mount the trio** — the local `tool-bash` and the
+/// world-routed `tool-bash-world`. They create the same job table either way
+/// (the store is process-wide), so a tree that swaps one row for the other
+/// must not lose what the person can do with the jobs that row leaves behind:
+/// a description that vanished with a row is a description the model no
+/// longer has.
+pub(super) const BACKGROUND_JOBS_ADVICE: &str =
+    "BACKGROUND JOBS — the shell commands meant to keep running go through \
+     `bash_start`, and the person can see them without asking you: `/work` lists the jobs still \
+     running, `/work see <job>` reads one of them, and `/work drop <job>` stops it and forgets it \
+     (the process tree is stopped with it). The list is the host's, so a job another session \
+     started is in it too. Say the job id when you report on one — the person reads it there.";
+
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {
     /// Whether `read_file` may hand an image back as a picture. A model-capability
@@ -214,7 +229,9 @@ impl Plugin for BashToolPlugin {
         &["product-dirs", "tools"]
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["output-artifacts"]
+        // `operations` is where this row tells `describe_self` that the
+        // person has a way to see and stop the background jobs it creates.
+        &["output-artifacts", "operations"]
     }
     fn description(&self) -> &'static str {
         "shell execution"
@@ -267,6 +284,17 @@ impl Plugin for BashToolPlugin {
              background it inside `bash` (`&`, `nohup`, `start`); a `bash` call is for a command that \
              finishes. Preserve the original build/test exit status; output-filtering or \
              status-printing wrappers can hide failures.",
+        );
+        // The person has a way to see and stop these jobs without asking you:
+        // `/work` lists what is still running, `/work see <job>` reads one, and
+        // `/work drop <job>` stops it and forgets it. Said here because this row
+        // is the one that creates the jobs — a model that does not know can
+        // leave a dev server running with no way for the person to reach it.
+        crate::plugins::self_knowledge::describes(
+            ctx,
+            "background-jobs",
+            52,
+            BACKGROUND_JOBS_ADVICE,
         );
         Ok(())
     }

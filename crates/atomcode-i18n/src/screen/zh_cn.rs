@@ -663,6 +663,20 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgFailedTip { slot, title } => format!("后台 [{slot}] {title} 没干完就停了 · /bg {slot} 看它停在哪").into(),
         Msg::BgSlotsFull { most } => format!("后台已经放了 {most} 个会话,先丢掉一个(/bg drop <N>)").into(),
 
+        // ── 后台任务(`/work`:还在跑的命令行) ──
+        Msg::CmdAboutWork => "后台任务:还在跑的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
+        Msg::CmdTakesWork => "[see <任务> | drop <任务>]".into(),
+        Msg::WorkUsage => "用法:/work · /work see <任务> · /work drop <任务>".into(),
+        Msg::WorkEmpty => "没有后台任务在跑".into(),
+        Msg::WorkRow { job_id, command, state } => format!("{job_id} · {state} · {command}").into(),
+        Msg::WorkStateRunning => "在跑".into(),
+        Msg::WorkStateExited { code } => format!("已退出({code})").into(),
+        Msg::WorkStateKilled => "已停掉".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · {started} 起\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} 没了 —— 它那棵进程树已经停掉").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 早就结束了,没什么可停的").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
+
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以
         // 人的口吻说出来的。要不要接着核实,由那段对话自己看上下文决定。
         Msg::BackgroundIncomplete { reason, partial } => format!("后台任务未完成（{reason}）。以下仅为中断前的部分输出，不是成功结论：\n\n{partial}").into(),

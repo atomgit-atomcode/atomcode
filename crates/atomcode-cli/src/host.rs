@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::session::{CatalogEntry, CatalogScan, SessionManager};
+use atomcode_capabilities::tools::bash::{
+    drop_job, job_detail, list_jobs, DropOutcome, JobInfo, JobState,
+};
 use atomcode_harness::feed::Feed;
 use atomcode_host_api::{
-    HostCommand, HostConnection, HostControl, HostError, HostEvent, HostReply, StoredSession,
+    BackgroundJob, BackgroundJobState, HostCommand, HostConnection, HostControl, HostError,
+    HostEvent, HostReply, StoredSession,
 };
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError, CommandId};
 use tokio::sync::mpsc;
@@ -3374,6 +3378,31 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(readiness_for(reason))
             }
+            // The shell jobs still going, as the process table holds them.
+            //
+            // **Not the sessions above.** A background *session* is a
+            // conversation out of view (`/bg`); a background *job* is a
+            // command still running (`/work`). The table behind these is the
+            // host's own — one process, one set of jobs — so it is not
+            // filtered by session: a job a background session started is in
+            // it too, and that is the truth rather than a guess about who
+            // started what.
+            HostCommand::BackgroundJobs => Ok(HostReply::BackgroundJobs {
+                jobs: list_jobs().into_iter().map(background_job).collect(),
+            }),
+            HostCommand::BackgroundJob { job_id } => match job_detail(&job_id) {
+                Some(job) => Ok(HostReply::BackgroundJobDetail {
+                    job: background_job(job),
+                }),
+                None => Err(HostError::NotFound),
+            },
+            HostCommand::DropBackgroundJob { job_id } => match drop_job(&job_id) {
+                Ok(outcome) => Ok(HostReply::BackgroundJobDropped {
+                    job_id,
+                    stopped: outcome == DropOutcome::Dropped,
+                }),
+                Err(message) => Err(HostError::Failed { message }),
+            },
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3384,6 +3413,27 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// The host's own job, in the contract's shape.
+///
+/// A translation, not a copy: the table behind it is the host's, and this
+/// says the same facts in the words the front end draws. The state keeps its
+/// meaning — `Exited { code }` is the shell's own code, `Killed` is "stopped",
+/// and nothing here invents a third way a job can end.
+fn background_job(job: JobInfo) -> BackgroundJob {
+    BackgroundJob {
+        job_id: job.job_id,
+        command: job.command,
+        state: match job.state {
+            JobState::Running => BackgroundJobState::Running,
+            JobState::Exited(code) => BackgroundJobState::Exited { code },
+            JobState::Killed => BackgroundJobState::Killed,
+        },
+        started_at: job.started_at_ms,
+        left_running: job.left_running,
+        output_tail: job.output_tail,
     }
 }
 

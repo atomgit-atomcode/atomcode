@@ -73,6 +73,91 @@ pub(crate) enum Status {
     Killed,
 }
 
+/// How a background job stands right now, in the words a person reads.
+///
+/// The public shape of [`Status`], which stays crate-private: the table's
+/// own vocabulary is not the one a front end shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    /// Still going.
+    Running,
+    /// The command ended on its own; the code is the shell's own.
+    Exited(i32),
+    /// Stopped — through `bash_kill` or through a drop.
+    Killed,
+}
+
+impl From<Status> for JobState {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Running => JobState::Running,
+            Status::Exited(code) => JobState::Exited(code),
+            Status::Killed => JobState::Killed,
+        }
+    }
+}
+
+/// One background job, as the store holds it right now.
+///
+/// The store is the authority: a job that was collected is gone from it, and
+/// a job nobody has collected yet is in it whatever the model did with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobInfo {
+    pub job_id: String,
+    /// The command as it was given, unchanged.
+    pub command: String,
+    pub state: JobState,
+    /// When it started, in unix milliseconds.
+    pub started_at_ms: u64,
+    /// The shell exited but something it started still holds its output open.
+    pub left_running: bool,
+    /// The tail of what it wrote, decoded with its world's code page and
+    /// stripped of terminal escapes.
+    pub output_tail: String,
+}
+
+/// What dropping a job did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// The tree was told to stop, and the job left the store.
+    Dropped,
+    /// Nothing was running: the job had already finished, and its output is
+    /// gone with it.
+    AlreadyFinished,
+}
+
+/// How much of a job's output a reader of the list gets.
+const LIST_TAIL_CHARS: usize = 160;
+/// How much of a job's output a reader who asked about one job gets.
+const DETAIL_TAIL_CHARS: usize = 4000;
+
+/// The last `tail_chars` characters of `text`, on a character boundary.
+fn tail_of(text: &str, tail_chars: usize) -> String {
+    if text.chars().count() <= tail_chars {
+        return text.to_owned();
+    }
+    text.chars()
+        .skip(text.chars().count() - tail_chars)
+        .collect::<String>()
+}
+
+/// Wall-clock now, in unix milliseconds — what a person reads as "when".
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The order the ids are given out in: `bg-7` came before `bg-10`, and the
+/// table's own order has to say so (`HashMap` has none).
+fn job_order(job_id: &str) -> u64 {
+    job_id
+        .strip_prefix("bg-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
 /// Accumulated RAW output bytes as a bounded tail plus the ABSOLUTE count ever appended, so
 /// a poll cursor keyed on the absolute offset survives front-drops. Decoding + terminal
 /// sanitizing is deferred to `poll` (reusing the foreground pipeline), and raw bytes mean a
@@ -141,6 +226,10 @@ struct Job {
     /// The world the job was started in — `poll` decodes with *its* code page,
     /// not this machine's.
     world: Arc<dyn Shell>,
+    /// When it was started, in unix milliseconds — what a person reads as
+    /// "since". The [`Shared`] timestamp is a monotonic instant, which is the
+    /// right clock for measuring and the wrong one for showing.
+    started_at_ms: u64,
 }
 
 static STORE: OnceLock<Mutex<HashMap<String, Job>>> = OnceLock::new();
@@ -326,6 +415,7 @@ pub(crate) async fn start(
             delivered: 0,
             kill: kill_tx,
             world: Arc::clone(world),
+            started_at_ms: unix_millis(),
         },
     );
     Ok(id)
@@ -504,6 +594,91 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
          output.",
         job.command
     ))
+}
+
+/// The jobs in the store right now, oldest id first.
+///
+/// **The store is the authority.** A job that `bash_poll` collected is gone
+/// from it — the model took its output and there is nothing left to show. A
+/// job nobody collected is in it whatever the model did with it, including a
+/// job it was told to stop and never polled again.
+///
+/// The store is process-wide and knows no owner: a job started by a
+/// background *session* is in it too, next to the foreground's. That is the
+/// table's own truth, not a guess about who started what.
+pub fn list_jobs() -> Vec<JobInfo> {
+    let guard = store().lock().unwrap();
+    let mut jobs: Vec<JobInfo> = guard
+        .iter()
+        .map(|(job_id, job)| {
+            let raw = job.shared.output.lock().unwrap().tail.clone();
+            let text = super::sanitize_terminal_output(&job.world.decode(&raw));
+            JobInfo {
+                job_id: job_id.clone(),
+                command: job.command.clone(),
+                state: job.shared.status.lock().unwrap().clone().into(),
+                started_at_ms: job.started_at_ms,
+                left_running: job.shared.left_running(),
+                output_tail: tail_of(&text, LIST_TAIL_CHARS),
+            }
+        })
+        .collect();
+    // The table is a hash map, which has no order of its own; the ids are
+    // handed out in sequence, so the sequence is the order.
+    jobs.sort_by_key(|job| job_order(&job.job_id));
+    jobs
+}
+
+/// One job, with more of its output than the list gives.
+pub fn job_detail(job_id: &str) -> Option<JobInfo> {
+    let guard = store().lock().unwrap();
+    let job = guard.get(job_id)?;
+    let raw = job.shared.output.lock().unwrap().tail.clone();
+    let text = super::sanitize_terminal_output(&job.world.decode(&raw));
+    let info = JobInfo {
+        job_id: job_id.to_owned(),
+        command: job.command.clone(),
+        state: job.shared.status.lock().unwrap().clone().into(),
+        started_at_ms: job.started_at_ms,
+        left_running: job.shared.left_running(),
+        output_tail: tail_of(&text, DETAIL_TAIL_CHARS),
+    };
+    Some(info)
+}
+
+/// Throw a job away: stop the tree it started, and leave the store.
+///
+/// **Both halves, or neither.** A job that was only forgotten would keep its
+/// process running with nobody able to reach it; a job that was only stopped
+/// would stay in the list as a corpse until somebody polled it. So the kill
+/// goes first, and the entry goes with it.
+///
+/// The kill is a *signal*: the reader asks the process to stop, and the tree
+/// comes down on its own schedule. That is the same promise `bash_kill`
+/// makes, and the same one the local reaper keeps — the platform's job
+/// object / process group takes the rest of the tree with it.
+pub fn drop_job(job_id: &str) -> Result<DropOutcome, String> {
+    let mut guard = store().lock().unwrap();
+    let Some(job) = guard.get_mut(job_id) else {
+        return Err(format!("no background job '{job_id}'"));
+    };
+    // The reader sets this once the process is gone and its output has ended:
+    // nothing of the job is left running, so there is nothing to stop.
+    if job.shared.finished.load(Ordering::Acquire) {
+        guard.remove(job_id);
+        return Ok(DropOutcome::AlreadyFinished);
+    }
+    // The reader holds the receiving end for as long as anything of the job is
+    // alive, so a send that fails means there was nothing left to stop.
+    let stopped = job.kill.send(()).is_ok();
+    // The entry goes either way: a job that had already finished has nothing
+    // left running, and its output leaves with it.
+    guard.remove(job_id);
+    Ok(if stopped {
+        DropOutcome::Dropped
+    } else {
+        DropOutcome::AlreadyFinished
+    })
 }
 
 /// Drain the process's output into `shared` until its pipes close. Arrival order across
@@ -2330,3 +2505,158 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod output_experiment;
+
+/// The store's public face: the list, one job's detail, and the drop.
+///
+/// **Its own module, and not the one above.** That one is skipped on
+/// Windows (`not(target_os = "windows")`), so a test of the store's public
+/// API would never run on the machine most likely to have a background job
+/// running at all. These need no real shell — a scripted world stands in for
+/// a process — so they run everywhere.
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    /// A process that keeps running until it is told to stop.
+    struct Scripted {
+        chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Chunk>>,
+        finish: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait]
+    impl Process for Scripted {
+        async fn next_chunk(&self) -> Option<Chunk> {
+            let mut chunks = self.chunks.lock().await;
+            tokio::select! {
+                _ = self.finish.cancelled() => None,
+                chunk = chunks.recv() => chunk,
+            }
+        }
+
+        async fn wait(&self) -> Result<Exit, String> {
+            self.finish.cancelled().await;
+            Ok(Exit {
+                code: Some(0),
+                signal: None,
+            })
+        }
+
+        async fn kill(&self) {
+            self.finish.cancel();
+        }
+    }
+
+    struct ScriptedWorld(Arc<Scripted>);
+
+    #[async_trait]
+    impl Shell for ScriptedWorld {
+        fn describe(&self) -> String {
+            "scripted job".into()
+        }
+        async fn spawn(
+            &self,
+            _: &str,
+            _: &SpawnOptions,
+        ) -> Result<Arc<dyn Process>, crate::world::SpawnError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            working_dir: std::path::PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: atomcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        }
+    }
+
+    /// A job that stays running, with a handle on its process.
+    async fn running_job(
+        command: &str,
+    ) -> (
+        String,
+        Arc<Scripted>,
+        tokio::sync::mpsc::UnboundedSender<Chunk>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let process = Arc::new(Scripted {
+            chunks: tokio::sync::Mutex::new(rx),
+            finish: tokio_util::sync::CancellationToken::new(),
+        });
+        let world: Arc<dyn Shell> = Arc::new(ScriptedWorld(process.clone()));
+        let id = start(&world, command, &ctx()).await.unwrap();
+        (id, process, tx)
+    }
+
+    /// A started job is on the list, with what it is doing and what it was
+    /// told to run.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_started_job_is_listed_with_its_command_and_state() {
+        let (id, _process, _tx) = running_job("cargo build").await;
+        let job = list_jobs()
+            .into_iter()
+            .find(|job| job.job_id == id)
+            .expect("the job is on the list");
+        assert_eq!(job.command, "cargo build");
+        assert_eq!(job.state, JobState::Running);
+        assert!(job.started_at_ms > 0, "a job says when it started");
+    }
+
+    /// The list is in the order the ids were handed out — the table behind it
+    /// is a hash map, which has no order of its own.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_list_is_ordered_by_the_ids_the_jobs_were_given() {
+        let (first, _p, _t) = running_job("one").await;
+        let (second, _p, _t) = running_job("two").await;
+        let ids: Vec<String> = list_jobs().into_iter().map(|job| job.job_id).collect();
+        let at = |id: &str| {
+            ids.iter()
+                .position(|seen| seen == id)
+                .expect("the job is on the list")
+        };
+        assert!(at(&first) < at(&second), "the older id comes first");
+    }
+
+    /// A drop stops the tree and takes the job out of the list — both halves,
+    /// because a job that was only forgotten would keep its process running
+    /// with nobody able to reach it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_stops_its_process_and_takes_it_out_of_the_list() {
+        let (id, process, _tx) = running_job("npm run dev").await;
+        assert_eq!(drop_job(&id).unwrap(), DropOutcome::Dropped);
+        assert!(
+            !list_jobs().iter().any(|job| job.job_id == id),
+            "a dropped job is not on the list any more"
+        );
+        tokio::time::timeout(Duration::from_secs(5), process.finish.cancelled())
+            .await
+            .expect("the reader stops the process it was told to stop");
+    }
+
+    /// A job that was never there is said so, not silently accepted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_that_is_not_there_says_so() {
+        assert!(drop_job("bg-never-started").is_err());
+    }
+
+    /// The list gives a tail to tell two jobs apart; the detail gives more —
+    /// which is the reason a person asks about one job rather than the list.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_detail_carries_more_of_the_output_than_the_list_does() {
+        let (id, _process, tx) = running_job("tail -f log").await;
+        let long = "x".repeat(LIST_TAIL_CHARS + 500);
+        tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
+        tokio::task::yield_now().await;
+        let listed = list_jobs()
+            .into_iter()
+            .find(|job| job.job_id == id)
+            .expect("the job is on the list");
+        let detail = job_detail(&id).expect("the job is there");
+        assert!(!detail.output_tail.is_empty(), "the job wrote something");
+        assert!(
+            listed.output_tail.len() < detail.output_tail.len(),
+            "the list gives a tail, the detail gives more"
+        );
+    }
+}

@@ -158,7 +158,9 @@ impl Plugin for BashWorldToolPlugin {
         &["product-dirs", "tools", "shell"]
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["output-artifacts"]
+        // `operations` is where this row tells `describe_self` that the
+        // person has a way to see and stop the background jobs it creates.
+        &["output-artifacts", "operations"]
     }
     fn description(&self) -> &'static str {
         "shell execution, routed through the `shell` seam"
@@ -221,6 +223,17 @@ impl Plugin for BashWorldToolPlugin {
                  status-printing wrappers can hide failures.",
                 shell.describe()
             ),
+        );
+        // The person has a way to see and stop these jobs without asking you:
+        // `/work` lists what is still running, `/work see <job>` reads one, and
+        // `/work drop <job>` stops it and forgets it. Said here because this row
+        // is the one that creates the jobs — a model that does not know can
+        // leave a dev server running with no way for the person to reach it.
+        crate::plugins::self_knowledge::describes(
+            ctx,
+            "background-jobs",
+            52,
+            super::tools::BACKGROUND_JOBS_ADVICE,
         );
         Ok(())
     }

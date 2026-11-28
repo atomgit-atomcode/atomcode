@@ -800,6 +800,125 @@ async fn background_command(
     }
 }
 
+/// `/work`: the shell commands still running — bare (the list), `see <job>`,
+/// `drop <job>`.
+///
+/// **Not `/bg`.** A background *session* is a conversation out of view; a
+/// background *job* is a command still going. They are different things, so
+/// they get different names and different commands: `/bg list` and
+/// `/work` must never be mistaken for one another.
+///
+/// The host owns the table — which jobs exist, what each wrote — so every
+/// question here goes through the host contract.
+async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &str) -> Outcome {
+    let mut words = args.splitn(2, char::is_whitespace);
+    let first = words.next().unwrap_or("").trim();
+    let rest = words.next().unwrap_or("").trim();
+    match first {
+        "" | "list" | "ls" => match work_list(control).await {
+            Ok(jobs) if jobs.is_empty() => Outcome::Said(t(Msg::WorkEmpty).into_owned()),
+            Ok(jobs) => {
+                let mut said = String::new();
+                for job in jobs {
+                    said.push_str(
+                        &t(Msg::WorkRow {
+                            job_id: &job.job_id,
+                            command: &job.command,
+                            state: &work_state_words(&job.state),
+                        })
+                        .into_owned(),
+                    );
+                    said.push('\n');
+                }
+                // The trailing newline is not a blank row.
+                said.pop();
+                Outcome::Said(said)
+            }
+            Err(why) => Outcome::Refused(why),
+        },
+        // `see` is the word a person types to read one; `show` is the other
+        // word for the same gesture, and both land on it.
+        "see" | "show" => {
+            let job_id = rest.trim();
+            if job_id.is_empty() {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::BackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDetail { job }) => {
+                    let mut said = t(Msg::WorkDetail {
+                        job_id: &job.job_id,
+                        command: &job.command,
+                        state: &work_state_words(&job.state),
+                        started: &work_started_words(job.started_at),
+                    })
+                    .into_owned();
+                    if !job.output_tail.is_empty() {
+                        said.push_str("\n\n");
+                        said.push_str(&job.output_tail);
+                    }
+                    Outcome::Said(said)
+                }
+                Ok(other) => Outcome::Refused(format!("{other:?}")),
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        "drop" => {
+            let job_id = rest.trim();
+            if job_id.is_empty() {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::DropBackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDropped { job_id, stopped }) => {
+                    Outcome::Said(if stopped {
+                        t(Msg::WorkDropped { job_id: &job_id }).into_owned()
+                    } else {
+                        t(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
+                    })
+                }
+                Ok(other) => Outcome::Refused(format!("{other:?}")),
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        _ => Outcome::Refused(t(Msg::WorkUsage).into_owned()),
+    }
+}
+
+/// The background jobs, as the host holds them now.
+async fn work_list(
+    control: &Arc<dyn atomcode_host_api::HostControl>,
+) -> Result<Vec<atomcode_host_api::BackgroundJob>, String> {
+    match control.call(HostCommand::BackgroundJobs).await {
+        Ok(HostReply::BackgroundJobs { jobs }) => Ok(jobs),
+        Ok(other) => Err(format!("{other:?}")),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+/// How a job stands, in the words the screen shows.
+fn work_state_words(state: &atomcode_host_api::BackgroundJobState) -> String {
+    use atomcode_host_api::BackgroundJobState as S;
+    match state {
+        S::Running => t(Msg::WorkStateRunning).into_owned(),
+        S::Exited { code } => t(Msg::WorkStateExited { code: *code }).into_owned(),
+        S::Killed => t(Msg::WorkStateKilled).into_owned(),
+    }
+}
+
+/// When a job started, as the person's own clock reads it.
+fn work_started_words(at_ms: u64) -> String {
+    crate::content::clock_of(at_ms).unwrap_or_else(|| "-".into())
+}
+
 /// Start a new session in the background on `task`; the one on screen stays.
 ///
 /// `reviewed` is what the session is about and the scope to measure, for the
@@ -964,6 +1083,10 @@ fn session_catalogue() -> Vec<Command> {
         // the short name people type.
         Command::said_taking("background", t(Msg::CmdTakesBg), t(Msg::CmdAboutBg))
             .with_aliases(&["bg"]),
+        // The shell commands still running — NOT the sessions above. `/bg` is a
+        // conversation out of view; `/work` is a command still going, and the
+        // two are different enough that one name would hide the other.
+        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork)),
         // A review runs in a session of its own by default — the reviewer is a
         // whole runtime, and a review takes minutes the person's conversation is
         // not a place to wait them out in. Same road as `/background`, with the
@@ -1718,6 +1841,14 @@ impl CommandSet for SessionCommands {
                     return Outcome::Refused(t(Msg::NoHost).into_owned());
                 };
                 background_command(&control, &root, args.trim()).await
+            }
+            // The shell commands still running — NOT the sessions above. `/bg`
+            // is a conversation out of view; `/work` is a command still going.
+            "work" => {
+                let Some(control) = control else {
+                    return Outcome::Refused(t(Msg::NoHost).into_owned());
+                };
+                work_command(&control, args.trim()).await
             }
             // A review of the current changes, in a session of its own: the
             // reviewer works while this conversation keeps going, and its answer
@@ -8046,6 +8177,147 @@ mod tests {
         let _ = c.add(Arc::new(TakeAwayCommands));
         let _ = c.add(Arc::new(HelpCommands { all: c.clone() }));
         c
+    }
+
+    /// `/work` lists the shell jobs still running, one row each.
+    ///
+    /// The host owns the table, so the screen asks and draws what it is
+    /// given — it never keeps a list of its own.
+    #[tokio::test]
+    async fn work_lists_the_jobs_the_host_holds() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-1".into(),
+                        command: "cargo build".into(),
+                        state: atomcode_host_api::BackgroundJobState::Running,
+                        started_at: 0,
+                        left_running: false,
+                        output_tail: "Compiling".into(),
+                    },
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-2".into(),
+                        command: "npm run dev".into(),
+                        state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                        started_at: 0,
+                        left_running: false,
+                        output_tail: String::new(),
+                    },
+                ],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-1"), "{said}");
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::BackgroundJobs)
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    /// No job at all is said as such — not an empty list that reads like a
+    /// screen that failed to answer.
+    #[tokio::test]
+    async fn work_says_when_nothing_is_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs { jobs: vec![] }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkEmpty));
+    }
+
+    /// `/work drop bg-2` throws that job away — the tree stopped and the
+    /// entry gone, which is what the host reports back.
+    #[tokio::test]
+    async fn work_drop_names_the_job_it_dropped() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-2".into(),
+                stopped: true,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::DropBackgroundJob { job_id }) if job_id == "bg-2"
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    /// `/work see bg-2` reads one job — with what it wrote, which is the
+    /// reason a person asks about one job instead of the list.
+    #[tokio::test]
+    async fn work_see_shows_the_output_of_one_job() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(said.contains("listening on 3000"), "{said}");
+    }
+
+    /// `/work` and `/bg` are different things, so the menu must not offer one
+    /// under the other's name.
+    #[test]
+    fn work_is_not_an_alias_of_bg() {
+        let all = builtin_for_test();
+        let commands = all.all();
+        let work = commands.iter().find(|c| c.name == "work").expect("/work");
+        let bg = commands
+            .iter()
+            .find(|c| c.name == "background")
+            .expect("/bg");
+        assert!(
+            !work.aliases.iter().any(|a| *a == "bg"),
+            "/work must not answer to /bg"
+        );
+        assert!(
+            !bg.aliases.iter().any(|a| *a == "work"),
+            "/bg must not answer to /work"
+        );
     }
 
     #[test]

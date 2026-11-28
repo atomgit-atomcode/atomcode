@@ -929,6 +929,45 @@ pub enum Msg<'a> {
     BgSlotsFull {
         most: usize,
     },
+    // ── background JOBS (`/work`: the shell commands still going, not the
+    // sessions above) ──
+    CmdAboutWork,
+    CmdTakesWork,
+    /// 用法一行。
+    WorkUsage,
+    /// 一个后台任务都没有。
+    WorkEmpty,
+    /// 列表的一行:任务 id、命令、状态。
+    WorkRow {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+    },
+    /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
+    WorkStateRunning,
+    WorkStateExited {
+        code: i32,
+    },
+    WorkStateKilled,
+    /// 看过一个任务的详情。
+    WorkDetail {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+        started: &'a str,
+    },
+    /// 丢掉了一个还在跑的任务。
+    WorkDropped {
+        job_id: &'a str,
+    },
+    /// 丢掉了一个已经结束的任务:没什么可停的。
+    WorkDroppedAlreadyFinished {
+        job_id: &'a str,
+    },
+    /// 没有那个任务。
+    WorkNoSuchJob {
+        job_id: &'a str,
+    },
     BgQuitQuestion {
         count: usize,
     },

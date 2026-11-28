@@ -349,6 +349,24 @@ pub enum HostCommand {
     /// The sessions kept running out of view, in the order they were put there.
     /// A front end numbers them in this order.
     BackgroundSessions,
+    /// The shell jobs running in the background, as the host holds them now.
+    ///
+    /// **Not the sessions above.** A background *session* is a conversation
+    /// out of view; a background *job* is a command still going. `/bg` is the
+    /// first, `/work` the second.
+    ///
+    /// The host owns the table: which jobs exist, what each one is doing and
+    /// what it wrote are facts about the host's own processes, and no front
+    /// end can answer them for itself.
+    BackgroundJobs,
+    /// One background job, with more of its output than the list gives.
+    BackgroundJob { job_id: String },
+    /// Throw a background job away: stop the tree it started and leave the
+    /// table.
+    ///
+    /// Both halves, or neither — a job that was only forgotten would keep its
+    /// process running with nobody able to reach it.
+    DropBackgroundJob { job_id: String },
     /// Bring `target`, a background session, to where `session` is now.
     ///
     /// `session` goes to the background in its place when it has a
@@ -455,7 +473,10 @@ impl HostCommand {
             | Self::TellBackground { .. }
             | Self::DropBackground { .. }
             | Self::BackgroundQuestion { .. }
-            | Self::AnswerBackground { .. } => None,
+            | Self::AnswerBackground { .. }
+            | Self::BackgroundJobs
+            | Self::BackgroundJob { .. }
+            | Self::DropBackgroundJob { .. } => None,
         }
     }
 }
@@ -740,6 +761,22 @@ pub enum HostReply {
     /// The sessions kept running out of view, in slot order.
     BackgroundSessions {
         sessions: Vec<BackgroundSession>,
+    },
+    /// The shell jobs running in the background, oldest first.
+    BackgroundJobs {
+        jobs: Vec<BackgroundJob>,
+    },
+    /// One background job, with more of its output than the list gives.
+    BackgroundJobDetail {
+        job: BackgroundJob,
+    },
+    /// A background job was thrown away.
+    BackgroundJobDropped {
+        job_id: String,
+        /// Whether anything was still running when it was dropped. A job that
+        /// had already finished has nothing left to stop, and saying so is
+        /// different from saying a process was killed.
+        stopped: bool,
     },
     /// 一个后台会话挂着的那个问询，完整到能画。
     BackgroundQuestion {
@@ -1541,6 +1578,39 @@ pub struct BackgroundSession {
     pub origin: Option<String>,
 }
 
+/// How a background job stands right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundJobState {
+    /// Still going.
+    Running,
+    /// The command ended on its own; the code is the shell's own.
+    Exited { code: i32 },
+    /// Stopped — through the model's `bash_kill` or through a drop.
+    Killed,
+}
+
+/// A shell job running in the background.
+///
+/// **Not a background session.** A session is a conversation out of view; a
+/// job is a command still going. `/bg` is the first, `/work` the second.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    /// The id the model was given (`bg-7`), which is also what a drop names.
+    pub job_id: String,
+    /// The command as it was given, unchanged.
+    pub command: String,
+    pub state: BackgroundJobState,
+    /// When it started. Unix milliseconds.
+    pub started_at: u64,
+    /// The shell exited but something it started still holds its output open.
+    #[serde(default)]
+    pub left_running: bool,
+    /// The tail of what it wrote — enough to tell two jobs apart, not the whole
+    /// log.
+    pub output_tail: String,
+}
+
 /// 一条已提交的事实，过线时的形状。
 ///
 /// `atomcode_kernel::session::LoggedEvent` 是同一个三元组，但**故意不可序列化**
@@ -2013,6 +2083,9 @@ mod tests {
                 | HostCommand::DropBackground { .. }
                 | HostCommand::BackgroundQuestion { .. }
                 | HostCommand::AnswerBackground { .. }
+                | HostCommand::BackgroundJobs
+                | HostCommand::BackgroundJob { .. }
+                | HostCommand::DropBackgroundJob { .. }
                 | HostCommand::ResetSetting { .. } => {}
             }
         }
@@ -2366,6 +2439,9 @@ mod tests {
                 | HostReply::Backgrounded { .. }
                 | HostReply::BackgroundSessions { .. }
                 | HostReply::BackgroundQuestion { .. }
+                | HostReply::BackgroundJobs { .. }
+                | HostReply::BackgroundJobDetail { .. }
+                | HostReply::BackgroundJobDropped { .. }
                 | HostReply::Readiness { .. } => {}
             }
         }
