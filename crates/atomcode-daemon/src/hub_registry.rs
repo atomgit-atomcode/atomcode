@@ -162,6 +162,66 @@ impl Default for HubRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atomcode_coding::{
+        CodingRuntimeHandle, DriverCommand, RuntimePhase, RuntimeStatus, RuntimeUnavailable,
+    };
+    use atomcode_kernel::message::SessionSnapshot;
+
+    /// A control that records what it was told to do, and answers with a
+    /// status the hub can read.
+    #[derive(Clone)]
+    struct FakeControl {
+        status: Arc<Mutex<RuntimeStatus>>,
+        commands: Arc<Mutex<Vec<DriverCommand>>>,
+    }
+
+    impl crate::live_hub::LiveRuntimeControl for FakeControl {
+        fn status(&self) -> RuntimeStatus {
+            *self.status.lock().unwrap()
+        }
+
+        fn dispatch(&self, command: DriverCommand) -> Result<(), RuntimeUnavailable> {
+            self.commands.lock().unwrap().push(command);
+            Ok(())
+        }
+
+        fn handle(&self) -> Option<CodingRuntimeHandle> {
+            None
+        }
+    }
+
+    fn control() -> (Arc<FakeControl>, Arc<Mutex<Vec<DriverCommand>>>) {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(FakeControl {
+                status: Arc::new(Mutex::new(RuntimeStatus {
+                    generation: 1,
+                    phase: RuntimePhase::Ready,
+                })),
+                commands: commands.clone(),
+            }),
+            commands,
+        )
+    }
+
+    /// Bind a runtime to a session's hub, the way the daemon does.
+    fn bind(
+        registry: &HubRegistry,
+        session: &str,
+        control: Arc<dyn crate::live_hub::LiveRuntimeControl>,
+    ) -> LiveBinding {
+        registry
+            .hub_for(session)
+            .bind_with_provider(
+                session,
+                std::path::PathBuf::from("/work"),
+                "p",
+                "f",
+                SessionSnapshot::new(Vec::new()),
+                control,
+            )
+            .expect("binds")
+    }
 
     #[test]
     fn a_session_gets_its_own_hub() {
@@ -261,5 +321,94 @@ mod tests {
         registry.hub_for("a");
         registry.hub_for("b");
         assert_eq!(registry.sessions(), vec!["a", "b", "c"]);
+    }
+
+    /// The point of the registry: two sessions are live at once and neither
+    /// disturbs the other. A second window on another project must not stop
+    /// the first one's turn, and must not see its state.
+    #[test]
+    fn two_sessions_are_live_at_once_without_disturbing_each_other() {
+        let registry = HubRegistry::new();
+        let (control_a, _commands_a) = control();
+        let (control_b, _commands_b) = control();
+        let binding_a = bind(&registry, "session-a", control_a);
+        let binding_b = bind(&registry, "session-b", control_b);
+
+        // Each session's hub speaks for its own runtime.
+        assert_eq!(
+            registry
+                .existing("session-a")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .id,
+            binding_a.id
+        );
+        assert_eq!(
+            registry
+                .existing("session-b")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .id,
+            binding_b.id
+        );
+
+        // The current session is the one last named — and asking for the other
+        // one does not change what the first one's hub says.
+        assert_eq!(registry.current_session().as_deref(), Some("session-b"));
+        assert_eq!(
+            registry
+                .existing("session-a")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .session_id,
+            "session-a"
+        );
+    }
+
+    /// A command sent to one session's hub reaches that session's runtime and
+    /// not the other's.
+    #[test]
+    fn a_command_reaches_only_the_session_it_was_sent_to() {
+        let registry = HubRegistry::new();
+        let (control_a, commands_a) = control();
+        let (control_b, commands_b) = control();
+        bind(&registry, "session-a", control_a);
+        bind(&registry, "session-b", control_b);
+
+        let hub_a = registry.existing("session-a").unwrap();
+        hub_a.dispatch(DriverCommand::StopGoal).expect("dispatches");
+
+        assert_eq!(commands_a.lock().unwrap().len(), 1);
+        assert_eq!(
+            commands_b.lock().unwrap().len(),
+            0,
+            "the other session's runtime must not be touched"
+        );
+    }
+
+    /// A request that names no session is about the current one — and only
+    /// that one's runtime hears it.
+    #[test]
+    fn a_request_that_names_no_session_reaches_the_current_one() {
+        let registry = HubRegistry::new();
+        let (control_a, commands_a) = control();
+        let (control_b, commands_b) = control();
+        bind(&registry, "session-a", control_a);
+        bind(&registry, "session-b", control_b);
+
+        registry
+            .current()
+            .dispatch(DriverCommand::StopGoal)
+            .expect("dispatches");
+
+        assert_eq!(commands_b.lock().unwrap().len(), 1);
+        assert_eq!(
+            commands_a.lock().unwrap().len(),
+            0,
+            "the session that is not current must not be touched"
+        );
     }
 }
