@@ -78,6 +78,13 @@ pub mod acp;
 /// §2.4), and a Product crate must not carry a front-end contract.
 pub mod host;
 
+/// How many Tokio worker threads this process gets, and why.
+///
+/// Split out of `main.rs` so the rule can be tested without starting a
+/// runtime (and without depending on how many AtomCode processes happen to be
+/// running on the machine running the tests).
+pub mod worker_threads;
+
 /// The line printed after the screen is gone: how to come back to a session.
 ///
 /// Here rather than in the binary so the exit path of the full-screen UI can
