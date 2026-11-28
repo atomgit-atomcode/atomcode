@@ -1266,8 +1266,20 @@ fn main() {
 }
 
 fn real_main(process_start: std::time::Instant) {
+    // The worker count is shared out among the instances running on this
+    // machine: one instance still gets every core (nothing changes for the
+    // common case), several instances each take their share, so the total is
+    // still one worker per core instead of one per core *per instance*.
+    // See `atomcode::worker_threads` for why, and for the override.
+    let plan = atomcode::worker_threads::plan();
+    tracing::debug!(
+        workers = plan.workers,
+        reason = ?plan.reason,
+        "tokio worker count"
+    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(plan.workers)
         // Worker threads (for `tokio::spawn`ed tasks) get a generous stack
         // too — same rationale as the main thread above.
         .thread_stack_size(8 * 1024 * 1024)
