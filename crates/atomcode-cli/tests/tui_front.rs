@@ -872,8 +872,16 @@ async fn model_setup_esc_leaves_for_the_composer() {
     wait_for("＋ 添加提供商").await;
     assert_eq!(count.0.load(Ordering::SeqCst), 0, "nothing was sent");
 
+    // Ctrl+D is the provider list's delete key: close the panel first.
+    term.press(KeyPress::plain(Key::Esc));
+    wait_for("使用 AtomCode 开始工作").await;
+    // An empty line exits on the second Ctrl+D; the first only arms it.
     term.press(KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    term.press(KeyPress::ctrl('d'));
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the screen exits")
+        .expect("the screen task ends cleanly");
 }
 
 /// `/proxy` on this screen does what it did on the classic one: the mode is
