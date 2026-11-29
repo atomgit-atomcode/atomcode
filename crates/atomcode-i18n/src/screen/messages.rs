@@ -949,6 +949,8 @@ pub enum Msg<'a> {
         code: i32,
     },
     WorkStateKilled,
+    /// 外壳已经退出,但它起的进程还占着输出 —— 端口可能还被那个进程占着。
+    WorkLeftRunning,
     /// 看过一个任务的详情。
     WorkDetail {
         job_id: &'a str,

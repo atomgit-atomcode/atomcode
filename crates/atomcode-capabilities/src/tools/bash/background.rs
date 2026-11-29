@@ -140,6 +140,21 @@ fn tail_of(text: &str, tail_chars: usize) -> String {
     text.chars().skip(count - tail_chars).collect()
 }
 
+/// The raw bytes worth decoding for a `chars`-long preview: at most
+/// `4 * chars + a little margin`, because UTF-8 spends at most 4 bytes per
+/// character. The retained output window is up to `MAX_OUTPUT_BYTES` (256 KiB);
+/// decoding all of it to then keep 160 characters is two orders of magnitude
+/// of work for nothing.
+///
+/// The cut may land mid-sequence, in which case decoding yields at most one
+/// replacement character — or one dropped byte for a double-byte code page — at
+/// the front. That does not reach the answer: the window still decodes to at
+/// least `chars` characters, so `tail_of` skips past it.
+fn tail_window(raw: &[u8], chars: usize) -> &[u8] {
+    let keep = chars.saturating_mul(4).saturating_add(64);
+    &raw[raw.len().saturating_sub(keep)..]
+}
+
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
@@ -636,7 +651,9 @@ pub fn list_jobs() -> Vec<JobInfo> {
     let mut jobs: Vec<JobInfo> = taken
         .into_iter()
         .map(|job| {
-            let text = super::sanitize_terminal_output(&job.world.decode(&job.tail));
+            let text = super::sanitize_terminal_output(
+                &job.world.decode(tail_window(&job.tail, LIST_TAIL_CHARS)),
+            );
             JobInfo {
                 job_id: job.job_id,
                 command: job.command,
@@ -673,7 +690,8 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
         );
         taken
     };
-    let text = super::sanitize_terminal_output(&world.decode(&tail));
+    let text =
+        super::sanitize_terminal_output(&world.decode(tail_window(&tail, DETAIL_TAIL_CHARS)));
     Some(JobInfo {
         job_id: job_id.to_owned(),
         command,

@@ -824,7 +824,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         &t(Msg::WorkRow {
                             job_id: &job.job_id,
                             command: &job.command,
-                            state: &work_state_words(&job.state),
+                            state: &work_state_words(&job),
                         })
                         .into_owned(),
                     );
@@ -853,7 +853,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     let mut said = t(Msg::WorkDetail {
                         job_id: &job.job_id,
                         command: &job.command,
-                        state: &work_state_words(&job.state),
+                        state: &work_state_words(&job),
                         started: &work_started_words(job.started_at),
                     })
                     .into_owned();
@@ -914,12 +914,22 @@ async fn work_list(
 }
 
 /// How a job stands, in the words the screen shows.
-fn work_state_words(state: &atomcode_host_api::BackgroundJobState) -> String {
+///
+/// A shell that has exited while something it started still holds the output
+/// is **not** done: that child may well be the one holding the port. Saying
+/// only "exited (0)" would read as "nothing is running any more", which is the
+/// exact blind spot `/work` exists to close.
+fn work_state_words(job: &atomcode_host_api::BackgroundJob) -> String {
     use atomcode_host_api::BackgroundJobState as S;
-    match state {
+    let state = match &job.state {
         S::Running => t(Msg::WorkStateRunning).into_owned(),
         S::Exited { code } => t(Msg::WorkStateExited { code: *code }).into_owned(),
         S::Killed => t(Msg::WorkStateKilled).into_owned(),
+    };
+    if job.left_running {
+        format!("{state} {}", t(Msg::WorkLeftRunning))
+    } else {
+        state
     }
 }
 
@@ -8306,6 +8316,72 @@ mod tests {
         };
         assert!(said.contains("bg-2"), "{said}");
         assert!(said.contains("listening on 3000"), "{said}");
+    }
+
+    /// A shell that exited while what it started still holds the output is
+    /// not drawn as merely "exited": that leftover child is exactly what may
+    /// still hold the port, and `/work` exists to make it visible.
+    #[tokio::test]
+    async fn work_says_when_a_job_left_its_child_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-3".into(),
+                    command: "npm run dev &".into(),
+                    state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                    started_at: 0,
+                    left_running: true,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-3"), "{said}");
+        assert!(
+            said.contains(t(Msg::WorkLeftRunning).as_ref()),
+            "the leftover child is the point: {said}"
+        );
+    }
+
+    /// A job the list showed a moment ago can be gone — the model's
+    /// `bash_poll` collects it. Say that, and name the id, rather than
+    /// borrowing the "the session has been changed" sentence.
+    #[tokio::test]
+    async fn work_see_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// Same for a drop of a job that is no longer there: "no such job", not a
+    /// failure to stop something that was never running.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
     }
 
     /// `/work` and `/bg` are different things, so the menu must not offer one
