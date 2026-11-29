@@ -2111,6 +2111,115 @@ pub(crate) async fn host_command(
     (StatusCode::OK, Json(body)).into_response()
 }
 
+/// One `HostCommand` from a remote host.
+#[derive(serde::Deserialize)]
+pub(crate) struct HostCallReq {
+    #[serde(default)]
+    pub session: Option<String>,
+    pub command: atomcode_host_api::HostCommand,
+}
+
+/// Answer a remote terminal's `HostCommand` with the host adapter's own
+/// `HostControl` — the same implementation a terminal in this process uses, so
+/// nothing about settings, sessions or approvals is spelled twice.
+pub(crate) async fn host_call(
+    State(state): State<AppState>,
+    Json(req): Json<HostCallReq>,
+) -> impl IntoResponse {
+    use atomcode_host_api::HostControl;
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let join = match crate::native_live::ensure_headless_runtime(
+        live_current_working_dir(&working_dir),
+        state.telemetry.clone(),
+        live_current_provider(),
+        native_runtime_mode(live_current_approval_mode()),
+        req.session.clone(),
+    )
+    .await
+    {
+        Ok(join) => join,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": error, "occupant": error.occupant() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(control) = crate::native_live::control_for(&join.binding.session_id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "this session is not a daemon-owned runtime" })),
+        )
+            .into_response();
+    };
+    match control.call(req.command).await {
+        Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        Err(error) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "error": format!("{error:?}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// The `HostEvent` stream a remote host listens to.
+///
+/// These are the host's own notifications — a session change, a provider going,
+/// a question nobody answered. They come from the adapter's control, so a
+/// remote terminal hears exactly what one in this process hears.
+pub(crate) async fn host_notices_stream(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
+) -> impl IntoResponse {
+    use atomcode_host_api::HostControl;
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let join = match crate::native_live::ensure_headless_runtime(
+        live_current_working_dir(&working_dir),
+        state.telemetry.clone(),
+        live_current_provider(),
+        native_runtime_mode(live_current_approval_mode()),
+        parse_session_id(q.session_id),
+    )
+    .await
+    {
+        Ok(join) => join,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": error, "occupant": error.occupant() })),
+            )
+                .into_response();
+        }
+    };
+    let Some(control) = crate::native_live::control_for(&join.binding.session_id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "this session is not a daemon-owned runtime" })),
+        )
+            .into_response();
+    };
+    let mut notices = control.subscribe();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(notice) = notices.recv().await {
+            let line = serde_json::to_string(&notice).unwrap_or_default();
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|data| Ok::<_, std::convert::Infallible>(Event::default().data(data)));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveMessageReq {
     pub message: String,

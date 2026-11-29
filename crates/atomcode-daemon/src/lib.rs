@@ -8464,6 +8464,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // code the in-process host uses.
         .route("/host/events", get(live_api::host_events_stream))
         .route("/host/command", post(live_api::host_command))
+        .route("/host/host-command", post(live_api::host_call))
+        .route("/host/host-events", get(live_api::host_notices_stream))
         .route("/chat/stop", post(stop_chat))
         .route(
             "/chat/recap",
