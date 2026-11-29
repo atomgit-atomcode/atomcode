@@ -487,20 +487,9 @@ pub fn provider_fingerprint(
     config: &atomcode_config::config::Config,
     provider_name: &str,
 ) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-
-    if !config.selection_exists(provider_name) {
-        return Err(format!("provider {provider_name:?} not found"));
-    }
-    let mut normalized = config.clone();
-    normalized.default_provider = provider_name.to_string();
-    // Serialize through Value so map keys are canonicalized before hashing;
-    // Config contains HashMaps whose iteration order differs across processes.
-    let canonical = serde_json::to_value(&normalized)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
-    let bytes = serde_json::to_vec(&canonical)
-        .map_err(|error| format!("serialize provider configuration failed: {error}"))?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    // The hash is a property of the configuration, not of the daemon: a host's
+    // own control has to compute the same value, so it lives in the config leaf.
+    atomcode_config::provider_fingerprint::provider_fingerprint(config, provider_name)
 }
 
 /// Where a switch landed, and whether it is the session asked for or a copy of it.
