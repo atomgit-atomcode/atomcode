@@ -16,6 +16,14 @@
 //! changes for the common case); eight instances get a third each, so the
 //! total is still one worker per core.
 //!
+//! **The share is a snapshot of one moment.** The count is taken at startup,
+//! so "one worker per core in total" holds only for the instances that were
+//! running *then* — an instance opened later counts the ones already there, so
+//! it takes a smaller share than the earlier ones did. The instance that feels
+//! it is the last one opened: it arrives to a machine already full, and the
+//! core count is divided by a number that includes the instances that are not
+//! using their share.
+//!
 //! **What this does not do.** It does not reduce the memory a long-running
 //! session accumulates (the facts the screen keeps drawing from). That is a
 //! different problem — see `docs/plans/2026-11-28-multi-instance-memory.md`.
@@ -277,10 +285,18 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// right is "is this a server".
 ///
 /// The two ways of being wrong cost different things. A **false negative** (a
-/// server not recognised) costs that server the shared cores — it keeps more
-/// than it needs, which is harmless. A **false positive** (a terminal
-/// mistaken for a server) costs the terminal the cores it should have shared,
-/// which is a real slowdown. So the check errs towards "not a server".
+/// server not recognised) gives the server a *share* of the cores instead of
+/// the whole machine — and the server is the one doing work on everyone's
+/// behalf, so that cost reaches every client. A **false positive** (a client
+/// mistaken for a server) gives that one client the whole machine instead of
+/// its share: it is not slowed down, but the clients that counted it in their
+/// share get less than they should.
+///
+/// So the check matches a subcommand name exactly and errs towards "not a
+/// server": a client whose arguments merely *contain* the word — a session
+/// named `daemon`, say — is not mistaken for one. The price of that
+/// direction is the false negative above; it is the rarer of the two, because
+/// the server is always invoked with its subcommand as its own argument.
 ///
 /// The arguments are read as OS strings: `std::env::args()` **panics** on a
 /// non-UTF-8 argument, and this runs at the very start of the process — before

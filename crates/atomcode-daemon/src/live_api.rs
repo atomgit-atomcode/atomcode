@@ -2388,7 +2388,9 @@ fn split_live_inputs(
 
 /// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
 pub(crate) async fn live_stop(body: Option<Json<LiveStopReq>>) -> impl IntoResponse {
-    let session = body.and_then(|Json(body)| body.session_id);
+    // Normalized like every other session-naming entry point: an empty or
+    // blank id means "no session named", not "a session called \"\"".
+    let session = parse_session_id(body.and_then(|Json(body)| body.session_id));
     let accepted = crate::native_live::cancel_confirmed_for(session)
         .await
         .is_ok();
@@ -2412,7 +2414,9 @@ pub(crate) struct LiveStopReq {
 /// whichever session it last served — which may be another window's, so a
 /// window that knows its own session should say so.
 pub(crate) async fn live_release(body: Option<Json<LiveReleaseReq>>) -> impl IntoResponse {
-    let session = body.and_then(|Json(body)| body.session_id);
+    // Normalized like every other session-naming entry point: an empty or
+    // blank id means "no session named", not "a session called \"\"".
+    let session = parse_session_id(body.and_then(|Json(body)| body.session_id));
     match crate::native_live::force_release(session).await {
         Ok(released) => Json(serde_json::json!({ "released": released })),
         Err(reason) => Json(serde_json::json!({ "released": false, "error": reason })),

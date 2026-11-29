@@ -7844,13 +7844,19 @@ impl Tui {
         // the same conversation whenever the screen shows the lead (the
         // ordinary case), and copying them apart meant copying the same
         // megabytes twice on every question.
-        let (questions, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::batch_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+        // The batch case is the cheap one to rule out: `batch_for` reads the
+        // screen's facts. `call_asking` walks the whole log, so it is computed
+        // only once a question was actually found — computing it here as well
+        // made every non-batch question (an approval, an ordinary question) scan
+        // the log twice, and the log is the thing this whole change is about
+        // not reading twice.
+        let questions = self.client.with_screen_and_root_events(|screen, _root| {
+            crate::ask::batch_for(kind, &payload, screen)
         });
         if let Some(questions) = questions {
+            let call = self.client.with_screen_and_root_events(|_screen, root| {
+                crate::ask::call_asking(kind, &payload, root)
+            });
             // Put together, answered together: one panel with a page per
             // question and a page to check them on, sent back as one reply.
             // A question left unanswered — declined, or skipped on the way

@@ -21,8 +21,7 @@ use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveV
 /// instance of this process: the hubs report their session moves to it, so it
 /// has to be the same one they reach.
 static EMBEDDED_BINDING: StdMutex<Option<LiveBinding>> = StdMutex::new(None);
-/// The daemon's own runtimes, one per session it started itself.
-/// The daemon's own runtimes, keyed by binding id — see [`headless`].
+/// The daemon's own runtimes, keyed by **hub id** — see [`headless`].
 static HEADLESS: OnceLock<Mutex<std::collections::HashMap<u64, HeadlessRuntime>>> = OnceLock::new();
 static REMOTE_COMMAND: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
     StdMutex::new(None);
@@ -62,7 +61,19 @@ struct HeadlessRuntime {
     /// in, and what tells two runtimes apart (a binding's id does not: it
     /// counts from one per hub).
     hub: Arc<LiveViewHub>,
+    /// When this runtime was last asked for. A daemon that serves many
+    /// sessions keeps a runtime for each one it started; without a way to let
+    /// the idle ones go, browsing sessions grows the map for as long as the
+    /// daemon runs.
+    last_used: std::time::Instant,
 }
+
+/// How many headless runtimes a daemon keeps before it lets the idle ones go.
+///
+/// One per session the daemon served recently. A daemon that serves many
+/// sessions (the shared-daemon case) would otherwise hold a runtime — and the
+/// session's snapshot with it — for every session it ever opened.
+const HEADLESS_KEEP: usize = 8;
 
 fn hubs() -> &'static HubRegistry {
     // The one registry of this process. The hubs report their session moves
@@ -93,6 +104,16 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 }
 
 /// The daemon's own runtimes, one per session.
+///
+/// Keyed by the **hub id**, not by the binding id: a binding's id counts from
+/// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
+/// that would let one session's runtime overwrite another's, and the two would
+/// be indistinguishable afterwards.
+///
+/// The session a runtime is in is read from its hub, which is the authority: it
+/// rewrites the binding's session id when the runtime switches sessions, and
+/// the copy this map holds is from bind time.
+/// The daemon's own runtimes, one per session it started itself.
 ///
 /// Keyed by the **hub id**, not by the binding id: a binding's id counts from
 /// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
@@ -933,7 +954,48 @@ pub async fn ensure_headless_runtime(
         });
     if can_reuse {
         let id = target.expect("a reusable runtime has a session");
+        // Touch it, so the sweep below keeps the one that is in use.
+        if let Some(hub_id) = runtime_in(&owner, &id) {
+            if let Some(runtime) = owner.get_mut(&hub_id) {
+                runtime.last_used = std::time::Instant::now();
+            }
+        }
         return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
+    }
+
+    // The runtimes this daemon started and is not serving any more. A daemon
+    // that serves many sessions would otherwise hold one runtime — and the
+    // session's snapshot with it — for every session it ever opened.
+    let idle: Vec<u64> = {
+        let mut idle: Vec<(u64, std::time::Instant)> = owner
+            .iter()
+            .map(|(hub_id, runtime)| (*hub_id, runtime.last_used))
+            .collect();
+        idle.sort_by_key(|(_, used)| *used);
+        idle.into_iter()
+            .map(|(hub_id, _)| hub_id)
+            .take(owner.len().saturating_sub(HEADLESS_KEEP))
+            .collect()
+    };
+    for hub_id in idle {
+        if let Some(runtime) = owner.remove(&hub_id) {
+            // A runtime with a turn running is not idle: it belongs to whoever
+            // is watching it, and stopping it would cancel their work.
+            if matches!(
+                runtime.handle.status().phase,
+                RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
+            ) {
+                owner.insert(hub_id, runtime);
+                continue;
+            }
+            let session = headless_session(&runtime);
+            runtime.handle.shutdown().await.ok();
+            if let Ok(hub) = hub_of(&runtime.binding) {
+                let _ = hub.unbind_retired(&runtime.binding);
+            }
+            // The hub goes with its runtime: it holds the session's snapshot.
+            hubs().forget(&session);
+        }
     }
 
     // The session's own runtime, if it had one: it is replaced, but only that
@@ -1091,6 +1153,7 @@ pub async fn ensure_headless_runtime(
             binding,
             handle,
             hub: session_hub.clone(),
+            last_used: std::time::Instant::now(),
         },
     );
     drop(owner);

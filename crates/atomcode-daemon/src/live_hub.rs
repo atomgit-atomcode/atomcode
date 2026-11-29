@@ -1643,6 +1643,12 @@ impl LiveViewHub {
         ) {
             state.pending_turn_model = None;
         }
+        // The session this hub spoke for before it moves — see
+        // `replace_snapshot_inner`: the registry routes by session id. The
+        // move is **reported after this hub's lock is released**, or the
+        // registry's own lookups (which take a hub's lock) would deadlock
+        // against it.
+        let mut moved_from: Option<String> = None;
         match &event {
             CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) => {
                 // A new turn closes the prior driver-owned recovery window. A turn
@@ -1759,7 +1765,7 @@ impl LiveViewHub {
                 }
                 current.identity.working_dir = changed.working_dir.clone();
                 if previous_session != current.identity.session_id {
-                    self.report_moved(&previous_session, &current.identity.session_id);
+                    moved_from = Some(previous_session);
                 }
                 if identity_changed {
                     // The identity changes before the owner can asynchronously fetch
@@ -1818,6 +1824,20 @@ impl LiveViewHub {
                 },
                 replay,
             );
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take a hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock.
+        let moved_to = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
+        drop(state);
+        if let (Some(previous), Some(session)) = (moved_from, moved_to) {
+            if previous != session {
+                self.report_moved(&previous, &session);
+            }
         }
         Ok(())
     }

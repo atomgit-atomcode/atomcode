@@ -51,6 +51,15 @@ pub fn registry() -> &'static HubRegistry {
     REGISTRY.get_or_init(HubRegistry::new)
 }
 
+/// The one unbound hub, shared by every request that names no session.
+///
+/// It carries a broadcast channel, so building one per request would allocate
+/// and drop a channel for nothing.
+fn unbound_hub() -> Arc<LiveViewHub> {
+    static UNBOUND: OnceLock<Arc<LiveViewHub>> = OnceLock::new();
+    UNBOUND.get_or_init(|| Arc::new(LiveViewHub::new())).clone()
+}
+
 /// The hubs of every session this daemon knows about.
 pub struct HubRegistry {
     state: Arc<Mutex<RegistryState>>,
@@ -76,13 +85,39 @@ impl HubRegistry {
     ///
     /// The session becomes the current one: a request that names a session is
     /// a request about the session the client is talking to.
+    ///
+    /// **An alias is not reused.** A hub that moved to another session leaves
+    /// its old name behind, so a late event naming the old session still finds
+    /// the hub that owns it. Handing that alias to a **new** runtime for the
+    /// old session would give it a hub that speaks for the session that moved —
+    /// and its bind would take over a live runtime's view. So a hub whose own
+    /// binding names another session is not this session's hub: this session
+    /// gets its own.
     pub fn hub_for(&self, session: &str) -> Arc<LiveViewHub> {
+        let reusable = self
+            .existing(session)
+            .map(|hub| {
+                // An unbound hub is nobody's: it may be adopted.
+                hub.binding()
+                    .map(|binding| binding.session_id == session)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
         let mut state = self.lock();
-        let hub = state
-            .hubs
-            .entry(session.to_string())
-            .or_insert_with(|| Arc::new(self.new_hub()))
-            .clone();
+        let hub = if reusable {
+            state
+                .hubs
+                .get(session)
+                .cloned()
+                .expect("the hub was just read from this map")
+        } else {
+            // This session's own hub. The alias it replaces is gone from under
+            // that name; the hub it pointed at is still reachable under the
+            // session it speaks for.
+            let hub = Arc::new(self.new_hub());
+            state.hubs.insert(session.to_string(), hub.clone());
+            hub
+        };
         state.current = Some(session.to_string());
         hub
     }
@@ -123,35 +158,20 @@ impl HubRegistry {
         self.existing(&binding.session_id).ok_or(HubError::Unbound)
     }
 
-    /// The hub that holds the runtime with this binding id.
-    ///
-    /// Found by the binding id rather than by the session id, because a runtime
-    /// that switched sessions has a binding whose session id no longer names
-    /// anything — while the hub that holds it still does.
-    ///
-    /// The registry's lock is **not** held while a hub's binding is read: the
-    /// hub takes its own lock for that, and the hub also calls back into this
-    /// registry when it moves sessions. Reading under both locks would let two
-    /// threads take the two locks in opposite orders.
-    pub fn hub_of_binding_id(&self, binding_id: u64) -> Option<Arc<LiveViewHub>> {
-        // The candidates are collected under the registry's lock and the lock is
-        // released before any of them is asked for its binding.
-        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
-        candidates
-            .into_iter()
-            .find(|hub| hub.binding().is_ok_and(|binding| binding.id == binding_id))
-    }
-
     /// The hub of the session a request that names none is about.
     ///
     /// An empty hub when there is no current session: unbound, so the call
     /// answers `HubError::Unbound` — what the single hub answered before
     /// anything was bound.
+    ///
+    /// The empty hub is **shared**, not built per call: it carries a broadcast
+    /// channel, and every request that names no session would otherwise
+    /// allocate one and drop it.
     pub fn current(&self) -> Arc<LiveViewHub> {
         let state = self.lock();
         match state.current.as_ref().and_then(|id| state.hubs.get(id)) {
             Some(hub) => hub.clone(),
-            None => Arc::new(LiveViewHub::new()),
+            None => unbound_hub(),
         }
     }
 
@@ -160,37 +180,8 @@ impl HubRegistry {
         self.lock().current.clone()
     }
 
-    /// Make `session` the current one.
-    pub fn set_current(&self, session: &str) {
-        let mut state = self.lock();
-        state.current = Some(session.to_string());
-    }
-
     /// Point `session` at the hub that spoke for `previous`.
     ///
-    /// The hub itself knows when its binding moves to another session — it
-    /// writes the new session id into its own binding — and it says so here, so
-    /// the registry never has to be told by each caller separately. A caller
-    /// that forgot would leave every request addressed to the new session
-    /// `Unbound`, while the hub's own view of the runtime was fine.
-    ///
-    /// The old session id keeps its entry: a late event carrying the old
-    /// binding still finds the hub that owns it, and the hub rejects it as
-    /// stale on its own terms.
-    ///
-    /// Returns whether the previous session had a hub to carry over.
-    pub fn repoint(&self, previous: &str, session: &str) -> bool {
-        let mut state = self.lock();
-        let Some(hub) = state.hubs.get(previous).cloned() else {
-            return false;
-        };
-        state.hubs.insert(session.to_string(), hub);
-        if state.current.as_deref() == Some(previous) {
-            state.current = Some(session.to_string());
-        }
-        true
-    }
-
     /// Point `session` at `hub`, carrying "current" over from `previous`.
     ///
     /// A runtime that switches sessions keeps its hub — the hub's own binding
