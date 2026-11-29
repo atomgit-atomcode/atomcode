@@ -97,14 +97,32 @@ pub fn sharing() -> bool {
 /// 把这个 runtime 挂进 hub。已经挂着就当做成了——`/webui` 与 `/app` 各自都要确保
 /// 挂上,而它们可能先后被敲。
 pub async fn attach(config_path: &std::path::Path) -> Result<(), String> {
-    if sharing() {
-        return Ok(());
+    if attach_if_configured(config_path)? {
+        Ok(())
+    } else {
+        Err(tr(SMsg::ShareNoModel).into_owned())
     }
-    let config =
-        atomcode_config::config::Config::load(config_path).map_err(|error| error.to_string())?;
+}
+
+/// Returns false when there is no model selection to share.
+fn attach_if_configured(config_path: &std::path::Path) -> Result<bool, String> {
+    if sharing() {
+        return Ok(true);
+    }
+    let config = match atomcode_config::config::Config::load(config_path) {
+        Ok(config) => config,
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let (selection, _model) = resolved_selection(&config);
     if selection.is_empty() {
-        return Err(tr(SMsg::ShareNoModel).into_owned());
+        return Ok(false);
     }
     let fingerprint = atomcode_daemon::native_live::provider_fingerprint(&config, &selection)?;
     {
@@ -113,7 +131,7 @@ pub async fn attach(config_path: &std::path::Path) -> Result<(), String> {
         // events cannot fall into the gap before this binding is installed.
         let mut bound = bound().lock().expect("binding poisoned");
         if bound.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         // A foreground transition may have happened while configuration was
         // being read. Capture the current runtime under the handover lock.
@@ -151,7 +169,7 @@ pub async fn attach(config_path: &std::path::Path) -> Result<(), String> {
             old.abort();
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 摘下来。没挂着返回 `false`——`/sync off` 要能说出「本来就没共享」。
@@ -664,23 +682,33 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
                 }
             }
             "webui" => {
-                let options = match webui_options(args) {
+                let setup = args == "setup";
+                let options = match webui_options(if setup { "" } else { args }) {
                     Ok(options) => options,
                     Err(why) => return Outcome::Refused(why),
                 };
-                // 挂上再开浏览器:反过来的话,网页先连上一个还没绑定的 hub,
-                // 第一眼是空的。
-                if let Err(why) = attach(&self.config_path).await {
-                    return Outcome::Refused(why);
-                }
-                let launched = crate::webui_relay::launch(
+                // Bind before opening the browser when a session can be shared.
+                // The standalone UI can configure providers before that point.
+                let sync = if setup {
+                    false
+                } else {
+                    match attach_if_configured(&self.config_path) {
+                        Ok(attached) => attached,
+                        Err(why) => return Outcome::Refused(why),
+                    }
+                };
+                let mut launched = crate::webui_relay::launch(
                     &options.host,
                     options.port,
-                    true, // sync
+                    sync,
                     options.open_browser,
                     options.remote,
                 )
                 .await;
+                if !sync && launched.relay_target.is_some() {
+                    launched.message.push('\n');
+                    launched.message.push_str(&tr(SMsg::WebuiSetupStarted));
+                }
                 let ui = ctx.require::<atomcode_harness::seams::UiSvc>().ok();
                 webui_feedback(launched, ui.as_deref())
             }
@@ -803,6 +831,18 @@ mod tests {
     use atomcode_tui::command::CommandSet;
     use atomcode_tui::overlay::{Overlay, Step};
     use atomcode_tui::surface::{Key, KeyPress};
+
+    #[tokio::test]
+    async fn webui_can_start_standalone_without_a_model_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(attach_if_configured(&path), Ok(false));
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(attach_if_configured(&path), Ok(false));
+        assert!(attach(&path).await.is_err());
+        std::fs::write(&path, "[invalid").unwrap();
+        assert!(attach_if_configured(&path).is_err());
+    }
 
     #[derive(Default)]
     struct QrRecording(std::sync::Mutex<Vec<(String, String)>>);

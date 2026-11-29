@@ -2664,22 +2664,16 @@ fn save_model(
 /// up inside a TOML string.
 ///
 /// True when something changed, so the caller knows whether a frame is owed.
-/// False when no form is up, which is the case that must fall through: a paste
-/// into the list is a paste into the search box, and that is a search.
+/// With no form open, paste into the list's search box.
 pub fn paste(panel: &mut Panel, secret: &mut String, text: &str) -> bool {
-    let line = text
-        .replace("\r\n", "\n")
-        .split('\n')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let line = text.split(['\r', '\n']).next().unwrap_or_default();
     if line.is_empty() {
         return false;
     }
     match panel.form.as_mut() {
         Some(Form::Account(form)) => {
             if form.focus == AccountField::Key {
-                secret.push_str(&line);
+                secret.push_str(line);
                 form.key_len = secret.chars().count();
                 return true;
             }
@@ -2687,7 +2681,7 @@ pub fn paste(panel: &mut Panel, secret: &mut String, text: &str) -> bool {
                 return false;
             };
             let at = snap(field, *caret);
-            field.insert_str(at, &line);
+            field.insert_str(at, line);
             *caret = at + line.len();
             if form.focus == AccountField::Endpoint {
                 form.discovery = None;
@@ -2717,7 +2711,7 @@ pub fn paste(panel: &mut Panel, secret: &mut String, text: &str) -> bool {
                 return false;
             };
             let at = snap(field, *caret);
-            field.insert_str(at, &line);
+            field.insert_str(at, line);
             *caret = at + line.len();
             if model_field {
                 form.clear_discovered();
@@ -2727,7 +2721,7 @@ pub fn paste(panel: &mut Panel, secret: &mut String, text: &str) -> bool {
         // No form: the list's own box is a filter, and pasting into a filter is
         // searching for what was pasted.
         None => {
-            panel.query.push_str(&line);
+            panel.query.push_str(line);
             panel.cursor = 0;
             true
         }

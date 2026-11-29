@@ -2282,6 +2282,7 @@ pub enum Msg<'a> {
     ShareNoModel,
     CmdAboutWebui,
     WebuiTakes,
+    WebuiSetupStarted,
     WebuiInvalidArguments {
         argument: &'a str,
     },
