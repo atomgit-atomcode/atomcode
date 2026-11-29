@@ -3438,9 +3438,10 @@ impl HostControl for RuntimeControl {
 /// had already finished had nothing left running, and saying so is different
 /// from claiming a tree came down.
 ///
-/// A function rather than an inline comparison: the direction of that
-/// comparison *is* the contract, and a comparison nobody can call is a
-/// comparison nobody can check.
+/// **"Something the host could still stop."** A holder that escaped the tree
+/// the kill went to may still be running, but the reader is gone and its
+/// channel with it — so the host cannot reach it, and saying "nothing to
+/// stop" is the truth about what the host could do.
 fn stopped_by(outcome: DropOutcome) -> bool {
     outcome == DropOutcome::Dropped
 }

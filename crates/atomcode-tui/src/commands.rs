@@ -897,13 +897,19 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         })
                         .into_owned(),
                     };
-                    if !job.output_tail.is_empty() {
+                    // The same fence the command went through: a job's
+                    // output is foreign text like any other, and the
+                    // screen's last line of defence is here rather than
+                    // in whoever produced it.
+                    //
+                    // **The emptiness is judged after the cleaning.** A tail
+                    // that was nothing but escapes cleans to nothing, and
+                    // adding a blank line for it would leave the detail with
+                    // a gap where its output should be.
+                    let tail = crate::text::for_buffer(&job.output_tail);
+                    if !tail.is_empty() {
                         said.push_str("\n\n");
-                        // The same fence the command went through: a job's
-                        // output is foreign text like any other, and the
-                        // screen's last line of defence is here rather than
-                        // in whoever produced it.
-                        said.push_str(&crate::text::for_buffer(&job.output_tail));
+                        said.push_str(&tail);
                     }
                     Outcome::Said(said)
                 }

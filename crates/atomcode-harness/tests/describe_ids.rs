@@ -173,4 +173,12 @@ async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
         vec!["tool-bash-world"],
         "the other way round: the world row is the one that stayed"
     );
+    // **And it still says it.** The topic being registered is not the same
+    // as the words being there — a mutation that dropped the advice would
+    // leave the topic registered and the model told nothing.
+    let said = said(&app);
+    assert!(
+        said.contains(ADVICE),
+        "the row that stayed still says it:\n{said}"
+    );
 }

@@ -767,7 +767,12 @@ pub enum HostReply {
     BackgroundSessions {
         sessions: Vec<BackgroundSession>,
     },
-    /// The shell jobs running in the background, oldest first.
+    /// The shell jobs the host holds, oldest first.
+    ///
+    /// **Not only the running ones.** A job that has ended but that nobody
+    /// collected is still here, and each one says which state it is in
+    /// ([`BackgroundJob::state`]) — a shell that exited while something it
+    /// started still runs says so ([`BackgroundJob::left_running`]).
     BackgroundJobs {
         jobs: Vec<BackgroundJob>,
     },
@@ -778,14 +783,14 @@ pub enum HostReply {
     /// A background job was thrown away.
     BackgroundJobDropped {
         job_id: String,
-        /// Whether there was anything left to stop.
+        /// Whether there was something the host could still stop.
         ///
         /// **Not "a process was killed".** It answers the question the drop
-        /// actually turned on: was there still something running that the drop
-        /// had to signal? A job whose reader had already finished had nothing
-        /// left running, and saying so is different from claiming a tree came
-        /// down. The tree comes down on its own schedule — the kill is a
-        /// signal, not a kill.
+        /// actually turned on: was there still something running that the
+        /// drop had to signal? A job whose reader had already finished had
+        /// nothing left to reach, and saying so is different from claiming a
+        /// tree came down. The tree comes down on its own schedule — the kill
+        /// is a signal, not a kill.
         ///
         /// `false` is therefore not a failure: it is the answer "there was
         /// nothing to stop", which is what a job that had already finished

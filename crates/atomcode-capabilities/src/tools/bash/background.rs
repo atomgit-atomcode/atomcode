@@ -161,77 +161,30 @@ fn tail_window_bytes(chars: usize) -> usize {
     chars.saturating_mul(4).saturating_add(64)
 }
 
-/// A window of a job's output, and the bytes just before it when the window
-/// does not start at the beginning of the retained output.
-///
-/// Those bytes are what tell a fragment of a cut character from a character
-/// the job really wrote: a UTF-8 character takes up to 4 bytes, so a character
-/// cut in half can leave 3 bytes behind it.
+/// A window of a job's output.
 #[derive(Clone)]
 struct OutputWindow {
     bytes: Vec<u8>,
-    before: Vec<u8>,
 }
 
-/// The most bytes a cut character can leave behind: a UTF-8 character is at
-/// most 4 bytes, so at most 3 of them can end up before the window.
-const CUT_FRAGMENT_BYTES: usize = 3;
-
-/// Whether a byte continues a character rather than starting one.
-///
-/// A character is a lead byte followed by continuation bytes, and a
-/// continuation byte is the one whose top two bits are `10`. So the first
-/// byte of a window says whether the window starts on a character boundary.
-fn is_continuation(byte: u8) -> bool {
-    byte & 0b1100_0000 == 0b1000_0000
-}
-
-/// Decode a window, starting where the text really starts.
+/// Decode a window, without letting a cut leave its mark on the answer.
 ///
 /// The window may start in the middle of a character — cut by the window
 /// itself, or by the retention that keeps only the last bytes of a long
-/// output. A lossy decode says so with a replacement character at the front,
-/// and the job's own output never begins that way.
+/// output — and a lossy decode says so with a replacement character at the
+/// front.
 ///
-/// So the question is not "does the decode start with a replacement
-/// character" but "**does the window start inside a character**" — and the
-/// window's first byte answers that: a continuation byte means the window
-/// starts mid-character.
+/// **The bytes are not inspected: this layer does not know the code page.**
+/// A world decodes in its own encoding (UTF-8, GBK, a OEM code page), and
+/// the byte rules differ; reading them here would be reading UTF-8 into a
+/// world that never promised UTF-8. So the only thing done here is the
+/// conservative one: the replacement characters at the head are dropped.
 ///
-/// When it does, the window is **started earlier** until the text begins with
-/// a real character: the bytes before it are tried one, two and three at a
-/// time (a character is at most 4 bytes, so a cut leaves at most 3 behind),
-/// and the first candidate whose decode starts with a character is the one the
-/// text really begins with. The first is the right one: a character is
-/// self-synchronising, so the lead byte the walk finds is the lead of the very
-/// character the window cut into.
-///
-/// When no earlier start can be made — the lead byte is gone, cut by the
-/// retention — the replacement characters at the head are that cut's doing and
-/// not the job's output, so they go.
-fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
+/// They are the head, and only the head: what follows is the job's own
+/// output, and a replacement character the job really wrote stays where it
+/// was.
+fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
     let text = super::sanitize_terminal_output(&world.decode(window));
-    let Some(&first) = window.first() else {
-        return text;
-    };
-    if !is_continuation(first) {
-        // The window starts on a character boundary: whatever the decode says
-        // is the job's own output.
-        return text;
-    }
-    for k in 1..=before.len().min(CUT_FRAGMENT_BYTES) {
-        let mut with_prev = Vec::with_capacity(k + window.len());
-        with_prev.extend_from_slice(&before[before.len() - k..]);
-        with_prev.extend_from_slice(window);
-        let wider = super::sanitize_terminal_output(&world.decode(&with_prev));
-        if !wider.starts_with('\u{FFFD}') {
-            // Starting a little earlier made the character whole: the text
-            // begins there.
-            return wider;
-        }
-    }
-    // The lead byte is gone — the retention cut it, not this window — so the
-    // replacement characters at the head are that cut's doing.
     text.trim_start_matches('\u{FFFD}').to_owned()
 }
 
@@ -248,7 +201,7 @@ fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
 fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
     let mut window = (*first).clone();
     loop {
-        let text = decode_window(world, &window.before, &window.bytes);
+        let text = decode_window(world, &window.bytes);
         let tail = tail_of(&text, chars);
         if tail.chars().count() >= chars {
             return tail;
@@ -277,14 +230,7 @@ fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
     let start = raw.len().saturating_sub(keep);
     Some(OutputWindow {
         bytes: raw[start..].to_vec(),
-        before: bytes_before(raw, start),
     })
-}
-
-/// The bytes just before `start` — at most [`CUT_FRAGMENT_BYTES`] of them.
-fn bytes_before(raw: &[u8], start: usize) -> Vec<u8> {
-    let from = start.saturating_sub(CUT_FRAGMENT_BYTES);
-    raw[from..start].to_vec()
 }
 
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
@@ -807,7 +753,6 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
                     .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
                 OutputWindow {
                     bytes: raw[start..].to_vec(),
-                    before: bytes_before(raw, start),
                 }
             },
         );
@@ -987,10 +932,13 @@ async fn reader_task(
     // already taken the job out of the table, so nothing else will ever look:
     // the tree it meant to stop keeps running with nobody able to reach it.
     //
-    // So the queue is drained here, before this reader ends. A kill that is
-    // pending is applied — the tree goes down even though the shell already
-    // did.
-    if !killed && kill_rx.try_recv().is_ok() {
+    // So the queue is drained here, before this reader ends. Every pending
+    // kill is applied — the tree goes down even though the shell already
+    // did. (One `try_recv` would take only the first: two drops of the same
+    // job, or a kill that arrived while the first was being applied, would
+    // leave the second in the queue for the next reader — and there is no
+    // next reader, because this one is the last.)
+    while !killed && kill_rx.try_recv().is_ok() {
         killed = true;
         process.kill().await;
     }
