@@ -281,6 +281,12 @@ pub fn binding() -> Result<LiveBinding, HubError> {
     hub().binding()
 }
 
+/// The runtime handle behind `binding`, for the host wire translating a remote
+/// terminal's commands onto it.
+pub fn handle_for(binding: &LiveBinding) -> Result<atomcode_coding::CodingRuntimeHandle, HubError> {
+    hub_of(binding)?.handle_for(binding)
+}
+
 pub fn submit(input: UserInput) -> Result<(), HubError> {
     hub().submit(input)
 }
