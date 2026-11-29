@@ -10,6 +10,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use crate::world::FileSystem;
 
@@ -122,6 +123,46 @@ fn render_line_with(n: usize, line: &str, truncated: bool) -> String {
     }
 }
 
+/// Fill one page from already rendered lines under `MAX_READ_OUTPUT_BYTES`.
+///
+/// The in-memory and streaming readers share this loop, so both stop on the
+/// exact same line. The footer is measured with the real `total`, never an
+/// estimate, so a window at the budget boundary renders identically on both
+/// paths. Returns the body and the last 1-based line index included.
+fn render_page(
+    file_path: &str,
+    rendered: impl Iterator<Item = String>,
+    start: usize,
+    page_limit: usize,
+    total: usize,
+) -> (String, usize) {
+    let start_idx = start - 1;
+    let mut out = String::new();
+    let mut end_idx = start_idx;
+    for (i, rendered) in rendered.enumerate() {
+        let candidate_end = start_idx + i + 1;
+        let footer_len = if candidate_end < total {
+            continuation_footer(file_path, start, candidate_end, total, page_limit).len()
+        } else if start > 1 {
+            format!("[Showing lines {start}-{candidate_end} of {total} (end)]").len()
+        } else {
+            0
+        };
+        if !out.is_empty()
+            && out
+                .len()
+                .saturating_add(rendered.len())
+                .saturating_add(footer_len)
+                > MAX_READ_OUTPUT_BYTES
+        {
+            break;
+        }
+        out.push_str(&rendered);
+        end_idx = candidate_end;
+    }
+    (out, end_idx)
+}
+
 /// Read several disjoint line windows in ONE call — collapses what would otherwise be
 /// N sequential paginated reads. Ranges render in the order given (no merge/dedup: the
 /// caller asked for exactly these), each under a `[Lines a-b]` header, ALL sharing the
@@ -208,10 +249,13 @@ enum StreamedPage {
     /// A line was not UTF-8. The caller falls back to the in-memory decoder so
     /// GB18030 and the other legacy encodings keep working.
     NotUtf8,
+    /// The caller cancelled the scan.
+    Cancelled,
 }
 
 enum StreamLineError {
     NotUtf8,
+    Cancelled,
     Io(String),
 }
 
@@ -221,6 +265,7 @@ enum StreamLineError {
 struct LineScanner<'a> {
     world: &'a dyn FileSystem,
     path: &'a std::path::Path,
+    cancel: &'a CancellationToken,
     byte_offset: u64,
     eof: bool,
     buffer: Vec<u8>,
@@ -231,10 +276,15 @@ struct LineScanner<'a> {
 }
 
 impl<'a> LineScanner<'a> {
-    fn new(world: &'a dyn FileSystem, path: &'a std::path::Path) -> Self {
+    fn new(
+        world: &'a dyn FileSystem,
+        path: &'a std::path::Path,
+        cancel: &'a CancellationToken,
+    ) -> Self {
         Self {
             world,
             path,
+            cancel,
             byte_offset: 0,
             eof: false,
             buffer: Vec::new(),
@@ -247,6 +297,9 @@ impl<'a> LineScanner<'a> {
     /// `\r` removed, and a final unterminated line included. `None` at EOF.
     async fn next_line(&mut self) -> Result<Option<(usize, String, bool)>, StreamLineError> {
         loop {
+            if self.cancel.is_cancelled() {
+                return Err(StreamLineError::Cancelled);
+            }
             if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
                 line.pop();
@@ -340,6 +393,7 @@ async fn stream_single_window(
     display_path: &str,
     offset: usize,
     limit: usize,
+    cancel: &CancellationToken,
 ) -> Result<StreamedPage, String> {
     // Binary sniff first: only the first 8 KiB is needed, and a binary file
     // must not be scanned as text.
@@ -356,16 +410,23 @@ async fn stream_single_window(
     let page_limit = limit.max(1);
     let requested_end_idx = start_idx.saturating_add(page_limit);
 
-    let mut scanner = LineScanner::new(world, path);
-    let mut out = String::new();
+    let mut scanner = LineScanner::new(world, path, cancel);
     let mut total = 0usize;
-    let mut end_idx = start_idx;
-    let mut stop_rendering = false;
+    // Render the window while scanning. `total` is unknown until EOF, so the
+    // budget decision waits for the end and uses the exact footer. Keep enough
+    // lines for that decision (the accepted body plus the first line it would
+    // reject), then stop rendering but keep counting lines for the footer.
+    let collect_limit = MAX_READ_OUTPUT_BYTES
+        .saturating_add(MAX_LINE_BYTES)
+        .saturating_add(128);
+    let mut rendered = Vec::new();
+    let mut rendered_bytes = 0usize;
 
     loop {
         let next = match scanner.next_line().await {
             Ok(next) => next,
             Err(StreamLineError::NotUtf8) => return Ok(StreamedPage::NotUtf8),
+            Err(StreamLineError::Cancelled) => return Ok(StreamedPage::Cancelled),
             Err(StreamLineError::Io(error)) => return Err(error),
         };
         let Some((line_no, text, truncated)) = next else {
@@ -373,38 +434,13 @@ async fn stream_single_window(
         };
         total = line_no;
         let index = line_no - 1;
-        if stop_rendering || index < start_idx || index >= requested_end_idx {
+        if index < start_idx || index >= requested_end_idx || rendered_bytes > collect_limit {
             continue;
         }
 
-        let rendered = render_line_with(line_no, &text, truncated);
-        let candidate_end = index + 1;
-        // `total` is unknown until EOF, so reserve the widest footer any total
-        // could produce. The real footer is never longer, so the output budget
-        // stays a real bound.
-        let footer_len =
-            continuation_footer(display_path, start, candidate_end, usize::MAX, page_limit)
-                .len()
-                .max(
-                    format!(
-                        "[Showing lines {start}-{candidate_end} of {} (end)]",
-                        usize::MAX
-                    )
-                    .len(),
-                );
-        if !out.is_empty()
-            && out
-                .len()
-                .saturating_add(rendered.len())
-                .saturating_add(footer_len)
-                > MAX_READ_OUTPUT_BYTES
-        {
-            // Keep scanning: `total` still has to be counted for the footer.
-            stop_rendering = true;
-            continue;
-        }
-        out.push_str(&rendered);
-        end_idx = candidate_end;
+        let line = render_line_with(line_no, &text, truncated);
+        rendered_bytes = rendered_bytes.saturating_add(line.len());
+        rendered.push(line);
     }
 
     if start_idx >= total {
@@ -412,6 +448,8 @@ async fn stream_single_window(
             "[no lines in requested range (start={start}, total={total})]"
         )));
     }
+    let (mut out, end_idx) =
+        render_page(display_path, rendered.into_iter(), start, page_limit, total);
     if end_idx < total {
         out.push_str(&continuation_footer(
             display_path,
@@ -694,10 +732,18 @@ impl Tool for ReadFileTool {
         {
             let offset = a.offset.unwrap_or(1);
             let limit = a.limit.unwrap_or(DEFAULT_READ_LIMIT);
-            match stream_single_window(self.world.as_ref(), &path, &a.file_path, offset, limit)
-                .await
+            match stream_single_window(
+                self.world.as_ref(),
+                &path,
+                &a.file_path,
+                offset,
+                limit,
+                &ctx.cancel,
+            )
+            .await
             {
                 Ok(StreamedPage::Text(page)) => return ok(page),
+                Ok(StreamedPage::Cancelled) => return err("read_file: cancelled"),
                 Ok(StreamedPage::Binary) => {
                     // The image path needs the bytes, but it is capped at
                     // `MAX_IMAGE_BYTES`; everything else gets the hint without a
@@ -825,36 +871,17 @@ impl Tool for ReadFileTool {
         let page_limit = a.limit.unwrap_or(DEFAULT_READ_LIMIT);
         let requested_end_idx = start_idx.saturating_add(page_limit).min(total);
 
-        let mut out = String::new();
-        let mut end_idx = start_idx;
-        for (i, line) in text
-            .lines()
-            .skip(start_idx)
-            .take(requested_end_idx - start_idx)
-            .enumerate()
-        {
-            let n = start + i;
-            let rendered = render_line(n, line);
-            let candidate_end = start_idx + i + 1;
-            let footer_len = if candidate_end < total {
-                continuation_footer(&a.file_path, start, candidate_end, total, page_limit).len()
-            } else if start > 1 {
-                format!("[Showing lines {start}-{candidate_end} of {total} (end)]").len()
-            } else {
-                0
-            };
-            if !out.is_empty()
-                && out
-                    .len()
-                    .saturating_add(rendered.len())
-                    .saturating_add(footer_len)
-                    > MAX_READ_OUTPUT_BYTES
-            {
-                break;
-            }
-            out.push_str(&rendered);
-            end_idx = candidate_end;
-        }
+        let (mut out, end_idx) = render_page(
+            &a.file_path,
+            text.lines()
+                .skip(start_idx)
+                .take(requested_end_idx - start_idx)
+                .enumerate()
+                .map(|(i, line)| render_line(start + i, line)),
+            start,
+            page_limit,
+            total,
+        );
         if end_idx < total {
             out.push_str(&continuation_footer(
                 &a.file_path,
@@ -1217,6 +1244,27 @@ mod tests {
             r.content
         );
         assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn windowed_read_stops_when_the_caller_cancels() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("big.txt"), big_lines(80_000)).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let c = ctx(d.path());
+        c.cancel.cancel();
+        let r = ReadFileTool::with_world(false, world)
+            .execute(r#"{"file_path":"big.txt","offset":1,"limit":1}"#, &c)
+            .await;
+        assert!(r.is_error);
+        assert!(r.content.contains("cancelled"), "{}", r.content);
+        assert_eq!(
+            spy.read_bytes_calls.load(Ordering::SeqCst),
+            0,
+            "a cancelled scan must stop before falling back to the whole file"
+        );
     }
 
     #[tokio::test]
