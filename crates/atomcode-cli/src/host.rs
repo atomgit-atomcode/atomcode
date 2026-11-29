@@ -1941,13 +1941,13 @@ fn scope_sessions(
 /// the runtime recognised for a text-only model.
 ///
 /// The message a text-only model reads has the VL caption folded into it
-/// (`content::split_vl_caption`), so a reader that wants the person's half has to
-/// split it back out — the same thing the live recall does in `Host::absorb`.
-/// Skipped here once, a resumed session seeded the up-arrow history with the
-/// whole `[图片内容（由 …）]` wall, and an up-arrow dropped a 997-char image
-/// description into the composer.
+/// (`atomcode_i18n::product::split_vl_caption`), so a reader that wants the
+/// person's half has to split it back out — the same thing the live recall does
+/// in `Host::absorb`. Skipped here once, a resumed session seeded the up-arrow
+/// history with the whole `[图片内容（由 …）]` wall, and an up-arrow dropped a
+/// 997-char image description into the composer.
 fn typed_words(user: &str) -> String {
-    atomcode_tui::content::split_vl_caption(user)
+    atomcode_i18n::product::split_vl_caption(user)
         .map(|(said, ..)| said)
         .unwrap_or_else(|| user.to_string())
 }
