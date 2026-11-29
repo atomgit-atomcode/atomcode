@@ -727,11 +727,13 @@ impl ActiveChatRegistry {
                 index.aliases.remove(&alias);
             }
         }
-        let idle = index.operations.is_empty();
+        // This is the only place an operation leaves the index, so it is the one
+        // place the published turn state can fall back to "idle". No snapshot of
+        // `operations.is_empty()` is taken here: `publish_turn_state` reads the
+        // truth under its own lock, so a decision can never be made from a
+        // snapshot another admission already invalidated.
         drop(index);
-        if idle {
-            self.publish_turn_state().await;
-        }
+        self.publish_turn_state().await;
         true
     }
 
