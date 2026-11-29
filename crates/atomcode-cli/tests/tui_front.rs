@@ -793,6 +793,89 @@ async fn model_setup_returns_from_cancel_then_opens_provider_and_yields_when_rea
     let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
 }
 
+/// Esc on the first-run choice puts it away: the ordinary composer comes up,
+/// still saying there is no model, and the /provider the welcome names can be
+/// typed there.
+#[tokio::test]
+#[serial_test::serial(atomcode_home)]
+async fn model_setup_esc_leaves_for_the_composer() {
+    use atomcode_tui::surface::{Key, KeyPress};
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("ATOMCODE_HOME", home.path());
+    let project = tempfile::tempdir().unwrap();
+    let count = Arc::new(Count::default());
+    let _locale = atomcode_config::i18n::test_lock();
+    atomcode_config::i18n::set_locale(atomcode_config::locale::Locale::ZhCn);
+
+    let front_end = FrontEnd::new();
+    let (start, config) = start(
+        project.path(),
+        &count,
+        SessionMode::Fresh,
+        Some(front_end.clone()),
+    );
+    let runtime = CodingRuntime::start(start).await.expect("starts");
+    runtime
+        .handle
+        .deactivate_provider(atomcode_coding::ProviderUnavailableReason::NotConfigured)
+        .await
+        .expect("unconfigured at startup");
+    let screen = Screen {
+        headless: Some((100, 60)),
+        ..Screen::default()
+    };
+    let mounted = tui_front::mount(
+        runtime,
+        front_end,
+        config,
+        None,
+        &screen,
+        home.path().join("config.toml"),
+        None,
+        None,
+    )
+    .await
+    .expect("the screen mounts");
+    let ctx = mounted.app.context();
+    let term = ctx
+        .service::<atomcode_tui::plugin::SurfaceSvc>()
+        .and_then(|surface| surface.as_any_headless())
+        .expect("a headless surface");
+    let model_setup = ctx
+        .service::<atomcode_tui::plugin::ModelSetupSvc>()
+        .expect("the setup service");
+    let ui = mounted.ui.clone();
+    let running = tokio::spawn(async move {
+        let _ = ui.run(&ctx, None).await;
+    });
+    let wait_for = |expected: &'static str| {
+        let term = term.clone();
+        async move {
+            for _ in 0..200 {
+                let frame = term.text();
+                if frame.contains(expected) {
+                    return frame;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("missing {expected:?}:\n{}", term.text());
+        }
+    };
+
+    assert!(wait_for("选择模型接入方式").await.contains("Esc 稍后再配"));
+    term.press(KeyPress::plain(Key::Esc));
+    let composer = wait_for("使用 AtomCode 开始工作").await;
+    assert!(!composer.contains("选择模型接入方式"));
+    assert!(!model_setup.required());
+
+    term.type_line("/provider");
+    wait_for("＋ 添加提供商").await;
+    assert_eq!(count.0.load(Ordering::SeqCst), 0, "nothing was sent");
+
+    term.press(KeyPress::ctrl('d'));
+    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+}
+
 /// `/proxy` on this screen does what it did on the classic one: the mode is
 /// written to the config file (so the next launch keeps it), and a bare `/proxy`
 /// offers the three modes with the current one marked.

@@ -634,9 +634,17 @@ fn row_id(view: &ProvidersView, panel: &Panel, row: Listed) -> Option<RowId> {
 /// 「服务端还有」挪到「已添加」——按行号不动,光标就指到了别的东西上,回车
 /// 换过去或加上的是一个人没挑的那个。认的是行背后的东西,找不到就落到最近的
 /// 能停的行。
+///
+/// 例外:`before` 里只有钉在末尾的添加行时,光标停在那儿不是谁挑的——面板比
+/// 列表先到(首次配置就是这样)。这时不跟它,落到新列表第一个能停的行上;
+/// 否则列表一到,光标就沉到最底,第一个回车进的是空白的手填表单。
 pub fn follow_cursor(before: &ProvidersView, after: &ProvidersView, panel: &mut Panel) {
-    let pointed = before
-        .listed(panel)
+    let listed = before.listed(panel);
+    if listed.iter().all(Listed::pinned) {
+        panel.cursor = settle(&after.listed(panel), 0);
+        return;
+    }
+    let pointed = listed
         .get(panel.cursor)
         .and_then(|row| row_id(before, panel, *row));
     point_at_row(after, panel, pointed);
@@ -4233,6 +4241,35 @@ mod tests {
         );
         follow_cursor(&after, &gone, &mut panel);
         assert!(gone.listed(&panel)[panel.cursor].selectable());
+    }
+
+    /// 首次配置:面板先打开,账号列表后到。打开那一刻只有「＋ 添加提供商」一行,
+    /// 光标停在那里不是谁挑的;列表到了,它该落在第一个能连的服务商上,而不是
+    /// 跟着那一行沉到底——那样一个回车就进了要自己填地址的空表单。
+    #[test]
+    fn a_list_arriving_under_a_lone_add_row_lands_on_its_first_entry() {
+        let before = ProvidersView::new(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut panel = Panel::new();
+        before.settle_cursor(&mut panel);
+        assert_eq!(before.listed(&panel)[panel.cursor], Listed::AddAccount);
+
+        let mut offer = account("deepseek", 0);
+        offer.configured = false;
+        let after = ProvidersView::new(
+            vec![offer, account("openai", 0)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        follow_cursor(&before, &after, &mut panel);
+        assert_eq!(after.listed(&panel)[panel.cursor], Listed::Account(0));
+
+        // 有得挑之后停在添加行上,是人自己走过去的:再来一次列表也不挪开它。
+        let last = after.listed(&panel).len() - 1;
+        panel.cursor = last;
+        let again = after.with_current(None);
+        follow_cursor(&after, &again, &mut panel);
+        assert_eq!(again.listed(&panel)[panel.cursor], Listed::AddAccount);
     }
 
     /// 小标题停不住:上下键从它上面走过去,回车不会落在一条分界线上。

@@ -10271,13 +10271,10 @@ async fn shift_tab_cycles_the_mode_and_the_status_row_says_which_one() {
     // The default mode is not drawn: a badge on every screen would be chrome
     // that stopped meaning "somebody changed something".
     let idle = status_row(&s);
-    assert!(
-        !idle.contains("accept edits"),
-        "the default is drawn: {idle:?}"
-    );
+    assert!(!idle.contains("edits"), "the default is drawn: {idle:?}");
     assert!(!idle.contains("auto"), "the default is drawn: {idle:?}");
 
-    // One step: ask → accept edits.
+    // One step: ask → edits.
     s.term.press(KeyPress::plain(Key::BackTab));
     for _ in 0..200 {
         if !host.asked.lock().expect("asked poisoned").is_empty() {
@@ -10293,9 +10290,17 @@ async fn shift_tab_cycles_the_mode_and_the_status_row_says_which_one() {
     // The host says so, and the row follows — it draws the host's answer, not
     // a guess of its own.
     host.announce(&session, atomcode_host_api::Mode::AcceptEdits);
-    until(&s, "accept edits").await;
+    for _ in 0..400 {
+        if status_row(&s).contains("edits") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let edits = status_row(&s);
+    assert!(edits.contains("edits"), "{edits:?}");
+    assert!(!edits.contains("accept"), "the /mode word: {edits:?}");
 
-    // And on again: accept edits → auto, off the mode the host pushed.
+    // And on again: edits → auto, off the mode the host pushed.
     s.term.press(KeyPress::plain(Key::BackTab));
     for _ in 0..200 {
         if host.asked.lock().expect("asked poisoned").len() >= 2 {

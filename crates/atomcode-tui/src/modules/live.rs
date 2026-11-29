@@ -970,10 +970,7 @@ mod tests {
         moment.now = Timestamp::millis(10_000);
         moment.quiet_since = Some(Timestamp::millis(9_000));
         let receiving = doing(&state, &moment).unwrap();
-        assert!(
-            receiving.contains("接收中") && receiving.contains("Ctrl+O"),
-            "{receiving}"
-        );
+        assert_eq!(receiving, t(Msg::LiveThinkingReceiving));
         moment.now = Timestamp::millis(40_000);
         let quiet = doing(&state, &moment).unwrap();
         assert!(quiet == receiving, "{quiet}");
@@ -1005,7 +1002,10 @@ mod tests {
         Live::absorb(&mut state, &notice(2, 6));
         assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaiting));
         Live::absorb(&mut state, &a_turn()[3]);
-        assert!(doing(&state, &moment).unwrap().contains("接收中"));
+        assert_eq!(
+            doing(&state, &moment).unwrap(),
+            t(Msg::LiveThinkingReceiving)
+        );
         Live::absorb(
             &mut state,
             &SessionEvent::TurnEnd {
