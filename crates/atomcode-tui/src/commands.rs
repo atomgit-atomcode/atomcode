@@ -8,7 +8,7 @@
 //! agent is in the host's App, and what a person may change about it is what
 //! host control offers (`docs/adr/0022` §7).
 
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -820,11 +820,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             Ok(jobs) => {
                 let mut said = String::new();
                 for job in jobs {
-                    // The id goes through the same fence as the command: it
-                    // is foreign text like any other, and a row that escapes
-                    // its way onto the screen is a row the person cannot
-                    // copy an id out of.
-                    let job_id = crate::text::for_buffer(&job.job_id);
+                    // The id goes through the same fence as the command: it is
+                    // foreign text like any other, and a row that escapes
+                    // its way onto the screen — or carries a newline into the
+                    // middle of a row — is a row the person cannot copy an id
+                    // out of.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
                     said.push_str(
                         &t(Msg::WorkRow {
                             job_id: &job_id,
@@ -853,7 +854,11 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             // `rest` was trimmed when it was taken; trimming it again is a
             // no-op that only makes the reader wonder what it was for.
             let job_id = rest;
-            if job_id.is_empty() {
+            // **One word, or it is not an id.** An id is `bg-7` — one word.
+            // A parameter with a space in it is a mistyped command, and
+            // sending it on would answer "there is no background job 'bg-7
+            // please'" instead of saying what was wrong with the input.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
                 return Outcome::Refused(t(Msg::WorkUsage).into_owned());
             }
             match control
@@ -875,7 +880,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // refuses to let it escape onto the screen.
                     let job_id = crate::text::for_buffer(&job.job_id);
                     let mut said = match crate::content::clock_of_with_date(job.started_at) {
-                        Some(started) => t(Msg::WorkDetail {
+                        Some(started) => t_verbatim(Msg::WorkDetail {
                             job_id: &job_id,
                             command: &command,
                             state: &state,
@@ -885,7 +890,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         // No clock reading to show: leave the "started" half
                         // out entirely rather than print a bare dash after a
                         // word that promises a time.
-                        None => t(Msg::WorkDetailUntimed {
+                        None => t_verbatim(Msg::WorkDetailUntimed {
                             job_id: &job_id,
                             command: &command,
                             state: &state,
@@ -918,7 +923,8 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
         "drop" => {
             // Already trimmed when it was taken.
             let job_id = rest;
-            if job_id.is_empty() {
+            // One word, or it is not an id — the same rule as `see`.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
                 return Outcome::Refused(t(Msg::WorkUsage).into_owned());
             }
             match control

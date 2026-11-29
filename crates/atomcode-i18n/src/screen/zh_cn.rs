@@ -665,8 +665,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── 后台任务(`/work`:还在跑的命令行) ──
         Msg::CmdAboutWork => "后台进程:还在跑的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
-        Msg::CmdTakesWork => "[see <进程> | drop <进程>]".into(),
-        Msg::WorkUsage => "用法:/work · /work see <进程> · /work drop <进程>".into(),
+        Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
+        Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
         Msg::WorkEmpty => "没有后台进程在跑".into(),
         Msg::WorkRow { job_id, command, state } => format!("{job_id} · {state} · {command}").into(),
         Msg::WorkStateRunning => "在跑".into(),

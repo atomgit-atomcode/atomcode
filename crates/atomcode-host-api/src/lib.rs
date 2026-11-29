@@ -773,9 +773,19 @@ pub enum HostReply {
     /// A background job was thrown away.
     BackgroundJobDropped {
         job_id: String,
-        /// Whether anything was still running when it was dropped. A job that
-        /// had already finished has nothing left to stop, and saying so is
-        /// different from saying a process was killed.
+        /// Whether there was anything left to stop.
+        ///
+        /// **Not "a process was killed".** It answers the question the drop
+        /// actually turned on: was there still something running that the drop
+        /// had to signal? A job whose reader had already finished had nothing
+        /// left running, and saying so is different from claiming a tree came
+        /// down. The tree comes down on its own schedule — the kill is a
+        /// signal, not a kill.
+        ///
+        /// `false` is therefore not a failure: it is the answer "there was
+        /// nothing to stop", which is what a job that had already finished
+        /// gets. A host that cannot tell must not claim a stop it did not
+        /// see.
         stopped: bool,
     },
     /// 一个后台会话挂着的那个问询，完整到能画。
@@ -1605,7 +1615,11 @@ pub struct BackgroundJob {
     /// time — a front end then omits it rather than drawing a made-up one.
     pub started_at: u64,
     /// The shell exited but something it started still holds its output open.
-    #[serde(default)]
+    ///
+    /// That leftover is still killable, and it is why a drop of such a job
+    /// reports `stopped: true` — there was something left to stop. A job with
+    /// this false and a finished reader had nothing running at all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_running: bool,
     /// The tail of what it wrote — enough to tell two jobs apart, not the whole
     /// log. **Always empty in [`HostReply::BackgroundJobs`]**: the list is an
@@ -1613,7 +1627,7 @@ pub struct BackgroundJob {
     ///
     /// Optional on the wire, like `left_running` above: an older peer that
     /// does not know the field still decodes, and reads it as no output.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output_tail: String,
 }
 

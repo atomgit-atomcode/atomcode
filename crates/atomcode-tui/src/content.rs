@@ -3484,6 +3484,22 @@ pub fn clock_of(at_ms: u64) -> Option<String> {
 /// So the date joins the time whenever the two are not the same day — the
 /// same shape the session list already uses for its own timestamps.
 pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0);
+    clock_of_with_date_against(at_ms, now)
+}
+
+/// [`clock_of_with_date`] against an explicit "now".
+///
+/// The day a stamp belongs to is decided by comparison, so the comparison
+/// needs a moment to compare against. Taking it as an argument is what makes
+/// both branches testable: a test can say "this stamp is on the same day as
+/// this moment" without the answer changing when the test happens to run —
+/// which is what a stamp taken at 23:59:59.999 and compared a millisecond
+/// later would otherwise do.
+pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
     use chrono::TimeZone;
     if at_ms == 0 {
         return None;
@@ -3491,7 +3507,9 @@ pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
     let stamp = chrono::Local
         .timestamp_millis_opt(i64::try_from(at_ms).ok()?)
         .single()?;
-    let now = chrono::Local::now();
+    let now = chrono::Local
+        .timestamp_millis_opt(i64::try_from(now_ms).ok()?)
+        .single()?;
     if stamp.date_naive() == now.date_naive() {
         Some(stamp.format("%H:%M").to_string())
     } else {
@@ -3972,12 +3990,24 @@ impl Content for TurnEndBlock {
 mod tests {
     /// A stamp from another day says which day: a bare `HH:MM` would read
     /// yesterday's afternoon as today's.
+    ///
+    /// **The comparison moment is given, not taken.** A stamp read from the
+    /// clock and compared against a second reading of the clock would fall
+    /// across local midnight now and then, and the test would go red for a
+    /// reason that has nothing to do with what it checks.
     #[test]
     fn a_stamp_from_another_day_carries_the_date() {
-        let now = chrono::Local::now();
-        let yesterday = now - chrono::Duration::days(1);
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let yesterday = noon - chrono::Duration::days(1);
         let at = yesterday.timestamp_millis() as u64;
-        let said = super::clock_of_with_date(at).expect("a real stamp reads");
+        let now = noon.timestamp_millis() as u64;
+        let said = super::clock_of_with_date_against(at, now).expect("a real stamp reads");
         assert!(
             said.contains(&yesterday.format("%m-%d").to_string()),
             "the date is what tells two moments apart: {said}"
@@ -3989,14 +4019,10 @@ mod tests {
     }
 
     /// Today's stamp keeps the bare time — the date would be noise.
-    ///
-    /// The stamp is taken at noon rather than "now", so the reading cannot
-    /// fall across local midnight between the stamp and the comparison: a
-    /// stamp of midnight today would read as yesterday the moment after.
     #[test]
     fn a_stamp_from_today_is_just_the_time() {
-        let today = chrono::Local::now().date_naive();
-        let noon = today
+        let noon = chrono::Local::now()
+            .date_naive()
             .and_hms_opt(12, 0, 0)
             .expect("noon is a time")
             .and_local_timezone(chrono::Local)
@@ -4004,7 +4030,7 @@ mod tests {
             .expect("noon is one moment");
         let at = noon.timestamp_millis() as u64;
         assert_eq!(
-            super::clock_of_with_date(at),
+            super::clock_of_with_date_against(at, at),
             super::clock_of(at),
             "same day, same reading"
         );

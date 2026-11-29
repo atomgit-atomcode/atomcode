@@ -50,6 +50,27 @@ pub fn t_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
     crate::runtime::substitute_placeholders(raw)
 }
 
+/// Translate a screen message **without** substituting runtime placeholders.
+///
+/// For a message that carries text the machine did not write — a command, a
+/// path, an id — the braces in that text are the text's own. `{user_dir}` in
+/// a command is part of the command, and swapping it for this machine's real
+/// directory would rewrite what the person typed.
+///
+/// [`t`] is for the build's own sentences, where the placeholders are ours to
+/// fill. This is for the ones that quote someone else's.
+pub fn t_verbatim(msg: Msg<'_>) -> Cow<'static, str> {
+    t_verbatim_with(current_locale(), msg)
+}
+
+/// [`t_verbatim`] against an explicit locale.
+pub fn t_verbatim_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
+    match locale {
+        Locale::En => en::en(msg),
+        Locale::ZhCn => zh_cn::zh_cn(msg),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

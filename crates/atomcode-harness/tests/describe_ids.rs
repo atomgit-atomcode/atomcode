@@ -47,11 +47,28 @@ id = "llm"
 name = "llm-replay"
 config = { script = [{ text = "ok" }] }
 "#;
-    ConfigTree::from_layers([
+    let tree = ConfigTree::from_layers([
         bundle::base().expect("base"),
         Layer::from_toml(rows).expect("rows"),
     ])
-    .expect("tree")
+    .expect("tree");
+    // **Both rows must really be in the tree.** The premise of every
+    // assertion below is that two rows say this and one of them leaves —
+    // and a tree that mounted only one would make those assertions pass
+    // for the wrong reason. Asserted here, once, where the tree is built.
+    let active: Vec<&str> = tree
+        .active()
+        .map(|entry| entry.id.as_str())
+        .filter(|id| id.starts_with("tool-bash"))
+        .collect();
+    let mut active = active;
+    active.sort_unstable();
+    assert_eq!(
+        active,
+        vec!["tool-bash", "tool-bash-world"],
+        "both shell rows must be mounted for this test to mean anything"
+    );
+    tree
 }
 
 async fn start() -> App {

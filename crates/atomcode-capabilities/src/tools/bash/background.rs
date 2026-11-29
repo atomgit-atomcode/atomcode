@@ -176,7 +176,13 @@ fn tail_text(world: &dyn Shell, job_id: &str, chars: usize) -> String {
             (raw[raw.len().saturating_sub(keep)..].to_vec(), raw.len())
         };
         let text = super::sanitize_terminal_output(&world.decode(&window));
-        let tail = tail_of(&text, chars);
+        // The window may start in the middle of a character, and a lossy
+        // decode says so with one replacement character at the front. That
+        // fragment is the cut's doing, not the job's output — drop it before
+        // counting, or the answer would start with a piece of a character
+        // and the widening below would never know it was one short.
+        let text = text.strip_prefix('\u{FFFD}').unwrap_or(&text);
+        let tail = tail_of(text, chars);
         if tail.chars().count() >= chars || keep >= total {
             return tail;
         }
