@@ -229,9 +229,16 @@ impl Plugin for BashWorldToolPlugin {
         // `/work drop <job>` stops it and forgets it. Said here because this row
         // is the one that creates the jobs — a model that does not know can
         // leave a dev server running with no way for the person to reach it.
+        //
+        // **Its own topic id, and its own row's id.** `describe_self` keys
+        // these by id and takes one away with the row that wrote it, so two
+        // rows under one id tie their lifetimes together: whichever leaves
+        // first takes the other's words with it (`docs/adr/0019`). This row and
+        // `tool-bash` are twins — one is mounted, the other disabled — and
+        // each must be able to say this and stop saying it on its own.
         crate::plugins::self_knowledge::describes(
             ctx,
-            "background-jobs",
+            "tool-bash-world",
             52,
             super::tools::BACKGROUND_JOBS_ADVICE,
         );

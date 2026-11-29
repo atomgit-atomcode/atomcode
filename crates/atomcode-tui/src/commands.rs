@@ -825,7 +825,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                             job_id: &job.job_id,
                             // A list row is one row per job; a command written
                             // across lines would otherwise break that shape.
-                            command: &one_line(&job.command),
+                            command: &crate::text::one_line(&job.command),
                             state: &work_state_words(&job),
                         })
                         .into_owned(),
@@ -925,12 +925,6 @@ async fn work_list(
         Ok(other) => Err(format!("{other:?}")),
         Err(error) => Err(refusal(error)),
     }
-}
-
-/// A command flattened onto one line: a list row is one row per job, and a
-/// command written across lines would otherwise break that shape.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// How a job stands, in the words the screen shows.

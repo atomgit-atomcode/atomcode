@@ -220,6 +220,10 @@ struct Shared {
     /// The shell has exited but something it started still holds its output open. The
     /// job stays in the store — and `bash_kill` can still reach the tree — until it is gone.
     left_running: std::sync::atomic::AtomicBool,
+    /// The shell process itself is gone. Set the moment the world says so,
+    /// which is **before** the reader has drained the output it left — the
+    /// window in which the process is dead but `finished` is not set yet.
+    exited: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -407,6 +411,7 @@ pub(crate) async fn start(
         git_auth_failure: std::sync::atomic::AtomicBool::new(false),
         known_failed_exit: std::sync::atomic::AtomicBool::new(false),
         left_running: std::sync::atomic::AtomicBool::new(false),
+        exited: std::sync::atomic::AtomicBool::new(false),
     });
     let (kill_tx, kill_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
@@ -697,17 +702,24 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
 pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
     let mut guard = store().lock().unwrap();
     let job = guard.get(job_id)?;
-    // `finished` is set only after the reader has drained whatever the job
-    // left behind. Until then the shell may already be gone while something
-    // it started still holds the pipes open — `left_running` says which of
-    // the two this is. Only a job that is neither finished nor `left_running`
-    // with a terminal shell has nothing left to stop (that is the window
-    // inside `POST_EXIT_DRAIN_GRACE`, where the process is already gone but
-    // `finished` is not set yet).
+    // Three facts, and they answer different questions:
+    //
+    // * `exited` — the shell process itself is gone. It is set the moment the
+    //   world says so, which is *before* the reader has drained the output the
+    //   job left behind. That is the window in which the process is dead but
+    //   `finished` is not set yet, and it is why `finished` alone cannot
+    //   answer this.
+    // * `left_running` — the shell is gone but something it started still
+    //   holds the output open. The tree is still killable then: that child
+    //   may be the very thing still holding the port.
+    // * `finished` — everything is gone: the process and whatever it left.
+    //
+    // So there is nothing left to stop when the job is finished, or when the
+    // shell has exited and left nothing running behind it.
+    let exited = job.shared.exited.load(Ordering::Acquire);
     let finished = job.shared.finished.load(Ordering::Acquire);
-    let shell_running = matches!(*job.shared.status.lock().unwrap(), Status::Running);
     let left_running = job.shared.left_running();
-    let nothing_left = finished || (!shell_running && !left_running);
+    let nothing_left = finished || (exited && !left_running);
     // The reader holds the receiving end for as long as anything of the job is
     // alive, so a send that fails means there was nothing left to stop.
     let stopped = if nothing_left {
@@ -796,6 +808,9 @@ async fn reader_task(
                     exit.as_ref().ok().and_then(|exit| exit.code).is_some_and(|code| code != 0),
                     Ordering::Release,
                 );
+                // The process is gone from here on. The reader still has the
+                // output it wrote to drain, but there is nothing left to stop.
+                shared.exited.store(true, Ordering::Release);
                 break exit_code_of(exit);
             },
         }
@@ -2684,6 +2699,69 @@ mod store_tests {
         assert!(drop_job("bg-never-started").is_none());
     }
 
+    /// The window between "the process is gone" and "the reader has finished
+    /// draining what it wrote": the job is still on the list, nothing of it is
+    /// running any more, and a drop must say *that* rather than claim it
+    /// stopped a tree that had already gone.
+    ///
+    /// The window is real: the reader sets the terminal status only after the
+    /// drain, so for those moments the job still looks `Running` while its
+    /// process is dead.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_whose_process_is_already_gone_says_it_was_already_gone() {
+        let (id, _process, _tx) = running_job("quick").await;
+        // Stand in for the window: the world has said the process is gone, but
+        // the reader has not finished draining, so `finished` is not set yet.
+        {
+            let guard = store().lock().unwrap();
+            let job = guard.get(&id).expect("the job is on the list");
+            job.shared.exited.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::AlreadyFinished),
+            "there was nothing left to stop"
+        );
+    }
+
+    /// The other half of that window: the shell is gone but what it started
+    /// still holds the output open, so the tree is still killable and a drop
+    /// must still say it stopped it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_that_left_a_child_running_still_stops_the_tree() {
+        let (id, _process, _tx) = running_job("server &").await;
+        {
+            let guard = store().lock().unwrap();
+            let job = guard.get(&id).expect("the job is on the list");
+            job.shared.exited.store(true, Ordering::Release);
+            job.shared.left_running.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::Dropped),
+            "the child is still running, so the tree is still ours to stop"
+        );
+    }
+
+    /// Wait until the reader has taken the output the test sent.
+    ///
+    /// **Not a single `yield_now`.** The reader runs on its own task, so how
+    /// far the test has yielded when the chunk lands is the scheduler's
+    /// business, not the test's — an assertion that depended on that would
+    /// fail now and then for no reason. This waits for the fact instead, and
+    /// fails loudly if it never comes.
+    async fn wait_for_output(id: &str) -> String {
+        for _ in 0..1_000 {
+            if let Some(detail) = job_detail(id) {
+                if !detail.output_tail.is_empty() {
+                    return detail.output_tail;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the reader never took the output");
+    }
+
     /// The list is an index and carries no output; the detail is where a
     /// job's tail is decoded — which is the reason a person asks about one job
     /// rather than the list.
@@ -2692,7 +2770,7 @@ mod store_tests {
         let (id, _process, tx) = running_job("tail -f log").await;
         let long = "x".repeat(DETAIL_TAIL_CHARS + 4000);
         tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
-        tokio::task::yield_now().await;
+        let tail = wait_for_output(&id).await;
         let listed = list_jobs()
             .into_iter()
             .find(|job| job.job_id == id)
@@ -2707,5 +2785,6 @@ mod store_tests {
             DETAIL_TAIL_CHARS,
             "the detail gives the last {DETAIL_TAIL_CHARS} characters"
         );
+        assert_eq!(tail, detail.output_tail, "and it is the output that landed");
     }
 }

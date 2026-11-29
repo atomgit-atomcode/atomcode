@@ -1609,6 +1609,10 @@ pub struct BackgroundJob {
     /// The tail of what it wrote — enough to tell two jobs apart, not the whole
     /// log. **Always empty in [`HostReply::BackgroundJobs`]**: the list is an
     /// index, and only [`HostReply::BackgroundJobDetail`] carries output.
+    ///
+    /// Optional on the wire, like `left_running` above: an older peer that
+    /// does not know the field still decodes, and reads it as no output.
+    #[serde(default)]
     pub output_tail: String,
 }
 

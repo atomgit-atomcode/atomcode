@@ -1,0 +1,100 @@
+//! A description belongs to the row that wrote it.
+//!
+//! `describe_self` keys what each row says by id, and the row that wrote a
+//! description takes it away when it goes. Two rows under one id therefore
+//! share one description: whichever leaves first takes the other's words with
+//! it. That is the failure `docs/adr/0019` records, and it is why
+//! `skills-advert` is a row of its own rather than a paragraph inside the
+//! skills row.
+//!
+//! The two shell rows are twins — a product mounts one and disables the other,
+//! because they claim the same tool names — and both of them say that the
+//! person can see and stop the background jobs they create. So they must not
+//! share an id: a tree that has both, and then loses one, must still be able
+//! to tell the model about `/work`.
+
+use atomcode_harness::seams::{Aspect, OperationsSvc};
+use atomcode_harness::{bundle, plugins};
+use atomcode_plexus::{App, ConfigTree, Layer};
+
+#[ctor::ctor]
+fn _isolate_atomcode_home() {
+    atomcode_kernel::test_support::isolate_home();
+}
+
+/// Both shell rows, with the tools they claim excluded so that they can be
+/// mounted at the same time — the point of the test is two rows that both
+/// have something to say, which the catalog's duplicate-name rule otherwise
+/// forbids.
+///
+/// The exclusion is the honest way to get there: the rows really do claim the
+/// same names, and a tree that has both would be one the catalog refuses.
+fn tree() -> ConfigTree {
+    let rows = r#"
+[[insert]]
+name = "tool-bash-world"
+
+[[insert]]
+name = "tool-bash"
+
+[[patch]]
+id = "tools"
+config = { exclude = ["bash", "bash_start", "bash_poll", "bash_kill", "pwsh", "pwsh_start"] }
+
+[[patch]]
+id = "llm"
+name = "llm-replay"
+config = { script = [{ text = "ok" }] }
+"#;
+    ConfigTree::from_layers([
+        bundle::infra().expect("infra"),
+        Layer::from_toml(rows).expect("rows"),
+    ])
+    .expect("tree")
+}
+
+async fn start() -> App {
+    let mut app = App::new(plugins::catalog(), tree());
+    app.start().await.expect("must mount");
+    app
+}
+
+/// What the rows say about themselves.
+fn said(app: &App) -> String {
+    let ctx = app.context();
+    ctx.service::<OperationsSvc>()
+        .unwrap()
+        .render(Aspect::Operations, &ctx)
+        .join("\n")
+}
+
+/// The sentence both shell rows make about background jobs.
+const ADVICE: &str = "BACKGROUND JOBS";
+
+/// One row leaving takes away **its own** words, not the other's.
+///
+/// The two shell rows are twins and both say this. A tree with both mounted
+/// that then loses one must still be able to tell the model about `/work` —
+/// under a shared id, the row that left took the surviving row's sentence
+/// with it, and the model stopped being told.
+#[tokio::test]
+async fn a_description_belongs_to_the_row_that_wrote_it() {
+    let mut app = start().await;
+    assert!(
+        said(&app).contains(ADVICE),
+        "both shell rows say this:\n{}",
+        said(&app)
+    );
+
+    app.patch(
+        &Layer::from_toml("[[patch]]\nid = \"tool-bash-world\"\ndisabled = true\n").expect("patch"),
+    )
+    .await
+    .expect("a patch that disables one row");
+
+    assert!(
+        said(&app).contains(ADVICE),
+        "the row that stayed still says it:\n{}",
+        said(&app)
+    );
+}

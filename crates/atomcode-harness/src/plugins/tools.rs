@@ -291,12 +291,13 @@ impl Plugin for BashToolPlugin {
         // `/work drop <job>` stops it and forgets it. Said here because this row
         // is the one that creates the jobs — a model that does not know can
         // leave a dev server running with no way for the person to reach it.
-        crate::plugins::self_knowledge::describes(
-            ctx,
-            "background-jobs",
-            52,
-            BACKGROUND_JOBS_ADVICE,
-        );
+        //
+        // **Its own topic id, and its own row's id.** `describe_self` keys
+        // these by id and takes one away with the row that wrote it, so two
+        // rows under one id tie their lifetimes together: whichever leaves
+        // first takes the other's words with it (`docs/adr/0019`). The row id
+        // is the id — as it is everywhere else in this file.
+        crate::plugins::self_knowledge::describes(ctx, "tool-bash", 52, BACKGROUND_JOBS_ADVICE);
         Ok(())
     }
 }
