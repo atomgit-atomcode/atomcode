@@ -310,14 +310,17 @@ impl<'a> LineScanner<'a> {
         match String::from_utf8(line) {
             Ok(text) => Ok((self.line_no, text, truncated)),
             // A truncated line may be cut in the middle of a multi-byte
-            // character. Keep the valid prefix; the marker already says the
-            // rest was dropped. A line that is invalid from its first byte is
-            // not UTF-8 at all — let the caller try the legacy decoder.
-            Err(error) if truncated => {
+            // character. `error_len() == None` says exactly that: every byte
+            // before the cut is valid, and only the final character is
+            // incomplete. Keep the valid prefix; the marker already says the
+            // rest was dropped.
+            //
+            // `Some(_)` is a different failure. The line itself is not UTF-8
+            // (GBK, binary bytes) somewhere before the cut. Returning its ASCII
+            // prefix would hide that from the caller and skip the whole-file
+            // legacy decoder. Report `NotUtf8` instead.
+            Err(error) if truncated && error.utf8_error().error_len().is_none() => {
                 let valid = error.utf8_error().valid_up_to();
-                if valid == 0 {
-                    return Err(StreamLineError::NotUtf8);
-                }
                 let bytes = error.into_bytes();
                 Ok((
                     self.line_no,
@@ -1092,6 +1095,75 @@ mod tests {
             streamed.content
         );
         assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn windowed_read_keeps_a_giant_utf8_line_cut_mid_character() {
+        let d = tempfile::tempdir().unwrap();
+        // Three-byte characters: `MAX_LINE_BYTES` (8000) is not a multiple of
+        // three, so the retained prefix ends inside a character.
+        let mut body = String::from("first\n");
+        body.push_str(&"中".repeat(400_000));
+        body.push('\n');
+        body.push_str("after\n");
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("giant-utf8.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let args = r#"{"file_path":"giant-utf8.txt","offset":2,"limit":1}"#;
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        assert_eq!(streamed.content, full.content);
+        assert!(
+            streamed.content.contains("line truncated to 2000 chars"),
+            "{}",
+            streamed.content
+        );
+        assert_eq!(
+            spy.read_bytes_calls.load(Ordering::SeqCst),
+            0,
+            "a cut through a valid character is still UTF-8"
+        );
+    }
+
+    #[tokio::test]
+    async fn windowed_read_falls_back_for_a_giant_line_that_is_not_utf8() {
+        let d = tempfile::tempdir().unwrap();
+        let (chinese, _, failed) = encoding_rs::GB18030.encode("中文内容");
+        assert!(!failed);
+        // A valid ASCII prefix, then GBK bytes inside the retained 8 KiB.
+        // Accepting the prefix as a "truncated UTF-8" line would render text
+        // the in-memory path decodes as GB18030 instead.
+        let mut body = Vec::from(&b"name="[..]);
+        while body.len() < 1024 * 1024 {
+            body.extend_from_slice(&chinese);
+        }
+        body.push(b'\n');
+        body.extend_from_slice(b"after\n");
+        assert!(body.len() as u64 > WINDOW_STREAM_THRESHOLD_BYTES);
+        std::fs::write(d.path().join("giant-gbk.txt"), &body).unwrap();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let args = r#"{"file_path":"giant-gbk.txt","offset":1,"limit":1}"#;
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        assert_eq!(streamed.content, full.content);
+        assert!(
+            streamed.content.contains("name=中文内容"),
+            "{}",
+            streamed.content
+        );
+        assert_eq!(
+            spy.read_bytes_calls.load(Ordering::SeqCst),
+            1,
+            "a non-UTF-8 giant line must use the whole-file legacy decoder"
+        );
     }
 
     #[tokio::test]
