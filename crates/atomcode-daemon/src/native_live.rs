@@ -109,6 +109,7 @@ async fn evict_idle_runtimes() {
         String,
         atomcode_coding::CodingRuntimeHandle,
         LiveBinding,
+        Arc<LiveViewHub>,
     )> = {
         let mut owner = headless().lock().await;
         if owner.len() <= HEADLESS_KEEP {
@@ -134,25 +135,36 @@ async fn evict_idle_runtimes() {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
+                // A runtime somebody is **watching** is not idle either, however
+                // long ago it was last asked for: a window may sit and read it
+                // for minutes. The hub knows how many are subscribed.
+                if runtime.hub.has_watchers() {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
                 let session = headless_session(&runtime);
                 taken.push((
                     hub_id,
                     session,
                     runtime.handle.clone(),
                     runtime.binding.clone(),
+                    runtime.hub.clone(),
                 ));
             }
         }
         taken
     };
-    for (_hub_id, session, handle, binding) in candidates {
+    for (hub_id, session, handle, binding, hub) in candidates {
         // Bounded: a runtime that will not stop must not hold this up.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
-        if let Ok(hub) = hub_of(&binding) {
-            let _ = hub.unbind_retired(&binding);
-        }
+        // Unbind through **this runtime's own hub**, not by looking the binding's
+        // session up in the registry: the binding's session id is the one it was
+        // bound under, and the runtime may have moved since — looking that name
+        // up would find a different hub and leave this one bound.
+        let _ = hub.unbind_retired(&binding);
         // The hub goes with its runtime: it holds the session's snapshot.
-        hubs().forget(&session);
+        hubs().forget_hub(&hub);
+        let _ = (hub_id, session);
     }
 }
 
@@ -976,6 +988,15 @@ pub async fn ensure_headless_runtime(
         return join().map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
+    // The runtimes this daemon started and is not serving any more. A daemon
+    // that serves many sessions would otherwise hold one runtime — and the
+    // session's snapshot with it — for every session it ever opened.
+    //
+    // **Before** this function takes the headless lock: the sweep takes it
+    // itself, and this one is not reentrant — asking for it twice would wait
+    // for itself forever.
+    evict_idle_runtimes().await;
+
     let mut owner = headless().lock().await;
 
     // Which session this request is about: the one it names, or the current
@@ -1019,16 +1040,6 @@ pub async fn ensure_headless_runtime(
         hubs().set_current(&id);
         return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
     }
-
-    // The runtimes this daemon started and is not serving any more. A daemon
-    // that serves many sessions would otherwise hold one runtime — and the
-    // session's snapshot with it — for every session it ever opened.
-    //
-    // Done **before** this function takes the headless lock, and with the lock
-    // released before anything is awaited: stopping a runtime waits for its
-    // turn to end, and holding the lock through that would block every other
-    // headless request behind a runtime that is refusing to die.
-    evict_idle_runtimes().await;
 
     // The session's own runtime, if it had one: it is replaced, but only that
     // one. Another session's runtime keeps running.

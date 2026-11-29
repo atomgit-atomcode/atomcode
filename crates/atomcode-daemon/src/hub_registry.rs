@@ -242,10 +242,39 @@ impl HubRegistry {
         // The other names this hub answers to go with it.
         let hub_id = hub.hub_id();
         state.hubs.retain(|_, other| other.hub_id() != hub_id);
-        if state.current.as_deref() == Some(session) {
+        // The current session may have been one of those other names: the hub
+        // moved to another session, and `current` still named the old one.
+        // Leaving it pointing at a session nobody has a hub for makes every
+        // request that names no session `Unbound`.
+        if state
+            .current
+            .as_deref()
+            .is_some_and(|current| state.hubs.get(current).is_none())
+        {
             state.current = None;
         }
         true
+    }
+
+    /// Forget the hub `hub` answers for, under every name it answers to.
+    ///
+    /// The same as [`Self::forget`] but named by the hub rather than by a
+    /// session id — the caller that holds a runtime knows **which** hub it is,
+    /// and the session id in its binding may be the one it was bound under
+    /// rather than the one it is in now.
+    pub fn forget_hub(&self, hub: &LiveViewHub) -> bool {
+        let mut state = self.lock();
+        let hub_id = hub.hub_id();
+        let removed = state.hubs.values().any(|other| other.hub_id() == hub_id);
+        state.hubs.retain(|_, other| other.hub_id() != hub_id);
+        if state
+            .current
+            .as_deref()
+            .is_some_and(|current| state.hubs.get(current).is_none())
+        {
+            state.current = None;
+        }
+        removed
     }
 
     /// The session ids this registry knows about.

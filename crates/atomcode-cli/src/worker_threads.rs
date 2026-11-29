@@ -193,14 +193,24 @@ pub fn plan_for(
 /// What is **not** a count: anything that is not a plain decimal number —
 /// `"+4"`, `"4.5"`, `"0"`, `"-1"`, `"abc"`. A rejected value leaves the computed
 /// count in place.
+///
+/// The count is also bounded: the runtime is built with this many worker
+/// threads, and a value past the machine's own core count would reserve threads
+/// no core can run — the build would fail, and the launch with it.
 fn parse_workers(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let value: usize = trimmed.parse().ok()?;
-    (value > 0).then_some(value)
+    (value > 0 && value <= MAX_WORKERS).then_some(value)
 }
+
+/// The most worker threads this process will be given.
+///
+/// The machine's own core count: more threads than cores only adds contention,
+/// and a value the runtime cannot build on would take the launch down with it.
+const MAX_WORKERS: usize = 1024;
 
 /// How many AtomCode instances are running on this machine, including this one.
 ///
@@ -326,28 +336,57 @@ fn is_server_invocation() -> bool {
 /// `atomcode resume daemon` resumes a session *named* "daemon" and is a
 /// terminal, while `atomcode daemon` is the server. Matching anywhere would
 /// mistake the first for the second.
+///
+/// A flag that takes its value as the **next** argument would otherwise make
+/// that value look like the subcommand: `atomcode --resume daemon` resumes a
+/// session named "daemon", and `atomcode -p webui` prompts with the text
+/// "webui". The options that take a separate value are listed here.
 fn server_subcommand_in(args: Vec<String>) -> bool {
-    let mut flags = true;
-    for arg in args {
-        if flags {
-            if arg == "--" {
-                // Everything after `--` is a positional, and the first of them
-                // is still the subcommand.
-                flags = false;
-                continue;
-            }
-            if arg.starts_with('-') {
-                // A flag. A flag with its own value (`--port 13456`) would make
-                // that value look like the subcommand, so the value is skipped
-                // too — the flags that take a value are the ones with `=`, and
-                // those keep their value attached.
-                continue;
-            }
-            flags = false;
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            // Everything after `--` is positional, and the first of them is
+            // the subcommand.
+            break;
         }
-        return SERVER_SUBCOMMANDS.contains(&arg.as_str());
+        if !arg.starts_with('-') {
+            return SERVER_SUBCOMMANDS.contains(&arg.as_str());
+        }
+        // A flag whose value is the next argument: that value is not the
+        // subcommand.
+        if options_with_separate_value().contains(&arg.as_str()) {
+            args.next();
+        }
     }
     false
+}
+
+/// The options whose value is the **next** argument rather than attached.
+///
+/// A value written as `--opt=value` keeps its value attached and needs no
+/// help here — only the separated form can be mistaken for a subcommand.
+fn options_with_separate_value() -> &'static [&'static str] {
+    &[
+        "--follow-up",
+        "--follow-up-new-file",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+        "--resume",
+        "--provider",
+        "--model",
+        "--lang",
+        "--config",
+        "--seed-config",
+        "--dir",
+        "-C",
+        "--prompt",
+        "-p",
+        "--prompt-file",
+        "--output-format",
+        "--theme",
+    ]
 }
 
 #[cfg(test)]

@@ -367,6 +367,9 @@ impl AgentClient {
     /// which is the ordinary case — and the ask path used to copy them apart:
     /// the same data, copied twice over. One look gives both.
     ///
+    /// A caller that needs only one of them may ignore the other: the look is
+    /// one lock, and the copy that matters is the one it takes.
+    ///
     /// The lock is held while `read` runs; see [`Self::with_events`].
     pub fn with_screen_and_root_events<R>(
         &self,

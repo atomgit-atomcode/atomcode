@@ -670,6 +670,15 @@ impl LiveViewHub {
         Ok(identity)
     }
 
+    /// Whether anybody is watching this hub.
+    ///
+    /// A runtime whose hub still has subscribers is **not** idle, however long
+    /// ago it was last asked for: a window may sit and read it for minutes.
+    /// The broadcast channel counts its receivers.
+    pub fn has_watchers(&self) -> bool {
+        self.events.receiver_count() > 0
+    }
+
     pub fn join(&self) -> Result<LiveJoin, HubError> {
         self.join_for_provider(None)
     }
@@ -1837,6 +1846,13 @@ impl LiveViewHub {
         // registry's own lookups take a hub's lock, so calling back while
         // holding it would let two threads take the two locks in opposite
         // orders — the classic deadlock.
+        //
+        // The report happens **after** the view was published above, so a
+        // reader that sees the new session in the registry also sees the
+        // events that belong to it. Reported the other way round, a request
+        // addressed to the new session could arrive in the window between the
+        // registry's re-point and this hub's own state — and be answered by a
+        // hub that does not yet know it speaks for that session.
         let moved_to = state
             .binding
             .as_ref()
