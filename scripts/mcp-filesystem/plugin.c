@@ -174,11 +174,17 @@ static int resolve_path(const char *argument, char *out, size_t cap) {
     if (CANON(root, configured) == NULL) return 0;
 
     static char joined[PATH_MAX * 2];
+    int written;
     if (argument[0] == '/') {
-        snprintf(joined, sizeof(joined), "%s", argument);
+        written = snprintf(joined, sizeof(joined), "%s", argument);
     } else {
-        snprintf(joined, sizeof(joined), "%s/%s", root, argument);
+        written = snprintf(joined, sizeof(joined), "%s/%s", root, argument);
     }
+    /* Truncation would resolve a *different* path than the one asked for, and
+     * callers cannot tell: refuse instead of answering about someone else's
+     * file. Both halves can approach PATH_MAX, so this is reachable. */
+    if (written < 0 || (size_t)written >= sizeof(joined)) return 0;
+
     static char resolved[PATH_MAX];
     if (CANON(resolved, joined) == NULL) return 0;
 
@@ -188,7 +194,8 @@ static int resolve_path(const char *argument, char *out, size_t cap) {
     if (resolved[root_len] != '\0' && resolved[root_len] != '/' && resolved[root_len] != '\\') {
         return 0;
     }
-    snprintf(out, cap, "%s", resolved);
+    written = snprintf(out, cap, "%s", resolved);
+    if (written < 0 || (size_t)written >= cap) return 0;
     return 1;
 }
 
