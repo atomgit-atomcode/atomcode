@@ -418,3 +418,66 @@ daemon 实测造成的负载**——重跑（无并发负载）即 60.1 s 无超
 耗时时别同时干别的。
 
 
+
+## 第五片：`SessionLog.events` 改为元数据索引 + 按需读盘（进行中）
+
+用户裁决是**彻底版**：日志的权威在磁盘，内存只留元数据索引，载荷读时再取。
+下面的顺序是被两层硬约束逼出来的，不是偏好。
+
+### 为什么不能「每次读 71MB」
+
+- `atomcode-kernel` 不依赖 atomcode 任何 crate（`gates/layers.sh`），所以在
+  kernel 里 `project` / `derive_messages` **不能读盘**：读盘只能发生在 harness
+  或更上层，并作为 seam 注入。
+- `SessionProjections::advance` 每次提交都 `log.since(cursor)`（增量，没问题）；
+  但 `logged_view` 在缓存键 `(id, last_seq, turn, round)` 失配时调
+  `read_events(derive_messages_with_meta)`——**每次追加后的一次请求都会全量重投影**。
+  只要这条全量重投影还在请求路径上，日志内容就必须常驻，否则每请求读盘一次。
+
+所以顺序只能是：先把全量重投影从请求路径上拿掉（增量投影），再谈内容出内存。
+
+### 状态 owner 与边界
+
+- **磁盘日志是唯一权威**（`docs/adr/0024`），`SessionManager` 的
+  `read_event_log_bounded` 是唯一读入口，已有大小上限（`MAX_JSONL_BYTES`=64MB、
+  单行 `MAX_JSONL_LINE_BYTES`）和不跟随符号链接的校验。
+- **内存里的 `SessionLog`** 将来只持：元数据索引（`seq`/`at`/`kind`/`turn`）、
+  一段尾部内容窗口（当前回合 + 尚未落盘的追加）、以及积分投影结果。
+- 内容加载器作为 harness 的 seam 注入（由 `session-store` 行实现，读的是同一个
+  `read_event_log_bounded`），`SessionLog` 不知道路径。
+
+### 失败语义
+
+- 需要读盘才能投影而读失败时，**必须显式失败**，不得返回「内容被省略」的视图：
+  模型少看到一条工具输出是静默的历史丢失，比一次可见的失败更糟。
+  这要求 `read_events` 的同步闭包契约改为可失败（`Result`），或改为在
+  `SessionLog` 内部先 materialize 再调用闭包、失败时把错误交给调用方。
+- 增量投影只对**非追溯性**事件成立。`Compacted` / `Rewound` /
+  `ToolResultsStubbed` / `MessagesRewritten` / `Interrupted{undone}` /
+  记忆刷新会改写对已有事实的解释，遇到这类事实必须标记脏并整份重建（此时读盘
+  一次，之后重新增量）。
+- 重建失败不改写日志、不前进 cursor：与 `truncate_events` 的 fail-close 一致。
+
+### 分步
+
+1. **（下一步）kernel 新增纯增量投影器**：把 `project` 里的预扫描状态
+   （summary / folded / rewritten / tool_names / undone / retained_sources /
+   latest_memory / stubbed_through）提成可 `fold` 的状态，普通追加走增量，
+   追溯性事实触发重建。判据：对现存的每一份真实日志，增量结果必须与
+   `derive_messages_with_meta` 逐条相等。
+2. coding 的 `logged_view` 改用该投影器，去掉每次请求的全量重投影。
+3. harness 给 `SessionLog` 接上内容加载器 seam；`restore` 时只保留尾部窗口，
+   其余按索引从磁盘取。
+4. 前端（TUI/daemon）只读投影结果与窗口，不再各自持一份全量事实。
+5. 门禁与实测：`gates/compile.sh`、`cargo fmt --all -- --check`，以及
+   最大会话（71MB / 30511 事实）上的驻留内存对比。
+
+### 与已交付部分的关系
+
+图片侧车（#6）与打开时迁移（#9）已经把日志里最大的单块载荷移走；剩下的是
+`reasoning`（123MB，跨全部会话）与工具输出 `content`（71MB）。这两块是模型/
+展示都需要的，不能像图片那样只留数量，所以它们等第 3 步的内容加载器，而不是
+单独做另一套侧车。
+
+`reply_checkpoint` 的重复 reset 已在 #7 的路上先收敛（一回合一次尝试一个空标记，
+九成不带内容）。
