@@ -2387,9 +2387,19 @@ fn split_live_inputs(
 }
 
 /// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
-pub(crate) async fn live_stop() -> impl IntoResponse {
-    let accepted = crate::native_live::cancel_confirmed().await.is_ok();
+pub(crate) async fn live_stop(body: Option<Json<LiveStopReq>>) -> impl IntoResponse {
+    let session = body.and_then(|Json(body)| body.session_id);
+    let accepted = crate::native_live::cancel_confirmed_for(session)
+        .await
+        .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveStopReq {
+    /// Which session's turn to stop. Absent means the daemon's current one.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// POST /live/release — force-tear-down a wedged/orphaned headless runtime so a

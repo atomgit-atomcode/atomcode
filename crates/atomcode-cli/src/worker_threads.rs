@@ -208,7 +208,13 @@ fn parse_workers(raw: &str) -> Option<usize> {
 fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut system = System::new();
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    // The command line is asked for as well: without it `process.cmd()` is
+    // empty for every process, and the server filter below would never fire.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_cmd(sysinfo::UpdateKind::Always),
+    );
     let name = current_exe_name()?;
     let count = system
         .processes()
@@ -268,11 +274,24 @@ fn strip_exe_suffix(name: &str) -> &str {
 ///
 /// The check is for a subcommand name appearing as its own argument. It does
 /// not try to understand the whole command line: the only thing it has to get
-/// right is "is this a server", and a false negative merely costs a server the
-/// shared cores (it keeps more than it needs), while a false positive would
-/// cost a terminal the cores it should have shared.
+/// right is "is this a server".
+///
+/// The two ways of being wrong cost different things. A **false negative** (a
+/// server not recognised) costs that server the shared cores — it keeps more
+/// than it needs, which is harmless. A **false positive** (a terminal
+/// mistaken for a server) costs the terminal the cores it should have shared,
+/// which is a real slowdown. So the check errs towards "not a server".
+///
+/// The arguments are read as OS strings: `std::env::args()` **panics** on a
+/// non-UTF-8 argument, and this runs at the very start of the process — before
+/// anything else has had a chance to report an error.
 fn is_server_invocation() -> bool {
-    server_subcommand_in(std::env::args().skip(1).collect())
+    server_subcommand_in(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+    )
 }
 
 /// Whether `args` name a server subcommand.

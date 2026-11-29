@@ -58,6 +58,10 @@ pub fn background_session_hidden(session: &str) -> bool {
 struct HeadlessRuntime {
     binding: LiveBinding,
     handle: atomcode_coding::CodingRuntimeHandle,
+    /// The hub that holds this runtime. The authority on which session it is
+    /// in, and what tells two runtimes apart (a binding's id does not: it
+    /// counts from one per hub).
+    hub: Arc<LiveViewHub>,
 }
 
 fn hubs() -> &'static HubRegistry {
@@ -90,29 +94,25 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 
 /// The daemon's own runtimes, one per session.
 ///
-/// Keyed by the **binding id**, not by the session id: a runtime that switches
-/// sessions keeps its binding and changes only the session id inside it, so a
-/// map keyed by session id held a key that no longer named anything — the
-/// runtime became unreachable, and asking for its new session started a
-/// *second* runtime for it. Two writers on one session log break its
-/// sequence.
+/// Keyed by the **hub id**, not by the binding id: a binding's id counts from
+/// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
+/// that would let one session's runtime overwrite another's, and the two would
+/// be indistinguishable afterwards.
 ///
-/// The session a runtime is in is read from its binding, which the hub keeps
-/// up to date.
+/// The session a runtime is in is read from its hub, which is the authority: it
+/// rewrites the binding's session id when the runtime switches sessions, and
+/// the copy this map holds is from bind time.
 fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>> {
     HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 /// The session a headless runtime is in, as its hub now says.
-///
-/// The hub is the authority: it rewrites the binding's session id when the
-/// runtime switches sessions, and the copy this map holds is from bind time.
 fn headless_session(runtime: &HeadlessRuntime) -> String {
-    hubs()
-        .hub_of_binding_id(runtime.binding.id)
-        .and_then(|hub| hub.binding().ok())
+    runtime
+        .hub
+        .binding()
         .map(|binding| binding.session_id)
-        .unwrap_or_else(|| runtime.binding.session_id.clone())
+        .unwrap_or_else(|_| runtime.binding.session_id.clone())
 }
 
 pub fn register_embedded_runtime(
@@ -381,6 +381,21 @@ pub fn cancel() -> Result<(), HubError> {
     hub().cancel()
 }
 
+/// Cancel the turn of the session `session` names, or of the current one.
+///
+/// A window on another session must not cancel someone else's turn: with more
+/// than one session live, "the current one" is whichever the daemon served last,
+/// and the stop meant for this window's session would land on another's.
+pub async fn cancel_confirmed_for(session: Option<String>) -> Result<(), HubError> {
+    match session {
+        Some(session) => match hubs().existing(&session) {
+            Some(hub) => hub.cancel_confirmed().await,
+            None => Err(HubError::Unbound),
+        },
+        None => cancel_confirmed().await,
+    }
+}
+
 pub async fn cancel_confirmed() -> Result<(), HubError> {
     hub().cancel_confirmed().await
 }
@@ -421,17 +436,17 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
                 None => return Ok(false),
             },
         };
-        // Found by the session its binding now names: a runtime that switched
+        // Found by the session its hub now names: a runtime that switched
         // sessions is still the current session's runtime, and a map keyed by
         // the session id it was bound under would no longer find it.
-        let Some(binding_id) = owner
+        let Some(hub_id) = owner
             .values()
             .find(|runtime| headless_session(runtime) == session)
-            .map(|runtime| runtime.binding.id)
+            .map(|runtime| runtime.hub.hub_id())
         else {
             return Ok(false);
         };
-        let Some(old) = owner.remove(&binding_id) else {
+        let Some(old) = owner.remove(&hub_id) else {
             return Ok(false);
         };
         // Unbind in the same critical section as the removal, BEFORE any await.
@@ -898,18 +913,18 @@ pub async fn ensure_headless_runtime(
     };
 
     // The runtime that is in that session, if this daemon started one. Found by
-    // the session its binding now names — the binding is the authority on
-    // which session its runtime is in, and it changes when the runtime switches.
+    // the session its hub now names — the hub is the authority on which
+    // session its runtime is in, and it changes when the runtime switches.
     let runtime_in = |owner: &std::collections::HashMap<u64, HeadlessRuntime>, session: &str| {
         owner
             .values()
             .find(|runtime| headless_session(runtime) == session)
-            .map(|runtime| runtime.binding.id)
+            .map(|runtime| runtime.hub.hub_id())
     };
     let can_reuse = target
         .as_ref()
         .and_then(|id| runtime_in(&owner, id))
-        .and_then(|binding_id| owner.get(&binding_id))
+        .and_then(|hub_id| owner.get(&hub_id))
         .is_some_and(|current| {
             current.binding.working_dir == working_dir
                 && requested_session_id
@@ -926,7 +941,7 @@ pub async fn ensure_headless_runtime(
     let old = target
         .as_ref()
         .and_then(|id| runtime_in(&owner, id))
-        .and_then(|binding_id| owner.remove(&binding_id));
+        .and_then(|hub_id| owner.remove(&hub_id));
     if let Some(old) = old {
         let phase = old.handle.status().phase;
         if matches!(
@@ -934,7 +949,7 @@ pub async fn ensure_headless_runtime(
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
         ) {
             let refused = occupied_by(&old.binding, phase);
-            owner.insert(old.binding.id, old);
+            owner.insert(old.hub.hub_id(), old);
             return Err(refused);
         }
         old.handle
@@ -1069,8 +1084,15 @@ pub async fn ensure_headless_runtime(
         let _ = task.await;
     });
     let runtime_session = binding.session_id.clone();
-    let binding_id = binding.id;
-    owner.insert(binding_id, HeadlessRuntime { binding, handle });
+    let hub_id = session_hub.hub_id();
+    owner.insert(
+        hub_id,
+        HeadlessRuntime {
+            binding,
+            handle,
+            hub: session_hub.clone(),
+        },
+    );
     drop(owner);
     join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
 }

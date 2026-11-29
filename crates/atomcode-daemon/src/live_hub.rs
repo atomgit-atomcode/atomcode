@@ -285,6 +285,15 @@ fn redact_correlated_steer_images(
     }
 }
 
+/// The next hub id, unique across the process.
+///
+/// The binding's own id is per hub (each hub counts its bindings from one), so
+/// it cannot say which hub is which. This can.
+fn next_hub_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Told when this hub's binding moves to another session.
 ///
 /// The registry routes by session id, so a hub that changes its binding's
@@ -298,6 +307,13 @@ fn redact_correlated_steer_images(
 pub type SessionMoved = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct LiveViewHub {
+    /// This hub's own id, unique across the process.
+    ///
+    /// The binding's `id` is **not** unique across hubs: each hub counts its
+    /// own bindings from one, so two hubs both have a binding with id 1. A map
+    /// keyed by that would let one session's runtime overwrite another's, and
+    /// the two would be indistinguishable afterwards.
+    id: u64,
     state: Mutex<HubState>,
     events: broadcast::Sender<LiveObservation>,
     /// Where to say that this hub moved to another session.
@@ -333,10 +349,16 @@ impl LiveViewHub {
     pub fn new() -> Self {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
+            id: next_hub_id(),
             state: Mutex::new(HubState::default()),
             events,
             moved: None,
         }
+    }
+
+    /// This hub's id, unique across the process.
+    pub fn hub_id(&self) -> u64 {
+        self.id
     }
 
     /// A hub that tells `moved` when its binding moves to another session.
@@ -549,6 +571,10 @@ impl LiveViewHub {
             .expect("staged binding")
             .identity
             .clone();
+        // The session this hub spoke for before the view was replaced. The
+        // registry routes by session id, so it has to be told where the hub
+        // went — reported from inside the hub, so a caller cannot forget.
+        let previous_session = expected.map(|previous| previous.session_id.clone());
         *state = next;
         commit();
         if let Some(previous) = expected {
@@ -567,6 +593,16 @@ impl LiveViewHub {
                     },
                 )),
             });
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take the hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock.
+        drop(state);
+        if let Some(previous_session) = previous_session {
+            if previous_session != binding.session_id {
+                self.report_moved(&previous_session, &binding.session_id);
+            }
         }
         Ok(binding)
     }
@@ -791,9 +827,6 @@ impl LiveViewHub {
         current.identity.session_id = session_id;
         current.identity.working_dir = working_dir;
         let identity = current.identity.clone();
-        if previous_session != identity.session_id {
-            self.report_moved(&previous_session, &identity.session_id);
-        }
         if clear_model {
             state.model = None;
             state.pending_turn_model = None;
@@ -819,6 +852,14 @@ impl LiveViewHub {
                 )),
                 false,
             );
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take the hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock. The hub lock is released here.
+        drop(state);
+        if previous_session != identity.session_id {
+            self.report_moved(&previous_session, &identity.session_id);
         }
         Ok(identity)
     }

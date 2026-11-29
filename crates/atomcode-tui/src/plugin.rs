@@ -361,15 +361,6 @@ impl AgentClient {
         }
     }
 
-    /// The lead's facts, borrowed — no copy. See [`Self::with_events`].
-    pub fn with_root_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
-        let views = self.view.lock().expect("client poisoned");
-        match views.sessions.get(&views.root) {
-            Some(view) => read(&view.events),
-            None => read(&[]),
-        }
-    }
-
     /// The screen's facts and the lead's, borrowed in one look.
     ///
     /// The two are the same conversation whenever the screen shows the lead —

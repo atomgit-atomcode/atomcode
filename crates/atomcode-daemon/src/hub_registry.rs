@@ -128,12 +128,18 @@ impl HubRegistry {
     /// Found by the binding id rather than by the session id, because a runtime
     /// that switched sessions has a binding whose session id no longer names
     /// anything — while the hub that holds it still does.
+    ///
+    /// The registry's lock is **not** held while a hub's binding is read: the
+    /// hub takes its own lock for that, and the hub also calls back into this
+    /// registry when it moves sessions. Reading under both locks would let two
+    /// threads take the two locks in opposite orders.
     pub fn hub_of_binding_id(&self, binding_id: u64) -> Option<Arc<LiveViewHub>> {
-        self.lock()
-            .hubs
-            .values()
+        // The candidates are collected under the registry's lock and the lock is
+        // released before any of them is asked for its binding.
+        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
+        candidates
+            .into_iter()
             .find(|hub| hub.binding().is_ok_and(|binding| binding.id == binding_id))
-            .cloned()
     }
 
     /// The hub of the session a request that names none is about.
@@ -207,15 +213,28 @@ impl HubRegistry {
 
     /// Forget `session`: its hub and its current-ness go with it.
     ///
-    /// The hub is dropped, so the runtime it held is released. Returns whether
-    /// there was anything to forget.
+    /// The hub is dropped, so the runtime it held is released. **Every** entry
+    /// naming that hub goes with it: a hub that changed sessions is registered
+    /// under both its old and its new id, and leaving the old one behind would
+    /// keep the session's snapshot resident for as long as the daemon runs —
+    /// exactly the accumulation this registry exists to avoid.
+    ///
+    /// Returns whether there was anything to forget.
     pub fn forget(&self, session: &str) -> bool {
         let mut state = self.lock();
-        let existed = state.hubs.remove(session).is_some();
+        let Some(hub) = state.hubs.remove(session) else {
+            if state.current.as_deref() == Some(session) {
+                state.current = None;
+            }
+            return false;
+        };
+        // The other names this hub answers to go with it.
+        let hub_id = hub.hub_id();
+        state.hubs.retain(|_, other| other.hub_id() != hub_id);
         if state.current.as_deref() == Some(session) {
             state.current = None;
         }
-        existed
+        true
     }
 
     /// The session ids this registry knows about.
