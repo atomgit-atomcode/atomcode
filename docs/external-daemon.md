@@ -69,15 +69,18 @@ App 启动时把**会话目录**钉到共享工作目录：`/storage/emulated/0/
 atomcode_capabilities::session::set_sessions_root(path)   // 进程内一次，先设先得
 ```
 
-外部 daemon 用同一个旋钮就能读到同一份历史：
+会话日志默认在 App 私有目录（`<product>/.sessions`）：它就是一整段对话，不该让任何持有存储
+权限的应用读到。想让外部 daemon 与 App 读同一份历史，把两边都指到共享存储：
 
 ```sh
 ATOMCODE_SESSIONS_DIR=/storage/emulated/0/AtomCode/.sessions   atomcode daemon --port 8787
 ```
 
-`config.toml` 与其中的密钥**留在 App 私有目录**——搬走的只有会话日志。代价是会话内容落在
-共享存储上，任何有存储权限的应用都能读；不能接受就设 `ATOMCODE_SESSIONS_DIR` 指回私有
-目录（那样两边历史又各一份）。
+两边设同一个目录就是一份历史，只设一边则各一份。代价是从那以后会话内容落在共享存储上，
+任何有存储权限的应用都能读；`config.toml` 与其中的密钥始终留在 App 私有目录。
+
+一个例外：如果共享存储上**已经存在**一份历史（早先的版本默认写在那里），App 会继续读那
+一份，而不是让你看起来「所有对话都没了」。想回到私有目录，把那个目录清空（或删掉）即可。
 
 ## token 的来源边界
 
@@ -99,7 +102,8 @@ ATOMCODE_SESSIONS_DIR=/storage/emulated/0/AtomCode/.sessions   atomcode daemon -
 
 ## 已知边界
 
-- **会话在共享存储上**：见上，可以用 `ATOMCODE_SESSIONS_DIR` 改回私有。
+- **会话默认在 App 私有目录**；只有把 `ATOMCODE_SESSIONS_DIR` 指到共享存储，才会与外部
+  daemon 共用一份历史（见上）。
 - **外部 daemon 的 busy 统计**来自它的 `/health`；`/health` 答 200 但缺 `active_chats`
   时按“空闲”算（早期实现会误判成“掉线”，已修）。
 - **CLI 需要 helper APK**：CLI 已经在 helper 的 `nativeLibraryDir` 里（`libatomcode.so`，

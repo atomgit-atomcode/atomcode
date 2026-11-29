@@ -214,8 +214,16 @@ fn read_manifest(dir: &Path) -> Result<Manifest, String> {
 /// The direct path (`<root>/<command>`) is tried first because it is the common
 /// case; the scan that follows is what makes an alias work when the command and
 /// the package name differ.
+///
+/// The name is validated **here**, not only in [`load`]: `reexec_with_preload`
+/// resolves the package before `load` ever runs, and a command like `../../x`
+/// would have it read a manifest — and hash libraries — outside the packages
+/// root. Both callers now get the same refusal.
 #[cfg(unix)]
 fn resolve(command: &str) -> Result<(String, PathBuf, Manifest), String> {
+    if !is_command_name(command) {
+        return Err(format!("invalid command name: {command:?}"));
+    }
     let root = packages_root();
     let direct = root.join(command);
     if let Ok(manifest) = read_manifest(&direct) {

@@ -41,6 +41,18 @@ const SESSIONS_ENV: &str = "ATOMCODE_SESSIONS_DIR";
 const SESSIONS_PRIVATE_MARKER: &str = "sessions-private";
 use atomcode_telemetry::{CliOverride, SessionMode};
 
+/// Whether this directory already contains a session log.
+///
+/// Used only to keep an existing history readable after the default changed: a
+/// non-empty `.sessions` under the shared workspace was written by a build that
+/// defaulted there, and pointing the runtime at a fresh private directory would
+/// look to the person like every conversation was gone.
+fn holds_sessions(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
 /// Loopback only. The phone's page is loaded by the app's own WebView; nothing
 /// off-device should reach this port, and the token guards what does.
 const LOOPBACK: &str = "127.0.0.1";
@@ -145,6 +157,15 @@ impl AgentServer {
         // Verbatim product tree — see the module docs. Set before anything reads
         // config, which is why this happens before the runtime exists: a
         // `CodingRuntime` built later must see the same tree.
+        //
+        // `set_var` is not sound with other threads live, which is why the
+        // daemon's own runtime knobs go through `process_env` instead (that table
+        // is applied to each child at spawn). These two cannot: `HOME` is read by
+        // other processes we start (`git`'s `credential.helper = store` resolves
+        // `~` from it), and the sessions directory is resolved by
+        // `product_dirs_from_env` inside the runtime. The precondition that makes
+        // it safe is the line below `nativeStart`: a previous `AgentServer` is
+        // dropped — runtime and its threads included — before we get here.
         std::env::set_var(atomcode_config::distribution::HOME_ENV, &options.data_dir);
 
         // Examples, before the runtime scans `<product>/skills`. The desktop has a setup
@@ -192,15 +213,25 @@ impl AgentServer {
             tracing::info!(base = %written, "default market seeded");
         }
 
-        // Sessions live in the shared workspace by default: an externally started
-        // daemon (`atomcode daemon` on the device) can be pointed at the same
-        // directory with `ATOMCODE_SESSIONS_DIR`, and then the two read *one*
-        // history. `config.toml` and the keys in it stay private — only the
-        // session log moves.
+        // Sessions live in the product tree by default: the log is the entire
+        // conversation, and shared storage is readable by every app that holds
+        // storage access. `config.toml` and the keys in it stay private either
+        // way — only the session log has ever been movable.
         //
-        // That default costs privacy: shared storage is readable by every app
-        // holding storage access, and the log is the entire conversation. A marker
-        // file in the product tree moves the log back into app-private storage.
+        // Three things can move it, in this order:
+        //  * `ATOMCODE_SESSIONS_DIR`, so a hand-started daemon (`atomcode daemon`
+        //    on the device) can be pointed at the same directory and the two read
+        //    *one* history;
+        //  * `SESSIONS_PRIVATE_MARKER` in the product tree, which is "private"
+        //    said explicitly and outranks the next rule;
+        //  * a shared directory that **already holds** a history. A build that
+        //    used to default there must not look empty after the default flipped,
+        //    so an existing shared log keeps being read instead of being
+        //    abandoned. Nothing is migrated: pointing the person at a different
+        //    directory than the one their conversations are in is the failure
+        //    this rule exists to prevent.
+        let private_sessions = options.data_dir.join(".sessions");
+        let shared_sessions = options.workspace.join(".sessions");
         let sessions = std::env::var(SESSIONS_ENV)
             .ok()
             .map(|value| value.trim().to_string())
@@ -208,10 +239,12 @@ impl AgentServer {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 if options.data_dir.join(SESSIONS_PRIVATE_MARKER).exists() {
-                    options.data_dir.join(".sessions")
-                } else {
-                    options.workspace.join(".sessions")
+                    return private_sessions.clone();
                 }
+                if holds_sessions(&shared_sessions) {
+                    return shared_sessions.clone();
+                }
+                private_sessions.clone()
             });
         if let Err(error) = std::fs::create_dir_all(&sessions) {
             tracing::warn!(dir = %sessions.display(), %error, "cannot create the sessions directory");
