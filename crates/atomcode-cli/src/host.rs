@@ -3387,10 +3387,10 @@ impl HostControl for RuntimeControl {
             // filtered by session: a job a background session started is in
             // it too, and that is the truth rather than a guess about who
             // started what.
-            // The list decodes up to a full output tail per job, and the drop
-            // signals a process tree — neither belongs on the runtime that is
-            // drawing the screen. `session_disk` is the same `spawn_blocking`
-            // seam the disk reads use.
+            // The detail decodes a job's output tail, and the drop signals a
+            // process tree — neither belongs on the runtime that is drawing the
+            // screen. `session_disk` is the same `spawn_blocking` seam the disk
+            // reads use.
             HostCommand::BackgroundJobs => {
                 let jobs = session_disk(|| Ok(list_jobs())).await?;
                 Ok(HostReply::BackgroundJobs {

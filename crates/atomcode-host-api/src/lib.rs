@@ -1607,7 +1607,8 @@ pub struct BackgroundJob {
     #[serde(default)]
     pub left_running: bool,
     /// The tail of what it wrote — enough to tell two jobs apart, not the whole
-    /// log.
+    /// log. **Always empty in [`HostReply::BackgroundJobs`]**: the list is an
+    /// index, and only [`HostReply::BackgroundJobDetail`] carries output.
     pub output_tail: String,
 }
 

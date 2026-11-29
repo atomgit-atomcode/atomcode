@@ -141,9 +141,9 @@ fn tail_of(text: &str, tail_chars: usize) -> String {
 
 /// The raw bytes worth decoding for a `chars`-long preview: at most
 /// `4 * chars + a little margin`, because UTF-8 spends at most 4 bytes per
-/// character. The retained output window is up to `MAX_OUTPUT_BYTES` (256 KiB);
-/// decoding all of it to then keep 160 characters is two orders of magnitude
-/// of work for nothing.
+/// character. The retained output window is up to `MAX_OUTPUT_BYTES` (256 KiB),
+/// so copying and decoding all of it to keep [`DETAIL_TAIL_CHARS`] characters
+/// would be far more work than the answer needs.
 ///
 /// The cut may land mid-sequence, in which case decoding yields at most one
 /// replacement character — or one dropped byte for a double-byte code page — at
@@ -661,12 +661,16 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
             job.started_at_ms,
             job.shared.left_running(),
             Arc::clone(&job.world),
-            job.shared.output.lock().unwrap().tail.clone(),
+            // Copy only the window the answer needs — never the whole retained
+            // tail — while the lock is held.
+            {
+                let output = job.shared.output.lock().unwrap();
+                tail_window(&output.tail, DETAIL_TAIL_CHARS).to_vec()
+            },
         );
         taken
     };
-    let text =
-        super::sanitize_terminal_output(&world.decode(tail_window(&tail, DETAIL_TAIL_CHARS)));
+    let text = super::sanitize_terminal_output(&world.decode(&tail));
     Some(JobInfo {
         job_id: job_id.to_owned(),
         command,

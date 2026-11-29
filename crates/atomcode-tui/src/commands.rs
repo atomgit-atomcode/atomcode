@@ -823,7 +823,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     said.push_str(
                         &t(Msg::WorkRow {
                             job_id: &job.job_id,
-                            command: &job.command,
+                            // A list row is one row per job; a command written
+                            // across lines would otherwise break that shape.
+                            command: &one_line(&job.command),
                             state: &work_state_words(&job),
                         })
                         .into_owned(),
@@ -923,6 +925,12 @@ async fn work_list(
         Ok(other) => Err(format!("{other:?}")),
         Err(error) => Err(refusal(error)),
     }
+}
+
+/// A command flattened onto one line: a list row is one row per job, and a
+/// command written across lines would otherwise break that shape.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// How a job stands, in the words the screen shows.
@@ -8251,6 +8259,33 @@ mod tests {
             "asked: {:?}",
             host.asked.lock().unwrap()
         );
+    }
+
+    /// A command written across lines still takes exactly one row: the list is
+    /// one row per job.
+    #[tokio::test]
+    async fn work_keeps_a_multi_line_command_on_one_row() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-4".into(),
+                    command: "cargo build\n  && cargo test".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said.lines().count(), 1, "one row per job: {said}");
+        assert!(said.contains("cargo build && cargo test"), "{said}");
     }
 
     /// No job at all is said as such — not an empty list that reads like a
