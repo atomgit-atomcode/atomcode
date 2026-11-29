@@ -232,8 +232,10 @@ const SUMMARY_SYSTEM_PROMPT: &str =
      only the conversation history you are given. If a <previous-summary> block is present, \
      treat it as the current anchored summary and UPDATE it: preserve still-true details, \
      remove only details the new history supersedes, and merge in new facts — do not \
-     rewrite unchanged sections from scratch. A requirement the user stated stays until \
-     the user withdraws or replaces it; finishing a task does not retire it. Always output the exact section structure requested, keeping every section \
+     rewrite unchanged sections from scratch. A standing requirement the user stated stays \
+     until the user withdraws or replaces it; finishing a task does not retire it. A \
+     requirement the user limited to one task keeps that limit and goes when that task is \
+     done. Always output the exact section structure requested, keeping every section \
      (write \"(none)\" when empty). Do not answer the conversation. Do not mention that you \
      are summarizing or compacting. Respond in the same language as the conversation.";
 
@@ -1614,8 +1616,9 @@ Output exactly this Markdown structure, in this order, every section present:
 
 ## Constraints & Preferences
 - [every requirement, constraint or preference the user stated, including ones added \
-mid-conversation, kept close to the user's own words and written as descriptions \
-(\"User requires …\"), or (none)]
+mid-conversation, kept close to the user's own words, written as descriptions \
+(\"User requires …\") and stating its scope when the user limited it (\"for the login \
+change only: …\"), or (none)]
 
 ## Progress
 ### Done
@@ -1639,8 +1642,10 @@ mid-conversation, kept close to the user's own words and written as descriptions
 
 Rules: terse bullets, never prose paragraphs. Preserve exact file paths, commands, error \
 strings, and identifiers. Keep every section even when empty. Constraints & Preferences: \
-carry over every entry from the previous summary and add each new one; drop an entry only \
-when the user explicitly withdrew or replaced it, and merge duplicates.";
+carry over every entry from the previous summary and add each new one. A standing entry is \
+dropped only when the user explicitly withdrew or replaced it. An entry the user limited to \
+one task (\"this time only\", \"for this change\") keeps that limit in its wording and is \
+dropped once that task is done. Merge duplicates.";
 
 /// Build the USER-message text for the summary call. With a `previous_anchor` it instructs
 /// an UPDATE and embeds the prior anchor as a `<previous-summary>` block; otherwise a fresh
@@ -3607,7 +3612,7 @@ mod tests {
                 "{prompt}"
             );
             assert!(
-                prompt.contains("only when the user explicitly withdrew or replaced it"),
+                prompt.contains("dropped only when the user explicitly withdrew or replaced it"),
                 "{prompt}"
             );
             assert!(prompt.contains("added mid-conversation"), "{prompt}");
@@ -3694,6 +3699,111 @@ mod tests {
             "new events are folded in"
         );
         assert!(user_prompt.contains("errors"), "focus steer present");
+    }
+
+    /// Answers each summary request with the next scripted summary and keeps
+    /// every request it was sent, so a second compaction can be inspected.
+    struct ScriptedSummaryProvider {
+        replies: Mutex<std::collections::VecDeque<&'static str>>,
+        seen: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+    #[async_trait]
+    impl LlmProvider for ScriptedSummaryProvider {
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[atomcode_kernel::tool::ToolDef],
+            _: &ChatOptions,
+        ) -> Result<
+            futures::stream::BoxStream<'static, StreamEvent>,
+            atomcode_kernel::stream::ProviderError,
+        > {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            let reply = self.replies.lock().unwrap().pop_front().unwrap();
+            Ok(Box::pin(futures::stream::iter(vec![
+                StreamEvent::TextDelta(reply.into()),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+
+    /// Two compactions in a row: a standing preference and a requirement the
+    /// user limited to one change both reach the second summarizer as written,
+    /// scope included, next to the rule that tells it which one may go. What
+    /// the model then keeps is its own behaviour; this pins what it is given.
+    #[tokio::test]
+    async fn a_second_compaction_is_handed_each_requirement_with_its_scope() {
+        let first = "## Goal\n- 文档与登录\n\n## Constraints & Preferences\n\
+                     - 用户要求所有回复使用中文\n\
+                     - 仅限本次文档修改：用户要求只改文档，不改代码";
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(ScriptedSummaryProvider {
+                replies: Mutex::new([first, "## Goal\n- 登录"].into()),
+                seen: seen.clone(),
+            })),
+        );
+        let anchor = strat
+            .summarize(
+                &[
+                    Message::user("以后所有回复都用中文"),
+                    Message::user("这次只改文档，不改代码"),
+                    Message::assistant("好的", vec![]),
+                ],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        strat
+            .summarize(
+                &[
+                    Message::synthetic_user(anchor),
+                    Message::user("文档改完了，接着加登录功能"),
+                    Message::assistant("开始", vec![]),
+                ],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        let second = &requests[1];
+        let prompt = &second.last().unwrap().text;
+        let previous = prompt
+            .split("<previous-summary>")
+            .nth(1)
+            .and_then(|rest| rest.split("</previous-summary>").next())
+            .expect("the first summary is the base of the second");
+        assert!(previous.contains("用户要求所有回复使用中文"), "{previous}");
+        assert!(
+            previous.contains("仅限本次文档修改：用户要求只改文档，不改代码"),
+            "{previous}"
+        );
+        assert!(prompt.contains("文档改完了，接着加登录功能"), "{prompt}");
+        assert!(
+            prompt.contains("keeps that limit in its wording"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("dropped once that task is done"),
+            "{prompt}"
+        );
+        let system = &second.first().unwrap().text;
+        assert!(
+            system.contains("limited to one task keeps that limit"),
+            "{system}"
+        );
     }
 
     #[tokio::test]
