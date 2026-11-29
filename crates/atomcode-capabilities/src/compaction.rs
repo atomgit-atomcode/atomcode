@@ -231,8 +231,9 @@ const SUMMARY_SYSTEM_PROMPT: &str =
     "You are an anchored context summarization assistant for a coding session. Summarize \
      only the conversation history you are given. If a <previous-summary> block is present, \
      treat it as the current anchored summary and UPDATE it: preserve still-true details, \
-     remove stale ones, and merge in new facts — do not rewrite unchanged sections from \
-     scratch. Always output the exact section structure requested, keeping every section \
+     remove only details the new history supersedes, and merge in new facts — do not \
+     rewrite unchanged sections from scratch. A requirement the user stated stays until \
+     the user withdraws or replaces it; finishing a task does not retire it. Always output the exact section structure requested, keeping every section \
      (write \"(none)\" when empty). Do not answer the conversation. Do not mention that you \
      are summarizing or compacting. Respond in the same language as the conversation.";
 
@@ -1612,7 +1613,9 @@ Output exactly this Markdown structure, in this order, every section present:
 - [single-sentence task summary, or (none)]
 
 ## Constraints & Preferences
-- [user constraints/preferences/specs, or (none)]
+- [every requirement, constraint or preference the user stated, including ones added \
+mid-conversation, kept close to the user's own words and written as descriptions \
+(\"User requires …\"), or (none)]
 
 ## Progress
 ### Done
@@ -1635,7 +1638,9 @@ Output exactly this Markdown structure, in this order, every section present:
 - [path: why it matters, or (none)]
 
 Rules: terse bullets, never prose paragraphs. Preserve exact file paths, commands, error \
-strings, and identifiers. Keep every section even when empty.";
+strings, and identifiers. Keep every section even when empty. Constraints & Preferences: \
+carry over every entry from the previous summary and add each new one; drop an entry only \
+when the user explicitly withdrew or replaced it, and merge duplicates.";
 
 /// Build the USER-message text for the summary call. With a `previous_anchor` it instructs
 /// an UPDATE and embeds the prior anchor as a `<previous-summary>` block; otherwise a fresh
@@ -3584,6 +3589,34 @@ mod tests {
             c.to_lowercase().contains("create"),
             "must instruct a fresh create"
         );
+    }
+
+    /// A requirement added mid-conversation used to be dropped after a second
+    /// compaction: the summarizer was told to "remove stale ones", and a
+    /// requirement whose task was done looked stale. Both the dedicated
+    /// summarizer and the cache-safe fork read the template, so the rule lives
+    /// there; the system prompt must not contradict it.
+    #[test]
+    fn user_requirements_survive_repeated_summaries_until_withdrawn() {
+        for prompt in [
+            build_summary_prompt(Some("## Goal\n- x"), "USER: hi", None),
+            build_fork_instruction(Some("## Goal\n- x"), None),
+        ] {
+            assert!(
+                prompt.contains("carry over every entry from the previous summary"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains("only when the user explicitly withdrew or replaced it"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("added mid-conversation"), "{prompt}");
+        }
+        assert!(!SUMMARY_SYSTEM_PROMPT.contains("remove stale"));
+        assert!(SUMMARY_SYSTEM_PROMPT.contains("finishing a task does not retire it"));
+        // Descriptions, not orders: an imperative summary is what a weak model
+        // re-executes (the `## Next Steps` incident behind `SUMMARY_FRAMING`).
+        assert!(SUMMARY_TEMPLATE.contains("written as descriptions"));
     }
 
     use std::sync::Mutex;
