@@ -845,9 +845,7 @@ async fn model_setup_esc_leaves_for_the_composer() {
         .service::<atomcode_tui::plugin::ModelSetupSvc>()
         .expect("the setup service");
     let ui = mounted.ui.clone();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
     let wait_for = |expected: &'static str| {
         let term = term.clone();
         async move {
@@ -881,7 +879,8 @@ async fn model_setup_esc_leaves_for_the_composer() {
     tokio::time::timeout(Duration::from_secs(5), running)
         .await
         .expect("the screen exits")
-        .expect("the screen task ends cleanly");
+        .expect("the screen task does not panic")
+        .expect("the screen returns Ok");
 }
 
 /// `/proxy` on this screen does what it did on the classic one: the mode is
