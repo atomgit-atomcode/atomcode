@@ -1230,7 +1230,7 @@ impl Drop for SessionLeaseInner {
                 let _ = fs2::FileExt::unlock(file);
             }
             LeaseLock::Dir(dir) => {
-                let _ = fs::remove_dir_all(dir);
+                release_lock_dir(dir);
             }
         }
     }
@@ -5745,21 +5745,18 @@ impl StaleClaim {
             .open(&path)
         {
             Ok(mut file) => {
-                let _ =
-                    std::io::Write::write_all(&mut file, std::process::id().to_string().as_bytes());
+                let _ = std::io::Write::write_all(&mut file, owner_record().as_bytes());
                 Some(Self(path))
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 // A taker that crashed leaves the marker behind. Clear it only when
                 // its owner is gone; otherwise it is a live takeover to wait on.
-                let pid = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
-                if let Some(pid) = pid {
-                    if !pid_alive(pid) {
-                        let _ = fs::remove_file(&path);
-                        return Self::take(dir);
-                    }
+                // Same identity as the lock itself: a recycled pid must not keep a
+                // dead taker's marker alive forever.
+                let recorded = fs::read_to_string(&path).unwrap_or_default();
+                if !recorded.trim().is_empty() && !owner_record_alive(&recorded) {
+                    let _ = fs::remove_file(&path);
+                    return Self::take(dir);
                 }
                 None
             }
@@ -5815,11 +5812,84 @@ fn create_lock_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir(dir)?;
     // Written after the directory exists: an owner file that lags the lock is
     // read as "owner unknown", which is treated as held, never as free.
-    let _ = fs::write(dir.join("owner"), std::process::id().to_string());
+    let _ = fs::write(dir.join("owner"), owner_record());
     Ok(())
 }
 
-/// Whether the pid recorded in the lock directory is still running.
+/// What this process writes into a lock directory's `owner` file.
+///
+/// The pid **plus the instant that pid started**. A bare pid is not an identity:
+/// Android reuses numbers quickly, so a lock left by a killed instance reads as
+/// "alive" the moment the number comes back — and since the directory lock is
+/// the *only* lock on Android, that session can never be opened again. The start
+/// time turns the pair into an identity that a recycled pid cannot fake.
+fn owner_record() -> String {
+    match pid_start_time(std::process::id()) {
+        Some(started) => format!("{} {}", std::process::id(), started),
+        // No way to read it here (macOS, Windows): the record degrades to what
+        // it used to be, and `owner_record_alive` treats that as "cannot tell".
+        None => std::process::id().to_string(),
+    }
+}
+
+/// Whether the owner recorded in `text` is still that same live process.
+///
+/// "Cannot tell" always answers **alive**: stealing a lock from a running
+/// runtime corrupts a session, while refusing to take over a leftover only
+/// costs the person a retry.
+fn owner_record_alive(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let Some(pid) = parts.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+        return true;
+    };
+    if !pid_alive(pid) {
+        return false;
+    }
+    match parts.next().and_then(|started| started.parse::<u64>().ok()) {
+        Some(recorded) if recorded != 0 => match pid_start_time(pid) {
+            Some(actual) => actual == recorded,
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+/// Remove a lock directory this process owns — and only one it owns.
+///
+/// `Drop` used to remove the directory unconditionally. After a takeover that
+/// directory belongs to whoever took over, so the old owner would delete the new
+/// owner's lock and two runtimes would hold the same artifact. An unreadable
+/// owner file is treated as "not ours": a leftover lock is recovered by the
+/// takeover path, a wrongly deleted one is not.
+fn release_lock_dir(dir: &Path) {
+    let Ok(recorded) = fs::read_to_string(dir.join("owner")) else {
+        return;
+    };
+    if recorded.trim() != owner_record() {
+        return;
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// When `pid` started, in clock ticks since boot — `/proc/<pid>/stat` field 22.
+///
+/// Used only as an identity for pid-reuse detection, so any stable, comparable
+/// value will do; the parsing stops at the last `)` because the command name in
+/// field 2 may itself contain spaces and parentheses.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pid_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // Field 3 is the first one after the command name, so field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn pid_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether the owner recorded in the lock directory is still running.
 ///
 /// Unknown owner (missing or unparsable) counts as held: "I cannot tell" must
 /// never be turned into "steal it".
@@ -5827,10 +5897,7 @@ fn lock_dir_owner_alive(dir: &Path) -> bool {
     let Ok(text) = fs::read_to_string(dir.join("owner")) else {
         return true;
     };
-    match text.trim().parse::<u32>() {
-        Ok(pid) => pid_alive(pid),
-        Err(_) => true,
-    }
+    owner_record_alive(&text)
 }
 
 #[cfg(target_os = "linux")]
@@ -5904,7 +5971,7 @@ pub(crate) enum SessionLock {
 impl Drop for SessionLock {
     fn drop(&mut self) {
         if let SessionLock::Dir(dir) = self {
-            let _ = fs::remove_dir_all(dir);
+            release_lock_dir(dir);
         }
     }
 }
@@ -5945,7 +6012,7 @@ fn lock_session_dir(path: &Path, deadline: std::time::Instant) -> io::Result<Ses
     loop {
         match fs::create_dir(&dir) {
             Ok(()) => {
-                let _ = fs::write(dir.join("owner"), std::process::id().to_string());
+                let _ = fs::write(dir.join("owner"), owner_record());
                 return Ok(SessionLock::Dir(dir));
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
