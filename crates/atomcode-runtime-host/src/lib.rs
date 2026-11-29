@@ -1311,7 +1311,12 @@ fn to_mcp_detail(facts: atomcode_coding::McpRowFacts) -> atomcode_host_api::McpS
     }
 }
 
-fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
+/// The one translation from runtime events to the front end's vocabulary.
+///
+/// Public because a host that ships these events over a wire (the daemon, for a
+/// remote terminal) must translate them with this same code: two translations
+/// would sooner or later disagree about what the screen was told.
+pub fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
     match event {
         CodingRuntimeEvent::Agent(event) => Some(event),
         // Deferred questions are available through /goal questions and answer.
