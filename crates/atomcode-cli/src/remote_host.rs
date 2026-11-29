@@ -313,6 +313,39 @@ async fn read_sse(
 mod tests {
     use super::*;
 
+    /// No daemon, no local runtime: the screen must be told, not quietly given a
+    /// runtime of its own — two runtimes appending to one log would break it.
+    #[tokio::test]
+    async fn a_daemon_that_is_not_there_says_so_instead_of_starting_a_runtime() {
+        // Reserve a port and drop the listener: nothing is listening there.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+        let port = listener.local_addr().expect("probe address").port();
+        drop(listener);
+
+        let target = Target::resolve(&format!("http://127.0.0.1:{port}"), None)
+            .expect("a URL is taken as given");
+        let connection = attach(&target).expect("attaching itself does not block");
+        let mut events = connection.events;
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .expect("the stream must report within ten seconds")
+            .expect("the stream must say something");
+        match event {
+            AgentEvent::Error { message, code, .. } => {
+                assert_eq!(
+                    code.as_deref(),
+                    Some("daemon_unreachable"),
+                    "the failure is named as a daemon failure: {message}"
+                );
+                assert!(
+                    message.contains(&port.to_string()) || message.contains("unreachable"),
+                    "the message says what could not be reached: {message}"
+                );
+            }
+            other => panic!("expected an explicit error, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_bare_port_means_the_daemons_own_token_file() {
         let target = Target::resolve("65535", None).unwrap_err();

@@ -1950,6 +1950,21 @@ pub(crate) async fn host_events_stream(
                 .into_response();
         }
     };
+    // One window per session: this stream is the window's, and a second window
+    // asking for the same session is refused by name rather than silently folded
+    // into this one (two windows driving one runtime would interleave commands
+    // and each draw the other's turns).
+    let session_key = join.binding.session_id.clone();
+    let Some(attach) = crate::host_attach::claim(&session_key) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("session {session_key} is already open in another window"),
+                "session_id": session_key,
+            })),
+        )
+            .into_response();
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let mut receiver = join.receiver;
     for observation in &join.replay {
@@ -1958,6 +1973,9 @@ pub(crate) async fn host_events_stream(
         }
     }
     tokio::spawn(async move {
+        // Held for as long as this window's stream lives; released when it ends
+        // (the window went away, or fell too far behind).
+        let _attach = attach;
         loop {
             match receiver.recv().await {
                 Ok(observation) => {

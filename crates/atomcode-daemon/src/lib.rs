@@ -79,6 +79,10 @@ pub mod auth_token;
 /// binary (`--attach`) resolves a port to its daemon through this file, and the
 /// naming is the daemon's to state, not a client's to copy.
 pub mod daemon_token_file;
+/// One remote window per session (`--attach`): the long-lived event stream
+/// claims its session, and a second window asking for the same one is refused
+/// by name.
+mod host_attach;
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;
