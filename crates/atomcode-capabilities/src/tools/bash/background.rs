@@ -147,14 +147,14 @@ fn tail_of(text: &str, tail_chars: usize) -> String {
 ///
 /// The cut may land mid-sequence, in which case decoding yields at most one
 /// replacement character — or one dropped byte for a double-byte code page — at
-/// the front. That fragment does not reach the answer: the window still
-/// decodes to at least `chars` characters, so `tail_of` skips past it.
+/// the front. That fragment is at the front, not in the answer: `tail_of` keeps
+/// the last `chars` characters, so it skips past whatever the cut disturbed.
 ///
-/// **The window can be shorter than that, in one case.** A cut that lands
-/// inside a terminal escape sequence eats the rest of that sequence with it,
-/// so escape-dense output can decode to fewer characters than asked for. The
-/// answer is then shorter than the tail it should be, not garbled — the
-/// missing characters were escape sequences, not text.
+/// **The window can decode to fewer characters than asked for, in one case.**
+/// A cut that lands inside a terminal escape sequence eats the rest of that
+/// sequence with it, so escape-dense output can come out shorter than the tail
+/// it should be. The answer is then short, not garbled — what is missing was
+/// escape sequence, not text.
 fn tail_window(raw: &[u8], chars: usize) -> &[u8] {
     let keep = chars.saturating_mul(4).saturating_add(64);
     &raw[raw.len().saturating_sub(keep)..]
@@ -2568,6 +2568,10 @@ mod store_tests {
     /// A process that keeps running until it is told to stop.
     struct Scripted {
         chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Chunk>>,
+        /// The process itself is gone: `wait` returns, but the pipes it left
+        /// may still be open — which is the window the reader drains in.
+        exited: tokio_util::sync::CancellationToken,
+        /// Everything is closed: the pipes end too.
         finish: tokio_util::sync::CancellationToken,
     }
 
@@ -2582,7 +2586,10 @@ mod store_tests {
         }
 
         async fn wait(&self) -> Result<Exit, String> {
-            self.finish.cancelled().await;
+            tokio::select! {
+                _ = self.exited.cancelled() => {}
+                _ = self.finish.cancelled() => {}
+            }
             Ok(Exit {
                 code: Some(0),
                 signal: None,
@@ -2590,6 +2597,7 @@ mod store_tests {
         }
 
         async fn kill(&self) {
+            self.exited.cancel();
             self.finish.cancel();
         }
     }
@@ -2630,6 +2638,7 @@ mod store_tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let process = Arc::new(Scripted {
             chunks: tokio::sync::Mutex::new(rx),
+            exited: tokio_util::sync::CancellationToken::new(),
             finish: tokio_util::sync::CancellationToken::new(),
         });
         let world: Arc<dyn Shell> = Arc::new(ScriptedWorld(process.clone()));
@@ -2699,10 +2708,11 @@ mod store_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_in_the_exit_window_still_stops_the_tree() {
         let (id, process, _tx) = running_job("server &").await;
-        // The window, for real: the process is gone and the reader is waiting
-        // out its drain, so `finished` is not set and `left_running` is still
-        // false — the state the test is named after, not a stand-in for it.
-        process.finish.cancel();
+        // The window, for real: the process is gone but the pipes it left are
+        // still open, so the reader is waiting out its drain — `finished` is
+        // not set and `left_running` is still false. That is the state the
+        // test is named after.
+        process.exited.cancel();
         assert!(
             !store()
                 .lock()
@@ -2788,14 +2798,13 @@ mod store_tests {
             "the detail gives the last {DETAIL_TAIL_CHARS} characters"
         );
         assert!(
-            detail
-                .output_tail
-                .is_char_boundary(detail.output_tail.len()),
-            "and it ends on a character boundary"
-        );
-        assert!(
             detail.output_tail.chars().all(|c| c == '写'),
             "and it is whole characters, not halves: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
+        );
+        assert!(
+            !detail.output_tail.starts_with('\u{FFFD}'),
+            "and no fragment of a cut character leads it: {:?}",
             detail.output_tail.chars().take(3).collect::<String>()
         );
         assert_eq!(tail, detail.output_tail, "and it is the output that landed");

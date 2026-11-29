@@ -116,6 +116,14 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
     let mut app = start().await;
+    // The premise, checked here too: without it, a tree where neither row
+    // says anything would pass the assertion below.
+    assert_eq!(
+        said(&app).matches(ADVICE).count(),
+        2,
+        "both shell rows say this:\n{}",
+        said(&app)
+    );
     app.patch(
         &Layer::from_toml("[[patch]]\nid = \"tool-bash\"\ndisabled = true\n").expect("patch"),
     )

@@ -3989,10 +3989,20 @@ mod tests {
     }
 
     /// Today's stamp keeps the bare time — the date would be noise.
+    ///
+    /// The stamp is taken at noon rather than "now", so the reading cannot
+    /// fall across local midnight between the stamp and the comparison: a
+    /// stamp of midnight today would read as yesterday the moment after.
     #[test]
     fn a_stamp_from_today_is_just_the_time() {
-        let now = chrono::Local::now();
-        let at = now.timestamp_millis() as u64;
+        let today = chrono::Local::now().date_naive();
+        let noon = today
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let at = noon.timestamp_millis() as u64;
         assert_eq!(
             super::clock_of_with_date(at),
             super::clock_of(at),

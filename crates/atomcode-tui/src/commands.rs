@@ -820,9 +820,14 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             Ok(jobs) => {
                 let mut said = String::new();
                 for job in jobs {
+                    // The id goes through the same fence as the command: it
+                    // is foreign text like any other, and a row that escapes
+                    // its way onto the screen is a row the person cannot
+                    // copy an id out of.
+                    let job_id = crate::text::for_buffer(&job.job_id);
                     said.push_str(
                         &t(Msg::WorkRow {
-                            job_id: &job.job_id,
+                            job_id: &job_id,
                             // A list row is one row per job; a command written
                             // across lines would otherwise break that shape.
                             // The escapes go first: `one_line` turns a control
@@ -8441,6 +8446,26 @@ mod tests {
             "asked: {:?}",
             host.asked.lock().unwrap()
         );
+    }
+
+    /// A job that had already finished has nothing to stop — and the screen
+    /// says *that*, not that it stopped a tree which was already gone.
+    #[tokio::test]
+    async fn work_drop_says_when_there_was_nothing_to_stop() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-3".into(),
+                stopped: false,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-3", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkDroppedAlreadyFinished { job_id: "bg-3" }));
     }
 
     /// `/work see bg-2` reads one job — with what it wrote, which is the

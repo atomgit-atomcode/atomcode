@@ -2423,11 +2423,13 @@ mod tests {
                 // and only the detail carries output. A sample that filled it
                 // would contradict the contract the DTO documents.
                 HostReply::BackgroundJobs {
-                    jobs: vec![background_job_sample(
-                        BackgroundJobState::Running,
-                        false,
-                        "",
-                    )],
+                    jobs: vec![
+                        background_job_sample(BackgroundJobState::Running, false, ""),
+                        // `Killed` is the third state, and it is the one a
+                        // drop leaves behind — so it has to go over the wire
+                        // like the other two.
+                        background_job_sample(BackgroundJobState::Killed, false, ""),
+                    ],
                 },
                 HostReply::BackgroundJobDetail {
                     job: background_job_sample(
@@ -2439,6 +2441,13 @@ mod tests {
                 HostReply::BackgroundJobDropped {
                     job_id: "bg-7".into(),
                     stopped: true,
+                },
+                // The other half of the dropped reply: a job that had
+                // already finished. `stopped: false` is a shape of its own,
+                // and it is the one the screen reads as "nothing to stop".
+                HostReply::BackgroundJobDropped {
+                    job_id: "bg-8".into(),
+                    stopped: false,
                 },
             ])
             .collect();
