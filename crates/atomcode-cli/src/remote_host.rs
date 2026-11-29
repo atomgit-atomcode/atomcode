@@ -36,6 +36,10 @@ pub struct Target {
     base: String,
     token: Option<String>,
     session: Option<String>,
+    /// This window's own id. One session belongs to one window on the daemon,
+    /// and a reconnect has to be recognisable as the same one — a fresh id per
+    /// attempt would look like a second window and be refused.
+    client_id: String,
 }
 
 impl Target {
@@ -68,6 +72,7 @@ impl Target {
                 base: format!("http://127.0.0.1:{port}"),
                 token,
                 session,
+                client_id: uuid::Uuid::new_v4().to_string(),
             });
         }
         if !value.starts_with("http://") && !value.starts_with("https://") {
@@ -81,16 +86,22 @@ impl Target {
                 .ok()
                 .filter(|t| !t.is_empty()),
             session,
+            client_id: uuid::Uuid::new_v4().to_string(),
         })
     }
 
     fn url(&self, path: &str) -> String {
         let mut url = format!("{}{}", self.base, path);
+        let mut separator = if url.contains('?') { '&' } else { '?' };
         if let Some(session) = &self.session {
-            url.push_str(if url.contains('?') { "&" } else { "?" });
+            url.push(separator);
+            separator = '&';
             url.push_str("session_id=");
             url.push_str(&urlencode(session));
         }
+        url.push(separator);
+        url.push_str("client_id=");
+        url.push_str(&urlencode(&self.client_id));
         url
     }
 }
@@ -150,8 +161,19 @@ pub fn attach(target: &Target) -> Result<HostConnection, String> {
                     },
                 )
                 .await;
-            if let Err(error) = failed {
-                let _ = events_tx.send(daemon_said(&error));
+            match failed {
+                // Nothing broke: the daemon shut the stream down. Still said on
+                // the same channel — a screen must not go quiet about losing its
+                // runtime — but under its own code, not as a fault.
+                Ok(StreamEnd::Closed) => {
+                    let _ = events_tx.send(daemon_said_code(
+                        "daemon_closed",
+                        "the daemon closed the event stream; the session is no longer live",
+                    ));
+                }
+                Err(error) => {
+                    let _ = events_tx.send(daemon_said(&error));
+                }
             }
         });
     }
@@ -168,22 +190,52 @@ pub fn attach(target: &Target) -> Result<HostConnection, String> {
                 if let Some(token) = target.token.as_deref() {
                     request = request.bearer_auth(token);
                 }
-                if let Err(error) = async {
+                let outcome = async {
                     let response = request.send().await.map_err(|error| error.to_string())?;
-                    if !response.status().is_success() {
-                        let status = response.status();
-                        let body = response.text().await.unwrap_or_default();
-                        return Err(format!("{status}: {body}"));
+                    let status = response.status();
+                    let body: serde_json::Value = response
+                        .json()
+                        .await
+                        .map_err(|error| format!("{status}: unreadable answer ({error})"))?;
+                    if !status.is_success() {
+                        let message = body
+                            .get("error")
+                            .map(error_text)
+                            .unwrap_or_else(|| body.to_string());
+                        return Err(format!("{status}: {message}"));
                     }
-                    Ok::<(), String>(())
+                    // The daemon answers what this command produced at once in
+                    // the reply; the rest of the protocol arrives on the event
+                    // stream. Dropping these left a remote screen waiting for an
+                    // answer that had already been given.
+                    Ok::<Vec<AgentEvent>, String>(
+                        body.get("replies")
+                            .and_then(|replies| replies.as_array())
+                            .map(|replies| {
+                                replies
+                                    .iter()
+                                    .filter_map(|reply| {
+                                        serde_json::from_value::<AgentEvent>(reply.clone()).ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    )
                 }
-                .await
-                {
-                    // The command never reached the runtime, so say so instead of
-                    // letting the screen wait for a turn that was never asked for.
-                    let _ = events_tx.send(daemon_said(&format!(
-                        "the daemon did not take that command: {error}"
-                    )));
+                .await;
+                match outcome {
+                    Ok(replies) => {
+                        for reply in replies {
+                            let _ = events_tx.send(reply);
+                        }
+                    }
+                    Err(error) => {
+                        // The command never reached the runtime, so say so instead
+                        // of letting the screen wait for a turn nobody asked for.
+                        let _ = events_tx.send(daemon_said(&format!(
+                            "the daemon did not take that command: {error}"
+                        )));
+                    }
                 }
             }
         });
@@ -201,11 +253,40 @@ pub fn attach(target: &Target) -> Result<HostConnection, String> {
     })
 }
 
+/// The text of one `error` field from the daemon.
+///
+/// The wire spells it as `{"kind": …, "message": …}` (see `host_call`), and an
+/// older daemon may still say a bare string. Both are read so a version skew
+/// shows the message rather than a JSON blob.
+fn error_text(error: &serde_json::Value) -> String {
+    if let Some(text) = error.as_str() {
+        return text.to_string();
+    }
+    if let Ok(host_error) = serde_json::from_value::<HostError>(error.clone()) {
+        return format!("{host_error:?}");
+    }
+    let message = error.get("message").and_then(|m| m.as_str());
+    let kind = error.get("kind").and_then(|k| k.as_str());
+    match (kind, message) {
+        (Some(kind), Some(message)) => format!("{kind}: {message}"),
+        (Some(kind), None) => kind.to_string(),
+        (None, Some(message)) => message.to_string(),
+        (None, None) => error.to_string(),
+    }
+}
+
 fn daemon_said(message: &str) -> AgentEvent {
+    daemon_said_code("daemon_unreachable", message)
+}
+
+/// One failure line for the screen, under a code a reader can tell apart:
+/// `daemon_unreachable` is a break, `daemon_closed` is a daemon that shut down
+/// in the ordinary way.
+fn daemon_said_code(code: &str, message: &str) -> AgentEvent {
     AgentEvent::Error {
         message: message.to_string(),
         http_status: None,
-        code: Some("daemon_unreachable".into()),
+        code: Some(code.into()),
         retryable: None,
         retry_after_secs: None,
         ends_turn: false,
@@ -234,9 +315,15 @@ impl HostControl for RemoteControl {
             response.json().await.map_err(|error| HostError::Failed {
                 message: format!("daemon answered {status} with something unreadable: {error}"),
             })?;
-        if let Some(error) = value.get("error").and_then(|error| error.as_str()) {
+        if let Some(error) = value.get("error") {
+            // The daemon sends the contract's own error; a remote screen gets the
+            // same `Busy` / `NotFound` / `ProviderUnavailable` a local one does.
+            // An older daemon may still send text, so fall back to the text.
+            if let Ok(host_error) = serde_json::from_value::<HostError>(error.clone()) {
+                return Err(host_error);
+            }
             return Err(HostError::Failed {
-                message: error.to_string(),
+                message: error_text(error),
             });
         }
         serde_json::from_value(value).map_err(|error| HostError::Failed {
@@ -256,21 +343,34 @@ impl HostControl for RemoteControl {
                 }
             })
             .await;
-            if let Err(error) = failed {
-                tracing::warn!(%error, "host notice stream ended");
+            match failed {
+                // Notices are the secondary stream; a daemon that closed it is
+                // not news the screen needs a line about.
+                Ok(StreamEnd::Closed) => {
+                    tracing::debug!("host notice stream closed by the daemon");
+                }
+                Err(error) => tracing::warn!(%error, "host notice stream broke"),
             }
         });
         rx
     }
 }
 
+/// How a stream ended.
+enum StreamEnd {
+    /// The daemon closed it: nothing broke, the session is simply no longer
+    /// live over the wire.
+    Closed,
+}
+
 /// Read one SSE stream, handing each event's data to `on_data`.
+
 async fn read_sse(
     client: &reqwest::Client,
     url: &str,
     token: Option<&str>,
     mut on_data: impl FnMut(&str),
-) -> Result<(), String> {
+) -> Result<StreamEnd, String> {
     let mut request = client.get(url);
     if let Some(token) = token {
         request = request.bearer_auth(token);
@@ -306,7 +406,9 @@ async fn read_sse(
             }
         }
     }
-    Err("the daemon's event stream closed; reconnect with --attach".into())
+    // The stream ended without an error: a daemon shutting down, not a broken
+    // connection. Said as one, so a normal exit does not read like a fault.
+    Ok(StreamEnd::Closed)
 }
 
 #[cfg(test)]
@@ -356,10 +458,17 @@ mod tests {
     fn an_url_is_taken_as_given() {
         let target = Target::resolve("http://127.0.0.1:4318/", Some("s1".into())).unwrap();
         assert_eq!(target.base, "http://127.0.0.1:4318");
-        assert_eq!(
-            target.url("/host/events"),
-            "http://127.0.0.1:4318/host/events?session_id=s1"
+        let url = target.url("/host/events");
+        // The session, and which window is asking for it: one session belongs to
+        // one window on the daemon, and a reconnect has to be recognised.
+        assert!(
+            url.starts_with("http://127.0.0.1:4318/host/events?session_id=s1&client_id="),
+            "{url}"
         );
+        assert!(url.len() > "http://127.0.0.1:4318/host/events?session_id=s1&client_id=".len());
+        // Without a session the client id still travels, as the only parameter.
+        let bare = Target::resolve("http://127.0.0.1:4318", None).unwrap();
+        assert!(bare.url("/host/command").contains("?client_id="));
     }
 
     #[test]

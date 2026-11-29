@@ -1554,6 +1554,71 @@ impl SessionManager {
         atomic_write(&path, &bytes)
     }
 
+    /// The pictures for several facts at once.
+    ///
+    /// Opening a session used to ask for one file per image-carrying fact, each
+    /// re-validating the id and re-stating the directory. This validates once,
+    /// lists the directory once, and reads only the sequences asked for — the
+    /// directory is the index, so the entries it does not need cost one
+    /// `read_dir` step each rather than a failed `open`.
+    pub fn read_tool_images_many(
+        &self,
+        id: &str,
+        seqs: &[u64],
+    ) -> SessionResult<HashMap<u64, Vec<atomcode_kernel::message::ImageContent>>> {
+        let mut found = HashMap::new();
+        if seqs.is_empty() {
+            return Ok(found);
+        }
+        let dir = self.path_for(id, "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+            Err(e) => return Err(io_at(&dir, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Ok(_) => {}
+        }
+        let mut wanted: HashMap<u64, ()> = seqs.iter().map(|seq| (*seq, ())).collect();
+        for entry in fs::read_dir(&dir).map_err(|e| io_at(&dir, e))? {
+            let entry = entry.map_err(|e| io_at(&dir, e))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".image") else {
+                continue;
+            };
+            let Ok(seq) = stem.parse::<u64>() else {
+                continue;
+            };
+            if wanted.remove(&seq).is_none() {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .map_err(|e| io_at(&path, e))?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: format!("{}: tool image is a link", path.display()),
+                });
+            }
+            let bytes = read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES)?;
+            let saved: super::presentation::ToolImages = deserialize(&bytes, "tool images")?;
+            found.insert(seq, saved.images);
+            if wanted.is_empty() {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
     /// The pictures one tool call produced, kept beside the log.
     ///
     /// The log records the FACT (a tool produced pictures) and the count; the
