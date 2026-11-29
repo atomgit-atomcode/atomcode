@@ -1616,6 +1616,11 @@ pub(crate) struct LiveStreamQuery {
     pub recent: bool,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Which window is asking, for the host endpoints (`--attach`): one session
+    /// belongs to one window, and a reconnect must be recognised as the same
+    /// one. `/live` ignores it.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 fn serialize_scoped_live_event(session_id: String, event: &LiveWireEvent) -> String {
@@ -1673,7 +1678,7 @@ pub(crate) async fn live_stream(
     axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
 ) -> impl IntoResponse {
     let working_dir = { state.project.read().await.working_dir.clone() };
-    let sid = parse_session_id(q.session_id);
+    let sid = parse_session_id(q.session_id.clone());
     let join = match crate::native_live::ensure_headless_runtime(
         live_current_working_dir(&working_dir),
         state.telemetry.clone(),
@@ -1931,7 +1936,7 @@ pub(crate) async fn host_events_stream(
     axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
 ) -> impl IntoResponse {
     let working_dir = { state.project.read().await.working_dir.clone() };
-    let sid = parse_session_id(q.session_id);
+    let sid = parse_session_id(q.session_id.clone());
     let join = match crate::native_live::ensure_headless_runtime(
         live_current_working_dir(&working_dir),
         state.telemetry.clone(),
@@ -1950,12 +1955,16 @@ pub(crate) async fn host_events_stream(
                 .into_response();
         }
     };
-    // One window per session: this stream is the window's, and a second window
-    // asking for the same session is refused by name rather than silently folded
-    // into this one (two windows driving one runtime would interleave commands
-    // and each draw the other's turns).
+    // One window per session: this stream is the window's, and a *different*
+    // window asking for the same session is refused by name rather than silently
+    // folded into this one (two windows driving one runtime would interleave
+    // commands and each draw the other's turns). The same window reconnecting
+    // takes its session back immediately.
+    let Some(client) = host_client(&q) else {
+        return host_client_missing();
+    };
     let session_key = join.binding.session_id.clone();
-    let Some(attach) = crate::host_attach::claim(&session_key) else {
+    let Some(attach) = crate::host_attach::claim(&session_key, &client) else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -1977,7 +1986,16 @@ pub(crate) async fn host_events_stream(
         // (the window went away, or fell too far behind).
         let _attach = attach;
         loop {
-            match receiver.recv().await {
+            // A window that vanished is noticed here, not only when the next
+            // event happens to flow: without this, an idle session stayed
+            // claimed by a socket nobody was reading, and the window that came
+            // back was refused its own session.
+            let observed = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                observed = receiver.recv() => observed,
+            };
+            match observed {
                 Ok(observation) => {
                     if let crate::live_hub::LiveViewEvent::Runtime(event) = &observation.event {
                         push_host_event(&tx, observation.cursor, event);
@@ -2010,6 +2028,47 @@ pub(crate) async fn host_events_stream(
                 .text("ping"),
         )
         .into_response()
+}
+
+/// Which window is asking. Required by the host endpoints: a session belongs to
+/// one window, and a reconnect has to be recognisable as the same one.
+fn host_client(q: &LiveStreamQuery) -> Option<String> {
+    q.client_id
+        .clone()
+        .map(|client| client.trim().to_string())
+        .filter(|client| !client.is_empty())
+}
+
+fn host_client_missing() -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({
+            "error": "the host endpoints need client_id: one session belongs to one window",
+        })),
+    )
+        .into_response()
+}
+
+/// Refuse a command from a window that does not own the session.
+///
+/// The window must have opened the event stream first (that is what claims the
+/// session). A window that lost the race for it gets a refusal instead of
+/// quietly acting on someone else's turn.
+fn host_owns(q: &LiveStreamQuery, session: &str) -> Result<(), axum::response::Response> {
+    let Some(client) = host_client(q) else {
+        return Err(host_client_missing());
+    };
+    if crate::host_attach::held_by(session, &client) {
+        return Ok(());
+    }
+    Err((
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!("session {session} is not open in this window; open its event stream first"),
+            "session_id": session,
+        })),
+    )
+        .into_response())
 }
 
 /// Translate one runtime event with the host adapter's `translate` and queue it
@@ -2054,7 +2113,10 @@ pub(crate) struct HostCommandReply {
 
 #[derive(serde::Serialize)]
 pub(crate) struct HostCommandError {
-    pub code: String,
+    /// The kernel's own refusal, serialised as itself: `unavailable`,
+    /// `not_running`, `busy` … mean the same thing to a remote screen as to one
+    /// in this process.
+    pub code: atomcode_kernel::event::CommandError,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -2067,6 +2129,7 @@ pub(crate) struct HostCommandError {
 /// back on `/host/events`.
 pub(crate) async fn host_command(
     State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
     Json(req): Json<HostCommandReq>,
 ) -> impl IntoResponse {
     let working_dir = { state.project.read().await.working_dir.clone() };
@@ -2098,6 +2161,11 @@ pub(crate) async fn host_command(
                 .into_response();
         }
     };
+    // Only the window that owns this session may drive it: a window that lost
+    // the race for the stream must not stop, steer or answer someone else's turn.
+    if let Err(refused) = host_owns(&q, &join.binding.session_id) {
+        return refused;
+    }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (command, receipt) = match req.command {
         atomcode_kernel::event::AgentCommand::Tagged { id, command } => (*command, Some(id)),
@@ -2119,10 +2187,7 @@ pub(crate) async fn host_command(
         },
         Err((code, message)) => HostCommandReply {
             turn: None,
-            error: Some(HostCommandError {
-                code: format!("{code:?}"),
-                message,
-            }),
+            error: Some(HostCommandError { code, message }),
             replies,
         },
     };
@@ -2142,6 +2207,7 @@ pub(crate) struct HostCallReq {
 /// nothing about settings, sessions or approvals is spelled twice.
 pub(crate) async fn host_call(
     State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
     Json(req): Json<HostCallReq>,
 ) -> impl IntoResponse {
     use atomcode_host_api::HostControl;
@@ -2171,13 +2237,17 @@ pub(crate) async fn host_call(
         )
             .into_response();
     };
+    // A settings write, a model switch or an approval answer belongs to the
+    // window that owns the session.
+    if let Err(refused) = host_owns(&q, &join.binding.session_id) {
+        return refused;
+    }
     match control.call(req.command).await {
         Ok(reply) => (StatusCode::OK, Json(reply)).into_response(),
-        Err(error) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "error": format!("{error:?}") })),
-        )
-            .into_response(),
+        // The contract's own error, serialised as itself: a remote screen gets
+        // the same `Busy` / `NotFound` / `ProviderUnavailable` a local one does,
+        // not a Debug string it has to guess at.
+        Err(error) => (StatusCode::OK, Json(serde_json::json!({ "error": error }))).into_response(),
     }
 }
 
@@ -2197,7 +2267,7 @@ pub(crate) async fn host_notices_stream(
         state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(live_current_approval_mode()),
-        parse_session_id(q.session_id),
+        parse_session_id(q.session_id.clone()),
     )
     .await
     {
@@ -2214,6 +2284,25 @@ pub(crate) async fn host_notices_stream(
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "this session is not a daemon-owned runtime" })),
+        )
+            .into_response();
+    };
+    let Some(client) = host_client(&q) else {
+        return host_client_missing();
+    };
+    // Same claim as the event stream, keyed by the same window: a window opens
+    // both streams, and either may arrive first. A *different* window is refused
+    // here too, so it cannot eavesdrop on someone else's session.
+    let Some(_attach) = crate::host_attach::claim(&join.binding.session_id, &client) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "session {} is already open in another window",
+                    join.binding.session_id
+                ),
+                "session_id": join.binding.session_id,
+            })),
         )
             .into_response();
     };

@@ -1225,6 +1225,9 @@ impl SessionManager {
         };
         let mut header = None;
         let mut events = Vec::new();
+        // Which facts carried pictures, by position: read back in one pass after
+        // the log is parsed, instead of one directory stat per fact.
+        let mut picture_facts: Vec<(usize, u64)> = Vec::new();
         for (index, raw) in complete.split(|b| *b == b'\n').enumerate() {
             if raw.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -1245,17 +1248,10 @@ impl SessionManager {
                     // The pictures a tool result carried live beside the log.
                     // Put them back, so the fact a reader sees is the fact the
                     // model saw — the model IS shown a tool's pictures, so this
-                    // is not a display-only attachment.
+                    // is not a display-only attachment. Collected here, fetched
+                    // in one pass below.
                     if line.image_count.is_some_and(|count| count > 0) {
-                        if let Some(saved) = self.read_tool_images(id, seq)? {
-                            if let atomcode_kernel::session::SessionEvent::ToolResultLogged {
-                                images,
-                                ..
-                            } = &mut event
-                            {
-                                *images = saved.images;
-                            }
-                        }
+                        picture_facts.push((events.len(), seq));
                     }
                     events.push(LoggedEvent {
                         seq,
@@ -1268,6 +1264,20 @@ impl SessionManager {
                         kind: "session events",
                         message: format!("{}:{}: not a record", path.display(), index + 1),
                     })
+                }
+            }
+        }
+        if !picture_facts.is_empty() {
+            let seqs: Vec<u64> = picture_facts.iter().map(|(_, seq)| *seq).collect();
+            let mut saved = self.read_tool_images_many(id, &seqs)?;
+            for (position, seq) in picture_facts {
+                let Some(pictures) = saved.remove(&seq) else {
+                    continue;
+                };
+                if let atomcode_kernel::session::SessionEvent::ToolResultLogged { images, .. } =
+                    &mut events[position].event
+                {
+                    *images = pictures;
                 }
             }
         }
@@ -1337,8 +1347,20 @@ impl SessionManager {
                 continue;
             }
             let Some(seq) = value.get("seq").and_then(serde_json::Value::as_u64) else {
-                out.extend_from_slice(line);
-                continue;
+                // Version 16 promises "a tool result's pictures live beside the
+                // log". A line with pictures and no sequence number cannot keep
+                // that promise, and skipping it would write the version into the
+                // header while leaving the bytes inline — a file that lies about
+                // itself. Refuse instead; the log is still readable as it is.
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!(
+                        "{}:{}: a tool result has pictures but no sequence number; \
+                         refusing to migrate it into the sidecar",
+                        path.display(),
+                        index + 1
+                    ),
+                });
             };
             let pictures = value
                 .get("event")
