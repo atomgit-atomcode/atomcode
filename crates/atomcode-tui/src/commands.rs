@@ -845,7 +845,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
         // `see` is the word a person types to read one; `show` is the other
         // word for the same gesture, and both land on it.
         "see" | "show" => {
-            let job_id = rest.trim();
+            // `rest` was trimmed when it was taken; trimming it again is a
+            // no-op that only makes the reader wonder what it was for.
+            let job_id = rest;
             if job_id.is_empty() {
                 return Outcome::Refused(t(Msg::WorkUsage).into_owned());
             }
@@ -863,7 +865,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // is where the whole command belongs, so unlike the list
                     // row it is not squeezed onto one line.
                     let command = crate::text::for_buffer(&job.command);
-                    let mut said = match crate::content::clock_of(job.started_at) {
+                    let mut said = match crate::content::clock_of_with_date(job.started_at) {
                         Some(started) => t(Msg::WorkDetail {
                             job_id: &job.job_id,
                             command: &command,
@@ -902,7 +904,8 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             }
         }
         "drop" => {
-            let job_id = rest.trim();
+            // Already trimmed when it was taken.
+            let job_id = rest;
             if job_id.is_empty() {
                 return Outcome::Refused(t(Msg::WorkUsage).into_owned());
             }

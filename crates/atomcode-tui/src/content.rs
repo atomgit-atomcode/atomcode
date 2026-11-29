@@ -3472,6 +3472,33 @@ pub fn clock_of(at_ms: u64) -> Option<String> {
         .map(|t| t.format("%H:%M").to_string())
 }
 
+/// A stamp as the local wall clock reads it, with the date when the date is
+/// what tells two moments apart.
+///
+/// `clock_of` answers "what time", and a `HH:MM` is enough for a turn that
+/// ended minutes ago. It is not enough for a job that started yesterday: read
+/// as a bare `HH:MM`, yesterday's afternoon reads as today's afternoon, and
+/// the person cannot tell a job that has been running for a day from one that
+/// started an hour ago.
+///
+/// So the date joins the time whenever the two are not the same day — the
+/// same shape the session list already uses for its own timestamps.
+pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
+    use chrono::TimeZone;
+    if at_ms == 0 {
+        return None;
+    }
+    let stamp = chrono::Local
+        .timestamp_millis_opt(i64::try_from(at_ms).ok()?)
+        .single()?;
+    let now = chrono::Local::now();
+    if stamp.date_naive() == now.date_naive() {
+        Some(stamp.format("%H:%M").to_string())
+    } else {
+        Some(stamp.format("%m-%d %H:%M").to_string())
+    }
+}
+
 /// What one turn cost, as its own facts recorded it.
 ///
 /// Folded by whoever owns those facts and handed here as a value: the block
@@ -3943,6 +3970,43 @@ impl Content for TurnEndBlock {
 
 #[cfg(test)]
 mod tests {
+    /// A stamp from another day says which day: a bare `HH:MM` would read
+    /// yesterday's afternoon as today's.
+    #[test]
+    fn a_stamp_from_another_day_carries_the_date() {
+        let now = chrono::Local::now();
+        let yesterday = now - chrono::Duration::days(1);
+        let at = yesterday.timestamp_millis() as u64;
+        let said = super::clock_of_with_date(at).expect("a real stamp reads");
+        assert!(
+            said.contains(&yesterday.format("%m-%d").to_string()),
+            "the date is what tells two moments apart: {said}"
+        );
+        assert!(
+            said.ends_with(&yesterday.format("%H:%M").to_string()),
+            "{said}"
+        );
+    }
+
+    /// Today's stamp keeps the bare time — the date would be noise.
+    #[test]
+    fn a_stamp_from_today_is_just_the_time() {
+        let now = chrono::Local::now();
+        let at = now.timestamp_millis() as u64;
+        assert_eq!(
+            super::clock_of_with_date(at),
+            super::clock_of(at),
+            "same day, same reading"
+        );
+    }
+
+    /// A stamp that carried no time reads as no time, in both helpers.
+    #[test]
+    fn a_stamp_with_no_time_reads_as_no_time() {
+        assert_eq!(super::clock_of_with_date(0), None);
+        assert_eq!(super::clock_of(0), None);
+    }
+
     #[test]
     fn flatten_matches_whitespace_join_for_empty_and_unicode_input() {
         let pieces = [

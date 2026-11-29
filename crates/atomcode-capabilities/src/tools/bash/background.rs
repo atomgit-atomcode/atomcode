@@ -147,8 +147,14 @@ fn tail_of(text: &str, tail_chars: usize) -> String {
 ///
 /// The cut may land mid-sequence, in which case decoding yields at most one
 /// replacement character — or one dropped byte for a double-byte code page — at
-/// the front. That does not reach the answer: the window still decodes to at
-/// least `chars` characters, so `tail_of` skips past it.
+/// the front. That fragment does not reach the answer: the window still
+/// decodes to at least `chars` characters, so `tail_of` skips past it.
+///
+/// **The window can be shorter than that, in one case.** A cut that lands
+/// inside a terminal escape sequence eats the rest of that sequence with it,
+/// so escape-dense output can decode to fewer characters than asked for. The
+/// answer is then shorter than the tail it should be, not garbled — the
+/// missing characters were escape sequences, not text.
 fn tail_window(raw: &[u8], chars: usize) -> &[u8] {
     let keep = chars.saturating_mul(4).saturating_add(64);
     &raw[raw.len().saturating_sub(keep)..]
@@ -2692,14 +2698,22 @@ mod store_tests {
     /// command exists to prevent.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_in_the_exit_window_still_stops_the_tree() {
-        let (id, _process, _tx) = running_job("server &").await;
-        {
-            let guard = store().lock().unwrap();
-            let job = guard.get(&id).expect("the job is on the list");
-            // The window: the drain has not timed out yet, so this is still
-            // false even though a child may be running.
-            job.shared.left_running.store(false, Ordering::Release);
-        }
+        let (id, process, _tx) = running_job("server &").await;
+        // The window, for real: the process is gone and the reader is waiting
+        // out its drain, so `finished` is not set and `left_running` is still
+        // false — the state the test is named after, not a stand-in for it.
+        process.finish.cancel();
+        assert!(
+            !store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .finished
+                .load(Ordering::Acquire),
+            "the reader has not finished yet"
+        );
         assert_eq!(
             drop_job(&id),
             Some(DropOutcome::Dropped),

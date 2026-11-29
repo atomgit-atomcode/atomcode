@@ -937,7 +937,7 @@ pub enum Msg<'a> {
     WorkUsage,
     /// 一个后台任务都没有。
     WorkEmpty,
-    /// 列表的一行:任务 id、命令、状态。
+    /// 列表的一行:任务 id、状态、命令。
     WorkRow {
         job_id: &'a str,
         command: &'a str,

@@ -30,12 +30,13 @@ fn _isolate_atomcode_home() {
 /// The exclusion is the honest way to get there: the rows really do claim the
 /// same names, and a tree that has both would be one the catalog refuses.
 fn tree() -> ConfigTree {
+    // The base bundle already mounts `tool-bash-world` and has `tool-bash`
+    // present but disabled; this tree enables the second one as well, which
+    // is the arrangement the test needs.
     let rows = r#"
-[[insert]]
-name = "tool-bash-world"
-
-[[insert]]
-name = "tool-bash"
+[[patch]]
+id = "tool-bash"
+disabled = false
 
 [[patch]]
 id = "tools"
@@ -47,7 +48,7 @@ name = "llm-replay"
 config = { script = [{ text = "ok" }] }
 "#;
     ConfigTree::from_layers([
-        bundle::infra().expect("infra"),
+        bundle::base().expect("base"),
         Layer::from_toml(rows).expect("rows"),
     ])
     .expect("tree")
@@ -96,9 +97,13 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
     .await
     .expect("a patch that disables one row");
 
-    assert!(
-        said(&app).contains(ADVICE),
-        "the row that stayed still says it:\n{}",
+    // **Once**, not twice: the row that left took its own words with it, and
+    // the row that stayed kept its own. A `contains` here would pass even if
+    // the departing row's sentence were still there.
+    assert_eq!(
+        said(&app).matches(ADVICE).count(),
+        1,
+        "the row that stayed still says it, and only it:\n{}",
         said(&app)
     );
 }
@@ -117,9 +122,10 @@ async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
     .await
     .expect("a patch that disables one row");
 
-    assert!(
-        said(&app).contains(ADVICE),
-        "the row that stayed still says it:\n{}",
+    assert_eq!(
+        said(&app).matches(ADVICE).count(),
+        1,
+        "the row that stayed still says it, and only it:\n{}",
         said(&app)
     );
 }
