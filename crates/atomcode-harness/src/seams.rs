@@ -763,6 +763,15 @@ impl Descriptions {
     }
 
     /// Everything said under `aspect`, for the agent whose context is `asking`.
+    ///
+    /// **One sentence, once.** Two rows that say the same thing — the twins
+    /// that share a table, say — would otherwise put the same paragraph in
+    /// front of the model twice. The model reads the first one and the second
+    /// is noise; and a person reading `describe_self` sees the build
+    /// repeating itself.
+    ///
+    /// The first occurrence wins, and the entries are in rank order, so the
+    /// sentence that is kept is the one the ranking prefers.
     pub fn render(&self, aspect: Aspect, asking: &Context) -> Vec<String> {
         // Taken out of the lock first: a live description reads live state, and
         // must not do it while holding what a row unloading right now needs.
@@ -777,10 +786,18 @@ impl Descriptions {
                 Said::Live(describe) => Err(describe.clone()),
             })
             .collect();
+        let mut seen: Vec<String> = Vec::new();
         said.into_iter()
             .filter_map(|s| match s {
                 Ok(text) => Some(text),
                 Err(describe) => describe(asking),
+            })
+            .filter(|text| {
+                if seen.iter().any(|said| said == text) {
+                    return false;
+                }
+                seen.push(text.clone());
+                true
             })
             .collect()
     }

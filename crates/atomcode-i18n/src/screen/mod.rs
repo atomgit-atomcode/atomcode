@@ -106,6 +106,11 @@ mod tests {
             !filled.contains("{user_dir}") && filled.contains("/tmp/user"),
             "the build's own placeholders are filled: {filled}"
         );
+        // **Put the directories back.** They are process-wide, and the lock
+        // restores the locale only — a later test in the same process would
+        // otherwise see this one's paths and fail for a reason that has
+        // nothing to do with what it checks.
+        crate::runtime::set_dirs("", "");
     }
 
     /// `/keys` 的两列表格（经典界面同款式）：两种语言各自成立，英文表里不许

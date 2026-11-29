@@ -13,7 +13,7 @@
 //! share an id: a tree that has both, and then loses one, must still be able
 //! to tell the model about `/work`.
 
-use atomcode_harness::seams::{Aspect, OperationsSvc};
+use atomcode_harness::seams::OperationsSvc;
 use atomcode_harness::{bundle, plugins};
 use atomcode_plexus::{App, ConfigTree, Layer};
 
@@ -74,15 +74,6 @@ async fn start() -> App {
     let mut app = App::new(plugins::catalog(), tree());
     app.start().await.expect("must mount");
     app
-}
-
-/// What the rows say about themselves.
-fn said(app: &App) -> String {
-    let ctx = app.context();
-    ctx.service::<OperationsSvc>()
-        .unwrap()
-        .render(Aspect::Operations, &ctx)
-        .join("\n")
 }
 
 /// The topic ids the rows registered under.

@@ -82,6 +82,10 @@ pub enum JobState {
     /// Still going.
     Running,
     /// The command ended on its own; the code is the shell's own.
+    ///
+    /// **Or `128 + signal`** when an external signal ended it (the shell
+    /// convention), so a signaled job is distinguishable from one that called
+    /// `exit(0)`.
     Exited(i32),
     /// Stopped — through `bash_kill`.
     ///
@@ -173,34 +177,41 @@ struct OutputWindow {
 /// most 4 bytes, so at most 3 of them can end up before the window.
 const CUT_FRAGMENT_BYTES: usize = 3;
 
-/// Decode a window, dropping a replacement character that the **cut** caused.
+/// Decode a window, starting where the text really starts.
 ///
 /// The window may start in the middle of a character, and a lossy decode says
-/// so with one replacement character at the front. That fragment is the cut's
-/// doing, not the job's output.
+/// so with a replacement character at the front — one per invalid byte, so a
+/// character cut in three can leave three of them. Counting them and cutting
+/// that many off would be guessing.
 ///
-/// But a job really can write a byte that decodes to nothing, and *that*
-/// replacement character is real output. So the fragment is recognised by
-/// decoding the bytes before the window as well: if they pair with the
-/// window's first bytes into a whole character, the fragment was the cut's
-/// doing and it goes; if they do not, the replacement character was in the
-/// output all along, and it stays.
+/// Instead the window is **started earlier** until the text begins with a real
+/// character: the bytes before it are tried one, two and three at a time (a
+/// UTF-8 character is at most 4 bytes, so a cut leaves at most 3 behind), and
+/// the first candidate whose decode starts with a character is the one the
+/// text really begins with.
+///
+/// If no candidate works, the replacement character was the job's own — a job
+/// really can write a byte that decodes to nothing — and it stays: it is
+/// output, not a fragment of the cut.
 fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
     let text = super::sanitize_terminal_output(&world.decode(window));
     if before.is_empty() || !text.starts_with('\u{FFFD}') {
         return text;
     }
-    let mut with_prev = Vec::with_capacity(before.len() + window.len());
-    with_prev.extend_from_slice(before);
-    with_prev.extend_from_slice(window);
-    let wider = super::sanitize_terminal_output(&world.decode(&with_prev));
-    if wider.starts_with('\u{FFFD}') {
-        // The bytes before did not complete anything: the replacement
-        // character was the job's own.
-        text
-    } else {
-        text.strip_prefix('\u{FFFD}').unwrap_or(&text).to_owned()
+    for k in 1..=before.len().min(CUT_FRAGMENT_BYTES) {
+        let mut with_prev = Vec::with_capacity(k + window.len());
+        with_prev.extend_from_slice(&before[before.len() - k..]);
+        with_prev.extend_from_slice(window);
+        let wider = super::sanitize_terminal_output(&world.decode(&with_prev));
+        if !wider.starts_with('\u{FFFD}') {
+            // Starting a little earlier made the character whole: the text
+            // begins there.
+            return wider;
+        }
     }
+    // No earlier start makes sense: the replacement character was the job's
+    // own.
+    text
 }
 
 /// The last `chars` characters of a job's output, decoded with its world's

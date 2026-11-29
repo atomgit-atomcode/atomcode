@@ -3413,7 +3413,7 @@ impl HostControl for RuntimeControl {
                 match session_disk(move || Ok(drop_job(&id))).await? {
                     Some(outcome) => Ok(HostReply::BackgroundJobDropped {
                         job_id,
-                        stopped: outcome == DropOutcome::Dropped,
+                        stopped: stopped_by(outcome),
                     }),
                     None => Err(HostError::NotFound),
                 }
@@ -3429,6 +3429,20 @@ impl HostControl for RuntimeControl {
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
     }
+}
+
+/// Whether a drop had something left to stop.
+///
+/// The contract's `stopped` answers "was there still something running that
+/// the drop had to signal" — not "was a process killed". A job whose reader
+/// had already finished had nothing left running, and saying so is different
+/// from claiming a tree came down.
+///
+/// A function rather than an inline comparison: the direction of that
+/// comparison *is* the contract, and a comparison nobody can call is a
+/// comparison nobody can check.
+fn stopped_by(outcome: DropOutcome) -> bool {
+    outcome == DropOutcome::Dropped
 }
 
 /// The host's own job, in the contract's shape.
@@ -3956,16 +3970,13 @@ mod tests {
     /// the other way round would show every stopped job as "nothing to stop".
     #[test]
     fn a_drop_says_whether_there_was_anything_left_to_stop() {
-        assert_ne!(
-            DropOutcome::Dropped,
-            DropOutcome::AlreadyFinished,
-            "the two outcomes must be different values to compare against"
-        );
-        // The comparison the host makes, spelled out.
-        assert!(DropOutcome::Dropped == DropOutcome::Dropped, "stopped");
         assert!(
-            !(DropOutcome::AlreadyFinished == DropOutcome::Dropped),
-            "already finished is not stopped"
+            stopped_by(DropOutcome::Dropped),
+            "something was still running, so there was something to stop"
+        );
+        assert!(
+            !stopped_by(DropOutcome::AlreadyFinished),
+            "nothing was running, so there was nothing to stop"
         );
     }
 

@@ -912,7 +912,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 // `/work drop` may have taken this one since. Say that the
                 // job is gone — the session has nothing to do with it.
                 Err(HostError::NotFound) => Outcome::Refused(
-                    t(Msg::WorkNoSuchJob {
+                    t_verbatim(Msg::WorkNoSuchJob {
                         job_id: &crate::text::for_buffer(job_id),
                     })
                     .into_owned(),
