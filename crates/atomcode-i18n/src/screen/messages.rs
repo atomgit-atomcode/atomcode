@@ -2213,6 +2213,24 @@ pub enum Msg<'a> {
     },
     QuotaAvailableContinueManually,
     QuotaRefreshCheckingCurrentConfig,
+    // ── the CodingPlan model list, refreshed in the background ──
+    CpRefreshUpdated {
+        detail: &'a str,
+    },
+    CpRefreshAdded {
+        models: &'a str,
+    },
+    CpRefreshRemoved {
+        models: &'a str,
+    },
+    CpRefreshSwitched {
+        to: &'a str,
+    },
+    CpRefreshReloadAfterTask,
+    CpRefreshReloadFailed {
+        error: &'a str,
+    },
+    CpRefreshDetailJoiner,
     GoalQuotaWaiting {
         secs: u64,
     },

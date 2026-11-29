@@ -37,6 +37,7 @@ pub mod project_setup;
 pub mod relay;
 pub mod tui_bg;
 pub mod tui_changelog;
+mod tui_codingplan_refresh;
 pub mod tui_command_meter;
 mod tui_gc;
 pub mod tui_git_auth;
@@ -309,6 +310,7 @@ pub mod tui_front {
             crate::tui_resume::row_layer(),
             crate::tui_bg::row_layer(),
             crate::tui_login::row_layer(),
+            crate::tui_codingplan_refresh::row_layer(),
             crate::tui_git_auth::row_layer(),
             // Grape consent is not deployed on the public cloud yet. Keep its
             // TUI command unmounted until the service is ready.
@@ -355,6 +357,9 @@ pub mod tui_front {
                 model_setup,
                 config_path: config_path.clone(),
                 telemetry: telemetry.clone(),
+            }),
+            Arc::new(crate::tui_codingplan_refresh::CodingPlanRefreshRow {
+                config_path: config_path.clone(),
             }),
             Arc::new(crate::tui_git_auth::GitAuthRow {
                 user_dir: atomcode_coding::config::product_dirs_from_env()
