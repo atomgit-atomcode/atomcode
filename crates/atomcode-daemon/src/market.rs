@@ -62,6 +62,12 @@ struct Settings {
     /// LFS 包体的媒体基址；缺省时退回 `base`（普通文件仓库就是这样）。
     media: Option<Base>,
     ttl: Duration,
+    /// 允许用明文 `http` 抓清单与包体。
+    ///
+    /// 默认关：市场给出的 sha256 和包体走同一条链路，能改包体的中间人也就能改摘要，
+    /// 而市场装的是会 `dlopen` 进 agent 进程的代码（helper 还是一条 APK）。自建在
+    /// 局域网上的源是它唯一的理由，且必须由人显式写进配置——不做自动降级。
+    allow_http: bool,
 }
 
 impl Settings {
@@ -83,12 +89,32 @@ impl Settings {
             base: Base::parse(&base),
             media,
             ttl: DEFAULT_TTL,
+            allow_http: config_market_flag("allow_http").unwrap_or(false),
         })
+    }
+
+    /// 明文源只有在人显式开了口子时才放行。
+    fn plaintext_allowed(&self, location: &str) -> Result<(), String> {
+        if !location.starts_with("http://") || self.allow_http {
+            return Ok(());
+        }
+        Err(format!(
+            "市场源必须是 https：{location}（摘要与包体同路传输；自建源要明文，\
+             在 config.toml 的 [market] 里写 allow_http = true）"
+        ))
     }
 }
 
 fn config_market_base() -> Option<String> {
     config_market_key("base")
+}
+
+/// `config.toml` 的 `[market] <key>` 布尔项。缺省/写错都当 false——市场源要么是
+/// https，要么由人明确写下 allow_http = true。
+fn config_market_flag(key: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(atomcode_config::config::Config::default_path()).ok()?;
+    let doc: toml::Value = toml::from_str(&text).ok()?;
+    doc.get("market")?.get(key)?.as_bool()
 }
 
 /// `config.toml` 的 `[market] <key>`。读失败一律当作没配置：市场是可选能力，
@@ -359,6 +385,7 @@ async fn fetch_document(settings: &Settings) -> Result<String, String> {
     match &settings.base {
         Base::Http(prefix) => {
             let url = join_http(prefix, "market.json");
+            settings.plaintext_allowed(&url)?;
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))
                 .build()
@@ -809,7 +836,7 @@ pub(crate) async fn market_helper_download(Query(query): Query<HelperQuery>) -> 
     };
 
     let target = resolve(&settings, &helper.artifact);
-    let bytes = match fetch_target(&target).await {
+    let bytes = match fetch_target(&settings, &target).await {
         Ok(bytes) => bytes,
         Err(error) => {
             return Json(serde_json::json!({ "success": false, "error": error })).into_response()
@@ -862,13 +889,14 @@ pub(crate) struct HelperQuery {
 }
 
 /// Fetch a market artifact from wherever it lives.
-async fn fetch_target(target: &Target) -> Result<Vec<u8>, String> {
+async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, String> {
     if let Some(path) = target.path.as_deref() {
         return std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
     }
     let Some(url) = target.url.as_deref() else {
         return Err("the market entry has no download location".to_string());
     };
+    settings.plaintext_allowed(url)?;
     let response = reqwest::get(url)
         .await
         .map_err(|error| format!("download failed: {error}"))?;
@@ -1204,7 +1232,35 @@ package = \"com.atomcode.tools.zig\"
             base: Base::parse("https://example.test/plugins"),
             media: Some(Base::parse("https://media.example.test/plugins")),
             ttl: DEFAULT_TTL,
+            allow_http: false,
         }
+    }
+
+    /// 明文源是「人明确写下的决定」，不是「库里悄悄允许的退路」。
+    ///
+    /// 市场给出的 sha256 与包体同路传输，能改包体的中间人也能改摘要；这里判的是
+    /// 那条链路在默认配置下根本走不起来。
+    #[test]
+    fn a_plaintext_market_needs_an_explicit_opt_in() {
+        let mut settings = settings_http();
+        settings.base = Base::Http("http://plugins.example.test".to_string());
+        assert!(
+            settings
+                .plaintext_allowed(&join_http("http://plugins.example.test", "market.json"))
+                .is_err(),
+            "默认不接受明文市场源"
+        );
+
+        settings.allow_http = true;
+        assert!(settings
+            .plaintext_allowed(&join_http("http://plugins.example.test", "market.json"))
+            .is_ok());
+
+        // https 永远不需要开关。
+        let settings = settings_http();
+        assert!(settings
+            .plaintext_allowed(&join_http("https://example.test/plugins", "market.json"))
+            .is_ok());
     }
 
     fn artifact(kind: &str) -> Artifact {
@@ -1269,6 +1325,7 @@ package = \"com.atomcode.tools.zig\"
             base: Base::parse("/sdcard/Download/atomcode-plugins"),
             media: None,
             ttl: DEFAULT_TTL,
+            allow_http: false,
         };
         let target = resolve(&settings, &artifact("repo-plain"));
         // 用 PathBuf 比较：Windows 与 Android 的分隔符不同，断言的是位置不是字形。
@@ -1284,6 +1341,7 @@ package = \"com.atomcode.tools.zig\"
             base: Base::parse("/tmp/market/market.json"),
             media: None,
             ttl: DEFAULT_TTL,
+            allow_http: false,
         };
         let target = resolve(&settings, &artifact("repo-plain"));
         let expected = Path::new("/tmp/market").join("packages/numpy-1.26.2-arm64.tar.gz");
@@ -1354,6 +1412,8 @@ package = \"com.atomcode.tools.zig\"
             base: Base::Http(format!("http://{address}")),
             media: None,
             ttl: DEFAULT_TTL,
+            // 这个 fixture 就是本机明文源：显式开口子，与它验证的事一致。
+            allow_http: true,
         };
         let raw = fetch_document(&settings).await.expect("应能取到清单");
         let doc: MarketDoc = serde_json::from_str(&raw).expect("清单应可解析");

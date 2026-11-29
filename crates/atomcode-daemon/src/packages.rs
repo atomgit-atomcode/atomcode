@@ -288,6 +288,15 @@ pub struct InstallRequest {
     /// Expected SHA-256 of the bundle (hex). Verified when present.
     #[serde(default)]
     pub sha256: Option<String>,
+    /// Allow a plaintext `http` bundle URL.
+    ///
+    /// Off by default: the digest and the bytes travel over the same channel, so
+    /// a network that can rewrite one can rewrite the other, and what is
+    /// installed is native code inside the agent. `https` needs no flag; a
+    /// self-hosted remote on a LAN is the case this exists for, and it is the
+    /// caller's explicit call — never a fallback.
+    #[serde(default)]
+    pub allow_http: bool,
 }
 
 /// A link entry, written after every regular file is on disk.
@@ -885,24 +894,75 @@ pub fn packages_root() -> PathBuf {
         .join("packages")
 }
 
+/// Read a local bundle for installation, refusing anything that is not a
+/// regular file this daemon can actually read.
+///
+/// The request names the path, and installing a bundle means `dlopen`ing it
+/// into the agent process later. Two shapes have no business here: a symlink
+/// (the file that gets verified is then not the file that gets installed, and
+/// the digest was computed over whatever the link resolved to at check time) and
+/// a special file (`/dev/urandom`, a FIFO — a read that never ends or never
+/// means anything). Where the bytes came from is the person's business; that
+/// they *are* bytes on disk is this function's.
+fn read_bundle_file(path: &str) -> Result<Vec<u8>, String> {
+    let (target, _len) = checked_bundle_file(path)?;
+    std::fs::read(target).map_err(|error| format!("cannot read bundle {path}: {error}"))
+}
+
+/// The checks both local readers share: it exists, it is a regular file, it is
+/// not a link, and it fits the byte budget.
+fn checked_bundle_file(path: &str) -> Result<(std::path::PathBuf, u64), String> {
+    let target = std::path::Path::new(path);
+    let metadata = std::fs::symlink_metadata(target)
+        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "bundle path {path} is a link: name the file it points at, so the digest and \
+             the installed bytes cannot be two different things"
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!("bundle path {path} is not a regular file"));
+    }
+    if metadata.len() > MAX_BUNDLE_BYTES {
+        return Err(format!(
+            "bundle is {} bytes, over the {MAX_BUNDLE_BYTES} byte limit",
+            metadata.len()
+        ));
+    }
+    Ok((target.to_path_buf(), metadata.len()))
+}
+
+/// The transport a bundle may come over.
+///
+/// `https` unless the request **explicitly** opts into plaintext for a remote
+/// the caller controls. The digest is not a substitute: a bundle's sha256 and
+/// its bytes travel over the same channel, so a network that can rewrite one can
+/// rewrite the other — and what gets installed is native code inside the agent.
+fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if url.starts_with("http://") {
+        if allow_http {
+            return Ok(());
+        }
+        return Err(format!(
+            "bundle URL must be https: {url} (its digest travels with it; set `allow_http` \
+             only for a remote you control)"
+        ));
+    }
+    Err(format!("bundle URL must be https: {url}"))
+}
+
 async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
     if let Some(path) = req.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        let metadata = std::fs::metadata(path)
-            .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
-        if metadata.len() > MAX_BUNDLE_BYTES {
-            return Err(format!(
-                "bundle is {} bytes, over the {MAX_BUNDLE_BYTES} byte limit",
-                metadata.len()
-            ));
-        }
-        return std::fs::read(path).map_err(|error| format!("cannot read bundle {path}: {error}"));
+        return read_bundle_file(path);
     }
     let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
         return Err("either `url` or `path` is required".to_string());
     };
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(format!("bundle URL must be http(s): {url}"));
-    }
+    checked_bundle_url(url, req.allow_http)?;
     let response = reqwest::get(url)
         .await
         .map_err(|error| format!("download failed: {error}"))?;
@@ -1486,9 +1546,16 @@ pub fn read_path_streaming(
     path: &str,
     tx: &UnboundedSender<WireProgress>,
 ) -> Result<Vec<u8>, String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|error| format!("cannot read bundle {path}: {error}"))?;
-    let total = file.metadata().ok().map(|metadata| metadata.len());
+    // Same admission as the one-shot reader: this streams a file the *request*
+    // named, so it must not follow a link or read a device.
+    let (target, declared) = checked_bundle_file(path)?;
+    let mut file = std::fs::File::open(&target)
+        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    let total = file
+        .metadata()
+        .ok()
+        .map(|metadata| metadata.len())
+        .or(Some(declared));
     if let Some(total) = total {
         if total > MAX_BUNDLE_BYTES {
             return Err(format!(
@@ -1529,12 +1596,11 @@ pub fn read_path_streaming(
 /// Download a bundle, reporting bytes as they arrive.
 pub async fn download_streaming(
     url: &str,
+    allow_http: bool,
     tx: &UnboundedSender<WireProgress>,
 ) -> Result<Vec<u8>, String> {
     use futures::StreamExt;
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(format!("bundle URL must be http(s): {url}"));
-    }
+    checked_bundle_url(url, allow_http)?;
     let response = reqwest::get(url)
         .await
         .map_err(|error| format!("download failed: {error}"))?;
@@ -1599,7 +1665,7 @@ async fn run_streaming(
         let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
             return Err("either `url` or `path` is required".to_string());
         };
-        download_streaming(url, tx).await?
+        download_streaming(url, req.allow_http, tx).await?
     };
 
     let _ = tx.send(WireProgress::stage("verify"));
@@ -2389,10 +2455,49 @@ static RESERVED_COMMANDS: std::sync::OnceLock<
 
 fn reserved_commands() -> &'static std::sync::RwLock<std::collections::BTreeSet<String>> {
     RESERVED_COMMANDS.get_or_init(|| {
-        let mut names = std::collections::BTreeSet::new();
-        // The launcher is the one name that cannot be negotiable: the scheme
-        // itself — a package becomes a command *through* it — depends on it.
-        names.insert("pluginhost".to_string());
+        // What this daemon and the tools it hosts run **as themselves**.
+        //
+        // Not a copy of the host's shim list: it is the list of programs whose
+        // output the daemon's own features depend on — the git panel and every
+        // `git` call the agent makes, the shell the bash tool starts, and the
+        // transport/git plumbing those two exec by name. A package taking one of
+        // these would be running its code in place of the product's.
+        //
+        // Runtimes a package exists to replace (`python3`, `node`, `zig`,
+        // `tar`, `unzip`, …) are deliberately **not** here: on Android those
+        // arrive as packages, and reserving them would make the market
+        // uninstallable. The host may only add to this set.
+        //
+        // The Android host's `infrastructure_commands()` selects the same
+        // programs today; keeping the desktop default equal to it is what keeps
+        // "which commands are the product's" one answer instead of two.
+        let names: std::collections::BTreeSet<String> = [
+            // The launcher: a package becomes a command *through* it, so the
+            // scheme itself rests on this name.
+            "pluginhost",
+            // Git, including what git execs by name (see the Android patch's
+            // PATH requirement) — `git-credential-store` is how a stored token
+            // is ever read back.
+            "git",
+            "git-remote-https",
+            "git-remote-http",
+            "git-upload-pack",
+            "git-receive-pack",
+            "git-credential-store",
+            // Every shell the bash tool starts.
+            "bash",
+            // Remotes: `ssh` for git-over-ssh, `curl` for the daemon's own
+            // outbound HTTP helpers.
+            "ssh",
+            "scp",
+            "sftp",
+            "ssh-keygen",
+            "ssh-add",
+            "curl",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         std::sync::RwLock::new(names)
     })
 }
@@ -3044,6 +3149,7 @@ mod tests {
     fn a_bundle_without_a_digest_is_refused() {
         let request = InstallRequest {
             url: None,
+            allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: None,
         };
@@ -3053,6 +3159,7 @@ mod tests {
         // Present but blank is the same as missing.
         let blank = InstallRequest {
             url: None,
+            allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: Some("   ".to_string()),
         };
@@ -3064,6 +3171,7 @@ mod tests {
     fn a_bundle_with_a_digest_keeps_it() {
         let request = InstallRequest {
             url: None,
+            allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: Some("  abc123  ".to_string()),
         };
@@ -3310,6 +3418,31 @@ mod tests {
             let error = install_bytes(&bundle).unwrap_err();
             assert!(error.contains("already exists"), "{error}");
         });
+    }
+
+    /// 明文包体是显式选择：摘要与包体同路，而装进去的是会 dlopen 进 agent 的代码。
+    #[test]
+    fn a_plaintext_bundle_url_needs_an_explicit_opt_in() {
+        assert!(checked_bundle_url("https://example.test/p.tar.gz", false).is_ok());
+        assert!(checked_bundle_url("http://example.test/p.tar.gz", false).is_err());
+        assert!(checked_bundle_url("http://example.test/p.tar.gz", true).is_ok());
+        assert!(checked_bundle_url("ftp://example.test/p.tar.gz", true).is_err());
+        assert!(checked_bundle_url("file:///tmp/p.tar.gz", false).is_err());
+    }
+
+    /// 本地包体不能是链接：校验的和装上的必须是同一个文件。
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_bundle_path_is_refused() {
+        let work = tempfile::tempdir().unwrap();
+        let real = work.path().join("real.tar.gz");
+        std::fs::write(&real, b"not really a bundle").unwrap();
+        let link = work.path().join("link.tar.gz");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(read_bundle_file(&real.display().to_string()).is_ok());
+        let error = read_bundle_file(&link.display().to_string()).unwrap_err();
+        assert!(error.contains("is a link"), "{error}");
     }
 
     // The host's own commands cannot be taken over at all: `<product>/bin` is on

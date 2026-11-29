@@ -582,6 +582,18 @@ struct ActiveChatIndex {
 #[derive(Clone, Default)]
 struct ActiveChatRegistry {
     inner: Arc<RwLock<ActiveChatIndex>>,
+    /// The last state published to [`fire_turn`], and the lock that keeps the
+    /// two edges in order.
+    ///
+    /// `admit`/`complete` both release the index lock before notifying, so with
+    /// a bare `fire_turn(true)`/`fire_turn(false)` a turn that ends between
+    /// another one's admission and its hook call reaches the host as
+    /// `true, false` in either order — the phone would then be told "idle" while
+    /// a turn is running (the wakelock drops, the notification lies) or stay
+    /// awake after the last turn ended. Deciding **inside** this lock, from a
+    /// fresh read of the index, makes the last hook call always describe the
+    /// state that is true afterwards.
+    turn_published: Arc<tokio::sync::Mutex<bool>>,
 }
 
 struct ActiveChatAdmission {
@@ -637,7 +649,7 @@ impl ActiveChatRegistry {
         // After releasing the index: the hook is host code and must never run
         // with this lock held.
         drop(index);
-        fire_turn(true);
+        self.publish_turn_state().await;
         Ok(admission)
     }
 
@@ -718,7 +730,7 @@ impl ActiveChatRegistry {
         let idle = index.operations.is_empty();
         drop(index);
         if idle {
-            fire_turn(false);
+            self.publish_turn_state().await;
         }
         true
     }
@@ -739,6 +751,25 @@ impl ActiveChatRegistry {
 
     async fn has_active_operations(&self) -> bool {
         !self.inner.read().await.operations.is_empty()
+    }
+
+    /// Publish "a turn is running" / "the last turn ended" to the host hook.
+    ///
+    /// The registry state is re-read under [`Self::turn_published`] so the
+    /// decision cannot be based on a snapshot another admission already
+    /// invalidated, and the hook is called while that lock is held: the last
+    /// call then always matches the state afterwards. It is deliberately **not**
+    /// the index lock — host code must never run with that one held — and the
+    /// hook must not re-enter this registry, or it would wait on the lock it is
+    /// being called under.
+    async fn publish_turn_state(&self) {
+        let mut published = self.turn_published.lock().await;
+        let active = !self.inner.read().await.operations.is_empty();
+        if *published == active {
+            return;
+        }
+        *published = active;
+        fire_turn(active);
     }
 
     /// How many `/chat` turns are running right now.

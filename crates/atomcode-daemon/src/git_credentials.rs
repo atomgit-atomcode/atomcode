@@ -240,13 +240,43 @@ fn write_lines(path: &Path, lines: &[String]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let staging = path.with_extension("credentials.tmp");
+    // Sibling of the target, not a name derived from its extension: the target
+    // is `.git-credentials`, and `with_extension` would produce a second dotted
+    // name that no cleanup ever recognises (an interrupted write would leave it
+    // in `$HOME` for good).
+    let staging = match path.file_name() {
+        Some(name) => path.with_file_name(format!("{}.tmp", name.to_string_lossy())),
+        None => path.with_extension("tmp"),
+    };
     let mut body = lines.join("\n");
     body.push('\n');
-    std::fs::write(&staging, body)?;
-    restrict_permissions(&staging)?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&staging)?;
+        restrict_permissions(&staging)?;
+        file.write_all(body.as_bytes())?;
+        // A token file that exists but is empty is a credential that silently
+        // stopped working: push the bytes out before the rename publishes it.
+        file.sync_all()?;
+    }
     std::fs::rename(&staging, path)?;
+    // The rename itself lives in the directory entry; without this a power cut
+    // can leave the old file in place while the caller was told "stored".
+    sync_parent(path);
     Ok(())
+}
+
+/// Best effort: durability of the directory entry outranks the tidiness of
+/// reporting it, and Windows cannot open a directory for this at all.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Owner-only: the file is a token in plain text, and on a phone the product
@@ -312,9 +342,15 @@ fn decode(value: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = &value[index + 1..index + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte);
+            // Byte-level on purpose. `encode` only ever writes ASCII hex after a
+            // `%`, but this reader is handed whatever is in the file — a
+            // hand-edited line, or one another helper wrote with a raw
+            // non-ASCII account name. Slicing the `&str` there (`&value[i+1..i+3]`)
+            // splits the character and panics, on a plain `GET`.
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high * 16 + low) as u8);
                 index += 3;
                 continue;
             }
@@ -438,6 +474,26 @@ mod tests {
         assert_eq!(body, "https://al%20ice:to%3Ak%40en@atomgit.com\n");
         assert_eq!(list_at(&path)[0].username, "al ice");
         assert_eq!(host_of(body.trim()).as_deref(), Some("atomgit.com"));
+    }
+
+    /// The file is not ours alone: a person may edit it, and another helper may
+    /// write userinfo verbatim. A `%` in front of a multi-byte character used to
+    /// be sliced out of the `&str` as if it were two ASCII hex digits, which
+    /// splits the character and panics — on a `GET`, which only reads.
+    #[test]
+    fn a_percent_before_a_multi_byte_character_does_not_panic() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join(".git-credentials");
+        std::fs::write(&path, "https://%€:tok@atomgit.com\n").unwrap();
+
+        let listed = list_at(&path);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].host, "atomgit.com");
+        assert!(
+            listed[0].username.contains('€'),
+            "the bytes that were not an escape must survive as text: {:?}",
+            listed[0].username
+        );
     }
 
     #[cfg(unix)]
