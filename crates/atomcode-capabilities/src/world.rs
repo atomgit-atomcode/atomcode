@@ -1344,6 +1344,27 @@ async fn count_reader_lines(
     ))
 }
 
+// One `read(2)` may return fewer bytes than requested without being at EOF: an
+// interrupted syscall, or a network / FUSE filesystem serving a short chunk.
+// Loop until `len` bytes or EOF so a short result really means end of file, as
+// `FileSystem::read_at` promises.
+async fn read_up_to(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    len: usize,
+) -> Result<Vec<u8>, FsError> {
+    use tokio::io::AsyncReadExt;
+    let limit = u64::try_from(len).unwrap_or(u64::MAX);
+    // `Vec::with_capacity` reserves without zeroing, so a large `len` costs one
+    // allocation and no memset; `read_to_end` fills only what the file has.
+    let mut buf = Vec::with_capacity(len);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(FsError::io)?;
+    Ok(buf)
+}
+
 #[async_trait]
 impl FileSystem for LocalFs {
     fn describe(&self) -> String {
@@ -1394,7 +1415,7 @@ impl FileSystem for LocalFs {
     }
 
     async fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        use tokio::io::AsyncSeekExt;
         let path = self.resolve(path)?;
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_dir() => return Err(FsError::not_a_file(&path)),
@@ -1405,10 +1426,7 @@ impl FileSystem for LocalFs {
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(FsError::io)?;
-        let mut buf = vec![0u8; len];
-        let read = file.read(&mut buf).await.map_err(FsError::io)?;
-        buf.truncate(read);
-        Ok(buf)
+        read_up_to(file, len).await
     }
 
     fn supports_random_read(&self) -> bool {
@@ -2627,6 +2645,42 @@ mod bounded_line_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// Returns at most `per_read` bytes per poll, like an interrupted syscall or
+    /// a network filesystem. `read_at` must keep reading until the limit or EOF.
+    struct Trickle {
+        bytes: Vec<u8>,
+        pos: usize,
+        per_read: usize,
+    }
+
+    impl tokio::io::AsyncRead for Trickle {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let end = (this.pos + this.per_read.min(buf.remaining())).min(this.bytes.len());
+            buf.put_slice(&this.bytes[this.pos..end]);
+            this.pos = end;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_up_to_fills_the_request_despite_short_reads() {
+        let trickle = || Trickle {
+            bytes: b"0123456789".to_vec(),
+            pos: 0,
+            per_read: 3,
+        };
+        // Short reads are not EOF: keep going until the request is full.
+        assert_eq!(read_up_to(trickle(), 10).await.unwrap(), b"0123456789");
+        assert_eq!(read_up_to(trickle(), 4).await.unwrap(), b"0123");
+        // A short result is only end of file after the source is exhausted.
+        assert_eq!(read_up_to(trickle(), 99).await.unwrap(), b"0123456789");
     }
 
     #[tokio::test]
