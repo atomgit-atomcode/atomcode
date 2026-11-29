@@ -91,9 +91,6 @@ pub trait Live: Send + Sync {
     fn working_dir(&self) -> std::path::PathBuf;
 }
 
-/// The process's services, handed in by whoever connects a runtime.
-pub struct RuntimeServices(pub Arc<dyn HostServices>);
-
 /// The exact config revisions on either side of a host-owned settings write.
 #[derive(Debug)]
 pub struct ConfigFingerprintChange {

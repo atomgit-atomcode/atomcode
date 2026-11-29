@@ -10,7 +10,17 @@
 //! A front end still sees only [`atomcode_host_api::HostConnection`]; this
 //! module is reached by the binary that runs the host.
 
-pub use atomcode_runtime_host::*;
+// The adapter's own names are re-exported one by one rather than with a glob:
+// three of them (`connect`, `connect_screen`, `attach`) are wrapped below to
+// inject this binary's services. A glob would put the same names in the
+// namespace twice, and the wrappers would shadow the glob — so deleting one
+// would silently fall back to the adapter's version, which injects nothing,
+// and a missing service is a panic rather than a half-working screen.
+pub use atomcode_runtime_host::{
+    find_switchable_entry, notify_stop_reason, readiness_for, refused, resume_working_dir,
+    scan_session_catalog, unique_stored_entry, ConfigFingerprintChange, HostConfig, Identity,
+    RuntimeControl,
+};
 
 use std::sync::Arc;
 
@@ -113,7 +123,7 @@ impl HostServices for CliServices {
                 project_bucket,
                 id,
             )
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:#}"))?;
         Ok(prepared.map(|prepared| PreparedResume {
             session_id: prepared.view.meta.id.clone(),
             forked_from: prepared.forked_from,
