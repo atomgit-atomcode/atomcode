@@ -8463,6 +8463,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // runtime's own events so the client translates them once, with the same
         // code the in-process host uses.
         .route("/host/events", get(live_api::host_events_stream))
+        .route("/host/command", post(live_api::host_command))
         .route("/chat/stop", post(stop_chat))
         .route(
             "/chat/recap",

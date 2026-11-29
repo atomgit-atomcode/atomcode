@@ -639,7 +639,15 @@ pub fn attach(
                 AgentCommand::SendMessage { .. } | AgentCommand::SendMessageWithContext { .. }
             );
             let stop = matches!(command, AgentCommand::Shutdown);
-            let answered = run(&handle, &front, &out, command, receipt.as_ref(), &services).await;
+            let answered = run(
+                &handle,
+                Some(&front),
+                &out,
+                command,
+                receipt.as_ref(),
+                Some(&services),
+            )
+            .await;
             match answered {
                 Ok(_) if answered_by_the_turn => {}
                 other => reply(&out, receipt, other),
@@ -695,7 +703,7 @@ impl Live for RuntimeControl {
 }
 
 /// What happened to a command: taken, or refused and why.
-type Answered = Result<Option<u64>, (CommandError, Option<String>)>;
+pub type Answered = Result<Option<u64>, (CommandError, Option<String>)>;
 
 fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, answered: Answered) {
     match (receipt, answered) {
@@ -903,11 +911,11 @@ async fn submit_named(
 
 async fn run(
     handle: &CodingRuntimeHandle,
-    front: &FrontEnd,
+    front: Option<&FrontEnd>,
     out: &mpsc::UnboundedSender<AgentEvent>,
     command: AgentCommand,
     receipt: Option<&CommandId>,
-    services: &Arc<dyn HostServices>,
+    services: Option<&Arc<dyn HostServices>>,
 ) -> Answered {
     let refused = |error: RuntimeError| {
         let message = match error {
@@ -935,7 +943,9 @@ async fn run(
                 // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
                 // 那边就只见回答不见问题。提交成功才回显。
                 Ok(_) => {
-                    services.echo_local_input(&input);
+                    if let Some(services) = services {
+                        services.echo_local_input(&input);
+                    }
                     Ok(None)
                 }
                 Err(error) => Err(refused(error)),
@@ -985,6 +995,12 @@ async fn run(
             Ok(None)
         }
         AgentCommand::Subscribe { session, from } => {
+            // A host that drives events itself (the daemon) has no in-process
+            // App to feed: its own wire carries the events, so there is nothing
+            // to subscribe to here.
+            let Some(front) = front else {
+                return Ok(None);
+            };
             // No App yet: the runtime is waiting for a provider and mounts one
             // when it can serve. Kept rather than refused — the front end asked
             // once, when it opened, and a refusal then left it fed nothing of
@@ -1011,7 +1027,9 @@ async fn run(
             }
         }
         AgentCommand::Unsubscribe { session } => {
-            front.feed().unsubscribe(&session);
+            if let Some(front) = front {
+                front.feed().unsubscribe(&session);
+            }
             Ok(None)
         }
         AgentCommand::Shutdown => {
@@ -1020,6 +1038,26 @@ async fn run(
         }
         _ => Err((CommandError::Unsupported, None)),
     }
+}
+
+/// Translate one front-end command onto a runtime handle, for a host that owns
+/// the event pump and the feed itself (the daemon serving a remote terminal).
+///
+/// This is the same translation the in-process adapter uses — there is one
+/// spelling of "what does this command do to the runtime". What cannot be
+/// supplied is the front end: feed subscription commands are answered by the
+/// caller's own wire, so they do nothing here, and input is not echoed to a
+/// sharing layer the caller does not have.
+///
+/// `out` receives the `AgentEvent` answers this call produces immediately. The
+/// rest of the protocol comes back through the caller's event stream.
+pub async fn dispatch_agent_command(
+    handle: &CodingRuntimeHandle,
+    out: &mpsc::UnboundedSender<AgentEvent>,
+    command: AgentCommand,
+    receipt: Option<&CommandId>,
+) -> Answered {
+    run(handle, None, out, command, receipt, None).await
 }
 
 /// A runtime event in the handle protocol's words, when the front end is owed

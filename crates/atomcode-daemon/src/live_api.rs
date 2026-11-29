@@ -2013,6 +2013,104 @@ fn push_host_event(
     let _ = tx.send(line);
 }
 
+/// One command from a remote host, in the kernel's own vocabulary.
+#[derive(serde::Deserialize)]
+pub(crate) struct HostCommandReq {
+    /// Which session the command is about; absent means the current binding.
+    #[serde(default)]
+    pub session: Option<String>,
+    pub command: atomcode_kernel::event::AgentCommand,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct HostCommandReply {
+    /// The turn a tagged send was accepted into, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<HostCommandError>,
+    /// The answers this call produced immediately. The rest of the protocol
+    /// arrives on `/host/events`.
+    pub replies: Vec<atomcode_kernel::event::AgentEvent>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct HostCommandError {
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Translate one front-end command onto the bound runtime.
+///
+/// Same translation the in-process host uses (`atomcode_runtime_host::dispatch_agent_command`),
+/// so a remote terminal and a terminal in this process do the same thing to the
+/// runtime. What the answer cannot carry — the events the runtime emits — comes
+/// back on `/host/events`.
+pub(crate) async fn host_command(
+    State(state): State<AppState>,
+    Json(req): Json<HostCommandReq>,
+) -> impl IntoResponse {
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let join = match crate::native_live::ensure_headless_runtime(
+        live_current_working_dir(&working_dir),
+        state.telemetry.clone(),
+        live_current_provider(),
+        native_runtime_mode(live_current_approval_mode()),
+        req.session.clone(),
+    )
+    .await
+    {
+        Ok(join) => join,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": error, "occupant": error.occupant() })),
+            )
+                .into_response();
+        }
+    };
+    let handle = match crate::native_live::handle_for(&join.binding) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": format!("{error:?}") })),
+            )
+                .into_response();
+        }
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (command, receipt) = match req.command {
+        atomcode_kernel::event::AgentCommand::Tagged { id, command } => (*command, Some(id)),
+        other => (other, None),
+    };
+    let answered =
+        atomcode_runtime_host::dispatch_agent_command(&handle, &tx, command, receipt.as_ref())
+            .await;
+    drop(tx);
+    let mut replies = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        replies.push(event);
+    }
+    let body = match answered {
+        Ok(turn) => HostCommandReply {
+            turn,
+            error: None,
+            replies,
+        },
+        Err((code, message)) => HostCommandReply {
+            turn: None,
+            error: Some(HostCommandError {
+                code: format!("{code:?}"),
+                message,
+            }),
+            replies,
+        },
+    };
+    (StatusCode::OK, Json(body)).into_response()
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveMessageReq {
     pub message: String,
