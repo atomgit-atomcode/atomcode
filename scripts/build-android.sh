@@ -168,6 +168,16 @@ cp "$so" "$dest/libatomcode_android.so"
 cp "$launcher" "$dest/libpluginhost.so"
 echo "→ copied $(du -h "$dest/libatomcode_android.so" | cut -f1) to $dest/ (+ libpluginhost.so)"
 
+# The phone has no system git, so the Git panel and code rewind only work if the
+# APK carries one. This script cannot build it (it needs a Linux NDK); that is a
+# separate step. Say so here — the alternative is discovering it on the phone,
+# where every git route answers "git is not installed or cannot be executed".
+if [ ! -f "$dest/libgit.so" ]; then
+  echo "note: no bundled git in $dest — the Git panel and code rewind will be"
+  echo "      unavailable on this build. Add it with: bash scripts/build-android-git.sh"
+  echo "      (needs a Linux NDK; see the script header for the one-time setup)."
+fi
+
 # Which gradle task to run, if any. `--release` implies "package it": asking for
 # a signed apk and getting only a .so would be surprising.
 GRADLE_TASK=""

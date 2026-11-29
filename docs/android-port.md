@@ -417,6 +417,13 @@ debug 构建（在 reqwest 客户端层打点），这会改动生产代码，�
    | toybox 一整套：`sed` `awk` `grep` `find` `tar` `unzip` `sort` `wc` `cut` `tr` `diff` `patch` `sha256sum` `xxd` `strings` …（共 211 个 applet） | `node` `npm` `perl`、C 工具链 |
    | 随 APK 打包：`git` `jq` `rg` `curl` `python3`（RustPython） | |
 
+   **这一行不是「跑 `build-android.sh` 就有」**：这些工具由 `scripts/build-android-git.sh` 单独
+   产出并落进 `jniLibs/`（要 Linux NDK，Windows 上得走 WSL），主构建脚本不调用它。漏了那一步的
+   APK 仍然能编译、能安装、能用 agent，只是 Git 面板与代码 rewind 会失败（`/git/status` 回
+   `git is not installed or cannot be executed in this build`）。因此 `build-android.sh` 拷贝完
+   `.so` 会提示缺 git，`verify-android-release.sh` 也会拒绝没有 `libgit.so` 的发布产物——
+   宁可构建/发版时停下，也不要让一个「Git 面板打不开」的包出门。
+
    Android 10+ 禁止从 app 数据目录 `exec`，所以打包的工具必须进 `nativeLibraryDir`（伪装 `lib*.so`），
    由宿主在 `<data>/bin` 写同名符号链接并前置 `PATH`——`git` 当年就是这么落地的，`jq`/`rg`/`curl`
    复用同一条通道：

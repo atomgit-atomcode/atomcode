@@ -69,6 +69,14 @@ case "$artifact" in
     grep -q 'base/lib/arm64-v8a/libpluginhost.so' <<<"$listing" \
       || fail "the bundle has no base/lib/arm64-v8a/libpluginhost.so (runtime packages cannot start)"
     ok "base/lib/arm64-v8a/libpluginhost.so is in the bundle"
+    # The phone has no system git, so the Git panel and code rewind are only
+    # usable if the APK carries one. `build-android.sh` does not build it (it
+    # needs a Linux NDK), so this is exactly the piece that goes missing when a
+    # release is assembled on a machine without that step — and the phone would
+    # then answer every git route with "git is not installed".
+    grep -q 'base/lib/arm64-v8a/libgit.so' <<<"$listing" \
+      || fail "the bundle has no base/lib/arm64-v8a/libgit.so — the Git panel and code rewind cannot work without a bundled git; build it: bash scripts/build-android-git.sh"
+    ok "base/lib/arm64-v8a/libgit.so (the bundled git) is in the bundle"
     grep -q 'base/manifest/AndroidManifest.xml' <<<"$listing" \
       || fail "the bundle has no base/manifest/AndroidManifest.xml"
     ok "base/manifest/AndroidManifest.xml is in the bundle"
@@ -117,6 +125,14 @@ ok "libatomcode_android.so is in the apk"
 grep -q 'lib/arm64-v8a/libpluginhost.so' <<<"$listing" \
   || fail "no lib/arm64-v8a/libpluginhost.so — CPython/Lua/SQLite/quickjs plugins and MCP servers cannot start"
 ok "libpluginhost.so is in the apk"
+# Android ships no system git, so the Git panel and code rewind are only usable
+# if this APK carries one. `build-android.sh` cannot build it (it needs a Linux
+# NDK), which makes it the piece a release assembled on a machine without that
+# step silently lacks — the app then answers every git route with "git is not
+# installed or cannot be executed in this build".
+grep -q 'lib/arm64-v8a/libgit.so' <<<"$listing" \
+  || fail "no lib/arm64-v8a/libgit.so — the Git panel and code rewind cannot work without a bundled git; build it: bash scripts/build-android-git.sh"
+ok "libgit.so (the bundled git) is in the apk"
 
 # --- signature -----------------------------------------------------------------
 apksigner="$(find_tool apksigner)" || fail "apksigner not found in $build_tools"
