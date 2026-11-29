@@ -74,7 +74,11 @@ pub use live_api::live_set_mode;
 pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
-mod daemon_token_file;
+/// `~/.atomcode/daemon-<port>.json` (0600): the token the daemon writes and a
+/// client reads as `Authorization: Bearer`. Public because a client in another
+/// binary (`--attach`) resolves a port to its daemon through this file, and the
+/// naming is the daemon's to state, not a client's to copy.
+pub mod daemon_token_file;
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;

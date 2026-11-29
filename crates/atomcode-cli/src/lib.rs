@@ -77,6 +77,10 @@ pub mod acp;
 /// Lives here because this binary is the host (`docs/architecture-target.md`
 /// §2.4), and a Product crate must not carry a front-end contract.
 pub mod host;
+/// `atomcode --attach`: a screen whose runtime lives in another process — the
+/// daemon's — over the host wire (`docs/plans/2026-11-28-multi-instance-memory.md`,
+/// 第四片).
+pub mod remote_host;
 
 /// How many Tokio worker threads this process gets, and why.
 ///
@@ -224,20 +228,71 @@ pub mod tui_front {
         review_home: Option<crate::background::ReviewHome>,
     ) -> Result<(launch::Mounted, Option<Arc<crate::background::Background>>), String> {
         mount_noted(
-            runtime,
-            front_end,
+            MountSource::Local {
+                runtime,
+                front_end,
+                host_config,
+                spawn,
+                review_home,
+            },
             config,
-            host_config,
             screen,
             config_path,
             telemetry,
             opening_notice,
             None,
             None,
-            spawn,
-            review_home,
         )
         .await
+    }
+
+    /// [`mount`], for a screen whose runtime is in another process
+    /// (`atomcode --attach`).
+    ///
+    /// Same rows, same ports, same screen: only the connection differs, and it
+    /// is already built ([`crate::remote_host`]). `config` is this launcher's
+    /// own — the rows that act on the local disk (shell, gc, resume) still need
+    /// to know where this person is — while everything about the runtime is
+    /// answered by the daemon over `HostControl`.
+    pub async fn mount_remote(
+        connection: atomcode_host_api::HostConnection,
+        config: CodingAgentConfig,
+        screen: &Screen,
+        config_path: std::path::PathBuf,
+        telemetry: Option<Arc<atomcode_telemetry::Telemetry>>,
+        opening_notice: Option<String>,
+        keys_note: Option<crate::tui_opening::KeysNote>,
+        news: Option<crate::tui_changelog::Launch>,
+    ) -> Result<launch::Mounted, String> {
+        mount_noted(
+            MountSource::Remote(connection),
+            config,
+            screen,
+            config_path,
+            telemetry,
+            opening_notice,
+            keys_note,
+            news,
+        )
+        .await
+        .map(|(mounted, _)| mounted)
+    }
+
+    /// Where the screen's runtime is: in this process, or behind a daemon.
+    ///
+    /// The screen cannot tell the difference — it speaks `HostControl` and reads
+    /// `AgentEvent` — and that is the point of `--attach`: the same launcher, the
+    /// same rows, the same ports, one connection whose three channels happen to
+    /// cross a socket (`crate::remote_host`).
+    pub enum MountSource {
+        Local {
+            runtime: CodingRuntime,
+            front_end: Arc<FrontEnd>,
+            host_config: Option<Arc<dyn crate::host::HostConfig>>,
+            spawn: Option<crate::background::Spawn>,
+            review_home: Option<crate::background::ReviewHome>,
+        },
+        Remote(atomcode_host_api::HostConnection),
     }
 
     /// [`mount_with_background`], with the first-launch keys line for the foot
@@ -245,18 +300,14 @@ pub mod tui_front {
     /// passes one: `mount` is every test's way in, and a test must not see it.
     #[allow(clippy::too_many_arguments)]
     async fn mount_noted(
-        runtime: CodingRuntime,
-        front_end: Arc<FrontEnd>,
+        source: MountSource,
         config: CodingAgentConfig,
-        host_config: Option<Arc<dyn crate::host::HostConfig>>,
         screen: &Screen,
         config_path: std::path::PathBuf,
         telemetry: Option<Arc<atomcode_telemetry::Telemetry>>,
         opening_notice: Option<String>,
         keys_note: Option<crate::tui_opening::KeysNote>,
         news: Option<crate::tui_changelog::Launch>,
-        spawn: Option<crate::background::Spawn>,
-        review_home: Option<crate::background::ReviewHome>,
     ) -> Result<(launch::Mounted, Option<Arc<crate::background::Background>>), String> {
         // Both additions belong: the host configuration is what makes
         // `HostCommand::Settings`/`SwitchModel` answerable, and the settings row
@@ -272,11 +323,19 @@ pub mod tui_front {
         // configuration file.
         // A resumed conversation keeps its command input so the user can
         // recover with /login or /provider without losing access to history.
-        let reason = runtime.handle.provider_unavailable_reason();
-        let needs_model_setup = !runtime
-            .session
-            .as_ref()
-            .is_some_and(|session| session.resumed)
+        // A remote screen's provider is the daemon's business: the answer comes
+        // back through `HostCommand::Readiness`, so there is nothing to ask here.
+        let (reason, resumed) = match &source {
+            MountSource::Local { runtime, .. } => (
+                runtime.handle.provider_unavailable_reason(),
+                runtime
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.resumed),
+            ),
+            MountSource::Remote(_) => (None, false),
+        };
+        let needs_model_setup = !resumed
             && matches!(
                 reason,
                 Some(atomcode_coding::ProviderUnavailableReason::NotConfigured)
@@ -291,8 +350,14 @@ pub mod tui_front {
         ));
         let working_dir = config.working_dir.clone();
         let dirs = config.dirs.clone();
-        let (connection, background) = match spawn {
-            Some(spawn) => {
+        let (connection, background) = match source {
+            MountSource::Local {
+                runtime,
+                front_end,
+                host_config,
+                spawn: Some(spawn),
+                review_home,
+            } => {
                 let (connection, background) =
                     crate::background::connect(runtime, front_end, config, host_config, spawn)?;
                 // From here on the model's `code_review` in the conversation in
@@ -302,10 +367,19 @@ pub mod tui_front {
                 }
                 (connection, Some(background))
             }
-            None => (
+            MountSource::Local {
+                runtime,
+                front_end,
+                host_config,
+                spawn: None,
+                ..
+            } => (
                 connect_screen(runtime, front_end, config, host_config)?,
                 None,
             ),
+            // Already connected: the daemon owns the runtime, so there is no
+            // background to start here either.
+            MountSource::Remote(connection) => (connection, None),
         };
         let mut layers = vec![
             crate::tui_settings::row_layer(),
@@ -1171,18 +1245,20 @@ model = "vendor-b"
         );
         std::env::remove_var(crate::tui_opening::UPGRADED_FROM_ENV);
         let (mounted, background) = mount_noted(
-            runtime,
-            front_end,
+            MountSource::Local {
+                runtime,
+                front_end,
+                host_config,
+                spawn,
+                review_home,
+            },
             config,
-            host_config,
             screen,
             config_path,
             telemetry,
             opening_notice,
             keys_note,
             news,
-            spawn,
-            review_home,
         )
         .await?;
         let ctx = mounted.app.context();
@@ -1205,6 +1281,51 @@ model = "vendor-b"
             None => None,
         };
         result.map(|()| left)
+    }
+
+    /// [`run`], for a screen attached to a daemon (`--attach`).
+    ///
+    /// Same launch, same rows, same screen. What is missing is this process's own
+    /// runtime: there is none to hand over, and none to stop on the way out — the
+    /// session belongs to the daemon.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_remote(
+        connection: atomcode_host_api::HostConnection,
+        config: CodingAgentConfig,
+        screen: &Screen,
+        config_path: std::path::PathBuf,
+        telemetry: Option<Arc<atomcode_telemetry::Telemetry>>,
+        opening_notice: Option<String>,
+        news: Option<crate::tui_changelog::Launch>,
+        process_start: std::time::Instant,
+    ) -> Result<Option<Left>, String> {
+        let ui_start = std::time::Instant::now();
+        let keys_marker =
+            crate::tui_opening::keys_notice_marker(&atomcode_config::config::Config::config_dir());
+        let keys_note = crate::tui_opening::keys_note(&keys_marker);
+        let opening_notice = crate::tui_opening::with_upgrade_notice(
+            opening_notice,
+            std::env::var(crate::tui_opening::UPGRADED_FROM_ENV).ok(),
+        );
+        std::env::remove_var(crate::tui_opening::UPGRADED_FROM_ENV);
+        let mounted = mount_remote(
+            connection,
+            config,
+            screen,
+            config_path,
+            telemetry,
+            opening_notice,
+            keys_note,
+            news,
+        )
+        .await?;
+        let ctx = mounted.app.context();
+        if let Some(surface) = ctx.service::<atomcode_tui::plugin::SurfaceSvc>() {
+            surface.time_first_frame(process_start, ui_start);
+        }
+        let result = mounted.ui.run(&ctx, None).await;
+        // Nothing to stop: no runtime of this process's, so no background either.
+        result.map(|()| None)
     }
 
     /// What the screen left behind that a person can come back to: the
