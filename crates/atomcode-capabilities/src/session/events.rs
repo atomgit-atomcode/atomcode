@@ -86,6 +86,11 @@ struct Line {
     at: u64,
     #[serde(default)]
     event: Option<serde_json::Value>,
+    /// How many pictures the fact carried, when they are kept beside the log
+    /// rather than in it. Absent for an ordinary fact, and for a session
+    /// written before pictures moved out (whose bytes are still in the line).
+    #[serde(default)]
+    image_count: Option<usize>,
 }
 
 /// The id a session is stored under. A team member's session id is
@@ -269,7 +274,12 @@ impl SessionManager {
             if logged.event.is_transient() {
                 continue;
             }
-            buffer.extend_from_slice(&record_line(logged)?);
+            // A tool result's pictures go beside the log, not into it; the line
+            // records how many there were.
+            let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
+                self.write_tool_images(lease, seq, images.to_vec())
+            };
+            buffer.extend_from_slice(&record_line_with_images(logged, &mut keep)?);
         }
         if buffer.is_empty() {
             return Ok(());
@@ -372,7 +382,11 @@ impl SessionManager {
             .max(floor)
             .saturating_add(1);
         let event = build(next)?;
-        let buffer = record_line(&event)?;
+        // A tool result's pictures go beside the log, not into it.
+        let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
+            self.write_tool_images(lease, seq, images.to_vec())
+        };
+        let buffer = record_line_with_images(&event, &mut keep)?;
         let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
             .unwrap_or(usize::MAX);
         let next_len = current.saturating_add(buffer.len());
@@ -1226,11 +1240,29 @@ impl SessionManager {
                 continue;
             }
             match (line.seq, line.event) {
-                (Some(seq), Some(event)) => events.push(LoggedEvent {
-                    seq,
-                    at: line.at,
-                    event: event_of(event, &path, index, header.as_ref())?,
-                }),
+                (Some(seq), Some(event)) => {
+                    let mut event = event_of(event, &path, index, header.as_ref())?;
+                    // The pictures a tool result carried live beside the log.
+                    // Put them back, so the fact a reader sees is the fact the
+                    // model saw — the model IS shown a tool's pictures, so this
+                    // is not a display-only attachment.
+                    if line.image_count.is_some_and(|count| count > 0) {
+                        if let Some(saved) = self.read_tool_images(id, seq)? {
+                            if let atomcode_kernel::session::SessionEvent::ToolResultLogged {
+                                images,
+                                ..
+                            } = &mut event
+                            {
+                                *images = saved.images;
+                            }
+                        }
+                    }
+                    events.push(LoggedEvent {
+                        seq,
+                        at: line.at,
+                        event,
+                    })
+                }
                 _ => {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
@@ -1464,8 +1496,14 @@ impl SessionManager {
         #[cfg(feature = "tools")]
         let tail_moves_boundary = self.truncated_tail_moves_todo_boundary(lease.id(), mark);
         let path = self.events_path(lease.id())?;
-        let file = retry_transient_file_access(|| {
+        let mut file = retry_transient_file_access(|| {
+            // Read as well as write: after the cut, the last record the log
+            // still holds is read back from this same handle to know which
+            // sidecar entries went with the facts that were removed. A
+            // write-only handle cannot be read on Windows, which would make
+            // that boundary silently unknown.
             fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .open(&path)
                 .map_err(|error| io_at(&path, error))
@@ -1482,6 +1520,16 @@ impl SessionManager {
             });
         }
         file.set_len(mark).map_err(|error| io_at(&path, error))?;
+        // The pictures kept beside the log belong to the facts that were just
+        // cut away. Left behind, they are bytes no fact accounts for — and the
+        // next append at those sequence numbers would read them back.
+        //
+        // `mark` is a BYTE offset, not a sequence number, so the boundary is
+        // the last sequence the log still holds: the pictures of facts at or
+        // after that one are the ones that went.
+        if let Ok(Some(last)) = Self::last_recorded_seq(&mut file, &path) {
+            self.drop_tool_images_after(lease.id(), last.saturating_add(1));
+        }
         drop(file);
         #[cfg(feature = "tools")]
         {
@@ -1669,7 +1717,11 @@ impl SessionManager {
 
         let mut log = header_line(&header)?;
         for logged in &events {
-            log.extend_from_slice(&record_line(logged)?);
+            // A tool result's pictures go beside the log, not into it.
+            let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
+                self.write_tool_images(lease, seq, images.to_vec())
+            };
+            log.extend_from_slice(&record_line_with_images(logged, &mut keep)?);
         }
         if log.len() > MAX_JSONL_BYTES {
             return Err(SessionStoreError::TooLarge {
@@ -2448,12 +2500,72 @@ fn event_of(
 }
 
 /// One record line of the log, newline included.
+///
+/// The pictures stay IN the line here: this is the plain form, for a writer
+/// that has nowhere else to put them. The store's own writes use
+/// [`record_line_with_images`], which moves them beside the log.
 fn record_line(logged: &LoggedEvent) -> SessionResult<Vec<u8>> {
     let mut line = serde_json::to_vec(&serde_json::json!({
         "seq": logged.seq,
         "at": logged.at,
         "event": logged.event,
     }))
+    .map_err(|error| SessionStoreError::Corrupt {
+        kind: "session event",
+        message: error.to_string(),
+    })?;
+    if line.len() + 1 > MAX_JSONL_LINE_BYTES {
+        return Err(SessionStoreError::TooLarge {
+            kind: "session event",
+            limit: MAX_JSONL_LINE_BYTES,
+            actual: line.len() + 1,
+        });
+    }
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// [`record_line`], for a writer that keeps the pictures BESIDE the log.
+///
+/// A tool result's PICTURES do not go in the line: they are kept beside the log
+/// (see [`SessionManager::write_tool_images`]) and the line records only how
+/// many there were. The bytes are enormous — a screenshot is hundreds of
+/// kilobytes of base64 — and the log is read whole, copied into memory, and
+/// copied again by every front end that keeps the facts.
+///
+/// `keep` is called for the pictures a fact carries, so the caller can write
+/// them to the sidecar; the line itself records the count.
+fn record_line_with_images(
+    logged: &LoggedEvent,
+    keep: &mut dyn FnMut(u64, &[atomcode_kernel::message::ImageContent]) -> SessionResult<()>,
+) -> SessionResult<Vec<u8>> {
+    let mut event = logged.event.clone();
+    let mut image_count = None;
+    if let atomcode_kernel::session::SessionEvent::ToolResultLogged { images, .. } = &mut event {
+        if !images.is_empty() {
+            image_count = Some(images.len());
+            keep(logged.seq, images)?;
+            // The bytes leave the line; the count stays, so a reader knows
+            // pictures existed before it has fetched them.
+            *images = Vec::new();
+        }
+    }
+    // `image_count` is written only when there were pictures: an ordinary fact
+    // must not pay for a field it does not use, on every line of every log.
+    let mut line = if let Some(count) = image_count {
+        serde_json::to_vec(&serde_json::json!({
+            "seq": logged.seq,
+            "at": logged.at,
+            "event": event,
+            "image_count": count,
+        }))
+    } else {
+        serde_json::to_vec(&serde_json::json!({
+            "seq": logged.seq,
+            "at": logged.at,
+            "event": event,
+        }))
+    }
     .map_err(|error| SessionStoreError::Corrupt {
         kind: "session event",
         message: error.to_string(),
@@ -2875,6 +2987,7 @@ mod tests {
     use crate::session::manager::{PrepareResumeReplay, ResumeReplay, StorageOwner};
     use atomcode_kernel::event::StopReason;
     use atomcode_kernel::message::Message;
+    use atomcode_kernel::tool::ToolCall;
 
     const BUCKET: &str = "0123456789abcdef";
 
@@ -3144,6 +3257,128 @@ mod tests {
 
     fn logged(seq: u64, at: u64, event: SessionEvent) -> LoggedEvent {
         LoggedEvent { seq, at, event }
+    }
+
+    /// A tool result's pictures are kept beside the log, not in it: the fact
+    /// records how many there were, the bytes live in `tool-images`, and a
+    /// reader gets back the fact the model saw. A rollback and a fork move the
+    /// sidecar with the facts it belongs to.
+    #[test]
+    fn a_tool_results_pictures_are_kept_beside_the_log() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "shots");
+        let images = vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }];
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        manager
+            .append_events(
+                &lease,
+                &[
+                    logged(1, 10, SessionEvent::TurnStart { turn: 1 }),
+                    logged(
+                        2,
+                        11,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text: "look".into(),
+                            images: vec![],
+                        },
+                    ),
+                    logged(
+                        3,
+                        12,
+                        SessionEvent::AssistantMessage {
+                            turn: 1,
+                            round: 1,
+                            text: String::new(),
+                            reasoning: String::new(),
+                            tool_calls: vec![call("shot")],
+                            reasoning_blocks: vec![],
+                            meta: None,
+                        },
+                    ),
+                    logged(
+                        4,
+                        13,
+                        SessionEvent::ToolResultLogged {
+                            turn: 1,
+                            round: 1,
+                            call_id: "shot".into(),
+                            content: "a picture".into(),
+                            is_error: false,
+                            images: images.clone(),
+                        },
+                    ),
+                    logged(
+                        5,
+                        14,
+                        SessionEvent::TurnEnd {
+                            turn: 1,
+                            stop: StopReason::Stopped,
+                            error: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        // Not one byte of picture data reaches the log; the count says it was there.
+        let path = manager.events_path("shots").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("c2NyZWVuc2hvdA=="), "the bytes left the log");
+        assert!(raw.contains("\"image_count\":1"), "the count stays: {raw}");
+
+        // A reader projects the fact the model saw, bytes and all.
+        let events = manager.load_events("shots").unwrap();
+        let pictures = events
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pictures, images);
+
+        // A fork carries the sidecar with the facts it copied.
+        let (_, fork) = manager
+            .fork_native_session("shots", "shots-fork", 20)
+            .unwrap();
+        let forked = manager.load_events(fork.id()).unwrap();
+        let copied = forked
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(copied, images, "a fork shows what the source showed");
+
+        // A rollback that cuts the fact away cuts its pictures too.
+        let forked_raw = std::fs::read_to_string(manager.events_path(fork.id()).unwrap()).unwrap();
+        let mut cut = 0;
+        for line in forked_raw.split_inclusive('\n') {
+            // Keys serialize alphabetically, so `seq` is the last field and ends
+            // the record: it is followed by `}` and not by a comma.
+            if line.contains("\"seq\":4}") {
+                break;
+            }
+            cut += line.len();
+        }
+        assert!(cut > 0, "the fourth record is in the fork's log");
+        manager.truncate_events(&fork, cut as u64).unwrap();
+        assert!(
+            manager.read_tool_images(fork.id(), 4).unwrap().is_none(),
+            "no fact accounts for those bytes any more"
+        );
+        manager.delete(&fork).unwrap();
+
+        manager.delete(&lease).unwrap();
     }
 
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`

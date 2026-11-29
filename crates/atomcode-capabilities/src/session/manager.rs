@@ -1554,6 +1554,119 @@ impl SessionManager {
         atomic_write(&path, &bytes)
     }
 
+    /// The pictures one tool call produced, kept beside the log.
+    ///
+    /// The log records the FACT (a tool produced pictures) and the count; the
+    /// bytes live here, one bounded file per committed sequence. A screenshot
+    /// is hundreds of kilobytes of base64 — keeping it in the log put tens of
+    /// megabytes in every session that looked at a few dozen pictures, and the
+    /// same bytes again in every copy of the log a process held.
+    ///
+    /// Read back when the conversation is projected: unlike a user's picture
+    /// (display-only, the model sees a caption) a tool's picture IS shown to
+    /// the model, so the projection needs the bytes again.
+    ///
+    /// The active session lease is the sole writer.
+    pub fn write_tool_images(
+        &self,
+        lease: &SessionLease,
+        seq: u64,
+        images: Vec<atomcode_kernel::message::ImageContent>,
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let dir = self.path_for(lease.id(), "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && images.is_empty() => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_at(&dir, e)),
+            _ => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        if images.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_at(&path, e)),
+            };
+        }
+        fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        let value = super::presentation::ToolImages::new(images);
+        let bytes = serialize_bounded(&value, "tool images", MAX_SNAPSHOT_BYTES)?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// The pictures one committed tool result carried, if any.
+    ///
+    /// `None` when this session never had pictures at that sequence — an
+    /// ordinary fact, or a session written before pictures moved to the sidecar
+    /// (its bytes are still in the log itself, and the caller reads them from
+    /// there).
+    pub fn read_tool_images(
+        &self,
+        id: &str,
+        seq: u64,
+    ) -> SessionResult<Option<super::presentation::ToolImages>> {
+        let dir = self.path_for(id, "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&dir, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Ok(_) => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&path, e)),
+            Ok(_) => {}
+        }
+        let bytes = read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES)?;
+        deserialize(&bytes, "tool images").map(Some)
+    }
+
+    /// Drop the pictures kept beside the log for facts at or after `seq`.
+    ///
+    /// Used when the log is cut back to `seq` (a rollback): the pictures belong
+    /// to the facts that were just removed, and leaving them behind would leave
+    /// bytes no fact accounts for — and the next append at those sequence
+    /// numbers would read them back.
+    ///
+    /// Best-effort, like the todo sidecar's rebuild beside it: the log
+    /// rollback has already landed, and a sidecar that could not be cleaned is a
+    /// cache problem, not a reason to report the rollback as failed.
+    pub(crate) fn drop_tool_images_after(&self, id: &str, seq: u64) {
+        let Ok(dir) = self.path_for(id, "tool-images") else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(number) = name.strip_suffix(".image") else {
+                continue;
+            };
+            let Ok(number) = number.parse::<u64>() else {
+                continue;
+            };
+            if number >= seq {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Todo-list sidecar path: `<root>/<id>.todos.json` (sibling of meta/snapshot),
     /// `<id>.todos` for an event session.
     pub fn todo_sidecar_path(&self, id: &str) -> SessionResult<PathBuf> {
@@ -4249,6 +4362,12 @@ impl SessionManager {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_at(&images, e)),
         }
+        let tool_images = self.path_for(id, "tool-images")?;
+        match fs::remove_dir_all(&tool_images) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_at(&tool_images, e)),
+        }
         if let Ok(dir) = self.artifacts_dir(id) {
             let _ = fs::remove_dir_all(&dir); // best-effort; absent dir is fine
         }
@@ -4368,6 +4487,7 @@ impl SessionManager {
     fn gc_size(&self, id: &str) -> SessionResult<u64> {
         let paths = self.delete_file_targets(id)?.into_iter().chain([
             self.path_for(id, "display-images")?,
+            self.path_for(id, "tool-images")?,
             self.artifacts_dir(id)?,
         ]);
         Ok(paths.map(directory_bytes).fold(0, u64::saturating_add))
