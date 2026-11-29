@@ -3387,22 +3387,38 @@ impl HostControl for RuntimeControl {
             // filtered by session: a job a background session started is in
             // it too, and that is the truth rather than a guess about who
             // started what.
-            HostCommand::BackgroundJobs => Ok(HostReply::BackgroundJobs {
-                jobs: list_jobs().into_iter().map(background_job).collect(),
-            }),
-            HostCommand::BackgroundJob { job_id } => match job_detail(&job_id) {
-                Some(job) => Ok(HostReply::BackgroundJobDetail {
-                    job: background_job(job),
-                }),
-                None => Err(HostError::NotFound),
-            },
-            HostCommand::DropBackgroundJob { job_id } => match drop_job(&job_id) {
-                Ok(outcome) => Ok(HostReply::BackgroundJobDropped {
-                    job_id,
-                    stopped: outcome == DropOutcome::Dropped,
-                }),
-                Err(message) => Err(HostError::Failed { message }),
-            },
+            // The list decodes up to a full output tail per job, and the drop
+            // signals a process tree — neither belongs on the runtime that is
+            // drawing the screen. `session_disk` is the same `spawn_blocking`
+            // seam the disk reads use.
+            HostCommand::BackgroundJobs => {
+                let jobs = session_disk(|| Ok(list_jobs())).await?;
+                Ok(HostReply::BackgroundJobs {
+                    jobs: jobs.into_iter().map(background_job).collect(),
+                })
+            }
+            HostCommand::BackgroundJob { job_id } => {
+                let id = job_id.clone();
+                match session_disk(move || Ok(job_detail(&id))).await? {
+                    Some(job) => Ok(HostReply::BackgroundJobDetail {
+                        job: background_job(job),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
+            HostCommand::DropBackgroundJob { job_id } => {
+                let id = job_id.clone();
+                // `None` is the store saying it had no such job: that is a
+                // "not found", not a failure to stop something that was not
+                // there.
+                match session_disk(move || Ok(drop_job(&id))).await? {
+                    Some(outcome) => Ok(HostReply::BackgroundJobDropped {
+                        job_id,
+                        stopped: outcome == DropOutcome::Dropped,
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),

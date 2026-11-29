@@ -2022,6 +2022,15 @@ mod tests {
                 id: 7,
                 value: serde_json::json!({ "decision": "allow" }),
             },
+            // The shell jobs behind `/work` — a command still going, not a
+            // session out of view.
+            HostCommand::BackgroundJobs,
+            HostCommand::BackgroundJob {
+                job_id: "bg-7".into(),
+            },
+            HostCommand::DropBackgroundJob {
+                job_id: "bg-7".into(),
+            },
         ];
         for c in &all {
             match c {
@@ -2401,6 +2410,27 @@ mod tests {
                         event: atomcode_kernel::session::SessionEvent::TurnStart { turn: 1 },
                     }],
                 },
+                // `Running` and `Exited { code }` are two different wire
+                // shapes; `left_running` is a `serde(default)` field, so the
+                // one sample that sets it is what proves it survives.
+                HostReply::BackgroundJobs {
+                    jobs: vec![background_job_sample(
+                        BackgroundJobState::Running,
+                        false,
+                        "Compiling atomcode",
+                    )],
+                },
+                HostReply::BackgroundJobDetail {
+                    job: background_job_sample(
+                        BackgroundJobState::Exited { code: 0 },
+                        true,
+                        "finished, but a child still holds the pipe",
+                    ),
+                },
+                HostReply::BackgroundJobDropped {
+                    job_id: "bg-7".into(),
+                    stopped: true,
+                },
             ])
             .collect();
         for r in &all {
@@ -2566,6 +2596,22 @@ mod tests {
         }
     }
 
+    /// One `/work` row, in the contract's shape.
+    fn background_job_sample(
+        state: BackgroundJobState,
+        left_running: bool,
+        output_tail: &str,
+    ) -> BackgroundJob {
+        BackgroundJob {
+            job_id: "bg-7".into(),
+            command: "cargo build".into(),
+            state,
+            started_at: 1_758_000_000_000,
+            left_running,
+            output_tail: output_tail.into(),
+        }
+    }
+
     /// 那个问询要原样过得去:id、载荷、以及画它要用的那几条事实。
     #[test]
     fn a_background_question_crosses_the_wire_whole() {
@@ -2663,7 +2709,11 @@ mod tests {
                 | HostCommand::TellBackground { .. }
                 | HostCommand::DropBackground { .. }
                 | HostCommand::BackgroundQuestion { .. }
-                | HostCommand::AnswerBackground { .. } => None,
+                | HostCommand::AnswerBackground { .. }
+                // The job table is the host's own, not a live session's.
+                | HostCommand::BackgroundJobs
+                | HostCommand::BackgroundJob { .. }
+                | HostCommand::DropBackgroundJob { .. } => None,
                 _ => Some("a"),
             };
             assert_eq!(command.addressed(), expected, "{command:?}");

@@ -133,12 +133,11 @@ const DETAIL_TAIL_CHARS: usize = 4000;
 
 /// The last `tail_chars` characters of `text`, on a character boundary.
 fn tail_of(text: &str, tail_chars: usize) -> String {
-    if text.chars().count() <= tail_chars {
+    let count = text.chars().count();
+    if count <= tail_chars {
         return text.to_owned();
     }
-    text.chars()
-        .skip(text.chars().count() - tail_chars)
-        .collect::<String>()
+    text.chars().skip(count - tail_chars).collect()
 }
 
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
@@ -607,18 +606,43 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
 /// background *session* is in it too, next to the foreground's. That is the
 /// table's own truth, not a guess about who started what.
 pub fn list_jobs() -> Vec<JobInfo> {
-    let guard = store().lock().unwrap();
-    let mut jobs: Vec<JobInfo> = guard
-        .iter()
-        .map(|(job_id, job)| {
-            let raw = job.shared.output.lock().unwrap().tail.clone();
-            let text = super::sanitize_terminal_output(&job.world.decode(&raw));
-            JobInfo {
+    // The store lock is the one every start/poll/kill waits on, and decoding a
+    // full 256 KiB tail per job is far too much work to do while holding it.
+    // Take what the answer needs, drop the lock, then decode.
+    struct Taken {
+        job_id: String,
+        command: String,
+        state: JobState,
+        started_at_ms: u64,
+        left_running: bool,
+        world: Arc<dyn Shell>,
+        tail: Vec<u8>,
+    }
+    let taken: Vec<Taken> = {
+        let guard = store().lock().unwrap();
+        guard
+            .iter()
+            .map(|(job_id, job)| Taken {
                 job_id: job_id.clone(),
                 command: job.command.clone(),
                 state: job.shared.status.lock().unwrap().clone().into(),
                 started_at_ms: job.started_at_ms,
                 left_running: job.shared.left_running(),
+                world: Arc::clone(&job.world),
+                tail: job.shared.output.lock().unwrap().tail.clone(),
+            })
+            .collect()
+    };
+    let mut jobs: Vec<JobInfo> = taken
+        .into_iter()
+        .map(|job| {
+            let text = super::sanitize_terminal_output(&job.world.decode(&job.tail));
+            JobInfo {
+                job_id: job.job_id,
+                command: job.command,
+                state: job.state,
+                started_at_ms: job.started_at_ms,
+                left_running: job.left_running,
                 output_tail: tail_of(&text, LIST_TAIL_CHARS),
             }
         })
@@ -631,19 +655,33 @@ pub fn list_jobs() -> Vec<JobInfo> {
 
 /// One job, with more of its output than the list gives.
 pub fn job_detail(job_id: &str) -> Option<JobInfo> {
-    let guard = store().lock().unwrap();
-    let job = guard.get(job_id)?;
-    let raw = job.shared.output.lock().unwrap().tail.clone();
-    let text = super::sanitize_terminal_output(&job.world.decode(&raw));
-    let info = JobInfo {
-        job_id: job_id.to_owned(),
-        command: job.command.clone(),
-        state: job.shared.status.lock().unwrap().clone().into(),
-        started_at_ms: job.started_at_ms,
-        left_running: job.shared.left_running(),
-        output_tail: tail_of(&text, DETAIL_TAIL_CHARS),
+    // Same as the list: the lock is held only long enough to copy, never while
+    // decoding.
+    let (command, state, started_at_ms, left_running, world, tail) = {
+        let guard = store().lock().unwrap();
+        let job = guard.get(job_id)?;
+        // Bind before the block ends: the tuple holds temporaries (the status
+        // and output guards), and as a tail expression they would outlive
+        // `guard`.
+        let taken = (
+            job.command.clone(),
+            job.shared.status.lock().unwrap().clone().into(),
+            job.started_at_ms,
+            job.shared.left_running(),
+            Arc::clone(&job.world),
+            job.shared.output.lock().unwrap().tail.clone(),
+        );
+        taken
     };
-    Some(info)
+    let text = super::sanitize_terminal_output(&world.decode(&tail));
+    Some(JobInfo {
+        job_id: job_id.to_owned(),
+        command,
+        state,
+        started_at_ms,
+        left_running,
+        output_tail: tail_of(&text, DETAIL_TAIL_CHARS),
+    })
 }
 
 /// Throw a job away: stop the tree it started, and leave the store.
@@ -657,24 +695,33 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
 /// comes down on its own schedule. That is the same promise `bash_kill`
 /// makes, and the same one the local reaper keeps — the platform's job
 /// object / process group takes the rest of the tree with it.
-pub fn drop_job(job_id: &str) -> Result<DropOutcome, String> {
+///
+/// `None` means the store had no such job — there was nothing to drop.
+pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
     let mut guard = store().lock().unwrap();
-    let Some(job) = guard.get_mut(job_id) else {
-        return Err(format!("no background job '{job_id}'"));
-    };
-    // The reader sets this once the process is gone and its output has ended:
-    // nothing of the job is left running, so there is nothing to stop.
-    if job.shared.finished.load(Ordering::Acquire) {
-        guard.remove(job_id);
-        return Ok(DropOutcome::AlreadyFinished);
-    }
+    let job = guard.get(job_id)?;
+    // `finished` is set only after the reader has drained whatever the job
+    // left behind. Until then the shell may already be gone while something
+    // it started still holds the pipes open — `left_running` says which of
+    // the two this is. Only a job that is neither finished nor `left_running`
+    // with a terminal shell has nothing left to stop (that is the window
+    // inside `POST_EXIT_DRAIN_GRACE`, where the process is already gone but
+    // `finished` is not set yet).
+    let finished = job.shared.finished.load(Ordering::Acquire);
+    let shell_running = matches!(*job.shared.status.lock().unwrap(), Status::Running);
+    let left_running = job.shared.left_running();
+    let nothing_left = finished || (!shell_running && !left_running);
     // The reader holds the receiving end for as long as anything of the job is
     // alive, so a send that fails means there was nothing left to stop.
-    let stopped = job.kill.send(()).is_ok();
+    let stopped = if nothing_left {
+        false
+    } else {
+        job.kill.send(()).is_ok()
+    };
     // The entry goes either way: a job that had already finished has nothing
     // left running, and its output leaves with it.
     guard.remove(job_id);
-    Ok(if stopped {
+    Some(if stopped {
         DropOutcome::Dropped
     } else {
         DropOutcome::AlreadyFinished
@@ -2637,7 +2684,7 @@ mod store_tests {
     /// A job that was never there is said so, not silently accepted.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_that_is_not_there_says_so() {
-        assert!(drop_job("bg-never-started").is_err());
+        assert!(drop_job("bg-never-started").is_none());
     }
 
     /// The list gives a tail to tell two jobs apart; the detail gives more —

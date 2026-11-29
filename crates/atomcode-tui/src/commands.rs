@@ -864,6 +864,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     Outcome::Said(said)
                 }
                 Ok(other) => Outcome::Refused(format!("{other:?}")),
+                // The list is a snapshot: the model's `bash_poll` or another
+                // `/work drop` may have taken this one since. Say that the
+                // job is gone — the session has nothing to do with it.
+                Err(HostError::NotFound) => {
+                    Outcome::Refused(t(Msg::WorkNoSuchJob { job_id }).into_owned())
+                }
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
@@ -886,6 +892,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     })
                 }
                 Ok(other) => Outcome::Refused(format!("{other:?}")),
+                Err(HostError::NotFound) => {
+                    Outcome::Refused(t(Msg::WorkNoSuchJob { job_id }).into_owned())
+                }
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
