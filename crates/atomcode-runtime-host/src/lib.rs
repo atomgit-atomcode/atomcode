@@ -3977,7 +3977,7 @@ mod tests {
         // 测试模块之前的那半。**这一刀是必须的**:不切的话,下面那两个
         // 字符串字面量自己就是两次命中 —— 删掉真正的调用点它照样全绿。
         // 第一版就是这么写的,做阴性对照时当场抳出来了。
-        let source = include_str!("host.rs");
+        let source = include_str!("lib.rs");
         let production = source.split("\n#[cfg(test)]").next().expect("the file");
         for (hook, at) in [
             ("notify_turn(&", "TurnFinished"),

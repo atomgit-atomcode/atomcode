@@ -44,3 +44,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+# The moved tests build goal/loop progress values, which carry a control id.
+uuid = { version = "1", features = ["v4"] }
