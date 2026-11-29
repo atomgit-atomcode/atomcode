@@ -65,6 +65,13 @@ pub trait HostServices: Send + Sync {
         project_bucket: &str,
         id: &str,
     ) -> Result<Option<PreparedResume>, String>;
+    /// Every raw runtime event the adapter sees, before it is translated.
+    ///
+    /// For a host whose own consumers need the runtime's events in their own
+    /// words — the daemon publishes them to its live view, which the web UI
+    /// draws. The adapter keeps owning the one pump; this is how a host observes
+    /// it without a second one (which would double-route the same events).
+    async fn observe_runtime(&self, _event: &SequencedRuntimeEvent) {}
 }
 
 /// A catalog session prepared for this runtime, as the adapter needs it: the id
@@ -323,6 +330,7 @@ pub fn attach(
     tokio::spawn(async move {
         let _task = task;
         while let Some(sequenced) = runtime_events.recv().await {
+            watched.services.observe_runtime(&sequenced).await;
             // This is a presentation cache, not the runtime's authority. Mode
             // bindings can change the provider without a driver /model command.
             if matches!(&sequenced.event, CodingRuntimeEvent::ProviderChanged { .. }) {
