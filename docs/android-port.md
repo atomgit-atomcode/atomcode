@@ -195,7 +195,10 @@ $ llvm-readelf -d ... | grep NEEDED
 **已就位（✓ = 真机实测过）**
 
 - ✓ 进程内启动 daemon，WebView 加载 webui，token → HttpOnly cookie 交接（与浏览器同一条路径）。
-- ✓ 会话与配置落在 app 私有目录（`ATOMCODE_HOME`）。
+- ✓ 会话与配置落在 app 私有目录（`ATOMCODE_HOME`）。会话目录本身仍可由人改到共享存储：
+  webui 那个「会话记录」开关写 `sessions-private` / `sessions-shared` 两个标记，宿主启动时按
+  「`ATOMCODE_SESSIONS_DIR` → 私有标记 → 共享标记 → 共享目录**已有历史** → 默认私有」解析，
+  解析完再把结果写回标记——所以开关显示的就是实际生效的那个，两个方向都拨得动；改完要重启 App。
 - ✓ 长回合保活：前台服务 + `PARTIAL_WAKE_LOCK`；`idle_timeout_secs = 0` 关掉空闲自杀。
 - ✓ `bash` 工具走 mksh；模型被告知没有 bash 专有语法。
 - ✓ 工作目录：应用私有目录（`<data>/projects/default`）。共享存储上的真实路径需要

@@ -39,6 +39,14 @@ const SESSIONS_ENV: &str = "ATOMCODE_SESSIONS_DIR";
 /// Shared storage is readable by every app with storage access, and a session log
 /// is the whole conversation — this is how a person keeps it out of there.
 const SESSIONS_PRIVATE_MARKER: &str = "sessions-private";
+
+/// The other half of the switch: "keep the log in the shared workspace".
+///
+/// Two markers rather than one, because the choice has two directions and the
+/// default is private. A single "private" marker could only ever turn sharing
+/// *off*; turning it back on would mean deleting a file that is already absent,
+/// and the toggle would then say "shared" while the runtime stayed private.
+const SESSIONS_SHARED_MARKER: &str = "sessions-shared";
 use atomcode_telemetry::{CliOverride, SessionMode};
 
 /// Whether this directory already contains a session log.
@@ -51,6 +59,65 @@ fn holds_sessions(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false)
+}
+
+/// Which directory a start will use for the session log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionsChoice {
+    Private,
+    Shared,
+}
+
+/// Decide the session root from the three inputs that may set it.
+///
+/// Pure, and deliberately so: this is the decision whose *absence* was the bug —
+/// a default the switch could no longer override — and that is exactly the kind
+/// only a test catches. The host layer compiles on a desktop checkout, so these
+/// tests run in CI instead of on a phone.
+///
+/// `None` as the second value means the directory came from the environment:
+/// that override outranks both markers, so nothing is recorded.
+fn resolve_sessions_dir(
+    data_dir: &std::path::Path,
+    workspace: &std::path::Path,
+    from_env: Option<std::path::PathBuf>,
+) -> (std::path::PathBuf, Option<SessionsChoice>) {
+    if let Some(dir) = from_env {
+        return (dir, None);
+    }
+    let private_sessions = data_dir.join(".sessions");
+    let shared_sessions = workspace.join(".sessions");
+    if data_dir.join(SESSIONS_PRIVATE_MARKER).exists() {
+        return (private_sessions, Some(SessionsChoice::Private));
+    }
+    if data_dir.join(SESSIONS_SHARED_MARKER).exists() {
+        return (shared_sessions, Some(SessionsChoice::Shared));
+    }
+    // An older build defaulted to the shared workspace. Its log keeps being read
+    // rather than silently abandoned; the switch can move it afterwards.
+    if holds_sessions(&shared_sessions) {
+        return (shared_sessions, Some(SessionsChoice::Shared));
+    }
+    (private_sessions, Some(SessionsChoice::Private))
+}
+
+/// Record the resolved choice, so the switch shows what is in force and both of
+/// its directions stay reachable.
+fn record_sessions_choice(data_dir: &std::path::Path, choice: SessionsChoice) {
+    let (keep, stale) = match choice {
+        SessionsChoice::Private => (SESSIONS_PRIVATE_MARKER, SESSIONS_SHARED_MARKER),
+        SessionsChoice::Shared => (SESSIONS_SHARED_MARKER, SESSIONS_PRIVATE_MARKER),
+    };
+    let keep = data_dir.join(keep);
+    if !keep.exists() {
+        if let Some(parent) = keep.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(error) = std::fs::write(&keep, b"1") {
+            tracing::warn!(path = %keep.display(), %error, "cannot record the sessions choice");
+        }
+    }
+    let _ = std::fs::remove_file(data_dir.join(stale));
 }
 
 /// Loopback only. The phone's page is loaded by the app's own WebView; nothing
@@ -218,34 +285,31 @@ impl AgentServer {
         // storage access. `config.toml` and the keys in it stay private either
         // way — only the session log has ever been movable.
         //
-        // Three things can move it, in this order:
+        // Four things decide it, in this order — the first that applies wins:
         //  * `ATOMCODE_SESSIONS_DIR`, so a hand-started daemon (`atomcode daemon`
         //    on the device) can be pointed at the same directory and the two read
         //    *one* history;
         //  * `SESSIONS_PRIVATE_MARKER` in the product tree, which is "private"
-        //    said explicitly and outranks the next rule;
+        //    said explicitly and outranks the rules below;
+        //  * `SESSIONS_SHARED_MARKER`, which is "shared" said explicitly — its own
+        //    file, because the choice has two directions and the default is
+        //    private, so "sharing is off" cannot be the absence of a marker;
         //  * a shared directory that **already holds** a history. A build that
         //    used to default there must not look empty after the default flipped,
         //    so an existing shared log keeps being read instead of being
         //    abandoned. Nothing is migrated: pointing the person at a different
         //    directory than the one their conversations are in is the failure
         //    this rule exists to prevent.
-        let private_sessions = options.data_dir.join(".sessions");
-        let shared_sessions = options.workspace.join(".sessions");
-        let sessions = std::env::var(SESSIONS_ENV)
+        //
+        // Whatever is resolved is written back into the markers below, so the
+        // switch shows the decision that is in force instead of a stale one.
+        let from_env = std::env::var(SESSIONS_ENV)
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                if options.data_dir.join(SESSIONS_PRIVATE_MARKER).exists() {
-                    return private_sessions.clone();
-                }
-                if holds_sessions(&shared_sessions) {
-                    return shared_sessions.clone();
-                }
-                private_sessions.clone()
-            });
+            .map(std::path::PathBuf::from);
+        let (sessions, choice) =
+            resolve_sessions_dir(&options.data_dir, &options.workspace, from_env);
         if let Err(error) = std::fs::create_dir_all(&sessions) {
             tracing::warn!(dir = %sessions.display(), %error, "cannot create the sessions directory");
         }
@@ -256,6 +320,18 @@ impl AgentServer {
         // marker has moved it into the product tree.
         std::env::set_var(SESSIONS_ENV, &sessions);
         tracing::info!(dir = %sessions.display(), "sessions root pinned");
+
+        // Write the resolved choice back into the markers, so the switch in the
+        // webui says what is actually in force. Without this the markers are only
+        // ever written *by the switch*: both the default (no marker → private)
+        // and the migration rule (no marker → existing shared history) would
+        // leave the toggle showing "not private" while the runtime is private,
+        // and "turn sharing back on" would then have nothing to turn on. Skipped
+        // when the directory came from the environment: that override outranks
+        // both markers, and recording it as a choice would be a lie.
+        if let Some(choice) = choice {
+            record_sessions_choice(&options.data_dir, choice);
+        }
 
         // Keeping the CPU awake has to follow the runtime's turn lifecycle: a
         // poller cannot wake an already sleeping device to discover that a turn
@@ -473,5 +549,114 @@ mod tests {
         };
         assert_eq!(server.url(), "http://127.0.0.1:43210/?token=abc123");
         assert!(server.url().starts_with("http://127.0.0.1:"));
+    }
+
+    /// A fresh install has no history anywhere: the log starts private.
+    #[test]
+    fn a_fresh_install_lands_in_the_private_tree() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+
+        let (dir, choice) = resolve_sessions_dir(&data, &workspace, None);
+
+        assert_eq!(dir, data.join(".sessions"));
+        assert_eq!(choice, Some(SessionsChoice::Private));
+    }
+
+    /// The switch's "on" direction, written by the Kotlin side.
+    #[test]
+    fn the_private_marker_keeps_the_log_private() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(SESSIONS_PRIVATE_MARKER), b"1").unwrap();
+        // Even a shared history from an older build yields to the explicit choice.
+        std::fs::create_dir_all(workspace.join(".sessions")).unwrap();
+        std::fs::write(workspace.join(".sessions/old.events"), b"{}").unwrap();
+
+        let (dir, choice) = resolve_sessions_dir(&data, &workspace, None);
+
+        assert_eq!(dir, data.join(".sessions"));
+        assert_eq!(choice, Some(SessionsChoice::Private));
+    }
+
+    /// The bug this pair of markers exists for: turning sharing back *on* has to
+    /// be its own state, not "the private marker is gone".
+    #[test]
+    fn the_shared_marker_puts_it_back_in_the_workspace() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(SESSIONS_SHARED_MARKER), b"1").unwrap();
+
+        let (dir, choice) = resolve_sessions_dir(&data, &workspace, None);
+
+        assert_eq!(dir, workspace.join(".sessions"));
+        assert_eq!(choice, Some(SessionsChoice::Shared));
+    }
+
+    /// Upgrading a build that defaulted to shared storage must not look like the
+    /// conversations were lost.
+    #[test]
+    fn an_existing_shared_history_keeps_being_read() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+        std::fs::create_dir_all(workspace.join(".sessions")).unwrap();
+        std::fs::write(workspace.join(".sessions/bucket.events"), b"{}").unwrap();
+
+        let (dir, choice) = resolve_sessions_dir(&data, &workspace, None);
+
+        assert_eq!(dir, workspace.join(".sessions"));
+        // ... and the choice is recorded, which is what lets the switch show
+        // "shared" and move it back with one tap.
+        assert_eq!(choice, Some(SessionsChoice::Shared));
+    }
+
+    /// An empty shared directory is not a history.
+    #[test]
+    fn an_empty_shared_directory_is_not_a_history() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+        std::fs::create_dir_all(workspace.join(".sessions")).unwrap();
+
+        let (dir, _) = resolve_sessions_dir(&data, &workspace, None);
+
+        assert_eq!(dir, data.join(".sessions"));
+    }
+
+    /// `ATOMCODE_SESSIONS_DIR` outranks both markers and is not recorded as a
+    /// choice — the hand-started daemon case.
+    #[test]
+    fn the_environment_override_wins_and_is_not_recorded() {
+        let work = tempfile::tempdir().unwrap();
+        let (data, workspace) = (work.path().join("data"), work.path().join("ws"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join(SESSIONS_PRIVATE_MARKER), b"1").unwrap();
+        let explicit = work.path().join("elsewhere");
+
+        let (dir, choice) = resolve_sessions_dir(&data, &workspace, Some(explicit.clone()));
+
+        assert_eq!(dir, explicit);
+        assert_eq!(choice, None, "an override is not a choice to record");
+    }
+
+    /// Recording a choice flips both markers, so the switch never reads a state
+    /// the runtime is not in.
+    #[test]
+    fn recording_a_choice_moves_the_marker_both_ways() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path().join("data");
+
+        record_sessions_choice(&data, SessionsChoice::Private);
+        assert!(data.join(SESSIONS_PRIVATE_MARKER).exists());
+        assert!(!data.join(SESSIONS_SHARED_MARKER).exists());
+
+        record_sessions_choice(&data, SessionsChoice::Shared);
+        assert!(data.join(SESSIONS_SHARED_MARKER).exists());
+        assert!(!data.join(SESSIONS_PRIVATE_MARKER).exists());
+
+        record_sessions_choice(&data, SessionsChoice::Private);
+        assert!(data.join(SESSIONS_PRIVATE_MARKER).exists());
+        assert!(!data.join(SESSIONS_SHARED_MARKER).exists());
     }
 }
