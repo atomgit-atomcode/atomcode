@@ -93,6 +93,69 @@ fn hub() -> Arc<LiveViewHub> {
     hubs().current()
 }
 
+/// Let the idle headless runtimes go.
+///
+/// A daemon that serves many sessions keeps a runtime for each one it started;
+/// without a way to let the idle ones go, browsing sessions grows that map for
+/// as long as the daemon runs — and each runtime holds its session's snapshot.
+///
+/// The candidates are taken **out** of the map under the lock and the lock is
+/// released before anything is awaited: stopping a runtime waits for its turn
+/// to end, and holding the lock through that would block every other headless
+/// request behind a runtime that is refusing to die.
+async fn evict_idle_runtimes() {
+    let candidates: Vec<(
+        u64,
+        String,
+        atomcode_coding::CodingRuntimeHandle,
+        LiveBinding,
+    )> = {
+        let mut owner = headless().lock().await;
+        if owner.len() <= HEADLESS_KEEP {
+            return;
+        }
+        let mut idle: Vec<(u64, std::time::Instant)> = owner
+            .iter()
+            .map(|(hub_id, runtime)| (*hub_id, runtime.last_used))
+            .collect();
+        idle.sort_by_key(|(_, used)| *used);
+        let mut taken = Vec::new();
+        for (hub_id, _) in idle.into_iter().take(owner.len() - HEADLESS_KEEP) {
+            if let Some(runtime) = owner.remove(&hub_id) {
+                // A runtime with a turn running is not idle: it belongs to
+                // whoever is watching it, and stopping it would cancel their
+                // work. It goes back into the map.
+                if matches!(
+                    runtime.handle.status().phase,
+                    RuntimePhase::InTurn
+                        | RuntimePhase::WaitingApproval
+                        | RuntimePhase::Reconfiguring
+                ) {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
+                let session = headless_session(&runtime);
+                taken.push((
+                    hub_id,
+                    session,
+                    runtime.handle.clone(),
+                    runtime.binding.clone(),
+                ));
+            }
+        }
+        taken
+    };
+    for (_hub_id, session, handle, binding) in candidates {
+        // Bounded: a runtime that will not stop must not hold this up.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
+        if let Ok(hub) = hub_of(&binding) {
+            let _ = hub.unbind_retired(&binding);
+        }
+        // The hub goes with its runtime: it holds the session's snapshot.
+        hubs().forget(&session);
+    }
+}
+
 /// The hub of a named session, creating it if the session is new.
 fn hub_for(session: &str) -> Arc<LiveViewHub> {
     hubs().hub_for(session)
@@ -104,16 +167,6 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 }
 
 /// The daemon's own runtimes, one per session.
-///
-/// Keyed by the **hub id**, not by the binding id: a binding's id counts from
-/// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
-/// that would let one session's runtime overwrite another's, and the two would
-/// be indistinguishable afterwards.
-///
-/// The session a runtime is in is read from its hub, which is the authority: it
-/// rewrites the binding's session id when the runtime switches sessions, and
-/// the copy this map holds is from bind time.
-/// The daemon's own runtimes, one per session it started itself.
 ///
 /// Keyed by the **hub id**, not by the binding id: a binding's id counts from
 /// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
@@ -950,53 +1003,32 @@ pub async fn ensure_headless_runtime(
             current.binding.working_dir == working_dir
                 && requested_session_id
                     .as_deref()
-                    .is_none_or(|requested| requested == current.binding.session_id)
+                    .is_none_or(|requested| requested == headless_session(current))
         });
     if can_reuse {
         let id = target.expect("a reusable runtime has a session");
-        // Touch it, so the sweep below keeps the one that is in use.
+        // Touch it, so the sweep below keeps the one that is in use — and make
+        // it the daemon's current session: a request that names no session
+        // (`/live/goal/*`, `/live/compact`) is about the one being served now,
+        // and without this it would go to whichever session was served last.
         if let Some(hub_id) = runtime_in(&owner, &id) {
             if let Some(runtime) = owner.get_mut(&hub_id) {
                 runtime.last_used = std::time::Instant::now();
             }
         }
+        hubs().set_current(&id);
         return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
     // The runtimes this daemon started and is not serving any more. A daemon
     // that serves many sessions would otherwise hold one runtime — and the
     // session's snapshot with it — for every session it ever opened.
-    let idle: Vec<u64> = {
-        let mut idle: Vec<(u64, std::time::Instant)> = owner
-            .iter()
-            .map(|(hub_id, runtime)| (*hub_id, runtime.last_used))
-            .collect();
-        idle.sort_by_key(|(_, used)| *used);
-        idle.into_iter()
-            .map(|(hub_id, _)| hub_id)
-            .take(owner.len().saturating_sub(HEADLESS_KEEP))
-            .collect()
-    };
-    for hub_id in idle {
-        if let Some(runtime) = owner.remove(&hub_id) {
-            // A runtime with a turn running is not idle: it belongs to whoever
-            // is watching it, and stopping it would cancel their work.
-            if matches!(
-                runtime.handle.status().phase,
-                RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
-            ) {
-                owner.insert(hub_id, runtime);
-                continue;
-            }
-            let session = headless_session(&runtime);
-            runtime.handle.shutdown().await.ok();
-            if let Ok(hub) = hub_of(&runtime.binding) {
-                let _ = hub.unbind_retired(&runtime.binding);
-            }
-            // The hub goes with its runtime: it holds the session's snapshot.
-            hubs().forget(&session);
-        }
-    }
+    //
+    // Done **before** this function takes the headless lock, and with the lock
+    // released before anything is awaited: stopping a runtime waits for its
+    // turn to end, and holding the lock through that would block every other
+    // headless request behind a runtime that is refusing to die.
+    evict_idle_runtimes().await;
 
     // The session's own runtime, if it had one: it is replaced, but only that
     // one. Another session's runtime keeps running.

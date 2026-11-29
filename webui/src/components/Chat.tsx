@@ -3574,7 +3574,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           pushCommandNotice(t('chat.detachedStopped'));
         }
       } else if (sync) {
-        await postLiveStop();
+        // Named, so the daemon stops **this** session's turn: with more than one
+        // session live, stopping "the current one" would cancel another
+        // window's work.
+        await postLiveStop(activeIdRef.current ?? sessionId);
       }
     } catch (error) {
       setQueued([]);

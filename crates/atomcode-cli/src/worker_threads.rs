@@ -13,7 +13,7 @@
 //!
 //! So the worker count is **shared out among the instances**: each one takes
 //! its fair share of the cores. One instance still gets them all (nothing
-//! changes for the common case); eight instances get a third each, so the
+//! changes for the common case); eight instances get three each, so the
 //! total is still one worker per core.
 //!
 //! **The share is a snapshot of one moment.** The count is taken at startup,
@@ -80,6 +80,12 @@ pub enum Reason {
     Server,
     /// The instance count could not be determined, so the cores were not shared.
     Unshared,
+    /// The core count could not be determined, so the floor was used.
+    ///
+    /// Its own reason because the two "we did not share" outcomes are
+    /// different numbers: this one is `MIN_WORKERS` (2), the other is every
+    /// core. The startup log prints the reason, and one value cannot say which.
+    UnknownCores,
 }
 
 /// The subcommands that make this process a **server** rather than a client.
@@ -89,9 +95,13 @@ pub enum Reason {
 /// at a time, so several of them can share.
 ///
 /// The standalone `atomcode-daemon` binary is a separate program and never
-/// reaches this code — it builds its own runtime. These are the two
-/// subcommands of the CLI binary that serve rather than serve-one-person.
-const SERVER_SUBCOMMANDS: [&str; 2] = ["daemon", "webui"];
+/// reaches this code — it builds its own runtime. These are the subcommands of
+/// the CLI binary that serve rather than serve-one-person.
+///
+/// `acp` is one of them: it is the protocol an editor drives, and it answers
+/// requests for as long as the editor stays connected — a client that outlives
+/// one turn.
+const SERVER_SUBCOMMANDS: [&str; 3] = ["daemon", "webui", "acp"];
 
 /// The worker count for this process, read from the environment and the
 /// machine.
@@ -138,10 +148,10 @@ pub fn plan_for(
         };
     }
     let Some(cores) = cores.filter(|cores| *cores > 0) else {
-        // No usable core count: one worker is the floor Tokio will run with.
+        // No usable core count: the floor is all this runtime can be given.
         return WorkerPlan {
             workers: MIN_WORKERS,
-            reason: Reason::Unshared,
+            reason: Reason::UnknownCores,
         };
     };
     if server {
@@ -311,9 +321,33 @@ fn is_server_invocation() -> bool {
 }
 
 /// Whether `args` name a server subcommand.
+///
+/// The subcommand is the **first** non-flag argument, not just any argument:
+/// `atomcode resume daemon` resumes a session *named* "daemon" and is a
+/// terminal, while `atomcode daemon` is the server. Matching anywhere would
+/// mistake the first for the second.
 fn server_subcommand_in(args: Vec<String>) -> bool {
-    args.iter()
-        .any(|arg| SERVER_SUBCOMMANDS.iter().any(|name| arg == name))
+    let mut flags = true;
+    for arg in args {
+        if flags {
+            if arg == "--" {
+                // Everything after `--` is a positional, and the first of them
+                // is still the subcommand.
+                flags = false;
+                continue;
+            }
+            if arg.starts_with('-') {
+                // A flag. A flag with its own value (`--port 13456`) would make
+                // that value look like the subcommand, so the value is skipped
+                // too — the flags that take a value are the ones with `=`, and
+                // those keep their value attached.
+                continue;
+            }
+            flags = false;
+        }
+        return SERVER_SUBCOMMANDS.contains(&arg.as_str());
+    }
+    false
 }
 
 #[cfg(test)]
@@ -436,14 +470,18 @@ mod tests {
     fn an_unknown_core_count_falls_back_to_the_floor() {
         let plan = terminal(None, None, Some(8));
         assert_eq!(plan.workers, MIN_WORKERS);
-        assert_eq!(plan.reason, Reason::Unshared);
+        assert_eq!(
+            plan.reason,
+            Reason::UnknownCores,
+            "the log must be able to tell this from the all-cores fallback"
+        );
     }
 
     #[test]
     fn a_zero_core_count_is_not_a_core_count() {
         let plan = terminal(None, Some(0), Some(8));
         assert_eq!(plan.workers, MIN_WORKERS);
-        assert_eq!(plan.reason, Reason::Unshared);
+        assert_eq!(plan.reason, Reason::UnknownCores);
     }
 
     #[test]
@@ -475,12 +513,20 @@ mod tests {
     #[test]
     fn the_server_subcommand_is_recognised() {
         assert!(server_subcommand_in(vec!["daemon".into()]));
+        assert!(server_subcommand_in(vec!["webui".into()]));
+        // `acp` serves an editor for as long as it stays connected.
+        assert!(server_subcommand_in(vec!["acp".into()]));
+        // The subcommand's own options come **after** it.
         assert!(server_subcommand_in(vec![
+            "daemon".into(),
             "--port".into(),
-            "13456".into(),
+            "13456".into()
+        ]));
+        // The one global option takes no value, so it never hides the subcommand.
+        assert!(server_subcommand_in(vec![
+            "--no-telemetry".into(),
             "daemon".into()
         ]));
-        assert!(server_subcommand_in(vec!["webui".into()]));
     }
 
     #[test]
@@ -490,6 +536,12 @@ mod tests {
         assert!(!server_subcommand_in(vec!["resume".into(), "abc".into()]));
         // A path that merely CONTAINS a server name is not the subcommand.
         assert!(!server_subcommand_in(vec!["daemon-notes.txt".into()]));
+        // A session **named** like a server is not the server: the subcommand
+        // comes first, and this one is `resume`.
+        assert!(!server_subcommand_in(vec![
+            "resume".into(),
+            "daemon".into()
+        ]));
     }
 
     /// A server is not a peer of the terminals: it keeps every core and does
@@ -507,9 +559,13 @@ mod tests {
         };
         assert!(server(&["daemon"]));
         assert!(server(&["webui"]));
-        assert!(server(&["--port", "13456", "daemon"]));
+        assert!(server(&["acp"]));
+        // The subcommand's own options come **after** it.
+        assert!(server(&["daemon", "--port", "13456"]));
         // A terminal is a peer, not a server.
         assert!(!server(&["--continue"]));
         assert!(!server(&[]));
+        // A session named like a server is not the server.
+        assert!(!server(&["resume", "daemon"]));
     }
 }

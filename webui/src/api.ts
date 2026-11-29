@@ -1361,10 +1361,18 @@ export async function postLiveMessage(
   };
 }
 
-export async function postLiveStop(): Promise<void> {
+/**
+ * Stop the turn this tab is watching.
+ *
+ * The session is named so the daemon stops **this** session's turn: with more
+ * than one session live, "the current one" is whichever the daemon last served,
+ * and stopping that would cancel another window's work.
+ */
+export async function postLiveStop(sessionId?: string | null): Promise<void> {
   const resp = await apiFetch('/live/stop', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');

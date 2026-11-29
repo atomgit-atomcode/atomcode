@@ -94,10 +94,19 @@ impl HubRegistry {
     /// binding names another session is not this session's hub: this session
     /// gets its own.
     pub fn hub_for(&self, session: &str) -> Arc<LiveViewHub> {
-        let reusable = self
-            .existing(session)
+        // Whether the entry under this name may be reused is decided **without**
+        // this registry's lock: asking a hub for its binding takes the hub's own
+        // lock, and the hub calls back into this registry when it moves
+        // sessions — holding both at once is the classic deadlock.
+        let candidate = self.existing(session);
+        let reusable = candidate
+            .as_ref()
             .map(|hub| {
-                // An unbound hub is nobody's: it may be adopted.
+                // An unbound hub is nobody's: it may be adopted. A hub whose own
+                // binding names another session is an alias left behind by a
+                // session switch — handing it to a new runtime for this session
+                // would give that runtime a view that speaks for the session
+                // that moved.
                 hub.binding()
                     .map(|binding| binding.session_id == session)
                     .unwrap_or(true)
@@ -105,11 +114,16 @@ impl HubRegistry {
             .unwrap_or(false);
         let mut state = self.lock();
         let hub = if reusable {
-            state
-                .hubs
-                .get(session)
-                .cloned()
-                .expect("the hub was just read from this map")
+            match state.hubs.get(session).cloned() {
+                Some(hub) => hub,
+                // It was forgotten between the two takes of the lock. This
+                // session gets its own hub rather than a panic.
+                None => {
+                    let hub = Arc::new(self.new_hub());
+                    state.hubs.insert(session.to_string(), hub.clone());
+                    hub
+                }
+            }
         } else {
             // This session's own hub. The alias it replaces is gone from under
             // that name; the hub it pointed at is still reachable under the
@@ -156,6 +170,12 @@ impl HubRegistry {
     /// were already sent.
     pub fn hub_of_binding(&self, binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
         self.existing(&binding.session_id).ok_or(HubError::Unbound)
+    }
+
+    /// Make `session` the current one.
+    pub fn set_current(&self, session: &str) {
+        let mut state = self.lock();
+        state.current = Some(session.to_string());
     }
 
     /// The hub of the session a request that names none is about.

@@ -7878,11 +7878,14 @@ impl Tui {
             return;
         }
         // Borrowed, not copied: see the batch path above.
-        let (asked, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::question_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+        //
+        // `call_asking` walks the whole log, so it is computed only once a
+        // question was actually found — computing it alongside the question
+        // made every approval and every ordinary question scan the log twice,
+        // and the log is the thing this whole change is about not reading
+        // twice.
+        let asked = self.client.with_screen_and_root_events(|screen, _root| {
+            crate::ask::question_for(kind, &payload, screen)
         });
         let Some(asked) = asked else {
             // Nothing this screen knows how to put to a person: refused, never
@@ -7890,6 +7893,9 @@ impl Tui {
             self.client.respond(id, Value::Null);
             return;
         };
+        let call = self.client.with_screen_and_root_events(|_screen, root| {
+            crate::ask::call_asking(kind, &payload, root)
+        });
         let (ask, answer) = self.host.asks.push_with_id(asked);
         self.remember_ask(ask, &payload, call);
         let client = self.client.clone();

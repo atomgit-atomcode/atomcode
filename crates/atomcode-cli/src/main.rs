@@ -1269,7 +1269,8 @@ fn real_main(process_start: std::time::Instant) {
     // The worker count is shared out among the instances running on this
     // machine: one instance still gets every core (nothing changes for the
     // common case), several instances each take their share, so the total is
-    // still one worker per core instead of one per core *per instance*.
+    // one worker per core instead of one per core *per instance* — as long as
+    // they were all running when each of them started.
     // See `atomcode::worker_threads` for why, and for the override.
     //
     // The count has to be known here — the runtime is built around it. The

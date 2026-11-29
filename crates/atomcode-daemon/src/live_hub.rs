@@ -574,7 +574,15 @@ impl LiveViewHub {
         // The session this hub spoke for before the view was replaced. The
         // registry routes by session id, so it has to be told where the hub
         // went — reported from inside the hub, so a caller cannot forget.
-        let previous_session = expected.map(|previous| previous.session_id.clone());
+        //
+        // Read from **this hub's own binding**, not from the caller's
+        // `expected`: the caller may be holding a binding that has since
+        // moved to another session, and the hub's binding is the one that says
+        // which session this hub actually speaks for.
+        let previous_session = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
         *state = next;
         commit();
         if let Some(previous) = expected {
