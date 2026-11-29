@@ -30,6 +30,10 @@ atomcode-capabilities = { path = "../atomcode-capabilities", features = ["plugin
 atomcode-kernel = { path = "../atomcode-kernel" }
 # Grape tools are temporarily excluded from the product's model-facing catalog.
 atomcode-coding = { path = "../atomcode-coding", features = ["atomgit"] }
+# The host adapter: the daemon answers a remote host's `HostCommand` and ships
+# front-end events with the adapter's own translation, so it cannot live in the
+# CLI any more (the daemon may not depend on the CLI).
+atomcode-runtime-host = { path = "../atomcode-runtime-host" }
 atomcode-telemetry = { path = "../atomcode-telemetry" }
 
 # HTTP

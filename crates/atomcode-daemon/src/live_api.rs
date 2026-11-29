@@ -1908,6 +1908,111 @@ pub(crate) async fn live_stream(
         .into_response()
 }
 
+/// One front-end event, as the adapter translated it.
+///
+/// `CodingRuntimeEvent` is not serialisable (it carries runtime-only payloads),
+/// and a front end does not consume it anyway: the TUI speaks `HostControl` and
+/// `AgentEvent`. So the daemon translates with the host adapter's own
+/// `translate` — one translation, not a second one on the client.
+/// (`docs/plans/2026-11-28-multi-instance-memory.md`, 第四片.)
+#[derive(Serialize)]
+struct HostRuntimeEvent<'a> {
+    seq: u64,
+    event: &'a atomcode_kernel::event::AgentEvent,
+}
+
+/// The raw `CodingRuntimeEvent` stream a remote host consumes.
+///
+/// The binding is the same one `/live` joins, so both a browser and a terminal
+/// see one owner's events, and a second window on another session does not
+/// disturb the first (see [`crate::native_live::ensure_headless_runtime`]).
+pub(crate) async fn host_events_stream(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LiveStreamQuery>,
+) -> impl IntoResponse {
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let sid = parse_session_id(q.session_id);
+    let join = match crate::native_live::ensure_headless_runtime(
+        live_current_working_dir(&working_dir),
+        state.telemetry.clone(),
+        live_current_provider(),
+        native_runtime_mode(live_current_approval_mode()),
+        sid,
+    )
+    .await
+    {
+        Ok(join) => join,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": error, "occupant": error.occupant() })),
+            )
+                .into_response();
+        }
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut receiver = join.receiver;
+    for observation in &join.replay {
+        if let crate::live_hub::LiveViewEvent::Runtime(event) = &observation.event {
+            push_host_event(&tx, observation.cursor, event);
+        }
+    }
+    tokio::spawn(async move {
+        loop {
+            match receiver.recv().await {
+                Ok(observation) => {
+                    if let crate::live_hub::LiveViewEvent::Runtime(event) = &observation.event {
+                        push_host_event(&tx, observation.cursor, event);
+                    }
+                }
+                // A subscriber that fell behind cannot be caught up from the
+                // broadcast; the session log is the authority (ADR 0024), so
+                // the client reconnects and replays from its own cursor.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let _ = tx.send(
+                        serde_json::json!({
+                            "error": format!(
+                                "host stream lagged by {skipped} events; reconnect"
+                            )
+                        })
+                        .to_string(),
+                    );
+                    break;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|data| Ok::<_, std::convert::Infallible>(Event::default().data(data)));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+/// Translate one runtime event with the host adapter's `translate` and queue it
+/// for the wire. The adapter owns that translation; a second copy here would be
+/// a second answer to "what was the screen told".
+fn push_host_event(
+    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    cursor: u64,
+    event: &CodingRuntimeEvent,
+) {
+    let Some(translated) = atomcode_runtime_host::translate(event.clone()) else {
+        return;
+    };
+    let line = serde_json::to_string(&HostRuntimeEvent {
+        seq: cursor,
+        event: &translated,
+    })
+    .unwrap_or_default();
+    let _ = tx.send(line);
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct LiveMessageReq {
     pub message: String,

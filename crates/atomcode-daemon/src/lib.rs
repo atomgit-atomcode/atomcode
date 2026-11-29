@@ -8458,6 +8458,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // Chat API
         .merge(chat_message_routes())
+        // A remote host's raw event stream (`docs/plans/2026-11-28-multi-instance-memory.md`,
+        // 第四片). Unlike `/live/message`-style projections, this carries the
+        // runtime's own events so the client translates them once, with the same
+        // code the in-process host uses.
+        .route("/host/events", get(live_api::host_events_stream))
         .route("/chat/stop", post(stop_chat))
         .route(
             "/chat/recap",
