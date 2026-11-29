@@ -1355,8 +1355,10 @@ async fn read_up_to(
     use tokio::io::AsyncReadExt;
     let limit = u64::try_from(len).unwrap_or(u64::MAX);
     // `Vec::with_capacity` reserves without zeroing, so a large `len` costs one
-    // allocation and no memset; `read_to_end` fills only what the file has.
-    let mut buf = Vec::with_capacity(len);
+    // allocation and no memset; `read_to_end` fills only what the file has. Cap
+    // the reservation: `len` is a caller-supplied request, not a promise that
+    // many bytes exist, so reserving it whole could abort on a huge value.
+    let mut buf = Vec::with_capacity(len.min(256 * 1024));
     reader
         .take(limit)
         .read_to_end(&mut buf)
