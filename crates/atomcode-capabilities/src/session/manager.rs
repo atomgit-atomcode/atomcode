@@ -2197,6 +2197,11 @@ impl SessionManager {
         notes: &mut Vec<String>,
     ) -> SessionResult<(LoadedSession, Option<Message>)> {
         let id = lease.id();
+        // A session written before format 16 keeps its tool pictures in the log
+        // itself. This is the moment the lease is held and the session is about
+        // to be read, so the bytes move beside it once. Best-effort: the log is
+        // readable either way, and a failed rewrite only leaves it as it was.
+        let _ = self.migrate_inline_tool_images(lease);
         let (mut loaded, events) = self.load_event_session_with_events(id)?;
         let inherited = self.read_event_header(id)?.inherited;
         let own_events = &events[inherited.min(events.len())..];

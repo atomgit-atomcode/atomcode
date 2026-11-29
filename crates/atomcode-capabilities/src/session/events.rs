@@ -1274,6 +1274,124 @@ impl SessionManager {
         Ok((header, events))
     }
 
+    /// Move the tool pictures an older log still keeps inline into the sidecar.
+    ///
+    /// A session written before format 16 has a tool result's pictures in the
+    /// line itself. Opening it is the one moment this store holds the lease, so
+    /// it rewrites the file once, atomically: every fact keeps its place, its
+    /// bytes move beside the log, and the line records how many there were
+    /// ([`SessionManager::write_tool_images`]).
+    ///
+    /// Best-effort by design: the log is already readable, so a session that
+    /// cannot be rewritten still opens — only with its pictures where they were.
+    /// Returns whether the file was rewritten.
+    pub(crate) fn migrate_inline_tool_images(&self, lease: &SessionLease) -> SessionResult<bool> {
+        self.validate_active_lease(lease)?;
+        let id = lease.id();
+        // A log this store wrote already keeps its pictures beside it; only a
+        // file from before format 16 has any inline. Checking the header is one
+        // line, not a full read.
+        let header = self.read_event_header(id)?;
+        if header.version >= SESSION_FORMAT_VERSION {
+            return Ok(false);
+        }
+        let path = self.events_path(id)?;
+        let bytes = read_regular_file_bounded(&path, "session events", MAX_JSONL_BYTES)?;
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+            if !line.ends_with(b"\n") {
+                // A torn tail is not a record and not this function's to cut:
+                // the appender handles it. Leave the file alone.
+                return Ok(false);
+            }
+            if line.iter().all(u8::is_ascii_whitespace) {
+                out.extend_from_slice(line);
+                continue;
+            }
+            let mut value: serde_json::Value =
+                serde_json::from_slice(line).map_err(|error| SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}:{}: {error}", path.display(), index + 1),
+                })?;
+            if index == 0 {
+                if let Some(header) = value.get_mut("header") {
+                    header["version"] = serde_json::json!(SESSION_FORMAT_VERSION);
+                }
+                out.extend_from_slice(&serde_json::to_vec(&value).map_err(|error| {
+                    SessionStoreError::Corrupt {
+                        kind: "session events",
+                        message: error.to_string(),
+                    }
+                })?);
+                out.push(b'\n');
+                continue;
+            }
+            let has_pictures = value
+                .get("event")
+                .and_then(|event| event.get("images"))
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|images| !images.is_empty());
+            if !has_pictures {
+                out.extend_from_slice(line);
+                continue;
+            }
+            let Some(seq) = value.get("seq").and_then(serde_json::Value::as_u64) else {
+                out.extend_from_slice(line);
+                continue;
+            };
+            let pictures = value
+                .get("event")
+                .and_then(|event| event.get("images"))
+                .cloned()
+                .map(|images| {
+                    super::manager::deserialize(
+                        &serde_json::to_vec(&images).unwrap_or_default(),
+                        "tool images",
+                    )
+                })
+                .transpose()?
+                .unwrap_or_default();
+            self.write_tool_images(lease, seq, pictures)?;
+            if let Some(event) = value.get_mut("event") {
+                let count = event
+                    .get("images")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                event["images"] = serde_json::json!([]);
+                value["image_count"] = serde_json::json!(count);
+            }
+            out.extend_from_slice(&serde_json::to_vec(&value).map_err(|error| {
+                SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: error.to_string(),
+                }
+            })?);
+            out.push(b'\n');
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        if out.len() > MAX_JSONL_BYTES {
+            return Err(SessionStoreError::TooLarge {
+                kind: "session events",
+                limit: MAX_JSONL_BYTES,
+                actual: out.len(),
+            });
+        }
+        self.with_meta_lock(id, || super::manager::atomic_write(&path, &out))?;
+        // The index is the catalog's view of the format; a migrated file is 16.
+        // Reported through `write_meta`'s own rules, and a failure here does not
+        // undo the rewrite above — the header is what a reader checks.
+        if let Ok(mut meta) = self.read_meta(id) {
+            meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
+            let _ = self.write_meta(&meta);
+        }
+        Ok(true)
+    }
+
     fn write_index_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         let mut meta = meta.clone();
         meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
@@ -3378,6 +3496,68 @@ mod tests {
         );
         manager.delete(&fork).unwrap();
 
+        manager.delete(&lease).unwrap();
+    }
+
+    /// A log written before format 16 keeps its tool pictures inline. Opening
+    /// it moves them beside the log once, without changing what a reader sees.
+    #[test]
+    fn opening_an_older_log_moves_its_inline_pictures_beside_it() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "old-shots");
+        let images = vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }];
+        let mut header = SessionHeader::new("old-shots");
+        header.version = SESSION_FORMAT_VERSION - 1;
+        let mut raw = header_line(&header).unwrap();
+        let record = |value: serde_json::Value| {
+            let mut line = serde_json::to_vec(&value).unwrap();
+            line.push(b'\n');
+            line
+        };
+        raw.extend_from_slice(&record(serde_json::json!({
+            "seq": 1,
+            "at": 10,
+            "event": SessionEvent::TurnStart { turn: 1 },
+        })));
+        raw.extend_from_slice(&record(serde_json::json!({
+            "seq": 2,
+            "at": 11,
+            "event": SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: "shot".into(),
+                content: "a picture".into(),
+                is_error: false,
+                images: images.clone(),
+            },
+        })));
+        let path = manager.events_path("old-shots").unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        assert!(manager.migrate_inline_tool_images(&lease).unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after.contains("c2NyZWVuc2hvdA=="),
+            "the bytes left the log: {after}"
+        );
+        assert!(
+            after.contains("\"version\":16"),
+            "the file says 16: {after}"
+        );
+        let events = manager.load_events("old-shots").unwrap();
+        let pictures = events
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pictures, images, "a reader still sees the pictures");
+        // Already 16: nothing left to move.
+        assert!(!manager.migrate_inline_tool_images(&lease).unwrap());
         manager.delete(&lease).unwrap();
     }
 
