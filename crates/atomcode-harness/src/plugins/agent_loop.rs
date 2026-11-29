@@ -349,18 +349,7 @@ struct ReplyCheckpointBuffer<'a> {
 
 impl<'a> ReplyCheckpointBuffer<'a> {
     fn new(ctx: &'a Context, session: &'a SessionLog, turn: u64, round: u32) -> Self {
-        crate::session::commit(
-            ctx,
-            session,
-            SessionEvent::ReplyCheckpoint {
-                turn,
-                round,
-                text: String::new(),
-                reasoning: String::new(),
-                reset: true,
-                provider_call: true,
-            },
-        );
+        crate::session::commit_reply_checkpoint_reset(ctx, session, turn, round, true);
         Self {
             ctx,
             session,
@@ -457,18 +446,7 @@ async fn stream_once(
             SessionEvent::ReasoningDiscarded { turn, round },
         );
         // A failed reasoning-loop attempt must never be revived after a crash.
-        crate::session::commit(
-            ctx,
-            session,
-            SessionEvent::ReplyCheckpoint {
-                turn,
-                round,
-                text: String::new(),
-                reasoning: String::new(),
-                reset: true,
-                provider_call: false,
-            },
-        );
+        crate::session::commit_reply_checkpoint_reset(ctx, session, turn, round, false);
         if let Some(usage) = discarded.usage {
             crate::session::commit(ctx, session, SessionEvent::Usage { turn, round, usage });
         }

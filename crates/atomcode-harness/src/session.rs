@@ -481,6 +481,57 @@ pub fn commit(ctx: &atomcode_plexus::Context, log: &SessionLog, event: SessionEv
     seq
 }
 
+/// Commit a recovery checkpoint's `reset` marker, unless the log already ends
+/// with one that says the same thing.
+///
+/// Recovery reads these facts to find where an interrupted turn's partial reply
+/// begins: a `reset` starts a new segment, the checkpoints after it carry the
+/// text. Two resets with nothing between them are the same statement, and a
+/// long session had tens of thousands of them — one per provider attempt — each
+/// a resident fact, a line on disk and a copy in every front end. Skipping the
+/// duplicate changes nothing a reader can observe: the log still ends with a
+/// reset for this turn and round, written by the same kind of caller.
+pub fn commit_reply_checkpoint_reset(
+    ctx: &atomcode_plexus::Context,
+    log: &SessionLog,
+    turn: u64,
+    round: u32,
+    provider_call: bool,
+) -> SeqNo {
+    let already = log.read_events(|events| {
+        matches!(
+            events.last().map(|logged| &logged.event),
+            Some(SessionEvent::ReplyCheckpoint {
+                turn: logged_turn,
+                round: logged_round,
+                text,
+                reasoning,
+                reset: true,
+                provider_call: logged_provider_call,
+            }) if *logged_turn == turn
+                && *logged_round == round
+                && *logged_provider_call == provider_call
+                && text.is_empty()
+                && reasoning.is_empty()
+        )
+    });
+    if already {
+        return log.last_seq();
+    }
+    commit(
+        ctx,
+        log,
+        SessionEvent::ReplyCheckpoint {
+            turn,
+            round,
+            text: String::new(),
+            reasoning: String::new(),
+            reset: true,
+            provider_call,
+        },
+    )
+}
+
 /// Apply a compaction decision: record what the model sees in other words, cut
 /// the history at `through`, and tell the person anything they should know.
 ///
