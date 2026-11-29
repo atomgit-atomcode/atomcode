@@ -2418,11 +2418,15 @@ mod tests {
                 // `Running` and `Exited { code }` are two different wire
                 // shapes; `left_running` is a `serde(default)` field, so the
                 // one sample that sets it is what proves it survives.
+                //
+                // The list's `output_tail` is empty — the list is an index,
+                // and only the detail carries output. A sample that filled it
+                // would contradict the contract the DTO documents.
                 HostReply::BackgroundJobs {
                     jobs: vec![background_job_sample(
                         BackgroundJobState::Running,
                         false,
-                        "Compiling atomcode",
+                        "",
                     )],
                 },
                 HostReply::BackgroundJobDetail {

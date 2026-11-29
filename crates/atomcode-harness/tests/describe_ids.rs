@@ -80,14 +80,39 @@ const ADVICE: &str = "BACKGROUND JOBS";
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it() {
     let mut app = start().await;
-    assert!(
-        said(&app).contains(ADVICE),
+    // **Both** rows say it — that is the premise. Asserting only that the
+    // sentence appears would pass just as well if one row had stopped saying
+    // it altogether, which is the other way this can go wrong.
+    assert_eq!(
+        said(&app).matches(ADVICE).count(),
+        2,
         "both shell rows say this:\n{}",
         said(&app)
     );
 
     app.patch(
         &Layer::from_toml("[[patch]]\nid = \"tool-bash-world\"\ndisabled = true\n").expect("patch"),
+    )
+    .await
+    .expect("a patch that disables one row");
+
+    assert!(
+        said(&app).contains(ADVICE),
+        "the row that stayed still says it:\n{}",
+        said(&app)
+    );
+}
+
+/// The other direction: the row that stayed is the **local** one.
+///
+/// Without this, a fix that simply deleted the advice from one row would
+/// pass — the surviving row would keep saying it, and the model would never
+/// be told about `/work` in a tree that mounts the other twin.
+#[tokio::test]
+async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
+    let mut app = start().await;
+    app.patch(
+        &Layer::from_toml("[[patch]]\nid = \"tool-bash\"\ndisabled = true\n").expect("patch"),
     )
     .await
     .expect("a patch that disables one row");

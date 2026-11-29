@@ -825,7 +825,11 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                             job_id: &job.job_id,
                             // A list row is one row per job; a command written
                             // across lines would otherwise break that shape.
-                            command: &crate::text::one_line(&job.command),
+                            // The escapes go first: `one_line` turns a control
+                            // character into a space, which would leave the
+                            // rest of the sequence (`[32m`) on the screen as
+                            // text.
+                            command: &crate::text::one_line(&crate::text::for_buffer(&job.command)),
                             state: &work_state_words(&job),
                         })
                         .into_owned(),
@@ -853,10 +857,16 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             {
                 Ok(HostReply::BackgroundJobDetail { job }) => {
                     let state = work_state_words(&job);
+                    // The command as it was given, cleaned the way foreign text
+                    // is cleaned: terminal escapes eaten, stray control
+                    // characters dropped, the line structure kept — the detail
+                    // is where the whole command belongs, so unlike the list
+                    // row it is not squeezed onto one line.
+                    let command = crate::text::for_buffer(&job.command);
                     let mut said = match crate::content::clock_of(job.started_at) {
                         Some(started) => t(Msg::WorkDetail {
                             job_id: &job.job_id,
-                            command: &job.command,
+                            command: &command,
                             state: &state,
                             started: &started,
                         })
@@ -866,7 +876,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         // word that promises a time.
                         None => t(Msg::WorkDetailUntimed {
                             job_id: &job.job_id,
-                            command: &job.command,
+                            command: &command,
                             state: &state,
                         })
                         .into_owned(),
@@ -8280,6 +8290,72 @@ mod tests {
         };
         assert_eq!(said.lines().count(), 1, "one row per job: {said}");
         assert!(said.contains("cargo build && cargo test"), "{said}");
+    }
+
+    /// A command that carries terminal escapes shows the command, not the
+    /// escapes — the same fence the rest of the screen puts in front of
+    /// foreign text.
+    #[tokio::test]
+    async fn work_does_not_show_the_escapes_inside_a_command() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-5".into(),
+                    command: "\x1b[32mcargo build\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The detail keeps the command whole — the escapes go, the line
+    /// structure stays, because the detail is where the whole command belongs.
+    #[tokio::test]
+    async fn work_see_keeps_the_command_whole_but_not_its_escapes() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-6".into(),
+                    command: "\x1b[32mcargo build\n&& cargo test\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: String::new(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-6", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            said.contains("&& cargo test"),
+            "the command is whole: {said}"
+        );
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
     }
 
     /// No job at all is said as such — not an empty list that reads like a
