@@ -3861,7 +3861,7 @@ impl UserInterface for Tui {
                     }
                 }
                 Wake::Input(Input::Paste(text)) if self.host.providers_open() => {
-                    stale |= self.host.providers_paste(&text);
+                    stale |= self.host.providers_paste(&zeroize::Zeroizing::new(text));
                 }
                 // And a paste while the plugins panel is up: a marketplace
                 // address is exactly the thing that arrives by paste, and
@@ -4837,6 +4837,23 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_providers_key(&self, press: crate::surface::KeyPress) -> bool {
+        use crate::surface::{Key, Mods};
+        if matches!(
+            (press.key, press.mods),
+            (
+                Key::Char('v' | 'V'),
+                Mods {
+                    ctrl: true,
+                    alt: false,
+                    cmd: false,
+                    ..
+                }
+            )
+        ) && self.host.provider_form_open()
+        {
+            self.paste_clipboard_text(&self.client);
+            return true;
+        }
         // Only a form's write is put back when it fails, so the person need not
         // type it again. An add from a detail page keeps its failure on its own
         // row instead: putting back the panel as it stood before the press
@@ -11455,10 +11472,13 @@ impl Tui {
             return false;
         };
         if self.host.secret_waiting() {
-            use zeroize::Zeroize;
-            let mut text = text;
+            let text = zeroize::Zeroizing::new(text);
             self.host.secret_paste(&text);
-            text.zeroize();
+            return false;
+        }
+        if self.host.providers_open() {
+            let text = zeroize::Zeroizing::new(text);
+            self.host.providers_paste(&text);
             return false;
         }
         self.act(Action::Paste(text), client)
@@ -16127,7 +16147,9 @@ mod provider_probe_tests {
         let (host, tui, mut woken) = screen_with(port.clone());
         open_connect(&host, &port);
         tui.run_providers_key(KeyPress::plain(Key::Enter)); // the unconfigured offer
-        assert!(host.providers_paste("sk-private"));
+        tui.surface.copy("sk-private\r\n");
+        assert!(tui.run_providers_key(KeyPress::ctrl('v')));
+        assert!(host.moment.read().unwrap().input.is_empty());
         tui.run_providers_key(KeyPress::plain(Key::Enter)); // save the connection
         assert!(port.saved.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
