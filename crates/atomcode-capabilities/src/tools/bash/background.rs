@@ -153,41 +153,94 @@ fn tail_window_bytes(chars: usize) -> usize {
     chars.saturating_mul(4).saturating_add(64)
 }
 
+/// A window of a job's output, and the byte just before it when the window
+/// does not start at the beginning of the retained output.
+///
+/// That one byte is what tells a fragment of a cut character from a character
+/// the job really wrote.
+#[derive(Clone)]
+struct OutputWindow {
+    bytes: Vec<u8>,
+    before: Option<u8>,
+}
+
+/// Decode a window, dropping a replacement character that the **cut** caused.
+///
+/// The window may start in the middle of a character, and a lossy decode says
+/// so with one replacement character at the front. That fragment is the cut's
+/// doing, not the job's output.
+///
+/// But a job really can write a byte that decodes to nothing, and *that*
+/// replacement character is real output. So the fragment is recognised by
+/// decoding one byte earlier as well: if that byte pairs with the window's
+/// first byte into a whole character, the fragment was the cut's doing and it
+/// goes; if it does not, the replacement character was in the output all
+/// along, and it stays.
+fn decode_window(world: &dyn Shell, before: Option<u8>, window: &[u8]) -> String {
+    let text = super::sanitize_terminal_output(&world.decode(window));
+    let Some(prev) = before else {
+        return text;
+    };
+    if !text.starts_with('\u{FFFD}') {
+        return text;
+    }
+    let mut with_prev = Vec::with_capacity(window.len() + 1);
+    with_prev.push(prev);
+    with_prev.extend_from_slice(window);
+    let wider = super::sanitize_terminal_output(&world.decode(&with_prev));
+    if wider.starts_with('\u{FFFD}') {
+        // The byte before did not complete anything: the replacement
+        // character was the job's own.
+        text
+    } else {
+        text.strip_prefix('\u{FFFD}').unwrap_or(&text).to_owned()
+    }
+}
+
 /// The last `chars` characters of a job's output, decoded with its world's
 /// code page and stripped of terminal escapes.
 ///
 /// The window starts at [`tail_window_bytes`] and widens when the decoded
-/// text comes out short — which happens when the window held escape
-/// sequences rather than text. What is missing then was escape sequence, not
-/// words, so widening is what puts the words back.
+/// text comes out short — which happens when the window held escape sequences
+/// rather than text. What is missing then was escape sequence, not words, so
+/// widening is what puts the words back.
 ///
 /// The bytes are copied a window at a time rather than all at once, so the
 /// store's lock is held briefly even when the answer needs several rounds.
-fn tail_text(world: &dyn Shell, job_id: &str, chars: usize) -> String {
-    let mut keep = tail_window_bytes(chars);
+fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
+    let mut window = (*first).clone();
     loop {
-        let (window, total) = {
-            let guard = store().lock().unwrap();
-            let Some(job) = guard.get(job_id) else {
-                return String::new();
-            };
-            let output = job.shared.output.lock().unwrap();
-            let raw = &output.tail;
-            (raw[raw.len().saturating_sub(keep)..].to_vec(), raw.len())
-        };
-        let text = super::sanitize_terminal_output(&world.decode(&window));
-        // The window may start in the middle of a character, and a lossy
-        // decode says so with one replacement character at the front. That
-        // fragment is the cut's doing, not the job's output — drop it before
-        // counting, or the answer would start with a piece of a character
-        // and the widening below would never know it was one short.
-        let text = text.strip_prefix('\u{FFFD}').unwrap_or(&text);
-        let tail = tail_of(text, chars);
-        if tail.chars().count() >= chars || keep >= total {
+        let text = decode_window(world, window.before, &window.bytes);
+        let tail = tail_of(&text, chars);
+        if tail.chars().count() >= chars {
             return tail;
         }
-        keep = keep.saturating_mul(4).min(total);
+        // Wider: ask the store again for a bigger window. **The job may be
+        // gone by now** — a poll collected it — and then there is nothing more
+        // to take, so the answer is what this window already holds.
+        let Some(wider) = wider_window(job_id, window.bytes.len().saturating_mul(4)) else {
+            return tail;
+        };
+        if wider.bytes.len() <= window.bytes.len() {
+            // The window cannot grow: there is no more output to take, so
+            // this is the whole tail the job produced.
+            return tail;
+        }
+        window = wider;
     }
+}
+
+/// The window `keep` bytes wide, from the job's retained output.
+fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
+    let guard = store().lock().unwrap();
+    let job = guard.get(job_id)?;
+    let output = job.shared.output.lock().unwrap();
+    let raw = &output.tail;
+    let start = raw.len().saturating_sub(keep);
+    Some(OutputWindow {
+        bytes: raw[start..].to_vec(),
+        before: raw[..start].last().copied(),
+    })
 }
 
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
@@ -684,8 +737,13 @@ pub fn list_jobs() -> Vec<JobInfo> {
 
 /// One job, with its output.
 pub fn job_detail(job_id: &str) -> Option<JobInfo> {
-    // The lock is held only long enough to copy, never while decoding.
-    let (command, state, started_at_ms, left_running, world) = {
+    // **One lock, one answer.** The metadata and the first output window are
+    // taken together: a poll can collect the job between two locks, and then
+    // the second read would find nothing while the first had already found
+    // the job — "there is a job, and it has no output", which is neither
+    // true nor useful. A later, wider window is a separate read, and there
+    // the job being gone is simply the end of the answer.
+    let (command, state, started_at_ms, left_running, world, first) = {
         let guard = store().lock().unwrap();
         let job = guard.get(job_id)?;
         // Bind before the block ends: the tuple holds temporaries (the status
@@ -697,6 +755,17 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
             job.started_at_ms,
             job.shared.left_running(),
             Arc::clone(&job.world),
+            {
+                let output = job.shared.output.lock().unwrap();
+                let raw = &output.tail;
+                let start = raw
+                    .len()
+                    .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
+                OutputWindow {
+                    bytes: raw[start..].to_vec(),
+                    before: raw[..start].last().copied(),
+                }
+            },
         );
         taken
     };
@@ -706,7 +775,7 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
         state,
         started_at_ms,
         left_running,
-        output_tail: tail_text(world.as_ref(), job_id, DETAIL_TAIL_CHARS),
+        output_tail: tail_text(world.as_ref(), &first, job_id, DETAIL_TAIL_CHARS),
     })
 }
 

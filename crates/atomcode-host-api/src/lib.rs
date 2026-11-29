@@ -1596,7 +1596,11 @@ pub enum BackgroundJobState {
     Running,
     /// The command ended on its own; the code is the shell's own.
     Exited { code: i32 },
-    /// Stopped — through the model's `bash_kill` or through a drop.
+    /// Stopped — through the model's `bash_kill`.
+    ///
+    /// **Not through a drop.** A drop takes the job out of the table, so a
+    /// dropped job is never seen in a list — there is no entry left to carry
+    /// this state.
     Killed,
 }
 

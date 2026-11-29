@@ -56,12 +56,11 @@ config = { script = [{ text = "ok" }] }
     // assertion below is that two rows say this and one of them leaves —
     // and a tree that mounted only one would make those assertions pass
     // for the wrong reason. Asserted here, once, where the tree is built.
-    let active: Vec<&str> = tree
+    let mut active: Vec<&str> = tree
         .active()
         .map(|entry| entry.id.as_str())
         .filter(|id| id.starts_with("tool-bash"))
         .collect();
-    let mut active = active;
     active.sort_unstable();
     assert_eq!(
         active,

@@ -236,6 +236,12 @@ impl Plugin for BashWorldToolPlugin {
         // first takes the other's words with it (`docs/adr/0019`). This row and
         // `tool-bash` are twins — one is mounted, the other disabled — and
         // each must be able to say this and stop saying it on its own.
+        //
+        // **Only ever one of the two says this.** The two shell rows claim the
+        // same tool names, and the catalog refuses a duplicate — so a tree
+        // with both would fail to mount the second, and `mount` returns
+        // before this line. Registering both would therefore put the same
+        // sentence in `describe_self` twice.
         crate::plugins::self_knowledge::describes(
             ctx,
             "tool-bash-world",

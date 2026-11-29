@@ -827,7 +827,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // out of.
                     let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
                     said.push_str(
-                        &t(Msg::WorkRow {
+                        &t_verbatim(Msg::WorkRow {
                             job_id: &job_id,
                             // A list row is one row per job; a command written
                             // across lines would otherwise break that shape.

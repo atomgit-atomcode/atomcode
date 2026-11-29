@@ -297,6 +297,12 @@ impl Plugin for BashToolPlugin {
         // rows under one id tie their lifetimes together: whichever leaves
         // first takes the other's words with it (`docs/adr/0019`). The row id
         // is the id — as it is everywhere else in this file.
+        //
+        // **Only ever one of the two says this.** The two shell rows claim the
+        // same tool names, and the catalog refuses a duplicate — so a tree
+        // with both would fail to mount the second, and `mount` returns
+        // before this line. Registering both would therefore put the same
+        // sentence in `describe_self` twice.
         crate::plugins::self_knowledge::describes(ctx, "tool-bash", 52, BACKGROUND_JOBS_ADVICE);
         Ok(())
     }

@@ -708,7 +708,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         // ── background jobs (`/work`: shell commands still going) ──
         Msg::CmdAboutWork => "background jobs: the shell commands still running — list them, look at one, or drop it".into(),
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
-        Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),        Msg::WorkEmpty => "no background job is running".into(),
+        Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),
+        Msg::WorkEmpty => "no background job is running".into(),
         Msg::WorkRow { job_id, command, state } => format!("{job_id} · {state} · {command}").into(),
         Msg::WorkStateRunning => "running".into(),
         Msg::WorkStateExited { code } => format!("exited ({code})").into(),
