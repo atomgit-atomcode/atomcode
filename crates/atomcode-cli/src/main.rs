@@ -2699,19 +2699,34 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             anyhow::bail!("follow-up specification exceeds 128 KiB");
         }
         let json = String::from_utf8(bytes).context("follow-up specification must be UTF-8")?;
-        if let Some(runtime) = &native_runtime {
-            runtime
-                .handle
-                .follow_up(None, format!("new {json}"))
-                .await?;
+        match &native_runtime {
+            Some(runtime) => {
+                runtime
+                    .handle
+                    .follow_up(None, format!("new {json}"))
+                    .await?;
+            }
+            // An attached screen has no runtime of its own to hand the
+            // follow-up to, and dropping it silently would leave a person
+            // who asked for one with no idea it never happened. Say so.
+            None => anyhow::bail!(
+                "--follow-up-new-file needs a runtime of this process; \
+                 an attached screen cannot register one"
+            ),
         }
     }
     if let Some(prompt) = &cli.follow_up {
-        if let Some(runtime) = &native_runtime {
-            runtime
-                .handle
-                .follow_up(None, format!("set {prompt}"))
-                .await?;
+        match &native_runtime {
+            Some(runtime) => {
+                runtime
+                    .handle
+                    .follow_up(None, format!("set {prompt}"))
+                    .await?;
+            }
+            None => anyhow::bail!(
+                "--follow-up needs a runtime of this process; \
+                 an attached screen cannot register one"
+            ),
         }
     }
     // The active session id (fresh or resumed) for the on-exit resume hint,
@@ -3039,25 +3054,37 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     // Attached: the daemon owns the runtime, so this screen builds
                     // only its own end of the wire and never falls back to a local
                     // one — two runtimes appending to one log would break it.
+                    //
+                    // The failure is **collected, not propagated**: this block
+                    // sits inside a scope whose events are flushed by the
+                    // `telemetry.shutdown()` below, and a `?` here would skip
+                    // it — the same rule the headless branch follows, for the
+                    // same reason: an error that is not flushed is an error
+                    // nobody can see.
                     (Some(target), _) => {
-                        let resolved = atomcode::remote_host::Target::resolve(
-                            target,
-                            attach_session.clone(),
-                        )
-                        .map_err(|why| anyhow::anyhow!(why))?;
-                        let connection = atomcode::remote_host::attach(&resolved)
+                        let attached: anyhow::Result<_> = async {
+                            let resolved = atomcode::remote_host::Target::resolve(
+                                target,
+                                attach_session.clone(),
+                            )
                             .map_err(|why| anyhow::anyhow!(why))?;
-                        atomcode::tui_front::run_remote(
-                            connection,
-                            coding_cfg,
-                            &screen,
-                            config_path.clone(),
-                            Some(telemetry.clone()),
-                            startup_notice,
-                            whats_new,
-                            process_start,
-                        )
-                        .await
+                            let connection = atomcode::remote_host::attach(&resolved)
+                                .map_err(|why| anyhow::anyhow!(why))?;
+                            atomcode::tui_front::run_remote(
+                                connection,
+                                coding_cfg,
+                                &screen,
+                                config_path.clone(),
+                                Some(telemetry.clone()),
+                                startup_notice,
+                                whats_new,
+                                process_start,
+                            )
+                            .await
+                            .map_err(|why| anyhow::anyhow!(why))
+                        }
+                        .await;
+                        attached
                     }
                     (None, Some(runtime)) => atomcode::tui_front::run(
                         runtime,
@@ -3073,7 +3100,8 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                         Some(review_home.clone()),
                         process_start,
                     )
-                    .await,
+                    .await
+                    .map_err(|why| anyhow::anyhow!(why)),
                     (None, None) => {
                         unreachable!("a screen has either a runtime or a daemon to attach to")
                     }

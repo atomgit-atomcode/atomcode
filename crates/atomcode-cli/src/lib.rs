@@ -284,7 +284,11 @@ pub mod tui_front {
     /// `AgentEvent` — and that is the point of `--attach`: the same launcher, the
     /// same rows, the same ports, one connection whose three channels happen to
     /// cross a socket (`crate::remote_host`).
-    pub enum MountSource {
+    ///
+    /// Private to this module: `mount_remote` / `run_remote` are the way in,
+    /// and a `Local` variant carries runtime pieces that are not a contract
+    /// anyone else should hold.
+    enum MountSource {
         Local {
             runtime: CodingRuntime,
             front_end: Arc<FrontEnd>,

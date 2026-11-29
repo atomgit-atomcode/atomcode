@@ -1599,17 +1599,27 @@ impl SessionManager {
                 continue;
             }
             let path = entry.path();
-            if fs::symlink_metadata(&path)
-                .map_err(|e| io_at(&path, e))?
-                .file_type()
-                .is_symlink()
-            {
-                return Err(SessionStoreError::Corrupt {
-                    kind: "tool images",
-                    message: format!("{}: tool image is a link", path.display()),
-                });
+            // A file that vanished between the listing and now is a **missing**
+            // picture, not a broken session: the same log said the same thing
+            // before this batch read existed, and one missing picture must not
+            // stop the whole conversation from opening. The single-file reader
+            // has always treated it that way; this keeps the two in step.
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SessionStoreError::Corrupt {
+                        kind: "tool images",
+                        message: format!("{}: tool image is a link", path.display()),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_at(&path, e)),
             }
-            let bytes = read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES)?;
+            let bytes = match read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             let saved: super::presentation::ToolImages = deserialize(&bytes, "tool images")?;
             found.insert(seq, saved.images);
             if wanted.is_empty() {

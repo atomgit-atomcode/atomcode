@@ -122,14 +122,25 @@ fn urlencode(value: &str) -> String {
 /// Connect to `target` and hand back the same connection shape a local host
 /// produces.
 pub fn attach(target: &Target) -> Result<HostConnection, String> {
+    // Two clients: the **stream** one has no timeout (an event stream is meant
+    // to stay open), the **command** one has one. Without a timeout, a daemon
+    // whose TCP connection is up but which no longer answers left every
+    // command waiting forever — the screen showed nothing at all rather than
+    // the failure this module promises to say out loud.
+    let stream_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|error| format!("http client: {error}"))?;
     let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| format!("http client: {error}"))?;
     let (events_tx, events_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (commands_tx, commands_rx) = mpsc::unbounded_channel::<AgentCommand>();
 
     {
-        let client = client.clone();
+        let client = stream_client.clone();
         let target = target.clone();
         let events_tx = events_tx.clone();
         tokio::spawn(async move {
@@ -363,6 +374,17 @@ enum StreamEnd {
     Closed,
 }
 
+/// The end of one SSE frame in the buffer, if a whole frame is in it.
+///
+/// A frame ends at a blank line. The length includes the blank line, so the
+/// caller can drain it and keep what follows.
+fn find_frame_end(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|end| end + 2)
+}
+
 /// Read one SSE stream, handing each event's data to `on_data`.
 
 async fn read_sse(
@@ -386,14 +408,20 @@ async fn read_sse(
         ));
     }
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    // Bytes, not text: a chunk boundary has nothing to do with a character
+    // boundary, and decoding each chunk on its own turned the tail of a
+    // multi-byte character into U+FFFD — silently corrupting Chinese replies,
+    // emoji, and anything else not ASCII. The bytes are decoded only once a
+    // whole frame is in hand.
+    let mut buffer: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| format!("event stream broke: {error}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(end) = buffer.find("\n\n") {
-            let block: String = buffer.drain(..end + 2).collect();
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = find_frame_end(&buffer) {
+            let block: Vec<u8> = buffer.drain(..end).collect();
+            let frame = String::from_utf8_lossy(&block);
             let mut data = String::new();
-            for line in block.lines() {
+            for line in frame.lines() {
                 if let Some(rest) = line.strip_prefix("data:") {
                     if !data.is_empty() {
                         data.push('\n');

@@ -361,6 +361,16 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
     hub().cancel_confirmed().await
 }
 
+/// The host adapter's control over one daemon-owned session, when this process
+/// started that runtime.
+///
+/// A remote terminal asks its `HostCommand` here; an embedded runtime belongs to
+/// the in-process front end and is not this map's to answer for.
+pub async fn control_for(session: &str) -> Option<Arc<atomcode_runtime_host::RuntimeControl>> {
+    let owner = headless().lock().await;
+    owner.get(session).map(|runtime| runtime.control.clone())
+}
+
 /// Force-tear-down the daemon's headless live runtime regardless of its phase or
 /// turn state, and unbind — so a wedged/orphaned runtime can be replaced.
 ///
@@ -375,16 +385,6 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
 /// `Ok(true)` when something was released, `Ok(false)` when nothing was bound.
 /// Scoped to the daemon-owned (headless) runtime; an **embedded** runtime (the
 /// in-process TUI's) is refused — it is the TUI's to own, not the daemon's to kill.
-/// The host adapter's control over one daemon-owned session, when this process
-/// started that runtime.
-///
-/// A remote terminal asks its `HostCommand` here; an embedded runtime belongs to
-/// the in-process front end and is not this map's to answer for.
-pub async fn control_for(session: &str) -> Option<Arc<atomcode_runtime_host::RuntimeControl>> {
-    let owner = headless().lock().await;
-    owner.get(session).map(|runtime| runtime.control.clone())
-}
-
 pub async fn force_release() -> Result<bool, String> {
     if embedded_binding().is_some() {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
@@ -1141,6 +1141,16 @@ impl atomcode_runtime_host::HostServices for LiveHostServices {
             match (state.hub.clone(), state.binding.clone()) {
                 (Some(hub), Some(binding)) => (hub, binding, state.handle.clone()),
                 _ => {
+                    // Bounded: the hub is bound right after the runtime starts,
+                    // so this list is normally empty. A bind that fails leaves
+                    // the runtime running with nobody to publish to — and an
+                    // unbounded list would then grow for as long as it runs.
+                    // The cap keeps that leak small rather than endless; the
+                    // oldest events go first, because a late subscriber wants
+                    // the recent ones.
+                    if state.pending.len() >= PENDING_EVENT_LIMIT {
+                        state.pending.remove(0);
+                    }
                     state.pending.push(event.clone());
                     return;
                 }
@@ -1149,6 +1159,13 @@ impl atomcode_runtime_host::HostServices for LiveHostServices {
         observe_live_event(hub, binding, handle, event.clone()).await;
     }
 }
+
+/// How many runtime events may wait for a hub that has not been bound yet.
+///
+/// The hub is bound right after the runtime starts, so this list is normally
+/// empty; the cap only matters when a bind fails and the runtime keeps running
+/// with nobody to publish to.
+const PENDING_EVENT_LIMIT: usize = 1024;
 
 /// The adapter's control, as the hub's own `LiveRuntimeControl`.
 ///

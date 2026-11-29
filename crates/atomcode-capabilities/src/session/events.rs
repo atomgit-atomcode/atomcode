@@ -1292,8 +1292,12 @@ impl SessionManager {
     /// bytes move beside the log, and the line records how many there were
     /// ([`SessionManager::write_tool_images`]).
     ///
-    /// Best-effort by design: the log is already readable, so a session that
-    /// cannot be rewritten still opens — only with its pictures where they were.
+    /// **All or nothing.** The whole log is parsed and every picture is
+    /// located *before* a single byte is written: a log that cannot be read as
+    /// a version-16 log is left exactly as it was, still readable, with its
+    /// pictures where they were — rather than half-migrated, with a header
+    /// that claims 16 and bytes that are still inline.
+    ///
     /// Returns whether the file was rewritten.
     pub(crate) fn migrate_inline_tool_images(&self, lease: &SessionLease) -> SessionResult<bool> {
         self.validate_active_lease(lease)?;
@@ -1307,7 +1311,11 @@ impl SessionManager {
         }
         let path = self.events_path(id)?;
         let bytes = read_regular_file_bounded(&path, "session events", MAX_JSONL_BYTES)?;
+        // What the rewritten log will hold, and the pictures that go beside it.
+        // Both are collected before anything is written, so a log that turns
+        // out to be unusable leaves no trace.
         let mut out = Vec::with_capacity(bytes.len());
+        let mut pictures: Vec<(u64, Vec<atomcode_kernel::message::ImageContent>)> = Vec::new();
         let mut changed = false;
         for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
             if !line.ends_with(b"\n") {
@@ -1362,7 +1370,7 @@ impl SessionManager {
                     ),
                 });
             };
-            let pictures = value
+            let decoded = value
                 .get("event")
                 .and_then(|event| event.get("images"))
                 .cloned()
@@ -1374,7 +1382,7 @@ impl SessionManager {
                 })
                 .transpose()?
                 .unwrap_or_default();
-            self.write_tool_images(lease, seq, pictures)?;
+            pictures.push((seq, decoded));
             if let Some(event) = value.get_mut("event") {
                 let count = event
                     .get("images")
@@ -1402,6 +1410,13 @@ impl SessionManager {
                 limit: MAX_JSONL_BYTES,
                 actual: out.len(),
             });
+        }
+        // The pictures go beside the log first, and the log names them only
+        // after they are there: a reader that sees `image_count` finds the
+        // bytes. A sidecar written but never named is harmless (the next
+        // migration overwrites it); a name without bytes is a lost picture.
+        for (seq, decoded) in &pictures {
+            self.write_tool_images(lease, *seq, decoded.clone())?;
         }
         self.with_meta_lock(id, || super::manager::atomic_write(&path, &out))?;
         // The index is the catalog's view of the format; a migrated file is 16.

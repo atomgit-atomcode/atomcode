@@ -1984,7 +1984,7 @@ pub(crate) async fn host_events_stream(
     tokio::spawn(async move {
         // Held for as long as this window's stream lives; released when it ends
         // (the window went away, or fell too far behind).
-        let _attach = attach;
+        let attach = attach;
         loop {
             // A window that vanished is noticed here, not only when the next
             // event happens to flow: without this, an idle session stayed
@@ -1995,6 +1995,12 @@ pub(crate) async fn host_events_stream(
                 _ = tx.closed() => break,
                 observed = receiver.recv() => observed,
             };
+            // A newer stream of this window took over (it reconnected): this one
+            // must stop forwarding, or it would keep pushing this session's
+            // events to a screen that has moved on.
+            if attach.is_superseded() {
+                break;
+            }
             match observed {
                 Ok(observation) => {
                     if let crate::live_hub::LiveViewEvent::Runtime(event) = &observation.event {
@@ -2054,12 +2060,19 @@ fn host_client_missing() -> axum::response::Response {
 /// The window must have opened the event stream first (that is what claims the
 /// session). A window that lost the race for it gets a refusal instead of
 /// quietly acting on someone else's turn.
-fn host_owns(q: &LiveStreamQuery, session: &str) -> Result<(), axum::response::Response> {
+///
+/// The check returns a **hold** on the session: it stays held while the command
+/// runs, so the session cannot change hands between the check and the command
+/// landing on it.
+fn host_owns(
+    q: &LiveStreamQuery,
+    session: &str,
+) -> Result<crate::host_attach::Claim, axum::response::Response> {
     let Some(client) = host_client(q) else {
         return Err(host_client_missing());
     };
-    if crate::host_attach::held_by(session, &client) {
-        return Ok(());
+    if let Some(claim) = crate::host_attach::borrow(session, &client) {
+        return Ok(claim);
     }
     Err((
         StatusCode::CONFLICT,
@@ -2171,9 +2184,25 @@ pub(crate) async fn host_command(
         atomcode_kernel::event::AgentCommand::Tagged { id, command } => (*command, Some(id)),
         other => (other, None),
     };
-    let answered =
-        atomcode_runtime_host::dispatch_agent_command(&handle, &tx, command, receipt.as_ref())
-            .await;
+    // The runtime's own front end and control: a front-end command (`Invoke`)
+    // and a team member's (`To`) are answered by the App, and the App belongs
+    // to the runtime — not to this wire.
+    let Some(control) = crate::native_live::control_for(&join.binding.session_id).await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "this session is not a daemon-owned runtime" })),
+        )
+            .into_response();
+    };
+    let answered = atomcode_runtime_host::dispatch_agent_command(
+        &handle,
+        control.front_end(),
+        &control,
+        &tx,
+        command,
+        receipt.as_ref(),
+    )
+    .await;
     drop(tx);
     let mut replies = Vec::new();
     while let Ok(event) = rx.try_recv() {
