@@ -37,13 +37,23 @@
 //! asks about a session nobody started should hear.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::live_hub::{HubError, LiveBinding, LiveViewHub};
 
+/// The one registry of this process.
+///
+/// The daemon's hub lives here rather than in `native_live`, because a hub
+/// reports its session moves to the registry that routes by session id — and
+/// that registry has to be the one the daemon actually uses.
+pub fn registry() -> &'static HubRegistry {
+    static REGISTRY: OnceLock<HubRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(HubRegistry::new)
+}
+
 /// The hubs of every session this daemon knows about.
 pub struct HubRegistry {
-    state: Mutex<RegistryState>,
+    state: Arc<Mutex<RegistryState>>,
 }
 
 #[derive(Default)]
@@ -58,7 +68,7 @@ impl HubRegistry {
     /// A registry with no sessions yet.
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(RegistryState::default()),
+            state: Arc::new(Mutex::new(RegistryState::default())),
         }
     }
 
@@ -71,10 +81,31 @@ impl HubRegistry {
         let hub = state
             .hubs
             .entry(session.to_string())
-            .or_insert_with(|| Arc::new(LiveViewHub::new()))
+            .or_insert_with(|| Arc::new(self.new_hub()))
             .clone();
         state.current = Some(session.to_string());
         hub
+    }
+
+    /// A hub that reports its session moves to this registry.
+    ///
+    /// The report goes through a [`std::sync::Weak`] so the hub does not keep
+    /// the registry alive: the registry holds the hubs.
+    fn new_hub(&self) -> LiveViewHub {
+        let state = Arc::downgrade(&self.state);
+        LiveViewHub::with_mover(Arc::new(move |previous, session| {
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(hub) = state.hubs.get(previous).cloned() else {
+                return;
+            };
+            state.hubs.insert(session.to_string(), hub);
+            if state.current.as_deref() == Some(previous) {
+                state.current = Some(session.to_string());
+            }
+        }))
     }
 
     /// The hub for `session`, if that session is known.
@@ -90,6 +121,19 @@ impl HubRegistry {
     /// were already sent.
     pub fn hub_of_binding(&self, binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
         self.existing(&binding.session_id).ok_or(HubError::Unbound)
+    }
+
+    /// The hub that holds the runtime with this binding id.
+    ///
+    /// Found by the binding id rather than by the session id, because a runtime
+    /// that switched sessions has a binding whose session id no longer names
+    /// anything — while the hub that holds it still does.
+    pub fn hub_of_binding_id(&self, binding_id: u64) -> Option<Arc<LiveViewHub>> {
+        self.lock()
+            .hubs
+            .values()
+            .find(|hub| hub.binding().is_ok_and(|binding| binding.id == binding_id))
+            .cloned()
     }
 
     /// The hub of the session a request that names none is about.
@@ -114,6 +158,31 @@ impl HubRegistry {
     pub fn set_current(&self, session: &str) {
         let mut state = self.lock();
         state.current = Some(session.to_string());
+    }
+
+    /// Point `session` at the hub that spoke for `previous`.
+    ///
+    /// The hub itself knows when its binding moves to another session — it
+    /// writes the new session id into its own binding — and it says so here, so
+    /// the registry never has to be told by each caller separately. A caller
+    /// that forgot would leave every request addressed to the new session
+    /// `Unbound`, while the hub's own view of the runtime was fine.
+    ///
+    /// The old session id keeps its entry: a late event carrying the old
+    /// binding still finds the hub that owns it, and the hub rejects it as
+    /// stale on its own terms.
+    ///
+    /// Returns whether the previous session had a hub to carry over.
+    pub fn repoint(&self, previous: &str, session: &str) -> bool {
+        let mut state = self.lock();
+        let Some(hub) = state.hubs.get(previous).cloned() else {
+            return false;
+        };
+        state.hubs.insert(session.to_string(), hub);
+        if state.current.as_deref() == Some(previous) {
+            state.current = Some(session.to_string());
+        }
+        true
     }
 
     /// Point `session` at `hub`, carrying "current" over from `previous`.
@@ -247,6 +316,43 @@ mod tests {
         assert_eq!(registry.current_session().as_deref(), Some("a"));
         registry.hub_for("b");
         assert_eq!(registry.current_session().as_deref(), Some("b"));
+    }
+
+    /// A hub that moves to another session takes the new session with it.
+    ///
+    /// The registry routes by session id, so a hub whose binding moved and
+    /// stayed in the registry under the old id left every request about the new
+    /// session `Unbound` — the runtime was fine, the routing was not.
+    #[test]
+    fn a_hub_that_moves_takes_the_new_session_with_it() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let (control, _commands) = control();
+        let binding = bind(&registry, "a", control);
+
+        // The hub's binding moves — as it does on resume, fork, fresh, or a
+        // `SessionChanged` event.
+        hub.replace_snapshot(
+            &binding,
+            "b".into(),
+            std::path::PathBuf::from("/work"),
+            SessionSnapshot::new(Vec::new()),
+        )
+        .expect("the hub accepts the new session");
+
+        assert!(
+            registry.existing("b").is_some(),
+            "the session the hub now speaks for must reach that hub"
+        );
+        assert!(
+            Arc::ptr_eq(&registry.existing("b").expect("b has a hub"), &hub),
+            "and it must be the same hub, not a fresh one"
+        );
+        assert_eq!(
+            registry.current_session().as_deref(),
+            Some("b"),
+            "the daemon is still serving this runtime, under its new name"
+        );
     }
 
     #[test]

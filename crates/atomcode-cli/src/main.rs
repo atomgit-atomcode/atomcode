@@ -1271,12 +1271,12 @@ fn real_main(process_start: std::time::Instant) {
     // common case), several instances each take their share, so the total is
     // still one worker per core instead of one per core *per instance*.
     // See `atomcode::worker_threads` for why, and for the override.
+    //
+    // The count has to be known here — the runtime is built around it. The
+    // line saying so is written later, once the log subscriber exists: said
+    // here it would go to a dispatcher that is still a no-op, and at `debug`
+    // it would not have been written down either.
     let plan = atomcode::worker_threads::plan();
-    tracing::debug!(
-        workers = plan.workers,
-        reason = ?plan.reason,
-        "tokio worker count"
-    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.workers)
@@ -1285,7 +1285,7 @@ fn real_main(process_start: std::time::Instant) {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start));
+    rt.block_on(async_main(process_start, plan));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1415,7 +1415,10 @@ async fn load_saved_git_auth() -> Result<()> {
     Ok(())
 }
 
-async fn async_main(process_start: std::time::Instant) {
+async fn async_main(
+    process_start: std::time::Instant,
+    worker_plan: atomcode::worker_threads::WorkerPlan,
+) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
     }
@@ -1447,6 +1450,15 @@ async fn async_main(process_start: std::time::Instant) {
         running_version = VERSION,
         process_id = std::process::id(),
         "running atomcode build"
+    );
+    // Why this many workers — said here, where the log subscriber exists and
+    // the level reaches the file. Said earlier it would have gone to a
+    // dispatcher that was still a no-op, and at `debug` it would not have been
+    // written down at all: so "why is this only using 3 cores" had no answer.
+    tracing::info!(
+        workers = worker_plan.workers,
+        reason = ?worker_plan.reason,
+        "tokio worker count"
     );
     warn_console_encoding();
     // Detached upgrade-prep worker mode. The parent atomcode spawns a

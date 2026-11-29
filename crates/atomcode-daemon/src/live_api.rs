@@ -2397,11 +2397,24 @@ pub(crate) async fn live_stop() -> impl IntoResponse {
 /// (`cancel_confirmed`, which is gated on `turn_active` and refuses a runtime the
 /// hub no longer counts as mid-turn), this is unconditional. See
 /// `native_live::force_release`. (Feedback B12.)
-pub(crate) async fn live_release() -> impl IntoResponse {
-    match crate::native_live::force_release().await {
+///
+/// The body may name the session to release. Without it, the daemon releases
+/// whichever session it last served — which may be another window's, so a
+/// window that knows its own session should say so.
+pub(crate) async fn live_release(body: Option<Json<LiveReleaseReq>>) -> impl IntoResponse {
+    let session = body.and_then(|Json(body)| body.session_id);
+    match crate::native_live::force_release(session).await {
         Ok(released) => Json(serde_json::json!({ "released": released })),
         Err(reason) => Json(serde_json::json!({ "released": false, "error": reason })),
     }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveReleaseReq {
+    /// Which session's runtime to release. Absent means the daemon's current
+    /// one.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

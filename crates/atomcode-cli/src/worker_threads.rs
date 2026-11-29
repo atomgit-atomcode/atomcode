@@ -94,11 +94,23 @@ const SERVER_SUBCOMMANDS: [&str; 2] = ["daemon", "webui"];
 /// determined — is to **not** share, because a failed probe must never cost
 /// someone a working program.
 pub fn plan() -> WorkerPlan {
+    let explicit = env::var(WORKER_THREADS_ENV).ok();
+    let server = is_server_invocation();
+    // Harvesting the process table is the expensive part (it enumerates every
+    // process on the machine), and two of the outcomes never look at it: an
+    // explicit count wins outright, and a server keeps every core. So the probe
+    // happens only when it can change the answer — this is the startup path,
+    // and `--version` and `--help` pay for it too.
+    let instances = if server || explicit.as_deref().and_then(parse_workers).is_some() {
+        None
+    } else {
+        running_instances()
+    };
     plan_for(
-        env::var(WORKER_THREADS_ENV).ok().as_deref(),
+        explicit.as_deref(),
         std::thread::available_parallelism().map(|n| n.get()).ok(),
-        running_instances(),
-        is_server_invocation(),
+        instances,
+        server,
     )
 }
 
@@ -156,10 +168,13 @@ pub fn plan_for(
 
 /// A positive worker count from an environment variable's text.
 ///
-/// Strict on purpose. `"4"` is a count; `"4 "` and `"+4"` are not (a shell
-/// quote typo should not be silently accepted as a different number than the
-/// person wrote); `"0"`, `"-1"` and `"abc"` are not counts at all. A rejected
-/// value leaves the computed count in place.
+/// Surrounding whitespace is trimmed, so `"4 "` and `"4"` are the same count —
+/// `ATOMCODE_WORKER_THREADS="$(cat file)"` carries a newline, and a person who
+/// meant four should not silently get the computed value instead.
+///
+/// What is **not** a count: anything that is not a plain decimal number —
+/// `"+4"`, `"4.5"`, `"0"`, `"-1"`, `"abc"`. A rejected value leaves the computed
+/// count in place.
 fn parse_workers(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -180,6 +195,16 @@ fn parse_workers(raw: &str) -> Option<usize> {
 /// different program that happens to be called `atomcode` would be counted;
 /// that is acceptable because the consequence is a slightly different worker
 /// count, not a wrong answer about anything.
+///
+/// **Servers are not peers.** `atomcode daemon` and `atomcode webui` are the
+/// same binary as the terminal, so a name match counts them — but a server
+/// keeps every core and does not divide them, so counting it would cut a
+/// terminal's share for a process that never took one. They are left out.
+///
+/// The standalone `atomcode-daemon` binary is a separate program and never
+/// reaches this code — it builds its own runtime. So each counts only its own
+/// kind: a daemon does not divide the cores with the terminals, and vice
+/// versa.
 fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut system = System::new();
@@ -192,8 +217,24 @@ fn running_instances() -> Option<usize> {
             let process_name = process.name().to_string_lossy();
             strip_exe_suffix(&process_name).eq_ignore_ascii_case(&name)
         })
+        .filter(|process| !process_is_server(process))
         .count();
     (count > 0).then_some(count)
+}
+
+/// Whether this process is one of the server subcommands.
+///
+/// The command line is read from the process itself, not from this process's
+/// own arguments: the question is what **that** process is, and a server
+/// started with different arguments is still a server.
+fn process_is_server(process: &sysinfo::Process) -> bool {
+    let args: Vec<String> = process
+        .cmd()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    server_subcommand_in(args)
 }
 
 /// The name of this executable, without its directory or platform suffix.
@@ -414,5 +455,26 @@ mod tests {
         assert!(!server_subcommand_in(vec!["resume".into(), "abc".into()]));
         // A path that merely CONTAINS a server name is not the subcommand.
         assert!(!server_subcommand_in(vec!["daemon-notes.txt".into()]));
+    }
+
+    /// A server is not a peer of the terminals: it keeps every core and does
+    /// not divide them, so counting it would cut a terminal's share for a
+    /// process that never took one.
+    ///
+    /// The command line is read without the executable itself, because that is
+    /// the program path, not an argument.
+    #[test]
+    fn a_server_process_is_not_counted_as_an_instance() {
+        let server = |args: &[&str]| {
+            let mut argv = vec!["/path/to/atomcode"];
+            argv.extend_from_slice(args);
+            server_subcommand_in(argv[1..].iter().map(|arg| arg.to_string()).collect())
+        };
+        assert!(server(&["daemon"]));
+        assert!(server(&["webui"]));
+        assert!(server(&["--port", "13456", "daemon"]));
+        // A terminal is a peer, not a server.
+        assert!(!server(&["--continue"]));
+        assert!(!server(&[]));
     }
 }

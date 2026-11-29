@@ -16,11 +16,14 @@ use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveV
 /// One hub per session, so several sessions can be live at once — each with
 /// its own runtime, its own pending requests and its own event stream. See
 /// [`HubRegistry`] for how a request finds the session it is about.
-static HUBS: OnceLock<HubRegistry> = OnceLock::new();
+///
+/// The registry itself lives in [`crate::hub_registry`], which owns the one
+/// instance of this process: the hubs report their session moves to it, so it
+/// has to be the same one they reach.
 static EMBEDDED_BINDING: StdMutex<Option<LiveBinding>> = StdMutex::new(None);
 /// The daemon's own runtimes, one per session it started itself.
-static HEADLESS: OnceLock<Mutex<std::collections::HashMap<String, HeadlessRuntime>>> =
-    OnceLock::new();
+/// The daemon's own runtimes, keyed by binding id — see [`headless`].
+static HEADLESS: OnceLock<Mutex<std::collections::HashMap<u64, HeadlessRuntime>>> = OnceLock::new();
 static REMOTE_COMMAND: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
     StdMutex::new(None);
 
@@ -58,7 +61,9 @@ struct HeadlessRuntime {
 }
 
 fn hubs() -> &'static HubRegistry {
-    HUBS.get_or_init(HubRegistry::new)
+    // The one registry of this process. The hubs report their session moves
+    // to it, so a switch is routed correctly whichever path caused it.
+    crate::hub_registry::registry()
 }
 
 /// The hub of the session a request that names none is about.
@@ -84,8 +89,30 @@ fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
 }
 
 /// The daemon's own runtimes, one per session.
-fn headless() -> &'static Mutex<std::collections::HashMap<String, HeadlessRuntime>> {
+///
+/// Keyed by the **binding id**, not by the session id: a runtime that switches
+/// sessions keeps its binding and changes only the session id inside it, so a
+/// map keyed by session id held a key that no longer named anything — the
+/// runtime became unreachable, and asking for its new session started a
+/// *second* runtime for it. Two writers on one session log break its
+/// sequence.
+///
+/// The session a runtime is in is read from its binding, which the hub keeps
+/// up to date.
+fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>> {
     HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The session a headless runtime is in, as its hub now says.
+///
+/// The hub is the authority: it rewrites the binding's session id when the
+/// runtime switches sessions, and the copy this map holds is from bind time.
+fn headless_session(runtime: &HeadlessRuntime) -> String {
+    hubs()
+        .hub_of_binding_id(runtime.binding.id)
+        .and_then(|hub| hub.binding().ok())
+        .map(|binding| binding.session_id)
+        .unwrap_or_else(|| runtime.binding.session_id.clone())
 }
 
 pub fn register_embedded_runtime(
@@ -201,6 +228,11 @@ pub fn unregister_embedded_runtime(binding: &LiveBinding) -> Result<(), HubError
         *REMOTE_COMMAND
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        // The runtime is gone, so its hub goes with it. A hub holds the
+        // session's snapshot, its pending requests and its event stream —
+        // leaving it in the registry would keep every session this daemon ever
+        // served resident for as long as it runs.
+        hubs().forget(&binding.session_id);
     }
     Ok(())
 }
@@ -367,19 +399,39 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
 /// `Ok(true)` when something was released, `Ok(false)` when nothing was bound.
 /// Scoped to the daemon-owned (headless) runtime; an **embedded** runtime (the
 /// in-process TUI's) is refused — it is the TUI's to own, not the daemon's to kill.
-pub async fn force_release() -> Result<bool, String> {
+///
+/// `session` says which runtime to release. Without it, the **current** one is
+/// released — but "current" is whichever session the daemon last served, which
+/// may be another window's: a window whose session is wedged asked for the
+/// escape hatch and got the other window's runtime killed instead, leaving its
+/// own wedge in place. A caller that knows its session should say so.
+pub async fn force_release(session: Option<String>) -> Result<bool, String> {
     if embedded_binding().is_some() {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
     }
     let old = {
         let mut owner = headless().lock().await;
-        // The current session's runtime — the one this escape hatch is about.
-        // Another session's runtime is none of this caller's business: it may
-        // be mid-turn on another project.
-        let Some(session) = hubs().current_session() else {
+        // The runtime this call is about: the session it names, or the current
+        // one. Another session's runtime is none of this caller's business: it
+        // may be mid-turn on another project.
+        let session = match session {
+            Some(session) => session,
+            None => match hubs().current_session() {
+                Some(session) => session,
+                None => return Ok(false),
+            },
+        };
+        // Found by the session its binding now names: a runtime that switched
+        // sessions is still the current session's runtime, and a map keyed by
+        // the session id it was bound under would no longer find it.
+        let Some(binding_id) = owner
+            .values()
+            .find(|runtime| headless_session(runtime) == session)
+            .map(|runtime| runtime.binding.id)
+        else {
             return Ok(false);
         };
-        let Some(old) = owner.remove(&session) else {
+        let Some(old) = owner.remove(&binding_id) else {
             return Ok(false);
         };
         // Unbind in the same critical section as the removal, BEFORE any await.
@@ -391,9 +443,15 @@ pub async fn force_release() -> Result<bool, String> {
         // clears `turn_active` too, so the next bind succeeds.
         // `Unbound`/`StaleBinding` mean the hub no longer holds this runtime:
         // nothing left to clear.
+        let released_session = headless_session(&old);
         if let Ok(hub) = hub_of(&old.binding) {
             let _ = hub.unbind_retired(&old.binding);
         }
+        // The runtime is gone, so its hub goes with it: a hub holds the
+        // session's snapshot, its pending requests and its event stream, and a
+        // daemon that serves many sessions would otherwise keep every one of
+        // them resident.
+        hubs().forget(&released_session);
         old
         // The headless lock is released here: a wedged runtime's shutdown must
         // not hold every `GET /live` / `/live/message` behind it.
@@ -839,9 +897,19 @@ pub async fn ensure_headless_runtime(
         None => hubs().current_session(),
     };
 
+    // The runtime that is in that session, if this daemon started one. Found by
+    // the session its binding now names — the binding is the authority on
+    // which session its runtime is in, and it changes when the runtime switches.
+    let runtime_in = |owner: &std::collections::HashMap<u64, HeadlessRuntime>, session: &str| {
+        owner
+            .values()
+            .find(|runtime| headless_session(runtime) == session)
+            .map(|runtime| runtime.binding.id)
+    };
     let can_reuse = target
         .as_ref()
-        .and_then(|id| owner.get(id))
+        .and_then(|id| runtime_in(&owner, id))
+        .and_then(|binding_id| owner.get(&binding_id))
         .is_some_and(|current| {
             current.binding.working_dir == working_dir
                 && requested_session_id
@@ -855,14 +923,18 @@ pub async fn ensure_headless_runtime(
 
     // The session's own runtime, if it had one: it is replaced, but only that
     // one. Another session's runtime keeps running.
-    if let Some(old) = target.as_ref().and_then(|id| owner.remove(id)) {
+    let old = target
+        .as_ref()
+        .and_then(|id| runtime_in(&owner, id))
+        .and_then(|binding_id| owner.remove(&binding_id));
+    if let Some(old) = old {
         let phase = old.handle.status().phase;
         if matches!(
             phase,
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
         ) {
             let refused = occupied_by(&old.binding, phase);
-            owner.insert(old.binding.session_id.clone(), old);
+            owner.insert(old.binding.id, old);
             return Err(refused);
         }
         old.handle
@@ -997,7 +1069,8 @@ pub async fn ensure_headless_runtime(
         let _ = task.await;
     });
     let runtime_session = binding.session_id.clone();
-    owner.insert(runtime_session.clone(), HeadlessRuntime { binding, handle });
+    let binding_id = binding.id;
+    owner.insert(binding_id, HeadlessRuntime { binding, handle });
     drop(owner);
     join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
 }

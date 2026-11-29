@@ -285,9 +285,26 @@ fn redact_correlated_steer_images(
     }
 }
 
+/// Told when this hub's binding moves to another session.
+///
+/// The registry routes by session id, so a hub that changes its binding's
+/// session id has to say so — otherwise every request addressed to the new
+/// session finds no hub, while the hub's own view of the runtime was fine.
+///
+/// Said from **inside** the hub, so every path that moves a session is
+/// covered — resume, fork, fresh, the event stream — not only the ones a
+/// caller remembered to report. Three of them were remembered and one was not,
+/// which is exactly how the gap happened.
+pub type SessionMoved = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct LiveViewHub {
     state: Mutex<HubState>,
     events: broadcast::Sender<LiveObservation>,
+    /// Where to say that this hub moved to another session.
+    ///
+    /// `None` for a hub nobody is routing (the empty one a request about no
+    /// session gets, and the tests' own).
+    moved: Option<SessionMoved>,
 }
 
 impl Default for LiveViewHub {
@@ -318,6 +335,25 @@ impl LiveViewHub {
         Self {
             state: Mutex::new(HubState::default()),
             events,
+            moved: None,
+        }
+    }
+
+    /// A hub that tells `moved` when its binding moves to another session.
+    ///
+    /// The registry creates its hubs this way, so a session switch is routed
+    /// correctly whichever path caused it — not only the ones a caller
+    /// remembered to report.
+    pub fn with_mover(moved: SessionMoved) -> Self {
+        let mut hub = Self::new();
+        hub.moved = Some(moved);
+        hub
+    }
+
+    /// Say that this hub moved from one session to another.
+    fn report_moved(&self, previous: &str, session: &str) {
+        if let Some(moved) = &self.moved {
+            moved(previous, session);
         }
     }
 
@@ -748,10 +784,16 @@ impl LiveViewHub {
         }
         let clear_model = current.identity.session_id != session_id
             || current.identity.generation != current.control.status().generation;
+        // The session this hub spoke for before it moves: the registry routes
+        // by session id, so it has to be told where the hub went.
+        let previous_session = current.identity.session_id.clone();
         current.identity.generation = current.control.status().generation;
         current.identity.session_id = session_id;
         current.identity.working_dir = working_dir;
         let identity = current.identity.clone();
+        if previous_session != identity.session_id {
+            self.report_moved(&previous_session, &identity.session_id);
+        }
         if clear_model {
             state.model = None;
             state.pending_turn_model = None;
@@ -1668,10 +1710,16 @@ impl LiveViewHub {
                     .as_ref()
                     .is_some_and(|session_id| session_id != &current.identity.session_id)
                     || changed.working_dir != current.identity.working_dir;
+                // The session this hub spoke for before it moves — see
+                // `replace_snapshot_inner`: the registry routes by session id.
+                let previous_session = current.identity.session_id.clone();
                 if let Some(session_id) = &changed.session_id {
                     current.identity.session_id = session_id.clone();
                 }
                 current.identity.working_dir = changed.working_dir.clone();
+                if previous_session != current.identity.session_id {
+                    self.report_moved(&previous_session, &current.identity.session_id);
+                }
                 if identity_changed {
                     // The identity changes before the owner can asynchronously fetch
                     // the replacement snapshot. Never pair it with the previous
