@@ -109,12 +109,26 @@ fn config_market_base() -> Option<String> {
     config_market_key("base")
 }
 
-/// `config.toml` 的 `[market] <key>` 布尔项。缺省/写错都当 false——市场源要么是
-/// https，要么由人明确写下 allow_http = true。
+/// `[market] <key>` 布尔项。缺省/写错都当 false——市场源要么是 https，要么由人明确
+/// 写下 allow_http = true。
 fn config_market_flag(key: &str) -> Option<bool> {
     let text = std::fs::read_to_string(atomcode_config::config::Config::default_path()).ok()?;
-    let doc: toml::Value = toml::from_str(&text).ok()?;
+    market_flag_in(&text, key)
+}
+
+/// 从已读入的 TOML 文本里取 `[market] <key>` 的布尔值；不是布尔就当作没配。
+fn market_flag_in(text: &str, key: &str) -> Option<bool> {
+    let doc: toml::Value = toml::from_str(text).ok()?;
     doc.get("market")?.get(key)?.as_bool()
+}
+
+/// 市场允许的传输方式，安装侧也要认。
+///
+/// 一个被本人声明为明文的源，不能「列得出来却装不上」：清单走 `plaintext_allowed`，
+/// 安装走 [`checked_bundle_url`]，两边必须是同一个策略。请求体里的 `allow_http`
+/// 仍然可以为单次调用强行开门。
+pub(crate) fn plaintext_installs_allowed() -> bool {
+    config_market_flag("allow_http").unwrap_or(false)
 }
 
 /// `config.toml` 的 `[market] <key>`。读失败一律当作没配置：市场是可选能力，
@@ -1261,6 +1275,33 @@ package = \"com.atomcode.tools.zig\"
         assert!(settings
             .plaintext_allowed(&join_http("https://example.test/plugins", "market.json"))
             .is_ok());
+    }
+
+    /// 安装侧读的就是同一个开关。
+    ///
+    /// 分开判过：市场能列出 `http` 源里的条目、安装却被 https-only 拒掉，等于一个
+    /// 声明过的源「看得见装不上」。这里只钉住读取口径（布尔项、缺省 false、写错当
+    /// 没配），策略如何被安装沿用由 `checked_bundle_url` 的 `allow_http` 入口决定。
+    #[test]
+    fn the_install_side_reads_the_same_market_switch() {
+        assert_eq!(
+            market_flag_in("[market]\nallow_http = true\n", "allow_http"),
+            Some(true)
+        );
+        assert_eq!(
+            market_flag_in("[market]\nallow_http = false\n", "allow_http"),
+            Some(false)
+        );
+        assert_eq!(
+            market_flag_in("[market]\nbase = \"https://x\"\n", "allow_http"),
+            None
+        );
+        assert_eq!(market_flag_in("", "allow_http"), None);
+        // 写成字符串不算开关：只有明确的布尔才是人的决定。
+        assert_eq!(
+            market_flag_in("[market]\nallow_http = \"true\"\n", "allow_http"),
+            None
+        );
     }
 
     fn artifact(kind: &str) -> Artifact {

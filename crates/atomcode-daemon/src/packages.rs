@@ -948,8 +948,8 @@ fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!(
-            "bundle URL must be https: {url} (its digest travels with it; set `allow_http` \
-             only for a remote you control)"
+            "bundle URL must be https: {url} (its digest travels with it; set `allow_http` on \
+             the request, or `[market] allow_http = true` in config.toml for a source you control)"
         ));
     }
     Err(format!("bundle URL must be https: {url}"))
@@ -962,7 +962,13 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
     let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
         return Err("either `url` or `path` is required".to_string());
     };
-    checked_bundle_url(url, req.allow_http)?;
+    // The request may force plaintext for one call; the configured market policy
+    // is the other half, so a source the person declared as `http` can be both
+    // listed and installed instead of only listed.
+    checked_bundle_url(
+        url,
+        req.allow_http || crate::market::plaintext_installs_allowed(),
+    )?;
     let response = reqwest::get(url)
         .await
         .map_err(|error| format!("download failed: {error}"))?;
@@ -1665,7 +1671,12 @@ async fn run_streaming(
         let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
             return Err("either `url` or `path` is required".to_string());
         };
-        download_streaming(url, req.allow_http, tx).await?
+        download_streaming(
+            url,
+            req.allow_http || crate::market::plaintext_installs_allowed(),
+            tx,
+        )
+        .await?
     };
 
     let _ = tx.send(WireProgress::stage("verify"));
