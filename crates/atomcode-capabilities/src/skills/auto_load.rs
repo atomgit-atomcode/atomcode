@@ -444,8 +444,36 @@ fn sentences(text: &str) -> Vec<(&str, bool)> {
     out
 }
 
-/// Whether a clause defers or conditions the work ("等我确认后", "until I approve").
-fn deferred(clause: &str) -> bool {
+/// Whether a clause holds the work until something happens ("等我确认后",
+/// "only after I approve"). Timing governs the whole sentence, wherever it sits.
+fn waits(clause: &str) -> bool {
+    [
+        "等一下",
+        "等我",
+        "之后再",
+        "以后再",
+        "确认后",
+        "同意后",
+        "批准后",
+    ]
+    .iter()
+    .any(|word| clause.contains(word))
+        || [
+            "until ",
+            "only after",
+            "after i ",
+            "once i ",
+            "wait",
+            "hold off",
+        ]
+        .iter()
+        .any(|word| action_phrase(clause, word))
+}
+
+/// Whether the start clause itself is refused or put before something else
+/// ("不开始实现", "开始实现前先…", "don't begin"). Only that clause: "不用写测试，
+/// 开始实现" limits side work, not the start.
+fn refused(clause: &str) -> bool {
     [
         "不开始",
         "不要开始",
@@ -457,34 +485,15 @@ fn deferred(clause: &str) -> bool {
         "先不",
         "暂时不",
         "还不",
-        "不用",
-        "等一下",
-        "等我",
         "之前",
         "以前",
         "前先",
-        "之后再",
-        "以后再",
-        "确认后",
-        "同意后",
     ]
     .iter()
     .any(|word| clause.contains(word))
-        || [
-            "don't",
-            "do not",
-            "not ",
-            "never ",
-            "until ",
-            "before ",
-            "only after",
-            "after i ",
-            "once i ",
-            "wait",
-            "hold off",
-        ]
-        .iter()
-        .any(|word| action_phrase(clause, word))
+        || ["don't", "do not", "not ", "never ", "before "]
+            .iter()
+            .any(|word| action_phrase(clause, word))
 }
 
 fn asks(clause: &str) -> bool {
@@ -562,8 +571,18 @@ fn start_instruction(clause: &str) -> Option<&str> {
 /// Whether what a start applies to is a simple edit or a review rather than
 /// building something: "开始做翻译" is, but "开始实现重命名功能" names a feature.
 fn simple_object(after: &str) -> bool {
+    const FEATURE: [&str; 12] = [
+        "功能", "特性", "支持", "模块", "逻辑", "工具", "命令", "接口", "feature", "support",
+        "tool", "command",
+    ];
+    let names_a_feature = |rest: &str| {
+        FEATURE
+            .iter()
+            .any(|noun| rest.trim_start().starts_with(noun))
+    };
     let after = after.trim_start();
-    [
+    // An edit is the action only when it comes first: "开始实现文档翻译导出" builds.
+    let edit = [
         "翻译",
         "总结",
         "格式化",
@@ -571,8 +590,6 @@ fn simple_object(after: &str) -> bool {
         "改名",
         "改错别字",
         "错别字",
-        "评审",
-        "审查",
         "typo",
         "translation",
         "translate",
@@ -582,18 +599,16 @@ fn simple_object(after: &str) -> bool {
         "format",
         "renaming",
         "rename",
-        "review",
     ]
     .iter()
     .find(|word| after.starts_with(*word))
-    .is_some_and(|word| {
-        let object = after[word.len()..].trim_start();
-        ![
-            "功能", "特性", "支持", "模块", "逻辑", "工具", "命令", "接口", "feature", "support",
-            "tool", "command",
-        ]
-        .iter()
-        .any(|noun| object.starts_with(noun))
+    .is_some_and(|word| !names_a_feature(&after[word.len()..]));
+    // A review is usually qualified first ("代码评审", "一次评审"), so it counts
+    // anywhere in what the start applies to.
+    edit || ["评审", "审查", "review"].iter().any(|word| {
+        after
+            .match_indices(word)
+            .any(|(at, _)| !names_a_feature(&after[at + word.len()..]))
     })
 }
 
@@ -618,14 +633,11 @@ pub fn implementation_task_reason(prompt: &str) -> Result<(), &'static str> {
             let Some(after) = start_instruction(clause) else {
                 continue;
             };
-            // What leads up to the start limits it ("等我确认后，再开始实现");
-            // what follows it is a separate instruction ("开始实现，不用写测试").
-            let leading = &clauses[..=at];
-            if leading.iter().any(|clause| deferred(clause)) {
+            if refused(clause) || clauses.iter().any(|clause| waits(clause)) {
                 passed_over.get_or_insert("not_yet");
                 continue;
             }
-            if asked || leading.iter().any(|clause| asks(clause)) {
+            if asked || clauses[..=at].iter().any(|clause| asks(clause)) {
                 passed_over.get_or_insert("question");
                 continue;
             }
@@ -854,6 +866,10 @@ mod tests {
             // is not the end of a sentence.
             "开始实现，不用写测试",
             "Go ahead and implement docs/plan.md now",
+            // A limit on side work is not a limit on the start.
+            "不用写测试，开始实现。",
+            "先别管文档，开始实现",
+            "开始实现代码评审工具",
         ] {
             assert_eq!(implementation_task_reason(text), Ok(()), "{text}");
         }
@@ -888,6 +904,12 @@ mod tests {
             "可以开始实现 v1.2 吗？",
             "按方案写评审意见。",
             "开始做评审",
+            // Timing holds the start wherever it sits in the sentence.
+            "Start implementing, but only after I approve.",
+            "开始实现，等我确认后再动手。",
+            // A review qualified first is still a review.
+            "开始做代码评审。",
+            "按这个方案做一次评审。",
         ] {
             assert!(implementation_task_reason(text).is_err(), "{text}");
         }
