@@ -69,6 +69,11 @@ pub enum ScheduleCli {
         /// inside the runtime — no one is asked, so shell commands run on their
         /// own. Without this flag `auto` is downgraded to `accept_edits` (edits
         /// are applied, shell still asks and therefore does not run).
+        ///
+        /// Setting it hands over the approval boundary for this task: the prompt
+        /// will be able to run shell commands with no one to say no. Only set it
+        /// for a task whose prompt you would run yourself, and note that editing
+        /// the prompt later does not clear the allowance.
         #[arg(long)]
         allow_unattended_auto: bool,
     },

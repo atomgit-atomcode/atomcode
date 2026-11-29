@@ -111,7 +111,19 @@ fn save_in(root: &std::path::Path, task: &ScheduleTask) -> std::io::Result<()> {
     std::fs::create_dir_all(root)?;
     let bytes = serde_json::to_vec_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, bytes)
+    // A scheduled task outlives the process that wrote it, and `load` treats an
+    // unparsable file as "this task is not here". A power cut in the middle of a
+    // plain `write` would therefore delete the task in the only way the person
+    // can see: it disappears from the list. Stage and rename instead.
+    let staging = root.join(format!(".{}.json.tmp", task.id));
+    std::fs::write(&staging, bytes)?;
+    match std::fs::rename(&staging, &path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(error)
+        }
+    }
 }
 
 fn load_in(root: &std::path::Path, id: &str) -> std::io::Result<ScheduleTask> {
