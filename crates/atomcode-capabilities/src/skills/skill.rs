@@ -16,6 +16,9 @@ pub enum AutoLoad {
     Unspecified,
     Debugging,
     BrowserUse,
+    /// The person says to start building what was designed ("按方案开始实现").
+    /// Opt-in only: no skill is ever guessed into this category by name.
+    Implementation,
     Never,
 }
 
@@ -516,9 +519,10 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 {
                     "debugging" => AutoLoad::Debugging,
                     "browser-use" => AutoLoad::BrowserUse,
+                    "implementation" => AutoLoad::Implementation,
                     "off" | "never" | "false" => AutoLoad::Never,
                     _ => {
-                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use or off); automatic loading disabled".into());
+                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use, implementation or off); automatic loading disabled".into());
                         AutoLoad::Never
                     }
                 };
