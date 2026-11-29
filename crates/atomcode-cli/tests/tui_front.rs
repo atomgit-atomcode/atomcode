@@ -148,6 +148,18 @@ fn start(
     )
 }
 
+async fn quit_screen(
+    term: &atomcode_tui::surface::Headless,
+    running: tokio::task::JoinHandle<Result<(), String>>,
+) {
+    term.type_line("/quit");
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .expect("the screen exits")
+        .expect("the screen task does not panic")
+        .expect("the screen returns Ok");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(atomcode_home)]
 async fn a_session_the_product_wrote_comes_back_on_the_row_assembled_screen() {
@@ -309,9 +321,7 @@ async fn a_session_the_product_wrote_comes_back_on_the_row_assembled_screen() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let mut screen_text = String::new();
     for _ in 0..200 {
@@ -347,8 +357,7 @@ async fn a_session_the_product_wrote_comes_back_on_the_row_assembled_screen() {
     term.press(atomcode_tui::surface::KeyPress::plain(
         atomcode_tui::surface::Key::Esc,
     ));
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// The welcome block reads the language the *launcher* knows, not the one the
@@ -423,9 +432,7 @@ async fn the_welcome_block_reads_the_language_the_launcher_knows() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let mut screen_text = String::new();
     for _ in 0..200 {
@@ -445,8 +452,7 @@ async fn the_welcome_block_reads_the_language_the_launcher_knows() {
         "and the shipped heading is not what was drawn:\n{screen_text}"
     );
 
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// What the launcher knows about *this launch* is on screen, and the welcome
@@ -517,9 +523,7 @@ async fn what_this_launch_has_to_say_is_said_and_the_welcome_still_opens() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let mut screen_text = String::new();
     for _ in 0..200 {
@@ -552,8 +556,7 @@ async fn what_this_launch_has_to_say_is_said_and_the_welcome_still_opens() {
         "the launch's notices sit under the welcome:\n{screen_text}"
     );
 
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// Invalid upgrade arguments are handled locally, without model or network work.
@@ -600,9 +603,7 @@ async fn invalid_upgrade_arguments_are_reported_on_the_screen() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     // `/upgrade` is answered on this screen now (`tui_upgrade`), not pointed at
     // the CLI. An argument it does not take is refused in the classic screen's
@@ -622,8 +623,7 @@ async fn invalid_upgrade_arguments_are_reported_on_the_screen() {
         "/upgrade is this screen's own:\n{screen_text}"
     );
 
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 #[tokio::test]
@@ -682,9 +682,7 @@ async fn model_setup_returns_from_cancel_then_opens_provider_and_yields_when_rea
         .attempt
         .display_in_setup("https://example.test/authorize"));
     let ui = mounted.ui.clone();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let wait_for = |expected: &'static str| {
         let term = term.clone();
@@ -789,8 +787,9 @@ async fn model_setup_returns_from_cancel_then_opens_provider_and_yields_when_rea
     term.press(KeyPress::plain(Key::Esc));
     assert!(wait_for("draft").await.contains("answer 1"));
 
-    term.press(KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    // The draft was deliberately kept above. Clear it before entering /quit.
+    term.press(KeyPress::ctrl('c'));
+    quit_screen(&term, running).await;
 }
 
 /// Esc on the first-run choice puts it away: the ordinary composer comes up,
@@ -930,9 +929,7 @@ async fn the_proxy_mode_is_chosen_here_and_kept_in_the_file() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     async fn shows(term: &atomcode_tui::surface::Headless, what: &str) -> String {
         let mut text = String::new();
@@ -979,8 +976,7 @@ async fn the_proxy_mode_is_chosen_here_and_kept_in_the_file() {
     term.press(atomcode_tui::surface::KeyPress::plain(
         atomcode_tui::surface::Key::Esc,
     ));
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// `/schedule` opens the shared task manager without starting a model turn.
@@ -1028,9 +1024,7 @@ async fn scheduled_tasks_are_listed_here() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     term.type_line("/schedule");
     until_text(&term, "automation picker", |text| {
@@ -1064,8 +1058,7 @@ async fn scheduled_tasks_are_listed_here() {
     term.press(atomcode_tui::surface::KeyPress::plain(
         atomcode_tui::surface::Key::Esc,
     ));
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// Wait for the screen to read as `done` says, or fail naming `what`.
@@ -1132,9 +1125,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
     term.type_line("/todo add 补上回归测试");
     until_text(&term, "the task is added", |text| {
         text.contains("Added task: 补上回归测试")
@@ -1204,8 +1195,7 @@ async fn a_person_edits_the_plan_with_todo_add_and_clear() {
         "the clear was not sent as a prompt either"
     );
 
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
 
 /// Every command this launcher mounts is in the menu `/help` prints. One
@@ -1396,11 +1386,15 @@ async fn the_menu_is_described_in_the_language_language_is_set_to() {
         .context()
         .service::<atomcode_tui::plugin::CommandsSvc>()
         .expect("the command registry");
+    let term = mounted
+        .app
+        .context()
+        .service::<atomcode_tui::plugin::SurfaceSvc>()
+        .and_then(|surface| surface.as_any_headless())
+        .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let _running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let about = |name: &str| commands.find(name).map(|c| c.about.into_owned());
     let catalog = ["goal", "loop", "queue", "policy", "worktree"];
@@ -1449,6 +1443,8 @@ async fn the_menu_is_described_in_the_language_language_is_set_to() {
             "`/{name}` never followed `/language zh`: {said}"
         );
     }
+
+    quit_screen(&term, running).await;
 }
 
 /// A host a screen may edit, for the one setting this test moves.
@@ -1530,9 +1526,7 @@ async fn the_changelog_is_picked_from_a_list_read_in_the_panel_and_left_back_to_
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     let newest = atomcode_config::changelog::shipped()
         .into_iter()
@@ -1600,8 +1594,10 @@ async fn the_changelog_is_picked_from_a_list_read_in_the_panel_and_left_back_to_
         "nothing was sent as a prompt"
     );
 
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    term.press(atomcode_tui::surface::KeyPress::plain(
+        atomcode_tui::surface::Key::Esc,
+    ));
+    quit_screen(&term, running).await;
 }
 
 async fn until_shown(term: &atomcode_tui::surface::Headless, what: &str) -> String {
@@ -1663,9 +1659,7 @@ async fn commands_typed_mid_turn_say_what_they_wait_for() {
         .expect("a headless surface");
     let ui = mounted.ui.clone();
     let ctx = mounted.app.context();
-    let running = tokio::spawn(async move {
-        let _ = ui.run(&ctx, None).await;
-    });
+    let running = tokio::spawn(async move { ui.run(&ctx, None).await });
 
     term.type_line("帮我做件事");
     until_shown(&term, "正在思考中").await;
@@ -1685,7 +1679,5 @@ async fn commands_typed_mid_turn_say_what_they_wait_for() {
         "the turn is the same one"
     );
     term.press(atomcode_tui::surface::KeyPress::ctrl('c'));
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    term.press(atomcode_tui::surface::KeyPress::ctrl('d'));
-    let _ = tokio::time::timeout(Duration::from_secs(5), running).await;
+    quit_screen(&term, running).await;
 }
