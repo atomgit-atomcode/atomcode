@@ -112,7 +112,8 @@ pub struct JobInfo {
     /// The shell exited but something it started still holds its output open.
     pub left_running: bool,
     /// The tail of what it wrote, decoded with its world's code page and
-    /// stripped of terminal escapes.
+    /// stripped of terminal escapes. **Empty in a list row** — the list is an
+    /// index, and [`job_detail`] is what decodes output.
     pub output_tail: String,
 }
 
@@ -126,8 +127,6 @@ pub enum DropOutcome {
     AlreadyFinished,
 }
 
-/// How much of a job's output a reader of the list gets.
-const LIST_TAIL_CHARS: usize = 160;
 /// How much of a job's output a reader who asked about one job gets.
 const DETAIL_TAIL_CHARS: usize = 4000;
 
@@ -620,60 +619,36 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
 /// The store is process-wide and knows no owner: a job started by a
 /// background *session* is in it too, next to the foreground's. That is the
 /// table's own truth, not a guess about who started what.
+///
+/// **No output.** The list is an index: [`job_detail`] is the only thing that
+/// decodes a job's output, so listing N jobs never touches their tails.
 pub fn list_jobs() -> Vec<JobInfo> {
-    // The store lock is the one every start/poll/kill waits on, and decoding a
-    // full 256 KiB tail per job is far too much work to do while holding it.
-    // Take what the answer needs, drop the lock, then decode.
-    struct Taken {
-        job_id: String,
-        command: String,
-        state: JobState,
-        started_at_ms: u64,
-        left_running: bool,
-        world: Arc<dyn Shell>,
-        tail: Vec<u8>,
-    }
-    let taken: Vec<Taken> = {
+    // The store lock is the one every start/poll/kill waits on, so it is held
+    // for exactly what the answer needs and nothing else — no output is read
+    // here at all.
+    let mut jobs: Vec<JobInfo> = {
         let guard = store().lock().unwrap();
         guard
             .iter()
-            .map(|(job_id, job)| Taken {
+            .map(|(job_id, job)| JobInfo {
                 job_id: job_id.clone(),
                 command: job.command.clone(),
                 state: job.shared.status.lock().unwrap().clone().into(),
                 started_at_ms: job.started_at_ms,
                 left_running: job.shared.left_running(),
-                world: Arc::clone(&job.world),
-                tail: job.shared.output.lock().unwrap().tail.clone(),
+                output_tail: String::new(),
             })
             .collect()
     };
-    let mut jobs: Vec<JobInfo> = taken
-        .into_iter()
-        .map(|job| {
-            let text = super::sanitize_terminal_output(
-                &job.world.decode(tail_window(&job.tail, LIST_TAIL_CHARS)),
-            );
-            JobInfo {
-                job_id: job.job_id,
-                command: job.command,
-                state: job.state,
-                started_at_ms: job.started_at_ms,
-                left_running: job.left_running,
-                output_tail: tail_of(&text, LIST_TAIL_CHARS),
-            }
-        })
-        .collect();
     // The table is a hash map, which has no order of its own; the ids are
     // handed out in sequence, so the sequence is the order.
     jobs.sort_by_key(|job| job_order(&job.job_id));
     jobs
 }
 
-/// One job, with more of its output than the list gives.
+/// One job, with its output.
 pub fn job_detail(job_id: &str) -> Option<JobInfo> {
-    // Same as the list: the lock is held only long enough to copy, never while
-    // decoding.
+    // The lock is held only long enough to copy, never while decoding.
     let (command, state, started_at_ms, left_running, world, tail) = {
         let guard = store().lock().unwrap();
         let job = guard.get(job_id)?;
@@ -2705,12 +2680,13 @@ mod store_tests {
         assert!(drop_job("bg-never-started").is_none());
     }
 
-    /// The list gives a tail to tell two jobs apart; the detail gives more —
-    /// which is the reason a person asks about one job rather than the list.
+    /// The list is an index and carries no output; the detail is where a
+    /// job's tail is decoded — which is the reason a person asks about one job
+    /// rather than the list.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn the_detail_carries_more_of_the_output_than_the_list_does() {
+    async fn the_list_carries_no_output_and_the_detail_does() {
         let (id, _process, tx) = running_job("tail -f log").await;
-        let long = "x".repeat(LIST_TAIL_CHARS + 500);
+        let long = "x".repeat(DETAIL_TAIL_CHARS + 4000);
         tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
         tokio::task::yield_now().await;
         let listed = list_jobs()
@@ -2718,10 +2694,14 @@ mod store_tests {
             .find(|job| job.job_id == id)
             .expect("the job is on the list");
         let detail = job_detail(&id).expect("the job is there");
-        assert!(!detail.output_tail.is_empty(), "the job wrote something");
         assert!(
-            listed.output_tail.len() < detail.output_tail.len(),
-            "the list gives a tail, the detail gives more"
+            listed.output_tail.is_empty(),
+            "the list does not decode output"
+        );
+        assert_eq!(
+            detail.output_tail.len(),
+            DETAIL_TAIL_CHARS,
+            "the detail gives the last {DETAIL_TAIL_CHARS} characters"
         );
     }
 }

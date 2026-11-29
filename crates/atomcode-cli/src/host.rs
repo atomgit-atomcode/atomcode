@@ -3398,8 +3398,7 @@ impl HostControl for RuntimeControl {
                 })
             }
             HostCommand::BackgroundJob { job_id } => {
-                let id = job_id.clone();
-                match session_disk(move || Ok(job_detail(&id))).await? {
+                match session_disk(move || Ok(job_detail(&job_id))).await? {
                     Some(job) => Ok(HostReply::BackgroundJobDetail {
                         job: background_job(job),
                     }),

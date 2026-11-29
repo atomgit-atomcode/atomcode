@@ -958,6 +958,12 @@ pub enum Msg<'a> {
         state: &'a str,
         started: &'a str,
     },
+    /// 看过一个任务的详情,但不知道它什么时候起的 —— 不硬造一个「- 起」。
+    WorkDetailUntimed {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+    },
     /// 丢掉了一个还在跑的任务。
     WorkDropped {
         job_id: &'a str,

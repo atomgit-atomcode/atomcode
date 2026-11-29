@@ -850,13 +850,25 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 .await
             {
                 Ok(HostReply::BackgroundJobDetail { job }) => {
-                    let mut said = t(Msg::WorkDetail {
-                        job_id: &job.job_id,
-                        command: &job.command,
-                        state: &work_state_words(&job),
-                        started: &work_started_words(job.started_at),
-                    })
-                    .into_owned();
+                    let state = work_state_words(&job);
+                    let mut said = match crate::content::clock_of(job.started_at) {
+                        Some(started) => t(Msg::WorkDetail {
+                            job_id: &job.job_id,
+                            command: &job.command,
+                            state: &state,
+                            started: &started,
+                        })
+                        .into_owned(),
+                        // No clock reading to show: leave the "started" half
+                        // out entirely rather than print a bare dash after a
+                        // word that promises a time.
+                        None => t(Msg::WorkDetailUntimed {
+                            job_id: &job.job_id,
+                            command: &job.command,
+                            state: &state,
+                        })
+                        .into_owned(),
+                    };
                     if !job.output_tail.is_empty() {
                         said.push_str("\n\n");
                         said.push_str(&job.output_tail);
@@ -931,11 +943,6 @@ fn work_state_words(job: &atomcode_host_api::BackgroundJob) -> String {
     } else {
         state
     }
-}
-
-/// When a job started, as the person's own clock reads it.
-fn work_started_words(at_ms: u64) -> String {
-    crate::content::clock_of(at_ms).unwrap_or_else(|| "-".into())
 }
 
 /// Start a new session in the background on `task`; the one on screen stays.
@@ -8304,7 +8311,7 @@ mod tests {
                     job_id: "bg-2".into(),
                     command: "npm run dev".into(),
                     state: atomcode_host_api::BackgroundJobState::Running,
-                    started_at: 0,
+                    started_at: 1_758_000_000_000,
                     left_running: false,
                     output_tail: "listening on 3000".into(),
                 },
@@ -8316,6 +8323,35 @@ mod tests {
         };
         assert!(said.contains("bg-2"), "{said}");
         assert!(said.contains("listening on 3000"), "{said}");
+        assert!(said.contains("started ") || said.contains(" 起"), "{said}");
+    }
+
+    /// A job with no readable start time says nothing about when it started —
+    /// no "started -" after a word that promised a time.
+    #[tokio::test]
+    async fn work_see_omits_the_start_time_when_it_is_unknown() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(!said.contains("started"), "no promise of a time: {said}");
+        assert!(!said.contains(" 起"), "no promise of a time: {said}");
     }
 
     /// A shell that exited while what it started still holds the output is

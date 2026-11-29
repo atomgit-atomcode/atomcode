@@ -674,6 +674,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkStateKilled => "已停掉".into(),
         Msg::WorkLeftRunning => "(外壳已退出,它起的进程还在跑)".into(),
         Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · {started} 起\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
         Msg::WorkDropped { job_id } => format!("{job_id} 已丢弃 —— 已通知它那棵进程树停止").into(),
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 早就结束了,没什么可停的").into(),
         Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),

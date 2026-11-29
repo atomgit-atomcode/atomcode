@@ -716,6 +716,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkStateKilled => "stopped".into(),
         Msg::WorkLeftRunning => "(the shell exited, but what it started is still running)".into(),
         Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
         Msg::WorkDropped { job_id } => format!("{job_id} dropped — its process tree was told to stop").into(),
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} had already finished — there was nothing to stop").into(),
         Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
