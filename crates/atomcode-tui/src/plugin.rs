@@ -4060,6 +4060,17 @@ impl UserInterface for Tui {
                                 self.copy_text(url, t(Msg::CopiedSelection).into_owned());
                             }
                         }
+                        // 先不配:收起这一屏,回到平常的输入框。没有模型时那里本来
+                        // 就会说清楚(`unready`),欢迎区列的 /login、/provider 也
+                        // 从这一刻起打得进去。
+                        (Key::Esc, Mods::NONE) if !setup.signing_in() => {
+                            setup.ready();
+                            self.host
+                                .moment
+                                .write()
+                                .expect("moment poisoned")
+                                .model_setup_required = false;
+                        }
                         (key, Mods::NONE) if !setup.signing_in() => {
                             let choice = match key {
                                 Key::Up | Key::Down => {
