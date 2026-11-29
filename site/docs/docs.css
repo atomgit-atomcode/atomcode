@@ -141,6 +141,7 @@ kbd{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 
 
 /* ==================== 本页目录 ==================== */
 .toc{position:sticky;top:var(--hh);height:calc(100vh - var(--hh));overflow-y:auto;padding:30px 20px 40px 8px;font-size:13px;scrollbar-width:none}
+[data-page="changelog"] .toc{overscroll-behavior-y:contain;scrollbar-width:thin;scrollbar-color:var(--line3) transparent}
 .toc p{margin-bottom:12px;font:500 11px var(--mono);color:var(--fg3);letter-spacing:.08em;text-transform:uppercase}
 .toc nav{position:relative;border-left:1px solid var(--line2)}
 .toc a{display:block;padding:5px 0 5px 14px;margin-left:-1px;border-left:1px solid transparent;color:var(--fg3);line-height:1.45;transition:color .2s,border-color .2s}
