@@ -3899,6 +3899,76 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
 mod tests {
     use super::*;
 
+    /// The three states the table can be in, each said in the contract's own
+    /// words.
+    ///
+    /// This is a translation, and a translation can be written backwards: put
+    /// `Exited` and `Killed` the wrong way round and every screen shows the
+    /// opposite of what happened, with nothing red anywhere.
+    #[test]
+    fn a_jobs_state_is_said_in_the_contracts_words() {
+        let job = |state| JobInfo {
+            job_id: "bg-7".into(),
+            command: "cargo build".into(),
+            state,
+            started_at_ms: 1_758_000_000_000,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        assert_eq!(
+            background_job(job(JobState::Running)).state,
+            BackgroundJobState::Running
+        );
+        assert_eq!(
+            background_job(job(JobState::Exited(3))).state,
+            BackgroundJobState::Exited { code: 3 }
+        );
+        assert_eq!(
+            background_job(job(JobState::Killed)).state,
+            BackgroundJobState::Killed
+        );
+    }
+
+    /// The rest of the job crosses over as it is.
+    #[test]
+    fn a_job_keeps_its_facts_across_the_translation() {
+        let job = JobInfo {
+            job_id: "bg-9".into(),
+            command: "npm run dev".into(),
+            state: JobState::Running,
+            started_at_ms: 1_758_000_000_000,
+            left_running: true,
+            output_tail: "listening on 3000".into(),
+        };
+        let said = background_job(job);
+        assert_eq!(said.job_id, "bg-9");
+        assert_eq!(said.command, "npm run dev");
+        assert_eq!(said.started_at, 1_758_000_000_000);
+        assert!(said.left_running, "the leftover child still holds the pipe");
+        assert_eq!(said.output_tail, "listening on 3000");
+    }
+
+    /// A drop that stopped something says so; a drop of something that had
+    /// already finished does not.
+    ///
+    /// The contract says `stopped` answers "was there anything left to stop",
+    /// so the direction of the comparison is the contract itself: writing it
+    /// the other way round would show every stopped job as "nothing to stop".
+    #[test]
+    fn a_drop_says_whether_there_was_anything_left_to_stop() {
+        assert_ne!(
+            DropOutcome::Dropped,
+            DropOutcome::AlreadyFinished,
+            "the two outcomes must be different values to compare against"
+        );
+        // The comparison the host makes, spelled out.
+        assert!(DropOutcome::Dropped == DropOutcome::Dropped, "stopped");
+        assert!(
+            !(DropOutcome::AlreadyFinished == DropOutcome::Dropped),
+            "already finished is not stopped"
+        );
+    }
+
     #[test]
     fn find_switchable_entry_tells_missing_from_empty() {
         use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};

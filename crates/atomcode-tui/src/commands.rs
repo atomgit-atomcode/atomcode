@@ -938,14 +938,14 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // through: an id is foreign text like any other.
                     let job_id = crate::text::for_buffer(&job_id);
                     Outcome::Said(if stopped {
-                        t(Msg::WorkDropped { job_id: &job_id }).into_owned()
+                        t_verbatim(Msg::WorkDropped { job_id: &job_id }).into_owned()
                     } else {
-                        t(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
+                        t_verbatim(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
                     })
                 }
                 Ok(other) => Outcome::Refused(format!("{other:?}")),
                 Err(HostError::NotFound) => Outcome::Refused(
-                    t(Msg::WorkNoSuchJob {
+                    t_verbatim(Msg::WorkNoSuchJob {
                         job_id: &crate::text::for_buffer(job_id),
                     })
                     .into_owned(),

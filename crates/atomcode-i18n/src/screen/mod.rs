@@ -75,6 +75,39 @@ pub fn t_verbatim_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
 mod tests {
     use super::*;
 
+    /// `t_verbatim` keeps the braces the text brought with it.
+    ///
+    /// The build's own sentences have `{brand}` and `{user_dir}` in them, and
+    /// `t` fills those in. A message that quotes a command does not: `{user_dir}`
+    /// in a command is part of the command, and swapping it for this machine's
+    /// real directory would rewrite what the person wrote.
+    #[test]
+    fn a_verbatim_translation_keeps_the_braces_it_was_given() {
+        let said = t_verbatim(Msg::WorkRow {
+            job_id: "bg-7",
+            command: "echo {user_dir} > {project_dir}/out.txt",
+            state: "running",
+        });
+        assert!(
+            said.contains("{user_dir}") && said.contains("{project_dir}"),
+            "the braces are the command's own: {said}"
+        );
+        // And the ordinary path does fill them in — otherwise "verbatim"
+        // would mean nothing.
+        let _g = test_lock();
+        set_locale(Locale::En);
+        crate::runtime::set_dirs("/tmp/user", "/tmp/project");
+        let filled = t(Msg::WorkRow {
+            job_id: "bg-7",
+            command: "echo {user_dir} > {project_dir}/out.txt",
+            state: "running",
+        });
+        assert!(
+            !filled.contains("{user_dir}") && filled.contains("/tmp/user"),
+            "the build's own placeholders are filled: {filled}"
+        );
+    }
+
     /// `/keys` 的两列表格（经典界面同款式）：两种语言各自成立，英文表里不许
     /// 混入中文。翻 locale 的测试必须持 `test_lock` —— `set_locale` 是进程
     /// 全局的，不锁会毒到并行的其他判据。

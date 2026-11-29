@@ -83,7 +83,11 @@ pub enum JobState {
     Running,
     /// The command ended on its own; the code is the shell's own.
     Exited(i32),
-    /// Stopped — through `bash_kill` or through a drop.
+    /// Stopped — through `bash_kill`.
+    ///
+    /// **Not through a drop.** A drop takes the job out of the table, so a
+    /// dropped job is never seen in a list — there is no entry left to carry
+    /// this state.
     Killed,
 }
 
@@ -153,16 +157,21 @@ fn tail_window_bytes(chars: usize) -> usize {
     chars.saturating_mul(4).saturating_add(64)
 }
 
-/// A window of a job's output, and the byte just before it when the window
+/// A window of a job's output, and the bytes just before it when the window
 /// does not start at the beginning of the retained output.
 ///
-/// That one byte is what tells a fragment of a cut character from a character
-/// the job really wrote.
+/// Those bytes are what tell a fragment of a cut character from a character
+/// the job really wrote: a UTF-8 character takes up to 4 bytes, so a character
+/// cut in half can leave 3 bytes behind it.
 #[derive(Clone)]
 struct OutputWindow {
     bytes: Vec<u8>,
-    before: Option<u8>,
+    before: Vec<u8>,
 }
+
+/// The most bytes a cut character can leave behind: a UTF-8 character is at
+/// most 4 bytes, so at most 3 of them can end up before the window.
+const CUT_FRAGMENT_BYTES: usize = 3;
 
 /// Decode a window, dropping a replacement character that the **cut** caused.
 ///
@@ -172,24 +181,21 @@ struct OutputWindow {
 ///
 /// But a job really can write a byte that decodes to nothing, and *that*
 /// replacement character is real output. So the fragment is recognised by
-/// decoding one byte earlier as well: if that byte pairs with the window's
-/// first byte into a whole character, the fragment was the cut's doing and it
-/// goes; if it does not, the replacement character was in the output all
-/// along, and it stays.
-fn decode_window(world: &dyn Shell, before: Option<u8>, window: &[u8]) -> String {
+/// decoding the bytes before the window as well: if they pair with the
+/// window's first bytes into a whole character, the fragment was the cut's
+/// doing and it goes; if they do not, the replacement character was in the
+/// output all along, and it stays.
+fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
     let text = super::sanitize_terminal_output(&world.decode(window));
-    let Some(prev) = before else {
-        return text;
-    };
-    if !text.starts_with('\u{FFFD}') {
+    if before.is_empty() || !text.starts_with('\u{FFFD}') {
         return text;
     }
-    let mut with_prev = Vec::with_capacity(window.len() + 1);
-    with_prev.push(prev);
+    let mut with_prev = Vec::with_capacity(before.len() + window.len());
+    with_prev.extend_from_slice(before);
     with_prev.extend_from_slice(window);
     let wider = super::sanitize_terminal_output(&world.decode(&with_prev));
     if wider.starts_with('\u{FFFD}') {
-        // The byte before did not complete anything: the replacement
+        // The bytes before did not complete anything: the replacement
         // character was the job's own.
         text
     } else {
@@ -210,7 +216,7 @@ fn decode_window(world: &dyn Shell, before: Option<u8>, window: &[u8]) -> String
 fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
     let mut window = (*first).clone();
     loop {
-        let text = decode_window(world, window.before, &window.bytes);
+        let text = decode_window(world, &window.before, &window.bytes);
         let tail = tail_of(&text, chars);
         if tail.chars().count() >= chars {
             return tail;
@@ -239,8 +245,14 @@ fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
     let start = raw.len().saturating_sub(keep);
     Some(OutputWindow {
         bytes: raw[start..].to_vec(),
-        before: raw[..start].last().copied(),
+        before: bytes_before(raw, start),
     })
+}
+
+/// The bytes just before `start` — at most [`CUT_FRAGMENT_BYTES`] of them.
+fn bytes_before(raw: &[u8], start: usize) -> Vec<u8> {
+    let from = start.saturating_sub(CUT_FRAGMENT_BYTES);
+    raw[from..start].to_vec()
 }
 
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
@@ -763,7 +775,7 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
                     .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
                 OutputWindow {
                     bytes: raw[start..].to_vec(),
-                    before: raw[..start].last().copied(),
+                    before: bytes_before(raw, start),
                 }
             },
         );

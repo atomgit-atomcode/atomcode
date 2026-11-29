@@ -85,8 +85,23 @@ fn said(app: &App) -> String {
         .join("\n")
 }
 
-/// The sentence both shell rows make about background jobs.
-const ADVICE: &str = "BACKGROUND JOBS";
+/// The topic ids the rows registered under.
+fn topics(app: &App) -> Vec<String> {
+    let mut ids = app.context().service::<OperationsSvc>().unwrap().ids();
+    ids.sort();
+    ids
+}
+
+/// The shell topics that are currently registered.
+fn shell_topics(app: &App) -> Vec<String> {
+    topics(app)
+        .into_iter()
+        .filter(|id| SHELL_TOPICS.contains(&id.as_str()))
+        .collect()
+}
+
+/// The two shell rows' topics.
+const SHELL_TOPICS: &[&str] = &["tool-bash", "tool-bash-world"];
 
 /// One row leaving takes away **its own** words, not the other's.
 ///
@@ -100,14 +115,14 @@ const ADVICE: &str = "BACKGROUND JOBS";
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it() {
     let mut app = start().await;
-    // **Both** rows say it — that is the premise. Asserting only that the
-    // sentence appears would pass just as well if one row had stopped saying
-    // it altogether, which is the other way this can go wrong.
+    // **Both** rows registered, each under its own topic — that is the
+    // premise, and the topic id is what says *which* row said it. Counting
+    // the sentence instead would prove less: it could not tell the two rows
+    // apart, and it would break if the advice were ever said twice.
+    let registered = shell_topics(&app);
     assert_eq!(
-        said(&app).matches(ADVICE).count(),
-        2,
-        "both shell rows say this:\n{}",
-        said(&app)
+        registered, SHELL_TOPICS,
+        "both shell rows registered, each under its own topic"
     );
 
     app.patch(
@@ -116,14 +131,13 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
     .await
     .expect("a patch that disables one row");
 
-    // **Once**, not twice: the row that left took its own words with it, and
-    // the row that stayed kept its own. A `contains` here would pass even if
-    // the departing row's sentence were still there.
+    // **The leaving row's topic is gone** — it took its own words with it —
+    // and the surviving row's is still there.
+    let registered = shell_topics(&app);
     assert_eq!(
-        said(&app).matches(ADVICE).count(),
-        1,
-        "the row that stayed still says it, and only it:\n{}",
-        said(&app)
+        registered,
+        vec!["tool-bash"],
+        "the row that left took its own topic with it, and the survivor kept its own"
     );
 }
 
@@ -135,24 +149,16 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
     let mut app = start().await;
-    // The premise, checked here too: without it, a tree where neither row
-    // says anything would pass the assertion below.
-    assert_eq!(
-        said(&app).matches(ADVICE).count(),
-        2,
-        "both shell rows say this:\n{}",
-        said(&app)
-    );
     app.patch(
         &Layer::from_toml("[[patch]]\nid = \"tool-bash\"\ndisabled = true\n").expect("patch"),
     )
     .await
     .expect("a patch that disables one row");
 
+    let registered = shell_topics(&app);
     assert_eq!(
-        said(&app).matches(ADVICE).count(),
-        1,
-        "the row that stayed still says it, and only it:\n{}",
-        said(&app)
+        registered,
+        vec!["tool-bash-world"],
+        "the other way round: the world row is the one that stayed"
     );
 }

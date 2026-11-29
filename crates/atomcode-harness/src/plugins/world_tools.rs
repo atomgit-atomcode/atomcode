@@ -237,11 +237,13 @@ impl Plugin for BashWorldToolPlugin {
         // `tool-bash` are twins — one is mounted, the other disabled — and
         // each must be able to say this and stop saying it on its own.
         //
-        // **Only ever one of the two says this.** The two shell rows claim the
-        // same tool names, and the catalog refuses a duplicate — so a tree
-        // with both would fail to mount the second, and `mount` returns
-        // before this line. Registering both would therefore put the same
-        // sentence in `describe_self` twice.
+        // **Both rows say this when both are mounted.** They are twins that
+        // claim the same tool names, so the catalog refuses the second one in
+        // an ordinary tree — but a tree that narrows the catalog can mount
+        // both, and then both register, under their own topics. That is why
+        // the topics differ and the text does not: each row says the same
+        // thing about the same shared table, and each takes its own words
+        // away when it goes.
         crate::plugins::self_knowledge::describes(
             ctx,
             "tool-bash-world",

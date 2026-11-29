@@ -2444,9 +2444,9 @@ mod tests {
                 HostReply::BackgroundJobs {
                     jobs: vec![
                         background_job_sample(BackgroundJobState::Running, false, ""),
-                        // `Killed` is the third state, and it is the one a
-                        // drop leaves behind — so it has to go over the wire
-                        // like the other two.
+                        // `Killed` is the third state — the one `bash_kill`
+                        // leaves — so it has to go over the wire like the
+                        // other two.
                         background_job_sample(BackgroundJobState::Killed, false, ""),
                     ],
                 },
