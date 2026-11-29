@@ -269,6 +269,12 @@ struct LineScanner<'a> {
     byte_offset: u64,
     eof: bool,
     buffer: Vec<u8>,
+    /// Where the unread bytes of `buffer` begin. A line is taken by moving this
+    /// forward; the consumed prefix is dropped once per refill. Draining the
+    /// buffer per line would shift the rest of the chunk every time, which is
+    /// quadratic in the chunk and made a short-line log hundreds of times slower
+    /// than reading it whole.
+    start: usize,
     /// The current line already exceeded `MAX_LINE_BYTES`; drop bytes until its
     /// terminating newline so one giant line cannot grow the buffer.
     discarding: bool,
@@ -288,6 +294,7 @@ impl<'a> LineScanner<'a> {
             byte_offset: 0,
             eof: false,
             buffer: Vec::new(),
+            start: 0,
             discarding: false,
             line_no: 0,
         }
@@ -300,19 +307,24 @@ impl<'a> LineScanner<'a> {
             if self.cancel.is_cancelled() {
                 return Err(StreamLineError::Cancelled);
             }
-            if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
-                line.pop();
+            let unread = &self.buffer[self.start..];
+            if let Some(position) = unread.iter().position(|byte| *byte == b'\n') {
+                let mut line = &unread[..position];
                 if line.last() == Some(&b'\r') {
-                    line.pop();
+                    line = &line[..line.len() - 1];
                 }
+                let line = line.to_vec();
+                self.start += position + 1;
                 let truncated = self.discarding;
                 self.discarding = false;
                 self.line_no += 1;
                 return self.decode(line, truncated).map(Some);
             }
 
-            // No newline yet. Cap the pending line before reading more.
+            // No newline yet: keep only the pending line, capped, before
+            // reading more.
+            self.buffer.drain(..self.start);
+            self.start = 0;
             if self.buffer.len() > MAX_LINE_BYTES {
                 self.buffer.truncate(MAX_LINE_BYTES);
                 self.discarding = true;
@@ -982,6 +994,7 @@ mod tests {
     struct SpyWorld {
         inner: LocalFs,
         read_bytes_calls: AtomicUsize,
+        random_read: bool,
     }
 
     impl SpyWorld {
@@ -989,8 +1002,57 @@ mod tests {
             Self {
                 inner: LocalFs::new(root),
                 read_bytes_calls: AtomicUsize::new(0),
+                random_read: true,
             }
         }
+    }
+
+    /// The whole-file reader on the same disk: the reference a streamed window
+    /// must match. `ReadFileTool::default()` is no reference — its local disk
+    /// can seek, so it streams too.
+    async fn in_memory(args: &str, root: &std::path::Path) -> ToolResult {
+        let spy = Arc::new(SpyWorld {
+            random_read: false,
+            ..SpyWorld::new(root)
+        });
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let result = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(root))
+            .await;
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 1);
+        result
+    }
+
+    /// Streaming must cost about what a whole read does. Taking each line off
+    /// the front of the chunk buffer once made this hundreds of times slower:
+    /// every line shifted the rest of the chunk. Measured in a debug build:
+    /// about 1.5x a whole read now, about 20x with the quadratic scan; the
+    /// bound sits between with room on both sides.
+    #[tokio::test]
+    async fn a_streamed_window_of_short_lines_costs_about_a_whole_read() {
+        let d = tempfile::tempdir().unwrap();
+        let body = "123456789\n".repeat(400_000); // ~3.8 MiB of 10-byte lines
+        std::fs::write(d.path().join("log.txt"), &body).unwrap();
+        let args = r#"{"file_path":"log.txt","offset":399999,"limit":2}"#;
+
+        let started = std::time::Instant::now();
+        let whole = in_memory(args, d.path()).await;
+        let whole_took = started.elapsed();
+
+        let spy = Arc::new(SpyWorld::new(d.path()));
+        let world: Arc<dyn FileSystem> = spy.clone();
+        let started = std::time::Instant::now();
+        let streamed = ReadFileTool::with_world(false, world)
+            .execute(args, &ctx(d.path()))
+            .await;
+        let streamed_took = started.elapsed();
+
+        assert_eq!(streamed.content, whole.content);
+        assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            streamed_took < whole_took * 5 + std::time::Duration::from_millis(100),
+            "streamed {streamed_took:?} vs whole {whole_took:?}"
+        );
     }
 
     #[async_trait]
@@ -1014,7 +1076,7 @@ mod tests {
             self.inner.read_at(path, offset, len).await
         }
         fn supports_random_read(&self) -> bool {
-            true
+            self.random_read
         }
         async fn write_bytes(&self, path: &std::path::Path, bytes: &[u8]) -> Result<(), FsError> {
             self.inner.write_bytes(path, bytes).await
@@ -1055,7 +1117,7 @@ mod tests {
         let streamed = ReadFileTool::with_world(false, world)
             .execute(args, &ctx(d.path()))
             .await;
-        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        let full = in_memory(args, d.path()).await;
 
         assert!(!streamed.is_error, "{}", streamed.content);
         assert_eq!(streamed.content, full.content);
@@ -1092,7 +1154,7 @@ mod tests {
             let streamed = ReadFileTool::with_world(false, world.clone())
                 .execute(args, &ctx(d.path()))
                 .await;
-            let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+            let full = in_memory(args, d.path()).await;
             assert_eq!(streamed.content, full.content, "args: {args}");
         }
         assert!(spy.read_bytes_calls.load(Ordering::SeqCst) == 0);
@@ -1114,7 +1176,7 @@ mod tests {
         let streamed = ReadFileTool::with_world(false, world)
             .execute(args, &ctx(d.path()))
             .await;
-        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        let full = in_memory(args, d.path()).await;
         assert_eq!(streamed.content, full.content);
         assert!(
             streamed.content.contains("line truncated to 2000 chars"),
@@ -1142,7 +1204,7 @@ mod tests {
         let streamed = ReadFileTool::with_world(false, world)
             .execute(args, &ctx(d.path()))
             .await;
-        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        let full = in_memory(args, d.path()).await;
         assert_eq!(streamed.content, full.content);
         assert!(
             streamed.content.contains("line truncated to 2000 chars"),
@@ -1179,7 +1241,7 @@ mod tests {
         let streamed = ReadFileTool::with_world(false, world)
             .execute(args, &ctx(d.path()))
             .await;
-        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        let full = in_memory(args, d.path()).await;
         assert_eq!(streamed.content, full.content);
         assert!(
             streamed.content.contains("name=中文内容"),
@@ -1279,7 +1341,7 @@ mod tests {
         let streamed = ReadFileTool::with_world(false, world)
             .execute(args, &ctx(d.path()))
             .await;
-        let full = ReadFileTool::default().execute(args, &ctx(d.path())).await;
+        let full = in_memory(args, d.path()).await;
         assert_eq!(streamed.content, full.content);
         assert_eq!(spy.read_bytes_calls.load(Ordering::SeqCst), 0);
     }

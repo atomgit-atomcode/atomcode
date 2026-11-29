@@ -613,7 +613,7 @@ fn mode_badge(
     let (glyphs, word, role) = match mode? {
         Mode::Ask => return None,
         Mode::Plan => (caps.g(crate::caps::Glyph::Pause), "plan", Role::Mode),
-        Mode::AcceptEdits => (caps.g(crate::caps::Glyph::Play), "accept edits", Role::Mode),
+        Mode::AcceptEdits => (caps.g(crate::caps::Glyph::Play), "edits", Role::Mode),
         // Two glyphs, the way tuix draws it: the one mode that asks nothing is
         // louder than the one that only stops asking about edits, and a colour
         // alone would not say that on a terminal whose palette is thin.
@@ -1331,7 +1331,11 @@ mod tests {
 
         m.mode = Some(atomcode_host_api::Mode::AcceptEdits);
         let edits = draw::<Status>(&st, 80, &m);
-        assert!(edits.contains("accept edits"), "{edits:?}");
+        assert!(edits.contains("edits"), "{edits:?}");
+        assert!(
+            !edits.contains("accept"),
+            "the /mode word, not another: {edits:?}"
+        );
 
         m.mode = Some(atomcode_host_api::Mode::Auto);
         let auto = draw::<Status>(&st, 80, &m);

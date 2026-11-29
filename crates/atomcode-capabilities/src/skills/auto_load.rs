@@ -413,17 +413,140 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
     }
 }
 
+/// The person tells the agent to start building what was designed: the turn
+/// where a multi-turn design becomes work, and where a model drops the workflow
+/// it was given and just starts. Only an explicit start phrase counts; asking
+/// how to build something, or saying not to start yet, never does.
+pub fn implementation_task_reason(prompt: &str) -> Result<(), &'static str> {
+    if prompt.len() > 32 * 1024 {
+        return Err("prompt_budget");
+    }
+    let text = task_text(prompt);
+    if opted_out(&text) {
+        return Err("user_opt_out");
+    }
+    if [
+        "先别",
+        "别开始",
+        "不要开始",
+        "先不",
+        "暂时不",
+        "还不要",
+        "等一下",
+        "don't start",
+        "do not start",
+        "not yet",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+    {
+        return Err("not_yet");
+    }
+    if [
+        "吗",
+        "如何",
+        "怎么",
+        "是否",
+        "能否",
+        "会不会",
+        "how ",
+        "why ",
+        "what ",
+    ]
+    .iter()
+    .any(|word| action_phrase(&text, word))
+        // Not through `action_phrase`: an ASCII `?` right after a word fails
+        // its word-boundary test, and that is exactly where a `?` sits.
+        || text.contains('?')
+        || text.contains('？')
+    {
+        return Err("question");
+    }
+    if [
+        "错别字",
+        "typo",
+        "只改文案",
+        "仅修改文案",
+        "只改注释",
+        "翻译",
+        "总结",
+        "格式化",
+        "重命名",
+        "改名",
+        "translate",
+        "summarize",
+        "rename",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+    {
+        return Err("simple_task");
+    }
+    if [
+        "开始实现",
+        "开始开发",
+        "开始编码",
+        "开始写代码",
+        "开始动手",
+        "开始做",
+        "开始干",
+        "开干",
+        "动手吧",
+        "动手实现",
+        "按方案",
+        "按这个方案",
+        "照方案",
+        "照这个方案",
+        "按设计实现",
+        "按设计开发",
+        "按设计文档",
+        "按计划实现",
+        "按计划执行",
+        "按计划开始",
+        "进入实现",
+        "进入开发",
+        "start implementing",
+        "start the implementation",
+        "begin implementing",
+        "go ahead and implement",
+        "go ahead with the implementation",
+        "proceed with the implementation",
+        "implement the plan",
+        "implement this plan",
+        "implement the design",
+        "execute the plan",
+        "start coding",
+        "start building",
+    ]
+    .iter()
+    .any(|phrase| action_phrase(&text, phrase))
+    {
+        Ok(())
+    } else {
+        Err("no_confident_match")
+    }
+}
+
 pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
     let browser_task = browser_task_reason(prompt).is_ok();
     let skills = registry.all();
     let browser = browser_task && skills.iter().any(|s| s.auto_load == AutoLoad::BrowserUse);
+    // Only consulted once debugging has passed on the prompt, and only when a
+    // skill opted in: without one, every skip reason stays what it was.
+    let mut implementation = false;
     if !browser {
         if let Err(reason) = task_reason(prompt) {
-            return Selection::Skip(if browser_task {
-                "no_eligible_skill"
-            } else {
-                reason
-            });
+            implementation = implementation_task_reason(prompt).is_ok()
+                && skills
+                    .iter()
+                    .any(|s| s.auto_load == AutoLoad::Implementation);
+            if !implementation {
+                return Selection::Skip(if browser_task {
+                    "no_eligible_skill"
+                } else {
+                    reason
+                });
+            }
         }
     }
     let mut candidates = Vec::new();
@@ -432,7 +555,9 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
             AutoLoad::Never => continue,
             AutoLoad::BrowserUse if browser => 2,
             AutoLoad::BrowserUse => continue,
-            _ if browser => continue,
+            AutoLoad::Implementation if implementation => 2,
+            AutoLoad::Implementation => continue,
+            _ if browser || implementation => continue,
             AutoLoad::Debugging => 2,
             AutoLoad::Unspecified => {
                 let known = skill.name.rsplit(':').next() == Some("systematic-debugging")
@@ -584,6 +709,77 @@ mod tests {
         ));
     }
 
+    /// The reported case: a design talked through over many turns, then "开干",
+    /// and the model starts in its default manner instead of the feature skill.
+    #[test]
+    fn an_explicit_start_after_design_loads_the_opted_in_implementation_skill() {
+        for text in [
+            "好，就按这个方案开始实现",
+            "设计没问题了，开干",
+            "按 docs/plans/login.md 开始开发",
+            "照方案做吧",
+            "按计划执行",
+            "OK, start implementing",
+            "Looks good. Go ahead and implement it.",
+            "Please implement the plan in docs/plan.md",
+            "start implementing the show page",
+        ] {
+            assert_eq!(implementation_task_reason(text), Ok(()), "{text}");
+        }
+        for text in [
+            "怎么开始实现这个功能",
+            "可以开始实现了吗",
+            "先别开始实现，再想想边界",
+            "暂时不要开干",
+            "How should we start implementing this?",
+            "Could you start implementing?",
+            "开始实现？",
+            "Don't start implementing yet",
+            "开始实现前先翻译这段需求",
+            "改个错别字",
+            "给按钮加个 hover 颜色",
+            "实现登录功能",
+            "> 开始实现\n这句话什么意思",
+            "[no-auto-skills] 开始实现",
+        ] {
+            assert!(implementation_task_reason(text).is_err(), "{text}");
+        }
+        let registry = SkillRegistry::new();
+        registry.register(skill("debug", AutoLoad::Debugging));
+        registry.register(skill("feature-dev", AutoLoad::Implementation));
+        assert!(
+            matches!(select(&registry, "就按这个方案开始实现"), Selection::Load(s) if s.name == "feature-dev")
+        );
+        // A failure report is still a debugging task, even phrased as a start.
+        assert!(
+            matches!(select(&registry, "测试失败了，开始修复"), Selection::Load(s) if s.name == "debug")
+        );
+        registry.register(skill("other-feature", AutoLoad::Implementation));
+        assert!(matches!(
+            select(&registry, "开干"),
+            Selection::Skip("ambiguous_skills")
+        ));
+    }
+
+    /// Never guessed by name: a skill that did not declare the category stays
+    /// out, and the skip reason is the one debugging gave before.
+    #[test]
+    fn implementation_is_opt_in_and_changes_nothing_without_a_declared_skill() {
+        let registry = SkillRegistry::new();
+        registry.register(skill("feature-development", AutoLoad::Unspecified));
+        registry.register(skill("debug", AutoLoad::Debugging));
+        assert!(matches!(
+            select(&registry, "开始实现"),
+            Selection::Skip("no_confident_match")
+        ));
+        let off = SkillRegistry::new();
+        off.register(skill("feature-dev", AutoLoad::Never));
+        assert!(matches!(
+            select(&off, "开始实现"),
+            Selection::Skip("no_confident_match")
+        ));
+    }
+
     #[test]
     fn absent_browser_policy_keeps_existing_debug_selection() {
         let registry = SkillRegistry::new();
@@ -673,6 +869,7 @@ mod tests {
         for (value, expected) in [
             ("debugging", AutoLoad::Debugging),
             ("browser-use", AutoLoad::BrowserUse),
+            ("implementation", AutoLoad::Implementation),
             ("off", AutoLoad::Never),
             ("typo", AutoLoad::Never),
             ("debugging\nauto-load: debugging", AutoLoad::Never),

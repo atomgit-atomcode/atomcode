@@ -12,7 +12,7 @@
 ---
 name: investigate-project
 description: Diagnose failed tests and investigate regressions
-# 仅支持此类别；多个同优先级候选会跳过自动选择。
+# 可选 debugging / browser-use / implementation / off；多个同优先级候选会跳过自动选择。
 auto-load: debugging
 ---
 先复现问题，收集证据，再定位根因并验证最小修复。
@@ -27,6 +27,20 @@ auto-load: debugging
 以及只出现在引用、代码块中的报错，不应触发。该规则不试图识别所有隐含需求。
 
 ## 关闭与安全边界
+
+## 开始实现：`auto-load: implementation`
+
+多轮讨论设计后说“开干”，模型常按默认方式直接动手，跳过已写好的功能开发技能。
+在该技能 frontmatter 声明 `auto-load: implementation` 后，用户明确说开始实现的那个
+回合（如“按这个方案开始实现”“开干”“照方案做吧”“按计划执行”“start implementing”
+“go ahead and implement”“implement the plan”）会先注入它的正文。每个真实用户回合
+都会判断，不限首回合。
+
+只认显式声明，不按技能名称猜测；没有声明的技能、未安装此类技能时行为与之前完全
+一致。问句（“怎么开始实现”“可以开始了吗”）、暂缓（“先别开始”“暂时不要”）、
+改错别字/改名/翻译等简单任务、只出现在引用或代码块里的文字都不触发；“实现登录
+功能”这类未说开始的普通请求也不触发。同一提示同时是故障报告时按调试处理。跳过
+原因多一个 `not_yet` 与 `question`。
 
 当前用户消息中写 `[no-auto-skills]` 或明确说“不要使用技能”即可跳过该次自动加载；
 引用或代码中的拒绝文字不作为指令。“直接改”本身不等于拒绝技能。
@@ -87,6 +101,10 @@ use_skill、list_skills；系统指令限定只读诊断，不修改文件，不
 The existing skills row may supply one eligible static debugging workflow before
 its first request for a real user turn. Opt in with `auto-load: debugging`, opt out
 with `auto-load: off`, or put `[no-auto-skills]` in the current user request.
+A skill declaring `auto-load: implementation` is supplied on the turn the user
+explicitly says to start building ("开干", "start implementing", "implement the
+plan"); questions, "not yet" and simple edits never trigger it, and nothing changes
+for skills that do not declare it.
 Only narrow English/Chinese debugging patterns participate; ambiguous candidates
 and simple or quoted-only tasks are skipped. No embeddings or tool-denial loop is
 used. Automatic loading never executes shell expansions or grants allowed-tools.
