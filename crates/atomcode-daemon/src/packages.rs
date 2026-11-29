@@ -290,6 +290,21 @@ pub struct InstallRequest {
     pub sha256: Option<String>,
 }
 
+/// A link entry, written after every regular file is on disk.
+///
+/// A link may name a target that appears later in the archive — tar does not
+/// require the target to come first — and both the Windows fallback for
+/// symlinks (which copies the target's bytes) and a hard link need their
+/// source to exist. Writing them last removes that ordering dependency.
+struct DeferredLink {
+    /// The link's own path, relative to the package root.
+    relative: std::path::PathBuf,
+    /// What the link names: a symlink's target (relative to the link's own
+    /// directory) or a hard link's source (relative to the archive root).
+    link: std::path::PathBuf,
+    symlink: bool,
+}
+
 /// A bundle larger than this is refused instead of filling the disk.
 const MAX_BUNDLE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -361,11 +376,21 @@ pub(crate) async fn install_package(
     if let Err(error) = verify_sha256(&bytes, expected) {
         return json_error(StatusCode::BAD_REQUEST, error).into_response();
     }
-    match install_bytes(&bytes) {
-        Ok(record) => {
+    // Unpacking and moving a tree is blocking work — up to gigabytes of disk
+    // I/O — and `rollback_package` already keeps it off the async runtime for
+    // exactly that reason. Doing it here would hold a tokio worker for the
+    // whole install.
+    let installed = tokio::task::spawn_blocking(move || install_bytes(&bytes)).await;
+    match installed {
+        Ok(Ok(record)) => {
             Json(serde_json::json!({ "success": true, "package": record })).into_response()
         }
-        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        Ok(Err(error)) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("install task failed: {error}"),
+        )
+        .into_response(),
     }
 }
 
@@ -643,6 +668,11 @@ pub(crate) async fn list_leftovers() -> impl IntoResponse {
 
 /// DELETE /packages/leftovers — reclaim the space an uninstalled runtime left.
 pub(crate) async fn clean_leftovers() -> impl IntoResponse {
+    // The same lock as install and remove: this deletes directories under the
+    // product directory, and an install running at the same time may be
+    // creating a link with one of those names — the link would then point at
+    // nothing.
+    let _serialized = install_guard();
     let leftovers = runtime_leftovers();
     if leftovers.is_empty() {
         return Json(serde_json::json!({ "success": true, "freed_bytes": 0 })).into_response();
@@ -831,11 +861,20 @@ pub(crate) async fn rollback_package(UrlPath(name): UrlPath<String>) -> impl Int
 
 /// DELETE /packages/:name
 pub(crate) async fn remove_package(UrlPath(name): UrlPath<String>) -> impl IntoResponse {
-    match remove(&name) {
-        Ok(removed) => {
+    // Removing a package tree is blocking disk I/O — a tree can hold hundreds
+    // of thousands of files — so it stays off the async runtime, like the
+    // install above and the rollback below.
+    let removed = tokio::task::spawn_blocking(move || remove(&name)).await;
+    match removed {
+        Ok(Ok(removed)) => {
             Json(serde_json::json!({ "success": true, "removed": removed })).into_response()
         }
-        Err(error) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        Ok(Err(error)) => json_error(StatusCode::BAD_REQUEST, error).into_response(),
+        Err(error) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("remove task failed: {error}"),
+        )
+        .into_response(),
     }
 }
 
@@ -1253,14 +1292,40 @@ pub fn refresh_native_library_path() {
     }
     // Keep whatever the host already set (the Android shim exports nothing here
     // today, but a packaged toolchain may).
-    if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
-        let existing = existing.to_string_lossy().to_string();
-        if !existing.is_empty() {
-            dirs.push(existing);
+    //
+    // The host's value is captured **once**, before this function ever writes:
+    // reading it back on every call would append the previous result — which
+    // already contains this function's own directories — and the variable
+    // would double on every install and uninstall.
+    if let Some(host) = host_library_path() {
+        for entry in host.split(':').filter(|entry| !entry.is_empty()) {
+            dirs.push(entry.to_string());
         }
     }
-    dirs.dedup();
+    // Deduplicate across the whole list, not just neighbours: `Vec::dedup` only
+    // removes *consecutive* repeats, so a directory that appears twice with
+    // something in between would survive.
+    let mut seen = std::collections::BTreeSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
     std::env::set_var("LD_LIBRARY_PATH", dirs.join(":"));
+}
+
+/// The host's own `LD_LIBRARY_PATH`, captured before any package refresh wrote
+/// to it.
+///
+/// The Android shim sets this variable at start-up, before the daemon has a
+/// route to serve — that is the host's contribution and it must survive every
+/// refresh unchanged. Capturing it once is what keeps the variable from
+/// growing: the second call would otherwise read back the first call's result
+/// and append it.
+fn host_library_path() -> Option<String> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        std::env::var("LD_LIBRARY_PATH")
+            .ok()
+            .filter(|value| !value.is_empty())
+    })
+    .clone()
 }
 
 /// Remove the links this package created, and forget them.
@@ -1583,6 +1648,7 @@ fn unpack_tar_gz(
     let mut files = 0u64;
     let mut unpacked = 0u64;
     let mut entries_seen = 0u64;
+    let mut deferred_links: Vec<DeferredLink> = Vec::new();
     let mut next_report = UNPACK_STEP;
     for entry in entries {
         let mut entry = entry.map_err(|error| format!("corrupt bundle entry: {error}"))?;
@@ -1623,78 +1689,22 @@ fn unpack_tar_gz(
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
-        // A symlink is written as a symlink, not as a text file whose contents
-        // happen to be its target (`libfoo.so.1 -> libfoo.so.1.2.3` is how a
-        // shared library ships). The target is still constrained: it may point
-        // anywhere inside the package, never out of it and never at an absolute
-        // path.
-        if entry_type.is_symlink() {
+        // Links are **deferred** until every regular file is on disk: a link
+        // entry may come before its target (tar does not require the target to
+        // be first), and both the symlink fallback on Windows (which copies the
+        // target) and the hard link need their source to exist already. The
+        // entries are collected here and written out after the loop.
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
             let link = entry
                 .link_name()
-                .map_err(|error| format!("corrupt bundle symlink: {error}"))?
-                .ok_or_else(|| format!("bundle symlink {} has no target", path.display()))?
+                .map_err(|error| format!("corrupt bundle link: {error}"))?
+                .ok_or_else(|| format!("bundle link {} has no target", path.display()))?
                 .into_owned();
-            let Some(resolved) = resolve_link_target(&relative, &link) else {
-                return Err(format!(
-                    "bundle symlink escapes the package root: {} -> {}",
-                    path.display(),
-                    link.display()
-                ));
-            };
-            if let Err(error) = write_symlink(&link, &target) {
-                if error.kind() != std::io::ErrorKind::Unsupported {
-                    return Err(format!(
-                        "cannot create symlink {}: {error}",
-                        target.display()
-                    ));
-                }
-                // Windows has no symlinks. Copying the link's target keeps the
-                // bundle installable there; a link with nothing to copy is a
-                // clear error rather than a dangling shim.
-                std::fs::copy(destination.join(&resolved), &target).map_err(|copy_error| {
-                    format!(
-                        "cannot resolve symlink {} -> {} without symlink support: {copy_error}",
-                        path.display(),
-                        link.display()
-                    )
-                })?;
-            }
-            files += 1;
-            continue;
-        }
-        // A hard link names its source relative to the **archive root**, unlike a
-        // symlink (which is relative to its own directory). tar writes one
-        // whenever two files share an inode upstream, so refusing it would make
-        // legitimate bundles uninstallable rather than safer.
-        if entry_type.is_hard_link() {
-            let link = entry
-                .link_name()
-                .map_err(|error| format!("corrupt bundle hard link: {error}"))?
-                .ok_or_else(|| format!("bundle hard link {} has no source", path.display()))?
-                .into_owned();
-            let source = match classify(&link) {
-                Relative::Inside(inside) => destination.join(inside),
-                Relative::RootDir => {
-                    return Err(format!(
-                        "bundle hard link {} has no source path",
-                        path.display()
-                    ))
-                }
-                Relative::Escape => {
-                    return Err(format!(
-                        "bundle hard link escapes the package root: {} -> {}",
-                        path.display(),
-                        link.display()
-                    ))
-                }
-            };
-            std::fs::hard_link(&source, &target).map_err(|error| {
-                format!(
-                    "cannot link {} to {}: {error}",
-                    target.display(),
-                    source.display()
-                )
-            })?;
+            deferred_links.push(DeferredLink {
+                relative: relative.clone(),
+                link,
+                symlink: entry_type.is_symlink(),
+            });
             files += 1;
             continue;
         }
@@ -1766,6 +1776,41 @@ fn unpack_tar_gz(
             }
         }
     }
+    // The links go down now that every regular file is in place.
+    //
+    // A link may itself point at another link (`a -> b -> c`), and on the
+    // platforms without symlinks the fallback *copies* the target — so the
+    // copy needs its source to exist, which for a chain means `c` must be
+    // written before `b`. One pass over the list would fail on the chain, so
+    // the list is walked repeatedly until a pass writes nothing new.
+    let mut pending: Vec<&DeferredLink> = deferred_links.iter().collect();
+    loop {
+        let mut progressed = false;
+        let mut still_pending: Vec<&DeferredLink> = Vec::new();
+        for deferred in pending {
+            match write_deferred_link(deferred, destination, &mut unpacked)? {
+                DeferredOutcome::Written => progressed = true,
+                // Its source is another link that has not been written yet;
+                // try again on the next pass.
+                DeferredOutcome::SourceMissing => still_pending.push(deferred),
+            }
+        }
+        pending = still_pending;
+        if pending.is_empty() {
+            break;
+        }
+        if !progressed {
+            // Nothing could be written and something still waits on a source
+            // that will never arrive — a link pointing at another link that
+            // does not exist.
+            let waiting = pending[0];
+            return Err(format!(
+                "bundle link {} -> {} has no target to copy",
+                waiting.relative.display(),
+                waiting.link.display()
+            ));
+        }
+    }
     let stage = InstallStage::Unpacking {
         files,
         consumed: consumed.get(),
@@ -1775,6 +1820,160 @@ fn unpack_tar_gz(
         return Err(CANCELLED.to_string());
     }
     Ok(())
+}
+
+/// What happened when one deferred link was written.
+enum DeferredOutcome {
+    Written,
+    /// Its source is another link that has not been written yet.
+    SourceMissing,
+}
+
+/// Write one link entry.
+///
+/// On a platform with symlinks this is one call. On one without them the
+/// symlink becomes a **copy** of its target, which needs the target to exist —
+/// hence [`DeferredOutcome::SourceMissing`] when it does not, so the caller can
+/// come back once the target is there.
+fn write_deferred_link(
+    deferred: &DeferredLink,
+    destination: &Path,
+    unpacked: &mut u64,
+) -> Result<DeferredOutcome, String> {
+    let target = destination.join(&deferred.relative);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+    }
+    if deferred.symlink {
+        // A symlink's target is relative to the link's own directory and may
+        // not leave the package; an absolute target is refused.
+        let Some(resolved) = resolve_link_target(&deferred.relative, &deferred.link) else {
+            return Err(format!(
+                "bundle symlink escapes the package root: {} -> {}",
+                deferred.relative.display(),
+                deferred.link.display()
+            ));
+        };
+        match write_symlink(&deferred.link, &target) {
+            Ok(()) => return Ok(DeferredOutcome::Written),
+            Err(error) if error.kind() != std::io::ErrorKind::Unsupported => {
+                return Err(format!(
+                    "cannot create symlink {}: {error}",
+                    target.display()
+                ))
+            }
+            Err(_) => {}
+        }
+        // Windows has no symlinks. Copying the link's target keeps the bundle
+        // installable there; a link with nothing to copy is a clear error
+        // rather than a dangling shim.
+        //
+        // The copy is real bytes on disk, so it counts against the budget:
+        // several links to one large library would otherwise multiply it (and
+        // the target was already counted once).
+        let source = destination.join(&resolved);
+        let Ok(metadata) = std::fs::metadata(&source) else {
+            // The source is not there yet. It may be another link that has not
+            // been written — the caller retries once it is.
+            if source.exists() {
+                return Err(format!(
+                    "cannot resolve symlink {} -> {} without symlink support",
+                    deferred.relative.display(),
+                    deferred.link.display()
+                ));
+            }
+            return Ok(DeferredOutcome::SourceMissing);
+        };
+        let copied = metadata.len();
+        let remaining = MAX_UNPACKED_BYTES.saturating_sub(*unpacked);
+        if copied > remaining {
+            return Err(format!(
+                "bundle unpacks to more than {MAX_UNPACKED_BYTES} bytes"
+            ));
+        }
+        std::fs::copy(&source, &target).map_err(|copy_error| {
+            format!(
+                "cannot resolve symlink {} -> {} without symlink support: {copy_error}",
+                deferred.relative.display(),
+                deferred.link.display()
+            )
+        })?;
+        *unpacked += copied;
+        return Ok(DeferredOutcome::Written);
+    }
+    // A hard link names its source relative to the **archive root**, unlike a
+    // symlink (which is relative to its own directory). tar writes one whenever
+    // two files share an inode upstream, so refusing it would make legitimate
+    // bundles uninstallable rather than safer.
+    let source = match classify(&deferred.link) {
+        Relative::Inside(inside) => destination.join(inside),
+        Relative::RootDir => {
+            return Err(format!(
+                "bundle hard link {} has no source path",
+                deferred.relative.display()
+            ))
+        }
+        Relative::Escape => {
+            return Err(format!(
+                "bundle hard link escapes the package root: {} -> {}",
+                deferred.relative.display(),
+                deferred.link.display()
+            ))
+        }
+    };
+    if !source.exists() {
+        return Ok(DeferredOutcome::SourceMissing);
+    }
+    match std::fs::hard_link(&source, &target) {
+        Ok(()) => return Ok(DeferredOutcome::Written),
+        Err(error) if is_link_unsupported(&error) => {
+            // Some filesystems have no hard links — FUSE (Android's shared
+            // storage) answers `EPERM` or `EOPNOTSUPP`. The link becomes a
+            // copy, which is what the package needs anyway: the file's
+            // *content* is what gets loaded.
+            let copied = std::fs::metadata(&source)
+                .map(|metadata| metadata.len())
+                .map_err(|_metadata_error| {
+                    format!(
+                        "cannot link {} to {}: {error}",
+                        target.display(),
+                        source.display()
+                    )
+                })?;
+            let remaining = MAX_UNPACKED_BYTES.saturating_sub(*unpacked);
+            if copied > remaining {
+                return Err(format!(
+                    "bundle unpacks to more than {MAX_UNPACKED_BYTES} bytes"
+                ));
+            }
+            std::fs::copy(&source, &target).map_err(|copy_error| {
+                format!(
+                    "cannot link {} to {}: {copy_error}",
+                    target.display(),
+                    source.display()
+                )
+            })?;
+            *unpacked += copied;
+            Ok(DeferredOutcome::Written)
+        }
+        Err(error) => Err(format!(
+            "cannot link {} to {}: {error}",
+            target.display(),
+            source.display()
+        )),
+    }
+}
+
+/// Whether the filesystem refused a link because it has none.
+///
+/// FUSE (Android's shared storage) answers `EPERM` for `link(2)`, and some
+/// network filesystems answer `EOPNOTSUPP`. Both mean "this filesystem has no
+/// hard links", not "the operation failed for some other reason".
+fn is_link_unsupported(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::Unsupported
+        || error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(1) | Some(95))
 }
 
 /// Counts the bytes a reader has handed out, so a tar loop can report how far
@@ -1879,7 +2078,9 @@ fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<(), String> {
 pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     if !is_package_name(&manifest.name) {
         return Err(format!(
-            "package name must be [A-Za-z0-9][A-Za-z0-9._-]*, got {:?}",
+            "package name must be [A-Za-z0-9][A-Za-z0-9._-]*, not end with a dot, \
+             and not be a reserved Windows name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), \
+             got {:?}",
             manifest.name
         ));
     }
@@ -1892,7 +2093,9 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     for alias in command_names(manifest) {
         if !is_package_name(&alias) {
             return Err(format!(
-                "alias must be [A-Za-z0-9][A-Za-z0-9._-]*, got {alias:?}"
+                "alias must be [A-Za-z0-9][A-Za-z0-9._-]*, not end with a dot, \
+                 and not be a reserved Windows name (CON, PRN, AUX, NUL, COM1-9, LPT1-9), \
+                 got {alias:?}"
             ));
         }
     }
@@ -1917,6 +2120,31 @@ pub(crate) fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
                 return Err(format!(
                     "python_packages must be a relative path inside the package: {:?}",
                     manifest.python_packages
+                ))
+            }
+        }
+    }
+    // A `links` value becomes a **directory link in the product root** — the
+    // product directory holds `bin`, `sessions` and `python-packages`, so a
+    // link there is a door into whatever it points at. The name is already
+    // limited to one path segment; the value needs the same limit as
+    // `python_packages`: a relative path inside the package. Without it,
+    // `"links": {"foo": "../../../data/data/com.atomcode/files"}` would put a
+    // link to anywhere on the device into the product directory.
+    //
+    // An empty value is the package root itself — `{"clang": ""}` is how
+    // `clang-sysroot` and `node-lib` expose their whole tree (`usr/include`,
+    // `lib/clang/<ver>`), and the consumer walks *through* the link. So the
+    // root is inside the package by definition.
+    for (name, relative) in &manifest.links {
+        if relative.is_empty() {
+            continue;
+        }
+        match classify(Path::new(relative)) {
+            Relative::Inside(_) => {}
+            Relative::RootDir | Relative::Escape => {
+                return Err(format!(
+                    "link target must be a relative path inside the package: {relative:?} (for `{name}`)"
                 ))
             }
         }
@@ -2096,15 +2324,27 @@ pub fn is_package_name(name: &str) -> bool {
 
 /// `CON`, `PRN`, `AUX`, `NUL` and `COM1`–`COM9`/`LPT1`–`LPT9`, which Windows
 /// reserves regardless of extension (`nul.txt` is still the device).
+///
+/// The superscript forms (`COM¹`, `LPT²`) are historical names Windows still
+/// reserves, as are the console handles `CONIN$` and `CONOUT$`.
 fn is_windows_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
-    if matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") {
+    if matches!(
+        stem.as_str(),
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+    ) {
         return true;
     }
     let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && (stem.starts_with("com") || stem.starts_with("lpt"))
-        && matches!(bytes[3], b'1'..=b'9')
+    if bytes.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        return matches!(bytes[3], b'1'..=b'9');
+    }
+    // `COM¹` — the digit is a superscript one, three bytes in UTF-8.
+    if stem.len() == 5 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let rest = &stem[3..];
+        return rest == "\u{b9}" || rest == "\u{b2}" || rest == "\u{b3}";
+    }
+    false
 }
 
 fn is_symbol(symbol: &str) -> bool {
@@ -2130,24 +2370,51 @@ fn launcher_available() -> bool {
     bin_dir().join("pluginhost").exists()
 }
 
-/// Commands the host provides and depends on to run the agent.
+/// Commands a package may not take over.
 ///
-/// A package taking over `python3` is the intended design — that is how the
-/// bundled CPython becomes the interpreter. These are different: `<product>/bin`
-/// is on `PATH`, so a package claiming `git` would receive the agent's own git
-/// calls, and one claiming `bash` would receive every shell the bash tool
-/// starts. The bundle digest only says the package was not tampered with; it
-/// says nothing about whether the package should own these.
-const RESERVED_COMMANDS: &[&str] = &[
-    "pluginhost",
-    "git",
-    "git-remote-https",
-    "git-remote-http",
-    "git-upload-pack",
-    "git-receive-pack",
-    "git-credential-store",
-    "bash",
-];
+/// The host owns these: `<product>/bin` is on `PATH`, so a package claiming
+/// `git` would receive the agent's own git calls, and one claiming `bash`
+/// would receive every shell the bash tool starts. The bundle digest only
+/// says the package was not tampered with; it says nothing about whether the
+/// package should own these.
+///
+/// The list is **registered by the host** rather than written here, because
+/// only the host knows which of its commands are infrastructure and which are
+/// runtimes a package exists to replace (`python3`, `node`, …). A copy written
+/// here would drift from the host's own shim list the first time a tool is
+/// added — and the drift is silent: the new tool would simply be takeable.
+static RESERVED_COMMANDS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::BTreeSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn reserved_commands() -> &'static std::sync::RwLock<std::collections::BTreeSet<String>> {
+    RESERVED_COMMANDS.get_or_init(|| {
+        let mut names = std::collections::BTreeSet::new();
+        // The launcher is the one name that cannot be negotiable: the scheme
+        // itself — a package becomes a command *through* it — depends on it.
+        names.insert("pluginhost".to_string());
+        std::sync::RwLock::new(names)
+    })
+}
+
+/// Reserve command names that a package may not take over.
+///
+/// The host calls this with the names it provides as infrastructure.
+pub fn reserve_commands(names: impl IntoIterator<Item = impl Into<String>>) {
+    if let Ok(mut reserved) = reserved_commands().write() {
+        for name in names {
+            reserved.insert(name.into());
+        }
+    }
+}
+
+/// Whether the host reserved this command name.
+fn is_reserved_command(name: &str) -> bool {
+    reserved_commands()
+        .read()
+        .map(|reserved| reserved.contains(name))
+        .unwrap_or(false)
+}
 
 /// Refuse only what cannot be restored.
 ///
@@ -2162,7 +2429,7 @@ fn check_aliases(manifest: &Manifest) -> Result<(), String> {
     }
     let bin = bin_dir();
     for name in command_names(manifest) {
-        if RESERVED_COMMANDS.contains(&name.as_str()) {
+        if is_reserved_command(&name) {
             return Err(format!(
                 "`{name}` is a command the host itself provides and cannot be taken over by a package"
             ));
@@ -2221,6 +2488,12 @@ fn is_launcher_link(target: &Path) -> bool {
 /// Installing a package may take over a command name the host already provides
 /// (`python3` → the bundled RustPython is the motivating case). The name is
 /// restorable only if we know what it pointed at, so that is written down.
+///
+/// The record is **per name**, not per package — there is one file per command
+/// name. That is enough because two packages may not claim the same name:
+/// [`check_aliases`] refuses it, asking the installed manifests who holds the
+/// name first. So a record's owner is always the one package that holds it,
+/// and there is never a second writer to disagree with.
 fn overrides_dir() -> PathBuf {
     packages_root()
         .parent()
@@ -2583,10 +2856,145 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    /// A link entry may name a target that appears **later** in the archive —
+    /// tar does not require the target to come first. Writing links as they are
+    /// read would then fail on the Windows fallback (which copies the target's
+    /// bytes) and on every hard link.
+    #[test]
+    fn a_link_entry_before_its_target_still_installs() {
+        with_temp_root(|| {
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            fn add_file(
+                builder: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+                path: &str,
+                body: &[u8],
+            ) {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, path, body).unwrap();
+            }
+            add_file(
+                &mut builder,
+                "package.json",
+                br#"{"name":"demo","version":"1","entry":"lib/real.so"}"#,
+            );
+            // The symlink comes first, the file it names second.
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_path("lib/alias.so").unwrap();
+            header.set_link_name("real.so").unwrap();
+            header.set_cksum();
+            builder.append(&header, std::io::empty()).unwrap();
+            add_file(&mut builder, "lib/real.so", b"\x7fELF");
+            let bundle = builder.into_inner().unwrap().finish().unwrap();
+            install_bytes(&bundle).expect("a link before its target installs");
+            let dir = packages_root().join("demo");
+            assert_eq!(
+                std::fs::read(dir.join("lib/alias.so")).expect("the link resolves"),
+                b"\x7fELF"
+            );
+        });
+    }
+
+    /// A link may point at another link (`a -> b -> c`). On a platform without
+    /// symlinks the fallback *copies* the target, so the copy needs its source
+    /// to exist — for a chain that means `c` before `b` before `a`, whatever
+    /// order the archive lists them in.
+    #[test]
+    fn a_chain_of_links_installs() {
+        with_temp_root(|| {
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            fn add_file(
+                builder: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+                path: &str,
+                body: &[u8],
+            ) {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, path, body).unwrap();
+            }
+            fn add_link(
+                builder: &mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>,
+                path: &str,
+                target: &str,
+            ) {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                header.set_path(path).unwrap();
+                header.set_link_name(target).unwrap();
+                header.set_cksum();
+                builder.append(&header, std::io::empty()).unwrap();
+            }
+            add_file(
+                &mut builder,
+                "package.json",
+                br#"{"name":"demo","version":"1","entry":"lib/c.so"}"#,
+            );
+            // The chain is listed in the *worst* order: a points at b, which
+            // points at c, and c is the real file.
+            add_link(&mut builder, "lib/a.so", "b.so");
+            add_link(&mut builder, "lib/b.so", "c.so");
+            add_file(&mut builder, "lib/c.so", b"\x7fELF");
+            let bundle = builder.into_inner().unwrap().finish().unwrap();
+
+            install_bytes(&bundle).expect("a chain of links installs");
+            let dir = packages_root().join("demo");
+            assert_eq!(
+                std::fs::read(dir.join("lib/a.so")).expect("the chain resolves"),
+                b"\x7fELF"
+            );
+            assert_eq!(
+                std::fs::read(dir.join("lib/b.so")).expect("the chain resolves"),
+                b"\x7fELF"
+            );
+        });
+    }
+
     /// tar writes a hard-link entry whenever two upstream files share an inode,
     /// so refusing that entry type would make a legitimate bundle uninstallable
     /// rather than safer. The source is archive-root-relative (unlike a
     /// symlink's target, which is relative to its own directory).
+    /// The library path must not grow on every refresh.
+    ///
+    /// Reading the current value back and appending it would append the
+    /// *previous result* — which already contains this function's own
+    /// directories — so the variable doubled on every install and uninstall.
+    #[test]
+    fn refreshing_the_library_path_does_not_grow_it() {
+        with_temp_root(|| {
+            // A package that ships a `.libs` directory is what makes the
+            // refresh produce anything at all.
+            let libs = packages_root().join("demo/lib/python/.libs");
+            std::fs::create_dir_all(&libs).unwrap();
+
+            refresh_native_library_path();
+            let first = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            assert!(first.contains(".libs"), "{first}");
+
+            refresh_native_library_path();
+            refresh_native_library_path();
+            let third = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            assert_eq!(
+                first, third,
+                "the library path must be stable across refreshes"
+            );
+        });
+    }
+
     #[test]
     fn a_hard_link_entry_is_installed_as_a_link() {
         with_temp_root(|| {
@@ -2850,6 +3258,38 @@ mod tests {
         });
     }
 
+    /// A `links` target becomes a directory link in the **product** directory,
+    /// so it may not point out of the package.
+    ///
+    /// The name is limited to one path segment, but the target was not checked
+    /// at all: `../../..` would put a link to anywhere on the device into the
+    /// directory that holds `bin`, `sessions` and `python-packages`.
+    #[test]
+    fn a_link_target_may_not_escape_the_package() {
+        with_temp_root(|| {
+            let bundle = bundle_with(
+                r#"{"name":"demo","version":"1","entry":"","links":{"foo":"../../../etc"}}"#,
+                &[("lib/demo.so", b"\x7fELF")],
+            );
+            let error = install_bytes(&bundle).unwrap_err();
+            assert!(error.contains("link target must be"), "{error}");
+        });
+    }
+
+    /// An empty target is the package root, and that is how `clang-sysroot`
+    /// and `node-lib` expose their whole tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_may_be_the_package_root() {
+        with_temp_root(|| {
+            let bundle = bundle_with(
+                r#"{"name":"clang-sysroot","version":"21","entry":"","links":{"clang":""}}"#,
+                &[("usr/include/stdio.h", b"")],
+            );
+            install_bytes(&bundle).expect("an empty link target is the package root");
+        });
+    }
+
     // A package may claim a command name, but never one the host already
     // provides — installing would otherwise shadow `git` with an interpreter.
     #[test]
@@ -2874,6 +3314,9 @@ mod tests {
 
     // The host's own commands cannot be taken over at all: `<product>/bin` is on
     // `PATH`, so a package claiming `git` would receive the agent's git calls.
+    //
+    // The list is registered by the host, so the test registers it too — that
+    // is the contract: whatever the host reserves is off limits.
     #[cfg(unix)]
     #[test]
     fn a_host_command_name_is_never_taken_over() {
@@ -2882,6 +3325,7 @@ mod tests {
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(bin.join("pluginhost"), b"stub").unwrap();
             std::fs::write(bin.join("git"), b"stub").unwrap();
+            reserve_commands(["git"]);
 
             let bundle = bundle_with(
                 r#"{"name":"git","version":"1","entry":"lib/demo.so"}"#,
@@ -2889,6 +3333,27 @@ mod tests {
             );
             let error = install_bytes(&bundle).unwrap_err();
             assert!(error.contains("cannot be taken over"), "{error}");
+        });
+    }
+
+    /// A name the host did **not** reserve stays takeable.
+    ///
+    /// The CPython package exists to provide `python3`, and the node package
+    /// to provide `node`: refusing those would make them uninstallable. The
+    /// host decides which is which, and the daemon only enforces that.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_name_the_host_did_not_reserve_stays_takeable() {
+        with_temp_root(|| {
+            let bin = bin_dir();
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("pluginhost"), b"stub").unwrap();
+
+            let bundle = bundle_with(
+                r#"{"name":"cpython","version":"1","entry":"lib/demo.so","aliases":["python3"]}"#,
+                &[("lib/demo.so", b"\x7fELF")],
+            );
+            install_bytes(&bundle).expect("python3 stays available to a runtime package");
         });
     }
 
@@ -3581,7 +4046,8 @@ mod tests {
                 "the link resolves to the standard library tree, not to a parent of it"
             );
 
-            let zig_lib = std::env::var("ZIG_LIB_DIR").expect("zig gets its library dir");
+            let zig_lib = atomcode_capabilities::process_env::get("ZIG_LIB_DIR")
+                .expect("zig gets its library dir");
             assert_eq!(
                 Path::new(&zig_lib),
                 link.as_path(),

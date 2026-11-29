@@ -185,12 +185,20 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
     // follows it out of the root, into bytes that are then sent to the provider.
     let mut file = open_without_following(&resolved)
         .map_err(|error| format!("cannot read the recording {}: {error}", resolved.display()))?;
-    // `O_NOFOLLOW` guards only the last component. A directory swapped on the way
-    // is invisible to it, so on Linux ask the kernel what this handle really is
-    // and re-check that — the answer comes from the handle, not from a second
-    // path resolution.
+    // `O_NOFOLLOW` guards only the last component. A directory swapped on the
+    // way is invisible to it, so on Linux ask the kernel what this handle
+    // really is and re-check that — the answer comes from the handle, not from
+    // a second path resolution.
+    //
+    // Both sides are canonicalized before the comparison: the kernel reports
+    // the path the file was **opened** with, while `root` was canonicalized at
+    // the start, and on Android the same directory is reachable as
+    // `/data/data/…` and `/data/user/0/…` — the two spellings do not compare
+    // equal. `git_ops.rs` hit exactly this on device.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(opened) = opened_path(&file) {
+        let opened = std::fs::canonicalize(&opened).unwrap_or(opened);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
         if !opened.starts_with(&root) {
             return Err(format!("the recording is outside {}", root.display()));
         }
@@ -281,6 +289,56 @@ fn open_without_following(path: &std::path::Path) -> std::io::Result<std::fs::Fi
 fn opened_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::unix::io::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+/// The same question on Windows: `GetFinalPathNameByHandleW` asks the kernel
+/// what the handle really points at.
+///
+/// The mirror of `/proc/self/fd`: `O_NOFOLLOW` guards only the last component,
+/// and so does `FILE_FLAG_OPEN_REPARSE_POINT` — a directory swapped on the way
+/// is invisible to both. `None` when the kernel will not answer, and the caller
+/// then keeps the weaker guarantee rather than failing the read.
+#[cfg(windows)]
+fn opened_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // The buffer size is not known in advance: ask with a zero-length buffer
+    // and let the call report how much it needs.
+    let needed = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            buffer.as_mut_ptr(),
+            needed,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if written == 0 || written as usize >= buffer.len() {
+        return None;
+    }
+    // The kernel wrote a NUL-terminated string into the buffer.
+    buffer.truncate(written as usize);
+    let path = std::ffi::OsString::from_wide(&buffer);
+    // `\\?\C:\...` — the extended-length prefix is not part of the path.
+    let text = path.to_string_lossy();
+    let trimmed = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    Some(std::path::PathBuf::from(trimmed))
 }
 
 /// Where the app parks its recordings: `<product>/voice`.
@@ -644,9 +702,11 @@ mod tests {
 
     /// On Windows the guard takes a different shape: `FILE_FLAG_OPEN_REPARSE_POINT`
     /// opens the **link itself** instead of refusing to open it, so the open
-    /// succeeds and the handle refers to the reparse point. The property the
-    /// caller relies on is the same on both platforms, though: the target's
-    /// bytes must not come out.
+    /// succeeds and the handle refers to the reparse point. Measured on Windows:
+    /// that handle reports `is_file() == false` and reads zero bytes, so the
+    /// caller rejects it on the file-type check before the size check ever
+    /// matters. The property the caller relies on is the same on both
+    /// platforms, though: the target's bytes must not come out.
     #[cfg(windows)]
     #[test]
     fn a_symlinked_recording_never_yields_the_target_bytes() {
@@ -664,18 +724,15 @@ mod tests {
             return;
         }
 
+        let mut file = open_without_following(&link).expect("the reparse point opens");
+        // The reparse point is not a regular file — this is what makes the
+        // caller refuse it.
+        assert!(
+            !file.metadata().expect("metadata").is_file(),
+            "a reparse point must not present as a regular file"
+        );
         let mut body = Vec::new();
-        match open_without_following(&link) {
-            Ok(mut file) => {
-                // Reading a reparse point handle either fails or yields
-                // nothing; what matters is that the target's bytes are not
-                // among them.
-                let _ = std::io::Read::read_to_end(&mut file, &mut body);
-            }
-            Err(_) => {
-                // Refusing to open the link is also an acceptable outcome.
-            }
-        }
+        std::io::Read::read_to_end(&mut file, &mut body).expect("read");
         assert!(
             !body.windows(secret.len()).any(|window| window == secret),
             "the link's target bytes must not be readable through it"

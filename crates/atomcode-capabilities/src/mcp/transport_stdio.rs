@@ -181,6 +181,11 @@ impl StdioClient {
             cmd.env(key, value);
         }
 
+        // Runtime packages that need a fixed path (`ZIG_LIB_DIR` for zig) are
+        // registered rather than written into the daemon's own environment, so
+        // the variable has to be applied here as well as in the shell.
+        crate::process_env::apply_async(&mut cmd);
+
         crate::mcp::util::suppress_console_window(&mut cmd);
 
         let mut child = cmd.spawn().with_context(|| {

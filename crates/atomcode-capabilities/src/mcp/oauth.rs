@@ -544,8 +544,12 @@ fn login_mcp_oauth_with(
     announce(McpOAuthStep::WaitingForBrowser {
         url: authorize_url.as_str(),
     });
-    let _ = open_browser(authorize_url.as_str());
-
+    // The URL is already on screen, so a failed launch is not fatal — but it is
+    // worth a line: on Android the launch is refused by design, and "nothing
+    // happened" is a worse answer than why.
+    if let Err(error) = open_browser(authorize_url.as_str()) {
+        tracing::info!(%error, "could not open a browser for the OAuth URL");
+    }
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {
         bail!("OAuth state mismatch");
@@ -660,7 +664,9 @@ fn login_github_oauth_with(
         .append_pair("state", &state);
 
     announce(McpOAuthStep::WaitingForBrowser { url: url.as_str() });
-    let _ = open_browser(url.as_str());
+    if let Err(error) = open_browser(url.as_str()) {
+        tracing::info!(%error, "could not open a browser for the OAuth URL");
+    }
 
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {

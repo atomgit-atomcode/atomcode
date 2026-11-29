@@ -134,7 +134,16 @@ async fn run_due(state: &AppState, service: &Service, entry: &Entry, due_at: i64
         }
     };
 
-    match run_turn(state, &task).await {
+    // The host learns that work is happening through the turn hook — it keeps
+    // the CPU awake and shows the notification. A scheduled run is work too,
+    // and it is the case that most needs it: nobody is watching the app, and
+    // Doze would freeze the device mid-turn. Without this the host saw
+    // `activeTurns == 0` and released the wake lock while the task ran.
+    crate::fire_turn(true);
+    let outcome = run_turn(state, &task).await;
+    crate::fire_turn(false);
+
+    match outcome {
         Ok(outcome) => {
             if let Some(session_id) = outcome.session_id.as_deref() {
                 // Best effort: the run still happened, and a metadata write failure
@@ -284,14 +293,10 @@ async fn run_turn(state: &AppState, task: &ScheduleTask) -> anyhow::Result<Outco
     }
     // Say it in the ledger: a task that asked for `auto` and did not get it is
     // otherwise indistinguishable from one that ran as asked, and the difference
-    // is exactly "shell commands will be refused".
-    if auto_was_downgraded(task) {
-        let note = "permission mode `auto` was downgraded to `accept_edits` for this \
-                    unattended run (set allow_unattended_auto to keep `auto`)";
-        diagnostic = Some(match diagnostic {
-            Some(existing) => format!("{note}; {existing}"),
-            None => note.to_string(),
-        });
+    // is exactly "shell commands will be refused". The wording is shared with
+    // the CLI's entry, so the same stored task says the same thing either way.
+    if atomcode_config::schedule::auto_was_downgraded(task) {
+        diagnostic = atomcode_config::schedule::with_auto_downgrade_note(diagnostic);
     }
     Ok(Outcome {
         status,
@@ -321,11 +326,6 @@ fn runtime_mode(task: &ScheduleTask) -> RuntimeMode {
         // stored value this build cannot read is not permission to do more.
         _ => RuntimeMode::Plan,
     }
-}
-
-/// Whether [`runtime_mode`] had to override what the task asked for.
-fn auto_was_downgraded(task: &ScheduleTask) -> bool {
-    task.permission_mode == "auto" && !task.allow_unattended_auto
 }
 
 /// Stop the runtime and join its task.
@@ -389,10 +389,14 @@ mod tests {
     #[test]
     fn unattended_auto_needs_the_explicit_flag() {
         assert_eq!(runtime_mode(&task("auto", false)), RuntimeMode::AcceptEdits);
-        assert!(auto_was_downgraded(&task("auto", false)));
+        assert!(atomcode_config::schedule::auto_was_downgraded(&task(
+            "auto", false
+        )));
 
         assert_eq!(runtime_mode(&task("auto", true)), RuntimeMode::Auto);
-        assert!(!auto_was_downgraded(&task("auto", true)));
+        assert!(!atomcode_config::schedule::auto_was_downgraded(&task(
+            "auto", true
+        )));
     }
 
     #[test]
@@ -405,6 +409,8 @@ mod tests {
         // A value this build cannot read stays restrictive; it must not inherit
         // `auto` just because the flag is set.
         assert_eq!(runtime_mode(&task("bypass", true)), RuntimeMode::Plan);
-        assert!(!auto_was_downgraded(&task("plan", true)));
+        assert!(!atomcode_config::schedule::auto_was_downgraded(&task(
+            "plan", true
+        )));
     }
 }

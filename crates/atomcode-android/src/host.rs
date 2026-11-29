@@ -249,6 +249,14 @@ impl AgentServer {
         // `nativeLibraryDir` and the wrappers that `PATH` finds are shims
         // written here (see [`crate::shims`]). On a desktop build there is no
         // bundle and this is a no-op.
+        // The commands the host provides as infrastructure may not be taken
+        // over by a package: `<data>/bin` is on `PATH`, so a package owning
+        // `git` would receive the agent's own git calls. Registered by the
+        // host because only the host knows which of its commands are
+        // infrastructure and which are runtimes a package exists to replace
+        // (`python3`, `node`).
+        atomcode_daemon::reserve_package_commands(crate::shims::infrastructure_commands());
+
         if let Some(native_lib_dir) = &options.native_lib_dir {
             let installed =
                 crate::shims::install(native_lib_dir, &options.data_dir, &options.helper_lib_dirs);

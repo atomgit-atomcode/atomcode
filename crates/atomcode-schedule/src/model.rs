@@ -98,8 +98,21 @@ impl Service {
                 // would turn the permission back off. Keep what is stored; the
                 // person who granted it is the one who takes it back, through
                 // the CLI or the panel.
-                if let Ok(current) = self.store.get(&task.id) {
-                    task.allow_unattended_auto = current.task.allow_unattended_auto;
+                //
+                // A read failure is propagated rather than ignored: keeping the
+                // model's value would mean *keeping* the field it cannot
+                // legitimately set, which is the opposite of what this is for.
+                let current = self.store.get(&task.id)?;
+                task.allow_unattended_auto = current.task.allow_unattended_auto;
+                // `auto` is refused here for the same reason `schedule_create`
+                // refuses it: the allowance and the mode are two different
+                // fields, decided by two different people. Without this the
+                // model could take a task that *has* the allowance and switch
+                // its mode to `auto` — one edit, and the task runs shell
+                // unattended with nobody there to refuse. The person who
+                // granted the allowance never chose the mode.
+                if task.permission_mode == "auto" {
+                    anyhow::bail!("choose plan or accept_edits for an automation");
                 }
                 Mutation::Update {
                     task,
@@ -247,6 +260,44 @@ mod tests {
             edited["entry"]["task"]["allow_unattended_auto"],
             json!(true),
             "a model edit must not revoke the allowance"
+        );
+    }
+
+    /// The model may not switch a task to `auto` either.
+    ///
+    /// The allowance and the mode are two separate fields, decided by two
+    /// different people. Without this, a task that *has* the allowance could be
+    /// switched to `auto` by one model edit — and the person who granted the
+    /// allowance never chose the mode.
+    #[test]
+    fn a_model_edit_may_not_switch_a_task_to_auto() {
+        let root = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::Store::new(root.path()), None);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let created = service
+            .call(
+                "schedule_create",
+                json!({"title":"Review","prompt":"Review changes","schedule":{"kind":"daily","time":"09:00"}}),
+                project.path(),
+                &cancel,
+            )
+            .unwrap();
+        let task = created["entry"]["task"].clone();
+        let revision = created["entry"]["revision"].clone();
+
+        let mut switched = task.clone();
+        switched["permission_mode"] = json!("auto");
+        let refused = service.call(
+            "schedule_update",
+            json!({"task":switched,"expected":revision}),
+            project.path(),
+            &cancel,
+        );
+        assert!(
+            refused.is_err(),
+            "the model may not switch a task to `auto`"
         );
     }
 }

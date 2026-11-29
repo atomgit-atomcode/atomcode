@@ -67,7 +67,7 @@ impl Tool for AutomationTool {
         ]});
         let task_schema = json!({"type":"object","properties":{
             "id":{"type":"string"},"title":{"type":"string"},"prompt":{"type":"string"},"cwd":{"type":"string"},"schedule":rule.clone(),
-            "permission_mode":{"type":"string","enum":["plan","accept_edits","auto"]},"notify":{"type":"string","enum":["off","important","all"]},
+            "permission_mode":{"type":"string","enum":["plan","accept_edits"]},"notify":{"type":"string","enum":["off","important","all"]},
             "enabled":{"type":"boolean"},"created_at":{"type":"integer"},"last_run_at":{"type":["integer","null"]},"last_status":{"type":["string","null"]}
         },"required":["id","title","prompt","cwd","schedule","permission_mode","notify","enabled","created_at","last_run_at","last_status"],"additionalProperties":false});
         match self.name {

@@ -148,6 +148,14 @@ fn remove_in(root: &std::path::Path, id: &str) -> std::io::Result<()> {
     }
 }
 
+/// Legacy direct file access.
+///
+/// **Test-only.** Production code goes through `atomcode_schedule::Store`,
+/// which validates every task (`timing::validate`) and takes the revision
+/// lock. These functions write the same files without either, so a
+/// non-test caller would bypass both the validation and the concurrency
+/// control — they are kept only because the store's own tests and the CLI's
+/// tests use them to set up fixtures.
 pub fn save(task: &ScheduleTask) -> std::io::Result<()> {
     save_in(&schedules_root(), task)
 }
@@ -159,6 +167,32 @@ pub fn list() -> Vec<ScheduleTask> {
 }
 pub fn remove(id: &str) -> std::io::Result<()> {
     remove_in(&schedules_root(), id)
+}
+
+/// Whether an unattended run of this task has to give up `auto`.
+///
+/// A scheduled run has nobody watching, and `auto` answers approval requests
+/// inside the runtime — no driver sees them, so there is nothing left to
+/// refuse. It therefore needs the task's explicit `allow_unattended_auto`.
+pub fn auto_was_downgraded(task: &ScheduleTask) -> bool {
+    task.permission_mode == "auto" && !task.allow_unattended_auto
+}
+
+/// The note a run leaves behind when it had to give up `auto`.
+///
+/// Shared so the two entries that run scheduled tasks — the daemon's in-process
+/// runner and the CLI's — say the same thing. A task that asked for `auto` and
+/// did not get it is otherwise indistinguishable from one that ran as asked,
+/// and the difference is exactly "shell commands will be refused".
+pub const AUTO_DOWNGRADED_NOTE: &str = "permission mode `auto` was downgraded to `accept_edits` \
+     for this unattended run (set allow_unattended_auto to keep `auto`)";
+
+/// Put [`AUTO_DOWNGRADED_NOTE`] in front of whatever the run already reported.
+pub fn with_auto_downgrade_note(existing: Option<String>) -> Option<String> {
+    Some(match existing {
+        Some(text) => format!("{AUTO_DOWNGRADED_NOTE}; {text}"),
+        None => AUTO_DOWNGRADED_NOTE.to_string(),
+    })
 }
 
 /// Next fire time (epoch secs) for simple frequencies. `Cron` returns None in

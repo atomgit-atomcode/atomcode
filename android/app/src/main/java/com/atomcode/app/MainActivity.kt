@@ -151,6 +151,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * One-shot request for the exact-alarm permission.
+     *
+     * `SCHEDULE_EXACT_ALARM` is **not** pre-granted to apps targeting Android 13
+     * and later, so a fresh install cannot use `setExactAndAllowWhileIdle` — it
+     * falls back to `setAndAllowWhileIdle`, which the system may postpone for
+     * hours under Doze. A scheduled task would then run very late (and several
+     * missed periods are caught up in one go).
+     *
+     * Declining is a supported outcome: the alarm still fires, just not on
+     * time.
+     */
+    private fun requestExactAlarmOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val alarms = getSystemService(android.app.AlarmManager::class.java) ?: return
+        if (alarms.canScheduleExactAlarms()) return
+        val prefs = getSharedPreferences("atomcode", MODE_PRIVATE)
+        if (prefs.getBoolean("exact_alarm_asked", false)) return
+        prefs.edit().putBoolean("exact_alarm_asked", true).apply()
+        try {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                    Uri.parse("package:$packageName"),
+                )
+            )
+        } catch (failure: Exception) {
+            Log.i(TAG, "exact-alarm permission unavailable: ${failure.message}")
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             bound = true
@@ -193,6 +224,11 @@ class MainActivity : ComponentActivity() {
         // supported outcome, not an error — the runtime notifies the service over
         // JNI on every turn boundary, so the wake lock still follows the work.
         requestBatteryExemptionOnce()
+
+        // The same reasoning for the alarm itself: `SCHEDULE_EXACT_ALARM` is not
+        // pre-granted on Android 13+, and an inexact alarm under Doze can be
+        // postponed for hours — a scheduled task would run very late.
+        requestExactAlarmOnce()
 
         // A build without the official request-signing overlay cannot pass the
         // AtomGit gateway: it answers every turn with `ATOMCODE_SIG_MISSING` (403).

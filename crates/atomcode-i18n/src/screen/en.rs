@@ -80,6 +80,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AutomationPermissions => "Unattended permissions".into(),
         Msg::AutomationReadOnly => "Read-only analysis".into(),
         Msg::AutomationAllowEdits => "Allow edits; risky commands remain denied".into(),
+        Msg::AutomationAuto => "Auto (still downgraded to allow-edits when unattended)".into(),
         Msg::AutomationDeleteConfirm => "Delete task?".into(),
         Msg::AutomationConfirm => "Confirm automation".into(),
         Msg::AutomationModelHint => "Uses the host's local time and current default model.".into(),

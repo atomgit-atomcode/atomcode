@@ -97,11 +97,13 @@ pub enum ScheduleCli {
         /// Allow `--mode auto` to run unattended (see `add --allow-unattended-auto`).
         ///
         /// `--no-allow-unattended-auto` takes the allowance back; without either
-        /// the flag the stored value is left as it is.
-        #[arg(long, overrides_with = "no_allow_unattended_auto")]
+        /// flag the stored value is left as it is. The two are mutually
+        /// exclusive: giving both is a mistake, and letting the parser pick one
+        /// would make the outcome depend on the order the flags were typed in.
+        #[arg(long, conflicts_with = "no_allow_unattended_auto")]
         allow_unattended_auto: bool,
         /// Take the unattended-`auto` allowance away from a task.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "allow_unattended_auto")]
         no_allow_unattended_auto: bool,
         /// Reject the edit if the task no longer has this observed revision.
         #[arg(long)]
@@ -851,7 +853,10 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     //    skip_permissions=false: scheduled tasks never do full bypass.
     //    strict_unattended=true: any tool escalated to approval is denied — no human
     //    is available to vet destructive or out-of-workspace commands.
-    //    auto permission_mode is equivalent to accept-edits + strict bash gating.
+    //    That gate only covers a task whose mode was downgraded to
+    //    accept-edits. A task that kept `auto` (it carries the explicit
+    //    `allow_unattended_auto`) has the runtime answer the approvals itself,
+    //    so the strict gate never sees a request.
     let provider_name = runtime_cfg.provider_name.clone();
     let model_name = runtime_cfg.model.clone();
     let (exit_code, _captured, diagnostic) = crate::run_native_headless_detailed(
@@ -871,6 +876,15 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     .await?;
 
     // Completion is recorded in the run ledger, never written over the task.
+    //
+    // A task that asked for `auto` and did not get it says so here, exactly as
+    // the daemon's in-process runner does: the same stored task must not mean
+    // two different things depending on which entry ran it.
+    let diagnostic = if atomcode_config::schedule::auto_was_downgraded(task) {
+        atomcode_config::schedule::with_auto_downgrade_note(diagnostic)
+    } else {
+        diagnostic
+    };
     Ok((exit_code, diagnostic))
 }
 

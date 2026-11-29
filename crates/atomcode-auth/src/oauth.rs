@@ -790,7 +790,7 @@ pub fn open_browser(url: &str) -> Result<()> {
 }
 
 // Termux ships `xdg-open` (termux-tools), handing the URL to Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)
@@ -799,6 +799,20 @@ pub fn open_browser(url: &str) -> Result<()> {
         .spawn()
         .context("Failed to open browser")?;
     Ok(())
+}
+
+/// An app process cannot launch another app's activity: that needs an Intent
+/// owned by the Kotlin shell.
+///
+/// The `xdg-open` arm above describes **Termux** — a terminal emulator that may
+/// start other apps — not this product, which runs inside an app process where
+/// `xdg-open` does not exist at all. Spawning it there would fail with a
+/// "No such file or directory" that says nothing useful, so the refusal names
+/// the actual situation instead. The caller has already put the URL on screen,
+/// so the person can open it from there.
+#[cfg(target_os = "android")]
+pub fn open_browser(_url: &str) -> Result<()> {
+    anyhow::bail!("Android: open the authorization URL shown on screen in a browser")
 }
 
 #[cfg(target_os = "windows")]

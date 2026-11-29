@@ -2026,6 +2026,9 @@ export type PackageDiscoveryEvent =
       archives: number;
       skipped: number;
       truncated: boolean;
+      /** False when the scan root could not be listed, so "0 packages" means
+       * "not allowed to look", not "there are none". */
+      root_readable?: boolean;
     }
   | { type: 'error'; message: string };
 

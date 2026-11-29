@@ -15,7 +15,10 @@ function canonical(value: unknown): string {
  * edited the moment it is opened.
  */
 function comparable(task: ScheduledTask, key: Field): unknown {
-  return key === 'allow_unattended_auto' ? Boolean(task[key]) : task[key];
+  // Strictly `true`: the API says `boolean | undefined`, but a daemon that
+  // ever sent the string "false" would otherwise read as *granted* — and
+  // "granted" is the direction that lets a task run unattended.
+  return key === 'allow_unattended_auto' ? task[key] === true : task[key];
 }
 export function sameTask(a: ScheduledTask, b: ScheduledTask): boolean {
   return editable.every(key => canonical(comparable(a, key)) === canonical(comparable(b, key)));

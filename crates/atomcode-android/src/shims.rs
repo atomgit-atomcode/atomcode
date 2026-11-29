@@ -88,9 +88,36 @@ pub const EXTRA_TOOLS: &[(&str, &str)] = &[
     ("pluginhost", PLUGINHOST_LIB),
 ];
 
+/// The command names a package may not take over.
+///
+/// These are the ones the **host** needs to be itself: git (the agent's own
+/// git calls), the git helpers git execs by name, bash (every shell the bash
+/// tool starts), and the tools the credential-exfiltration gate watches for
+/// (`curl`, `ssh`, `scp`, `sftp`) — a package owning one of those would own the
+/// very channel the gate exists to close.
+///
+/// The *runtime* tools are deliberately **not** here: `python3`/`python` and
+/// `node` are what the CPython and node packages exist to provide, and
+/// refusing them would make those packages uninstallable. The host writes
+/// those links only when no package has claimed the name (see
+/// [`claimed_by_package`]), which is what makes the handover safe.
+pub fn infrastructure_commands() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = PROGRAMS.to_vec();
+    names.extend([
+        "bash",
+        "curl",
+        "ssh",
+        "scp",
+        "sftp",
+        "ssh-keygen",
+        "ssh-add",
+    ]);
+    names
+}
+
 /// The names `PATH` needs to resolve. `git` covers direct invocations; the rest
 /// are the helpers git execs itself (the patch lets it find them by name).
-const PROGRAMS: [&str; 6] = [
+pub const PROGRAMS: [&str; 6] = [
     "git",
     "git-remote-https",
     "git-remote-http",

@@ -51,6 +51,21 @@ mod mention_search;
 pub mod native_live;
 mod package_discovery;
 mod packages;
+
+/// Reserve command names that an installed package may not take over.
+///
+/// The host owns these: `<product>/bin` is on `PATH`, so a package claiming
+/// `git` would receive the agent's own git calls, and one claiming `bash`
+/// would receive every shell the bash tool starts.
+///
+/// The list comes from the host rather than from this crate because only the
+/// host knows which of its commands are infrastructure and which are runtimes
+/// a package exists to replace (`python3`, `node`, …). A list written here
+/// would drift from the host's own shim list the first time a tool is added,
+/// and the drift would be silent: the new tool would simply be takeable.
+pub fn reserve_package_commands(names: impl IntoIterator<Item = impl Into<String>>) {
+    packages::reserve_commands(names);
+}
 mod project_preferences;
 mod runtime_host;
 #[cfg(target_os = "android")]
@@ -7117,7 +7132,7 @@ pub fn set_turn_hook(hook: Box<dyn Fn(bool) + Send + Sync>) {
 #[cfg(target_os = "android")]
 pub use schedule_runner::set_wake_hook;
 
-fn fire_turn(active: bool) {
+pub(crate) fn fire_turn(active: bool) {
     if let Some(hook) = TURN_HOOK.get() {
         hook(active);
     }

@@ -399,6 +399,14 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
               skipped: event.skipped,
             });
             setDiscoveryTruncated(event.truncated);
+            // A root that could not be listed means the scan saw nothing
+            // because it was not allowed to look — saying so is the difference
+            // between "you have no packages" and "you may not look".
+            setDiscoveryError(
+              event.root_readable === false
+                ? 'the scan root could not be read, so nothing was found'
+                : '',
+            );
             setDiscoveryState('done');
             break;
           case 'error':

@@ -5852,7 +5852,30 @@ fn pid_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+/// Android has a `/proc`, but an app may only read the processes of its own
+/// uid — a *live* owner from another uid answers "gone" there, and reading it
+/// would turn that owner's lock into a stealable one. The signal probe does
+/// not have that blind spot: `0` means it exists, `EPERM` means it exists but
+/// belongs to someone else (still alive), and only `ESRCH` means gone.
+///
+/// This matters on Android because the directory lock is the **only** lock
+/// path there: shared storage is FUSE and answers `ENOSYS` to `flock`. With
+/// the probe answering "alive" for everything, a session killed by the system
+/// could never be taken over again — the lease directory would outlive every
+/// restart.
+#[cfg(target_os = "android")]
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it is a pure existence probe.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "android"))
+))]
 fn pid_alive(_pid: u32) -> bool {
     // No `/proc` and no cheap probe: treat the owner as alive. Stealing a lock from
     // a running runtime corrupts a session; refusing to take over one leftovers

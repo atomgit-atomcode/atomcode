@@ -65,6 +65,7 @@ pub enum Msg<'a> {
     AutomationPermissions,
     AutomationReadOnly,
     AutomationAllowEdits,
+    AutomationAuto,
     AutomationDeleteConfirm,
     AutomationConfirm,
     AutomationModelHint,

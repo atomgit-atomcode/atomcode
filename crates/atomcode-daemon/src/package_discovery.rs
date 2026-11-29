@@ -48,6 +48,10 @@ pub enum DiscoveryEvent {
         archives: u64,
         skipped: u64,
         truncated: bool,
+        /// Whether the scan root could be listed. False means the scan saw
+        /// nothing because it was not allowed to look, not because there was
+        /// nothing there.
+        root_readable: bool,
     },
     Error {
         message: String,
@@ -104,6 +108,14 @@ fn discover_with_limit(root: &Path, limit: usize, emit: &mut dyn FnMut(Discovery
     let mut found = 0usize;
     let mut truncated = false;
     let mut cancelled = false;
+    // Whether the scan root could be listed at all.
+    //
+    // On Android the root is `/sdcard`, and without `READ_EXTERNAL_STORAGE`
+    // the app may not list it — the scan then finds nothing and reports "0
+    // packages", which reads as "you have no packages" rather than "you are not
+    // allowed to look". Saying so is the difference between a person giving up
+    // and a person granting the permission.
+    let mut root_readable = true;
 
     'scan: while let Some(dir) = stack.pop() {
         directories += 1;
@@ -121,6 +133,9 @@ fn discover_with_limit(root: &Path, limit: usize, emit: &mut dyn FnMut(Discovery
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(_) => {
+                if dir == root {
+                    root_readable = false;
+                }
                 skipped += 1;
                 continue;
             }
@@ -188,6 +203,7 @@ fn discover_with_limit(root: &Path, limit: usize, emit: &mut dyn FnMut(Discovery
             archives,
             skipped,
             truncated,
+            root_readable: root_readable,
         });
     }
 }
