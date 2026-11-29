@@ -422,23 +422,78 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Clauses of the request, each with whether it ended in a question mark. A
-/// start instruction is judged inside its own clause: "开始实现。缓存放哪？" is a
-/// start plus a question, "不开始实现，先讨论设计" is a refusal plus a topic.
-fn clauses(text: &str) -> Vec<(&str, bool)> {
+/// Sentences of the request, each with whether it ended in a question mark.
+/// A dot ends a sentence only before whitespace or the end, so `v1.2` and
+/// `docs/plan.md` stay whole.
+fn sentences(text: &str) -> Vec<(&str, bool)> {
     let mut out = Vec::new();
     let mut from = 0;
-    for (at, ch) in text.char_indices() {
-        if matches!(
-            ch,
-            '。' | '！' | '!' | '；' | ';' | '，' | ',' | '、' | '.' | '?' | '？' | '\n'
-        ) {
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let ends = match ch {
+            '。' | '！' | '!' | '；' | ';' | '?' | '？' | '\n' => true,
+            '.' => chars.peek().is_none_or(|(_, next)| next.is_whitespace()),
+            _ => false,
+        };
+        if ends {
             out.push((&text[from..at], matches!(ch, '?' | '？')));
             from = at + ch.len_utf8();
         }
     }
     out.push((&text[from..], false));
     out
+}
+
+/// Whether a clause defers or conditions the work ("等我确认后", "until I approve").
+fn deferred(clause: &str) -> bool {
+    [
+        "不开始",
+        "不要开始",
+        "别开始",
+        "不实现",
+        "不要实现",
+        "别实现",
+        "先别",
+        "先不",
+        "暂时不",
+        "还不",
+        "不用",
+        "等一下",
+        "等我",
+        "之前",
+        "以前",
+        "前先",
+        "之后再",
+        "以后再",
+        "确认后",
+        "同意后",
+    ]
+    .iter()
+    .any(|word| clause.contains(word))
+        || [
+            "don't",
+            "do not",
+            "not ",
+            "never ",
+            "until ",
+            "before ",
+            "only after",
+            "after i ",
+            "once i ",
+            "wait",
+            "hold off",
+        ]
+        .iter()
+        .any(|word| action_phrase(clause, word))
+}
+
+fn asks(clause: &str) -> bool {
+    ["吗", "如何", "怎么", "是否", "能否", "会不会"]
+        .iter()
+        .any(|word| clause.contains(word))
+        || ["how ", "why ", "what "]
+            .iter()
+            .any(|word| action_phrase(clause, word))
 }
 
 /// What follows the clause's start instruction, if it has one. A reference to
@@ -494,7 +549,7 @@ fn start_instruction(clause: &str) -> Option<&str> {
         for filler in ["来", "去", "直接", "就"] {
             rest = rest.strip_prefix(filler).unwrap_or(rest).trim_start();
         }
-        if let Some(verb) = ["实现", "开发", "执行", "开始", "动手", "做", "写"]
+        if let Some(verb) = ["实现", "开发", "执行", "开始", "动手", "做", "写代码"]
             .iter()
             .find(|verb| rest.starts_with(*verb))
         {
@@ -502,6 +557,44 @@ fn start_instruction(clause: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Whether what a start applies to is a simple edit or a review rather than
+/// building something: "开始做翻译" is, but "开始实现重命名功能" names a feature.
+fn simple_object(after: &str) -> bool {
+    let after = after.trim_start();
+    [
+        "翻译",
+        "总结",
+        "格式化",
+        "重命名",
+        "改名",
+        "改错别字",
+        "错别字",
+        "评审",
+        "审查",
+        "typo",
+        "translation",
+        "translate",
+        "summary",
+        "summarize",
+        "formatting",
+        "format",
+        "renaming",
+        "rename",
+        "review",
+    ]
+    .iter()
+    .find(|word| after.starts_with(*word))
+    .is_some_and(|word| {
+        let object = after[word.len()..].trim_start();
+        ![
+            "功能", "特性", "支持", "模块", "逻辑", "工具", "命令", "接口", "feature", "support",
+            "tool", "command",
+        ]
+        .iter()
+        .any(|noun| object.starts_with(noun))
+    })
 }
 
 /// The person tells the agent to start building what was designed: the turn
@@ -519,86 +612,29 @@ pub fn implementation_task_reason(prompt: &str) -> Result<(), &'static str> {
     }
     // Why the first start clause was passed over, if there was one.
     let mut passed_over = None;
-    for (clause, asked) in clauses(&text) {
-        let Some(after) = start_instruction(clause) else {
-            continue;
-        };
-        let deferred = [
-            "不开始",
-            "不要开始",
-            "别开始",
-            "不实现",
-            "不要实现",
-            "别实现",
-            "先别",
-            "先不",
-            "暂时不",
-            "还不",
-            "不用",
-            "等一下",
-            "等我",
-            "之前",
-            "以前",
-            "前先",
-            "之后再",
-            "以后再",
-        ]
-        .iter()
-        .any(|word| clause.contains(word))
-            || [
-                "don't",
-                "do not",
-                "not ",
-                "never ",
-                "until ",
-                "before ",
-                "only after",
-                "after i ",
-                "once i ",
-                "wait",
-                "hold off",
-            ]
-            .iter()
-            .any(|word| action_phrase(clause, word));
-        if deferred {
-            passed_over.get_or_insert("not_yet");
-            continue;
+    for (sentence, asked) in sentences(&text) {
+        let clauses: Vec<&str> = sentence.split(['，', ',', '、']).collect();
+        for (at, clause) in clauses.iter().enumerate() {
+            let Some(after) = start_instruction(clause) else {
+                continue;
+            };
+            // What leads up to the start limits it ("等我确认后，再开始实现");
+            // what follows it is a separate instruction ("开始实现，不用写测试").
+            let leading = &clauses[..=at];
+            if leading.iter().any(|clause| deferred(clause)) {
+                passed_over.get_or_insert("not_yet");
+                continue;
+            }
+            if asked || leading.iter().any(|clause| asks(clause)) {
+                passed_over.get_or_insert("question");
+                continue;
+            }
+            if simple_object(after) {
+                passed_over.get_or_insert("simple_task");
+                continue;
+            }
+            return Ok(());
         }
-        let question = asked
-            || ["吗", "如何", "怎么", "是否", "能否", "会不会"]
-                .iter()
-                .any(|word| clause.contains(word))
-            || ["how ", "why ", "what "]
-                .iter()
-                .any(|word| action_phrase(clause, word));
-        if question {
-            passed_over.get_or_insert("question");
-            continue;
-        }
-        // Only what the start applies to: "开始实现自动重命名功能" is a feature
-        // that renames, "开始做翻译" is a translation.
-        let after = after.trim_start();
-        if [
-            "翻译",
-            "总结",
-            "格式化",
-            "重命名",
-            "改名",
-            "改错别字",
-            "错别字",
-            "typo",
-            "translat",
-            "summar",
-            "renam",
-            "format",
-        ]
-        .iter()
-        .any(|word| after.starts_with(word))
-        {
-            passed_over.get_or_insert("simple_task");
-            continue;
-        }
-        return Ok(());
     }
     Err(passed_over.unwrap_or("no_confident_match"))
 }
@@ -812,6 +848,12 @@ mod tests {
             "开始实现自动重命名功能",
             "按设计文档实现",
             "就按这个方案来实现吧",
+            "开始实现重命名功能",
+            "Start implementing rename support",
+            // What follows the start does not limit it; a dot inside a name
+            // is not the end of a sentence.
+            "开始实现，不用写测试",
+            "Go ahead and implement docs/plan.md now",
         ] {
             assert_eq!(implementation_task_reason(text), Ok(()), "{text}");
         }
@@ -838,6 +880,14 @@ mod tests {
             "Don't begin implementing until I approve.",
             "Start implementing only after I approve",
             "开始做翻译",
+            // A condition before the comma limits the start after it.
+            "等我确认后，再开始实现。",
+            "Only after I approve, start implementing.",
+            // The question mark belongs to the whole sentence, version and all.
+            "Could you start implementing v1.2?",
+            "可以开始实现 v1.2 吗？",
+            "按方案写评审意见。",
+            "开始做评审",
         ] {
             assert!(implementation_task_reason(text).is_err(), "{text}");
         }
