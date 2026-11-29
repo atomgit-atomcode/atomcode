@@ -13,7 +13,7 @@
 //! share an id: a tree that has both, and then loses one, must still be able
 //! to tell the model about `/work`.
 
-use atomcode_harness::seams::OperationsSvc;
+use atomcode_harness::seams::{Aspect, OperationsSvc};
 use atomcode_harness::{bundle, plugins};
 use atomcode_plexus::{App, ConfigTree, Layer};
 
@@ -76,6 +76,15 @@ async fn start() -> App {
     app
 }
 
+/// What the rows say about themselves.
+fn said(app: &App) -> String {
+    let ctx = app.context();
+    ctx.service::<OperationsSvc>()
+        .unwrap()
+        .render(Aspect::Operations, &ctx)
+        .join("\n")
+}
+
 /// The topic ids the rows registered under.
 fn topics(app: &App) -> Vec<String> {
     let mut ids = app.context().service::<OperationsSvc>().unwrap().ids();
@@ -93,6 +102,9 @@ fn shell_topics(app: &App) -> Vec<String> {
 
 /// The two shell rows' topics.
 const SHELL_TOPICS: &[&str] = &["tool-bash", "tool-bash-world"];
+
+/// The sentence both shell rows make about background jobs.
+const ADVICE: &str = "BACKGROUND JOBS";
 
 /// One row leaving takes away **its own** words, not the other's.
 ///
@@ -129,6 +141,15 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
         registered,
         vec!["tool-bash"],
         "the row that left took its own topic with it, and the survivor kept its own"
+    );
+    // **And the survivor's words are still in front of the model.** A topic
+    // id that is registered but says nothing would pass the assertions above
+    // while the model learns nothing about `/work` — which is the failure this
+    // whole file exists to catch.
+    let said = said(&app);
+    assert!(
+        said.contains(ADVICE),
+        "the row that stayed still says it:\n{said}"
     );
 }
 

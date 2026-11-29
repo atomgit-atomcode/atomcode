@@ -177,25 +177,46 @@ struct OutputWindow {
 /// most 4 bytes, so at most 3 of them can end up before the window.
 const CUT_FRAGMENT_BYTES: usize = 3;
 
+/// Whether a byte continues a character rather than starting one.
+///
+/// A character is a lead byte followed by continuation bytes, and a
+/// continuation byte is the one whose top two bits are `10`. So the first
+/// byte of a window says whether the window starts on a character boundary.
+fn is_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
+}
+
 /// Decode a window, starting where the text really starts.
 ///
-/// The window may start in the middle of a character, and a lossy decode says
-/// so with a replacement character at the front — one per invalid byte, so a
-/// character cut in three can leave three of them. Counting them and cutting
-/// that many off would be guessing.
+/// The window may start in the middle of a character — cut by the window
+/// itself, or by the retention that keeps only the last bytes of a long
+/// output. A lossy decode says so with a replacement character at the front,
+/// and the job's own output never begins that way.
 ///
-/// Instead the window is **started earlier** until the text begins with a real
-/// character: the bytes before it are tried one, two and three at a time (a
-/// UTF-8 character is at most 4 bytes, so a cut leaves at most 3 behind), and
-/// the first candidate whose decode starts with a character is the one the
-/// text really begins with.
+/// So the question is not "does the decode start with a replacement
+/// character" but "**does the window start inside a character**" — and the
+/// window's first byte answers that: a continuation byte means the window
+/// starts mid-character.
 ///
-/// If no candidate works, the replacement character was the job's own — a job
-/// really can write a byte that decodes to nothing — and it stays: it is
-/// output, not a fragment of the cut.
+/// When it does, the window is **started earlier** until the text begins with
+/// a real character: the bytes before it are tried one, two and three at a
+/// time (a character is at most 4 bytes, so a cut leaves at most 3 behind),
+/// and the first candidate whose decode starts with a character is the one the
+/// text really begins with. The first is the right one: a character is
+/// self-synchronising, so the lead byte the walk finds is the lead of the very
+/// character the window cut into.
+///
+/// When no earlier start can be made — the lead byte is gone, cut by the
+/// retention — the replacement characters at the head are that cut's doing and
+/// not the job's output, so they go.
 fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
     let text = super::sanitize_terminal_output(&world.decode(window));
-    if before.is_empty() || !text.starts_with('\u{FFFD}') {
+    let Some(&first) = window.first() else {
+        return text;
+    };
+    if !is_continuation(first) {
+        // The window starts on a character boundary: whatever the decode says
+        // is the job's own output.
         return text;
     }
     for k in 1..=before.len().min(CUT_FRAGMENT_BYTES) {
@@ -209,9 +230,9 @@ fn decode_window(world: &dyn Shell, before: &[u8], window: &[u8]) -> String {
             return wider;
         }
     }
-    // No earlier start makes sense: the replacement character was the job's
-    // own.
-    text
+    // The lead byte is gone — the retention cut it, not this window — so the
+    // replacement characters at the head are that cut's doing.
+    text.trim_start_matches('\u{FFFD}').to_owned()
 }
 
 /// The last `chars` characters of a job's output, decoded with its world's
@@ -958,6 +979,20 @@ async fn reader_task(
                 }
             }
         }
+    }
+    // **A kill that arrived while we were draining was never consumed.**
+    // The drain is a window in which the reader is not looking at the kill
+    // channel: the message sits in the queue, the drain finishes, and the
+    // reader ends — dropping the message with it. Whoever sent it has
+    // already taken the job out of the table, so nothing else will ever look:
+    // the tree it meant to stop keeps running with nobody able to reach it.
+    //
+    // So the queue is drained here, before this reader ends. A kill that is
+    // pending is applied — the tree goes down even though the shell already
+    // did.
+    if !killed && kill_rx.try_recv().is_ok() {
+        killed = true;
+        process.kill().await;
     }
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);

@@ -349,11 +349,16 @@ pub enum HostCommand {
     /// The sessions kept running out of view, in the order they were put there.
     /// A front end numbers them in this order.
     BackgroundSessions,
-    /// The shell jobs running in the background, as the host holds them now.
+    /// The shell jobs the host holds, as it holds them now.
     ///
     /// **Not the sessions above.** A background *session* is a conversation
-    /// out of view; a background *job* is a command still going. `/bg` is the
-    /// first, `/work` the second.
+    /// out of view; a background *job* is a command the agent started. `/bg`
+    /// is the first, `/work` the second.
+    ///
+    /// **Not only the running ones.** A job that has ended but that nobody
+    /// collected is still here — each one says which state it is in
+    /// ([`BackgroundJob::state`]), and a shell that exited while something it
+    /// started still runs says so ([`BackgroundJob::left_running`]).
     ///
     /// The host owns the table: which jobs exist, what each one is doing and
     /// what it wrote are facts about the host's own processes, and no front
