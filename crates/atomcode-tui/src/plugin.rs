@@ -7559,6 +7559,9 @@ impl Tui {
             // saying so, one Enter from asking it twice.
             if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. })) {
                 host.moment.write().expect("moment poisoned").interrupted = false;
+                // The turn leaves no mark of its own, so say for a moment what
+                // happened: without it the stop read as a key that did nothing.
+                host.say(t(Msg::PromptRetracted), false);
                 if let Some(keys) = keys {
                     let _ = keys.send(Wake::Fact);
                 }

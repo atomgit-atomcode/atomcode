@@ -1864,6 +1864,9 @@ pub enum Msg<'a> {
         n: usize,
     },
     LiveWaiting,
+    /// [`Msg::LiveWaiting`] after a stretch with nothing arriving: the same
+    /// words, plus how to stop if the wait is not worth it.
+    LiveWaitingLong,
     LiveThinking,
     LiveThinkingReceiving,
     LiveRetryWait {
@@ -2522,6 +2525,8 @@ pub enum Msg<'a> {
     },
     FollowUpNone,
     FollowUpCleared,
+    /// A stop before the model answered took the message back into the field.
+    PromptRetracted,
     FollowUpLeadOnly,
     /// The row under an empty composer offering what might be said next. It
     /// names the key, because a dim line with no key on it reads as a label.
