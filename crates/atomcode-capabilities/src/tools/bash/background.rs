@@ -2746,10 +2746,17 @@ mod store_tests {
     /// The list is an index and carries no output; the detail is where a
     /// job's tail is decoded — which is the reason a person asks about one job
     /// rather than the list.
+    ///
+    /// **The fixture is not ASCII.** A tail taken on a byte boundary would cut
+    /// a multi-byte character in half, so the count that matters is the
+    /// character count, not the byte count — and only a fixture that is wider
+    /// than one byte per character can tell the two apart.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn the_list_carries_no_output_and_the_detail_does() {
         let (id, _process, tx) = running_job("tail -f log").await;
-        let long = "x".repeat(DETAIL_TAIL_CHARS + 4000);
+        // Three bytes per character: a byte-count assertion would pass on a
+        // tail that had been cut mid-character.
+        let long = "写".repeat(DETAIL_TAIL_CHARS + 4000);
         tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
         let tail = wait_for_output(&id).await;
         let listed = list_jobs()
@@ -2762,9 +2769,20 @@ mod store_tests {
             "the list does not decode output"
         );
         assert_eq!(
-            detail.output_tail.len(),
+            detail.output_tail.chars().count(),
             DETAIL_TAIL_CHARS,
             "the detail gives the last {DETAIL_TAIL_CHARS} characters"
+        );
+        assert!(
+            detail
+                .output_tail
+                .is_char_boundary(detail.output_tail.len()),
+            "and it ends on a character boundary"
+        );
+        assert!(
+            detail.output_tail.chars().all(|c| c == '写'),
+            "and it is whole characters, not halves: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
         );
         assert_eq!(tail, detail.output_tail, "and it is the output that landed");
     }

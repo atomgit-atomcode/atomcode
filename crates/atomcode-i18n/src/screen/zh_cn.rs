@@ -664,10 +664,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgSlotsFull { most } => format!("后台已经放了 {most} 个会话,先丢掉一个(/bg drop <N>)").into(),
 
         // ── 后台任务(`/work`:还在跑的命令行) ──
-        Msg::CmdAboutWork => "后台任务:还在跑的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
-        Msg::CmdTakesWork => "[see <任务> | drop <任务>]".into(),
-        Msg::WorkUsage => "用法:/work · /work see <任务> · /work drop <任务>".into(),
-        Msg::WorkEmpty => "没有后台任务在跑".into(),
+        Msg::CmdAboutWork => "后台进程:还在跑的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
+        Msg::CmdTakesWork => "[see <进程> | drop <进程>]".into(),
+        Msg::WorkUsage => "用法:/work · /work see <进程> · /work drop <进程>".into(),
+        Msg::WorkEmpty => "没有后台进程在跑".into(),
         Msg::WorkRow { job_id, command, state } => format!("{job_id} · {state} · {command}").into(),
         Msg::WorkStateRunning => "在跑".into(),
         Msg::WorkStateExited { code } => format!("已退出({code})").into(),
@@ -677,7 +677,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
         Msg::WorkDropped { job_id } => format!("{job_id} 已丢弃 —— 已通知它那棵进程树停止").into(),
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 早就结束了,没什么可停的").into(),
-        Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("没有后台进程「{job_id}」").into(),
 
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以
         // 人的口吻说出来的。要不要接着核实,由那段对话自己看上下文决定。

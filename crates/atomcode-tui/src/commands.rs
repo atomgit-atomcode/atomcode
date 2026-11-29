@@ -883,7 +883,11 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     };
                     if !job.output_tail.is_empty() {
                         said.push_str("\n\n");
-                        said.push_str(&job.output_tail);
+                        // The same fence the command went through: a job's
+                        // output is foreign text like any other, and the
+                        // screen's last line of defence is here rather than
+                        // in whoever produced it.
+                        said.push_str(&crate::text::for_buffer(&job.output_tail));
                     }
                     Outcome::Said(said)
                 }
@@ -8235,7 +8239,8 @@ mod tests {
                         state: atomcode_host_api::BackgroundJobState::Running,
                         started_at: 0,
                         left_running: false,
-                        output_tail: "Compiling".into(),
+                        // The list is an index: it carries no output.
+                        output_tail: String::new(),
                     },
                     atomcode_host_api::BackgroundJob {
                         job_id: "bg-2".into(),
@@ -8356,6 +8361,38 @@ mod tests {
             !said.contains('\x1b'),
             "no escape reaches the screen: {said:?}"
         );
+    }
+
+    /// The output goes through the same fence as the command: a job's output
+    /// is foreign text like any other, and the screen's last line of defence
+    /// is here rather than in whoever produced it.
+    #[tokio::test]
+    async fn work_see_does_not_show_the_escapes_inside_the_output() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-7".into(),
+                    command: "cargo build".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: "\x1b[32mCompiling\x1b[0m".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-7", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("Compiling"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
     }
 
     /// No job at all is said as such — not an empty list that reads like a
