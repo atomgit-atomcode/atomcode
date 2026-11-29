@@ -17,6 +17,12 @@
 #   ZIG=/path/to/zig gates/linux-check.sh              # crates: default set
 #   ZIG=/path/to/zig gates/linux-check.sh -p atomcode-tui
 #
+# This is a **local pre-flight for Windows/macOS checkouts**. It is deliberately
+# not a CI step: CI runs on `ubuntu-latest`, where `cargo check --workspace
+# --all-targets` already compiles every `cfg(unix)` path natively, so running
+# this there would re-check what the compile job just proved. What it buys is the
+# same answer *before* a push, on the hosts that cannot produce it themselves.
+#
 # Zig itself is NOT vendored: download it from https://ziglang.org/download/.
 set -euo pipefail
 
