@@ -252,7 +252,21 @@ fn write_lines(path: &Path, lines: &[String]) -> anyhow::Result<()> {
     body.push('\n');
     {
         use std::io::Write;
-        let mut file = std::fs::File::create(&staging)?;
+        // `create_new`, not `create`: the staging name is predictable, and
+        // `create` follows a pre-planted symlink — which would write the token
+        // wherever that link points instead of into this directory. A leftover
+        // from an interrupted write is ours to remove (the name is derived from
+        // our own target), so one retry is enough.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = match options.open(&staging) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&staging)?;
+                options.open(&staging)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         restrict_permissions(&staging)?;
         file.write_all(body.as_bytes())?;
         // A token file that exists but is empty is a credential that silently
