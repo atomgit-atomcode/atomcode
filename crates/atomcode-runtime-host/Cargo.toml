@@ -1,0 +1,46 @@
+[package]
+name = "atomcode-runtime-host"
+version.workspace = true
+edition = "2021"
+description = "The host-side adapter that puts a coding runtime behind the front-end contracts (docs/adr/0021 §5)"
+publish = false
+
+# Host layer (`docs/architecture-target.md` §2.4): it may depend on anything in
+# the tree, and nothing in the tree may depend on it except a host. It exists so
+# the daemon can answer `HostCommand` without depending on the CLI: the adapter
+# used to live in the CLI binary, which the daemon cannot see.
+#
+# Two things are deliberately NOT direct dependencies:
+# - `atomcode-daemon`: the daemon will embed this adapter, so the arrow must not
+#   point back. What the adapter needed from it (the provider fingerprint) moved
+#   to `atomcode-config`; the catalog-resume preparation is a `HostServices`
+#   method the host supplies.
+# - `atomcode-tui`: a screen is not a layer this adapter may reach. The two pure
+#   helpers it used moved to `atomcode-i18n` and `atomcode-capabilities`.
+[dependencies]
+atomcode-auth = { path = "../atomcode-auth" }
+atomcode-capabilities = { path = "../atomcode-capabilities", features = [
+    "session",
+    "tools",
+    "mcp",
+    "skills",
+    "instructions",
+    "memory",
+    "notify",
+    "cc-hooks",
+    "migration",
+    "plugin",
+] }
+atomcode-coding = { path = "../atomcode-coding" }
+atomcode-config = { path = "../atomcode-config" }
+atomcode-harness = { path = "../atomcode-harness" }
+atomcode-host-api = { path = "../atomcode-host-api" }
+atomcode-i18n = { path = "../atomcode-i18n" }
+atomcode-kernel = { path = "../atomcode-kernel" }
+async-trait = "0.1"
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

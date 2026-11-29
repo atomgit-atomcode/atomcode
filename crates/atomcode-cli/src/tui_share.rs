@@ -28,16 +28,13 @@ use atomcode_daemon::live_hub::LiveBinding;
 
 /// 活着的那个 runtime,照共享要用的样子。
 ///
+/// 定义随宿主实现搬到了 `atomcode-runtime-host`——daemon 也要实现它,而它不能
+/// 依赖 CLI。这里只转发,共享层的调用点不变。
+///
 /// 由 `crate::host::connect` 在接上时交过来:句柄不在宿主契约里(它是产品的东西),
 /// 而共享要的正是它——hub 拿着它才能把网页发来的话派进来。会话 id 要**每次现问**,
 /// 不能记下来:`/clear`、`/resume` 都会换会话,记住的那个共享出去就是另一段对话。
-pub trait Live: Send + Sync {
-    fn runtime_id(&self) -> usize;
-    fn provider_info(&self) -> Result<(String, String), String>;
-    fn handle(&self) -> CodingRuntimeHandle;
-    fn session(&self) -> String;
-    fn working_dir(&self) -> std::path::PathBuf;
-}
+pub use atomcode_runtime_host::Live;
 
 fn live() -> &'static Mutex<Option<Arc<dyn Live>>> {
     static LIVE: OnceLock<Mutex<Option<Arc<dyn Live>>>> = OnceLock::new();
