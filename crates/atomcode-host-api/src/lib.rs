@@ -1601,7 +1601,8 @@ pub struct BackgroundJob {
     /// The command as it was given, unchanged.
     pub command: String,
     pub state: BackgroundJobState,
-    /// When it started. Unix milliseconds.
+    /// When it started. Unix milliseconds. `0` means the host recorded no
+    /// time — a front end then omits it rather than drawing a made-up one.
     pub started_at: u64,
     /// The shell exited but something it started still holds its output open.
     #[serde(default)]

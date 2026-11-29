@@ -870,9 +870,13 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // is where the whole command belongs, so unlike the list
                     // row it is not squeezed onto one line.
                     let command = crate::text::for_buffer(&job.command);
+                    // The id goes through the same fence as the command: it is
+                    // foreign text like any other, and the list row already
+                    // refuses to let it escape onto the screen.
+                    let job_id = crate::text::for_buffer(&job.job_id);
                     let mut said = match crate::content::clock_of_with_date(job.started_at) {
                         Some(started) => t(Msg::WorkDetail {
-                            job_id: &job.job_id,
+                            job_id: &job_id,
                             command: &command,
                             state: &state,
                             started: &started,
@@ -882,7 +886,7 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         // out entirely rather than print a bare dash after a
                         // word that promises a time.
                         None => t(Msg::WorkDetailUntimed {
-                            job_id: &job.job_id,
+                            job_id: &job_id,
                             command: &command,
                             state: &state,
                         })
@@ -902,9 +906,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 // The list is a snapshot: the model's `bash_poll` or another
                 // `/work drop` may have taken this one since. Say that the
                 // job is gone — the session has nothing to do with it.
-                Err(HostError::NotFound) => {
-                    Outcome::Refused(t(Msg::WorkNoSuchJob { job_id }).into_owned())
-                }
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t(Msg::WorkNoSuchJob {
+                        job_id: &crate::text::for_buffer(job_id),
+                    })
+                    .into_owned(),
+                ),
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
@@ -921,6 +928,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 .await
             {
                 Ok(HostReply::BackgroundJobDropped { job_id, stopped }) => {
+                    // The same fence the list row and the detail put it
+                    // through: an id is foreign text like any other.
+                    let job_id = crate::text::for_buffer(&job_id);
                     Outcome::Said(if stopped {
                         t(Msg::WorkDropped { job_id: &job_id }).into_owned()
                     } else {
@@ -928,9 +938,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     })
                 }
                 Ok(other) => Outcome::Refused(format!("{other:?}")),
-                Err(HostError::NotFound) => {
-                    Outcome::Refused(t(Msg::WorkNoSuchJob { job_id }).into_owned())
-                }
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t(Msg::WorkNoSuchJob {
+                        job_id: &crate::text::for_buffer(job_id),
+                    })
+                    .into_owned(),
+                ),
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
@@ -8401,6 +8414,42 @@ mod tests {
             "no escape reaches the screen: {said:?}"
         );
         assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The three states, each in its own words — and the leftover child
+    /// spelled out, since that is the fact the whole view exists for.
+    #[test]
+    fn a_job_says_which_state_it_is_in() {
+        let job = |state, left_running: bool| atomcode_host_api::BackgroundJob {
+            job_id: "bg-1".into(),
+            command: "cargo build".into(),
+            state,
+            started_at: 0,
+            left_running,
+            output_tail: String::new(),
+        };
+        use atomcode_host_api::BackgroundJobState as S;
+        assert_eq!(
+            work_state_words(&job(S::Running, false)),
+            t(Msg::WorkStateRunning)
+        );
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 3 }, false)),
+            t(Msg::WorkStateExited { code: 3 })
+        );
+        assert_eq!(
+            work_state_words(&job(S::Killed, false)),
+            t(Msg::WorkStateKilled)
+        );
+        // The leftover child says so on top of the state, not instead of it.
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 0 }, true)),
+            format!(
+                "{} {}",
+                t(Msg::WorkStateExited { code: 0 }),
+                t(Msg::WorkLeftRunning)
+            )
+        );
     }
 
     /// No job at all is said as such — not an empty list that reads like a

@@ -78,6 +78,9 @@ const ADVICE: &str = "BACKGROUND JOBS";
 /// that then loses one must still be able to tell the model about `/work` —
 /// under a shared id, the row that left took the surviving row's sentence
 /// with it, and the model stopped being told.
+///
+/// The row that leaves here is the **world** one, so the survivor is the
+/// local one.
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it() {
     let mut app = start().await;
@@ -108,7 +111,7 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
     );
 }
 
-/// The other direction: the row that stayed is the **local** one.
+/// The other direction: the row that stayed is the **world** one.
 ///
 /// Without this, a fix that simply deleted the advice from one row would
 /// pass — the surviving row would keep saying it, and the model would never

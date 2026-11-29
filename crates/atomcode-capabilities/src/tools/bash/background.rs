@@ -139,25 +139,49 @@ fn tail_of(text: &str, tail_chars: usize) -> String {
     text.chars().skip(count - tail_chars).collect()
 }
 
-/// The raw bytes worth decoding for a `chars`-long preview: at most
+/// The raw bytes worth decoding first for a `chars`-long tail: at most
 /// `4 * chars + a little margin`, because UTF-8 spends at most 4 bytes per
-/// character. The retained output window is up to `MAX_OUTPUT_BYTES` (256 KiB),
-/// so copying and decoding all of it to keep [`DETAIL_TAIL_CHARS`] characters
-/// would be far more work than the answer needs.
+/// character.
 ///
-/// The cut may land mid-sequence, in which case decoding yields at most one
-/// replacement character — or one dropped byte for a double-byte code page — at
-/// the front. That fragment is at the front, not in the answer: `tail_of` keeps
-/// the last `chars` characters, so it skips past whatever the cut disturbed.
+/// **A starting point, not the answer.** Terminal escapes are removed *after*
+/// decoding, so a window full of them decodes to fewer characters than its
+/// length suggests — and the answer would then be shorter than the tail it
+/// promises. [`tail_text`] widens the window and tries again when that
+/// happens, so the answer really is the last `chars` characters whenever the
+/// retained output holds them.
+fn tail_window_bytes(chars: usize) -> usize {
+    chars.saturating_mul(4).saturating_add(64)
+}
+
+/// The last `chars` characters of a job's output, decoded with its world's
+/// code page and stripped of terminal escapes.
 ///
-/// **The window can decode to fewer characters than asked for, in one case.**
-/// A cut that lands inside a terminal escape sequence eats the rest of that
-/// sequence with it, so escape-dense output can come out shorter than the tail
-/// it should be. The answer is then short, not garbled — what is missing was
-/// escape sequence, not text.
-fn tail_window(raw: &[u8], chars: usize) -> &[u8] {
-    let keep = chars.saturating_mul(4).saturating_add(64);
-    &raw[raw.len().saturating_sub(keep)..]
+/// The window starts at [`tail_window_bytes`] and widens when the decoded
+/// text comes out short — which happens when the window held escape
+/// sequences rather than text. What is missing then was escape sequence, not
+/// words, so widening is what puts the words back.
+///
+/// The bytes are copied a window at a time rather than all at once, so the
+/// store's lock is held briefly even when the answer needs several rounds.
+fn tail_text(world: &dyn Shell, job_id: &str, chars: usize) -> String {
+    let mut keep = tail_window_bytes(chars);
+    loop {
+        let (window, total) = {
+            let guard = store().lock().unwrap();
+            let Some(job) = guard.get(job_id) else {
+                return String::new();
+            };
+            let output = job.shared.output.lock().unwrap();
+            let raw = &output.tail;
+            (raw[raw.len().saturating_sub(keep)..].to_vec(), raw.len())
+        };
+        let text = super::sanitize_terminal_output(&world.decode(&window));
+        let tail = tail_of(&text, chars);
+        if tail.chars().count() >= chars || keep >= total {
+            return tail;
+        }
+        keep = keep.saturating_mul(4).min(total);
+    }
 }
 
 /// Wall-clock now, in unix milliseconds — what a person reads as "when".
@@ -655,7 +679,7 @@ pub fn list_jobs() -> Vec<JobInfo> {
 /// One job, with its output.
 pub fn job_detail(job_id: &str) -> Option<JobInfo> {
     // The lock is held only long enough to copy, never while decoding.
-    let (command, state, started_at_ms, left_running, world, tail) = {
+    let (command, state, started_at_ms, left_running, world) = {
         let guard = store().lock().unwrap();
         let job = guard.get(job_id)?;
         // Bind before the block ends: the tuple holds temporaries (the status
@@ -667,23 +691,16 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
             job.started_at_ms,
             job.shared.left_running(),
             Arc::clone(&job.world),
-            // Copy only the window the answer needs — never the whole retained
-            // tail — while the lock is held.
-            {
-                let output = job.shared.output.lock().unwrap();
-                tail_window(&output.tail, DETAIL_TAIL_CHARS).to_vec()
-            },
         );
         taken
     };
-    let text = super::sanitize_terminal_output(&world.decode(&tail));
     Some(JobInfo {
         job_id: job_id.to_owned(),
         command,
         state,
         started_at_ms,
         left_running,
-        output_tail: tail_of(&text, DETAIL_TAIL_CHARS),
+        output_tail: tail_text(world.as_ref(), job_id, DETAIL_TAIL_CHARS),
     })
 }
 
@@ -2698,36 +2715,74 @@ mod store_tests {
     }
 
     /// The window between the shell exiting and the reader finishing its
-    /// drain. Inside it, `left_running` still reads false — it is only set
-    /// once the drain has timed out — so a child of the job may still be
-    /// running and holding the port while the table says nothing about it.
+    /// drain. Inside it, the job is not finished yet, so a drop must still go
+    /// out: a child of the job may still be running and holding the port
+    /// while the table says nothing about it.
     ///
-    /// A drop must still go out: skipping it there would leave that child
-    /// running with nobody able to reach it, which is the one thing this
-    /// command exists to prevent.
+    /// **The window is entered for real.** The process is gone but the pipes
+    /// it left are open, so the reader waits out its drain and then reports
+    /// that something is still running behind the shell — that is the state
+    /// the drop has to survive. The test waits for that report rather than
+    /// assuming it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_in_the_exit_window_still_stops_the_tree() {
         let (id, process, _tx) = running_job("server &").await;
-        // The window, for real: the process is gone but the pipes it left are
-        // still open, so the reader is waiting out its drain — `finished` is
-        // not set and `left_running` is still false. That is the state the
-        // test is named after.
+        // The process is gone; the pipes it left are not.
         process.exited.cancel();
+        // Let the reader reach its drain timeout and then move past it, so it
+        // reports the leftover. The order matters: the reader has to be
+        // waiting on the grace period before the clock moves, or the grace
+        // period starts after the clock has already gone past it.
+        for _ in 0..1_000 {
+            let (finished, left_running) = {
+                let guard = store().lock().unwrap();
+                let job = guard.get(&id).expect("the job is on the list");
+                (
+                    job.shared.finished.load(Ordering::Acquire),
+                    job.shared.left_running(),
+                )
+            };
+            if left_running {
+                assert!(!finished, "the reader has not finished: the window is open");
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(POST_EXIT_DRAIN_GRACE).await;
+        }
+        let left_running = store()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .expect("the job is on the list")
+            .shared
+            .left_running();
         assert!(
-            !store()
-                .lock()
-                .unwrap()
-                .get(&id)
-                .expect("the job is on the list")
-                .shared
-                .finished
-                .load(Ordering::Acquire),
-            "the reader has not finished yet"
+            left_running,
+            "the reader reported the leftover: the window is the one under test"
         );
+        // The tree is still ours to stop, so the drop must still go out.
         assert_eq!(
             drop_job(&id),
             Some(DropOutcome::Dropped),
-            "the child may still be running, so the tree is still ours to stop"
+            "the child is still running, so the tree is still ours to stop"
+        );
+        // And it really was stopped: the reader's kill reached the tree.
+        //
+        // **By polling, not by a timeout.** This test runs on a paused clock
+        // and has already moved that clock forward past the drain grace, so
+        // any wall-clock deadline here would already have expired. And the
+        // reader is on its own task: the kill is *queued* when `drop_job`
+        // returns, so the test has to let the reader pick it up before it can
+        // ask whether the tree was stopped.
+        for _ in 0..1_000 {
+            if process.finish.is_cancelled() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            process.finish.is_cancelled(),
+            "the kill reached the process it was told to stop"
         );
     }
 
@@ -2750,17 +2805,23 @@ mod store_tests {
 
     /// Wait until the reader has taken the output the test sent.
     ///
-    /// **Not a single `yield_now`.** The reader runs on its own task, so how
-    /// far the test has yielded when the chunk lands is the scheduler's
-    /// business, not the test's — an assertion that depended on that would
-    /// fail now and then for no reason. This waits for the fact instead, and
-    /// fails loudly if it never comes.
-    async fn wait_for_output(id: &str) -> String {
+    /// **Not a single `yield_now`, and not the function under test.** The
+    /// reader runs on its own task, so how far the test has yielded when the
+    /// chunk lands is the scheduler's business — and asking `job_detail`
+    /// whether the output is there would be asking the very function this
+    /// file is testing. This waits for the *buffer* to hold the bytes, which
+    /// is the fact the reader produces.
+    async fn wait_for_output(id: &str) {
         for _ in 0..1_000 {
-            if let Some(detail) = job_detail(id) {
-                if !detail.output_tail.is_empty() {
-                    return detail.output_tail;
-                }
+            let taken = {
+                let guard = store().lock().unwrap();
+                guard
+                    .get(id)
+                    .map(|job| job.shared.output.lock().unwrap().total)
+                    .unwrap_or(0)
+            };
+            if taken > 0 {
+                return;
             }
             tokio::task::yield_now().await;
         }
@@ -2782,7 +2843,7 @@ mod store_tests {
         // tail that had been cut mid-character.
         let long = "写".repeat(DETAIL_TAIL_CHARS + 4000);
         tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
-        let tail = wait_for_output(&id).await;
+        wait_for_output(&id).await;
         let listed = list_jobs()
             .into_iter()
             .find(|job| job.job_id == id)
@@ -2807,6 +2868,13 @@ mod store_tests {
             "and no fragment of a cut character leads it: {:?}",
             detail.output_tail.chars().take(3).collect::<String>()
         );
-        assert_eq!(tail, detail.output_tail, "and it is the output that landed");
+        // The tail is the *end* of what the job wrote — not just any
+        // `DETAIL_TAIL_CHARS` characters. The fixture wrote more than that,
+        // so the answer must be the last ones.
+        assert_eq!(
+            detail.output_tail,
+            "写".repeat(DETAIL_TAIL_CHARS),
+            "and it is the tail of what landed"
+        );
     }
 }
