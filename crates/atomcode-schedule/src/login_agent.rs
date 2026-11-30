@@ -302,11 +302,21 @@ impl RunKey {
         format!("AtomCode-{}", self.name)
     }
 
-    /// The command line stored in the key: every word double-quoted.
+    /// Windows reads at most this many characters of a `Run` value.
+    const MAX_COMMAND_LINE: usize = 260;
+
+    /// The command line stored in the key: the program always quoted, an
+    /// argument only when it holds a space or is empty (every character counts
+    /// against [`Self::MAX_COMMAND_LINE`]).
     fn command_line(spec: &AgentSpec) -> String {
         let mut line = format!("\"{}\"", spec.program.to_string_lossy());
         for arg in &spec.args {
-            line.push_str(&format!(" \"{arg}\""));
+            if arg.is_empty() || arg.contains([' ', '\t']) {
+                line.push_str(&format!(" \"{arg}\""));
+            } else {
+                line.push(' ');
+                line.push_str(arg);
+            }
         }
         line
     }
@@ -317,6 +327,14 @@ impl LoginAgent for RunKey {
     /// Registers the entry only. Starting it now is the installer's job: the
     /// key is read at logon and there is no service manager to ask.
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
+        let command = Self::command_line(spec);
+        let length = command.chars().count();
+        if length > Self::MAX_COMMAND_LINE {
+            anyhow::bail!(
+                "登录项命令有 {length} 个字符，超过 Windows 的 {} 个字符上限：{command}",
+                Self::MAX_COMMAND_LINE
+            );
+        }
         crate::os::run_checked(
             self.runner.as_ref(),
             "reg",
@@ -328,7 +346,7 @@ impl LoginAgent for RunKey {
                 "/t".into(),
                 "REG_SZ".into(),
                 "/d".into(),
-                Self::command_line(spec),
+                command,
                 "/f".into(),
             ],
         )
@@ -535,17 +553,41 @@ mod tests {
     }
 
     #[test]
-    fn a_run_key_entry_quotes_every_word() {
+    fn a_run_key_entry_quotes_only_what_needs_it() {
         let line = RunKey::command_line(&AgentSpec {
             program: PathBuf::from(r"C:\Users\A B\atomcode.exe"),
-            args: vec!["webui".into(), "--resident-launch".into()],
+            args: vec!["webui".into(), "--resident-launch".into(), "a b".into()],
             env: Vec::new(),
             working_dir: PathBuf::new(),
             log: PathBuf::new(),
         });
         assert_eq!(
             line,
-            r#""C:\Users\A B\atomcode.exe" "webui" "--resident-launch""#
+            r#""C:\Users\A B\atomcode.exe" webui --resident-launch "a b""#
+        );
+    }
+
+    #[test]
+    fn a_run_key_entry_windows_would_cut_short_is_refused() {
+        let runner = Arc::new(Recorder::default());
+        let agent = RunKey {
+            name: "webui".into(),
+            runner: runner.clone(),
+        };
+        let long = format!(r"C:\{}\atomcode.exe", "d".repeat(260));
+        let error = agent
+            .install(&AgentSpec {
+                program: PathBuf::from(long),
+                args: vec!["webui".into()],
+                env: Vec::new(),
+                working_dir: PathBuf::new(),
+                log: PathBuf::new(),
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("260"), "{error}");
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "nothing registered"
         );
     }
 

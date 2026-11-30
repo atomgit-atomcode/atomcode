@@ -65,6 +65,45 @@ fn binary_path() -> PathBuf {
 }
 
 /// The previous binary, kept while a reinstall has not yet come up.
+/// The product directory a service binary belongs to: the binary sits at
+/// `<product>/service/bin/<exe>`. `None` for a binary anywhere else.
+pub fn home_of(binary: &Path) -> Option<PathBuf> {
+    let bin = binary.parent()?;
+    let service = bin.parent()?;
+    (bin.file_name()? == "bin" && service.file_name()? == "service")
+        .then(|| service.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+fn lock_path() -> PathBuf {
+    // Beside the service directory, not in it: uninstall deletes that.
+    user_dir().join("service.lock")
+}
+
+/// Held for a whole install or uninstall. They share the binary, its backup,
+/// `webui.json` and the login item, so two at once would undo each other.
+struct OperationLock(#[allow(dead_code)] std::fs::File);
+
+fn lock_operation() -> anyhow::Result<OperationLock> {
+    lock_operation_at(&lock_path())
+}
+
+fn lock_operation_at(path: &Path) -> anyhow::Result<OperationLock> {
+    use fs2::FileExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.try_lock_exclusive().map_err(|_| {
+        anyhow::anyhow!("另一个 WebUI 常驻服务的安装或卸载正在进行，请等它结束后再试。")
+    })?;
+    Ok(OperationLock(file))
+}
+
 fn backup_path() -> PathBuf {
     binary_path().with_extension("prev")
 }
@@ -117,16 +156,15 @@ fn agent_spec(program: PathBuf, port: u16) -> AgentSpec {
     let user = user_dir();
     // Windows has no service manager here: the `Run` entry starts a launcher
     // that spawns the server without a console window and exits. A `Run`
-    // entry carries no environment, so the product directory goes along as
-    // an argument; otherwise a later login would read the default one.
+    // entry carries no environment; the launcher finds the product directory
+    // from where the binary sits (see [`home_of`]), which keeps the entry
+    // under the 260 characters a `Run` value may hold.
     let args = if cfg!(windows) {
         vec![
             "webui".into(),
             "--resident-launch".into(),
             "--port".into(),
             port.to_string(),
-            "--resident-home".into(),
-            user.to_string_lossy().into_owned(),
         ]
     } else {
         daemon_args(port)
@@ -318,37 +356,52 @@ async fn stop(port: u16) -> bool {
     exited(resident.pid, STOP_GRACE).await
 }
 
-/// Kill processes running the service's copy of the binary, other than this
-/// one. The fallback when a server cannot be asked to stop (no token file, or
-/// it does not answer): on Windows a running copy keeps the file locked.
-fn kill_service_processes() -> usize {
+/// End every process running the service's copy of the binary (other than
+/// this one) and return once none is left. Covers what [`stop`] cannot: no
+/// token file, a server that does not answer. Files are only touched after
+/// this succeeds: on Windows a running copy keeps the file locked, on Unix it
+/// would keep running from a deleted file. Blocking.
+fn end_service_processes() -> anyhow::Result<()> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let Ok(target) = std::fs::canonicalize(binary_path()) else {
-        return 0;
+        // No binary, nothing can be running it.
+        return Ok(());
     };
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
-    );
     let me = sysinfo::get_current_pid().ok();
-    let killed = sys
-        .processes()
-        .iter()
-        .filter(|(pid, _)| Some(**pid) != me)
-        .filter(|(_, p)| {
-            p.exe()
-                .and_then(|exe| std::fs::canonicalize(exe).ok())
-                .is_some_and(|exe| exe == target)
-        })
-        .filter(|(_, p)| p.kill())
-        .count();
-    if killed > 0 {
-        // Give the system a moment to release the executable.
-        std::thread::sleep(Duration::from_millis(500));
+    let deadline = std::time::Instant::now() + STOP_GRACE;
+    let mut sys = System::new();
+    loop {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+        );
+        let left: Vec<_> = sys
+            .processes()
+            .iter()
+            .filter(|(pid, _)| Some(**pid) != me)
+            .filter(|(_, p)| {
+                p.exe()
+                    .and_then(|exe| std::fs::canonicalize(exe).ok())
+                    .is_some_and(|exe| exe == target)
+            })
+            .collect();
+        if left.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let pids: Vec<String> = left.iter().map(|(pid, _)| pid.to_string()).collect();
+            anyhow::bail!(
+                "无法结束运行 {} 的进程（pid {}）",
+                target.display(),
+                pids.join(", ")
+            );
+        }
+        for (_, process) in left {
+            process.kill();
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
-    killed
 }
 
 /// Start `program` as the WebUI server, detached, without a console window,
@@ -464,11 +517,15 @@ async fn ready(port: u16) -> Option<Resident> {
 async fn roll_back(port: u16, previous: Option<Previous>) -> String {
     stop(port).await;
     let restored = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u16>> {
-        kill_service_processes();
+        end_service_processes()?;
         let agent = login_agent::current(AGENT_NAME)?;
         let Some(previous) = previous else {
-            let _ = agent.uninstall();
-            let _ = std::fs::remove_dir_all(service_dir());
+            agent.uninstall()?;
+            match std::fs::remove_dir_all(service_dir()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             return Ok(None);
         };
         if previous.binary_kept {
@@ -505,6 +562,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     if port == 0 {
         anyhow::bail!("常驻服务需要固定端口，不能用 --port 0。");
     }
+    let _lock = lock_operation()?;
     let previous_port = installed_port();
     // Check the port before touching the running service: a reinstall that
     // cannot bind would otherwise have stopped the old one for nothing.
@@ -525,7 +583,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     }
     let had_binary = binary_path().is_file();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Previous>> {
-        kill_service_processes();
+        end_service_processes()?;
         let Some(old) = previous_port else {
             return Ok(None);
         };
@@ -591,6 +649,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
 
 /// `atomcode webui --uninstall-service`.
 pub async fn uninstall() -> anyhow::Result<String> {
+    let _lock = lock_operation()?;
     let port = installed_port().unwrap_or(WEBUI_PORT);
     // Unregister first: a service manager would restart a server killed
     // under it, and on macOS/Linux unregistering also stops it. A failure is
@@ -601,12 +660,23 @@ pub async fn uninstall() -> anyhow::Result<String> {
     .await
     .map_err(anyhow::Error::new)
     .and_then(|r| r);
-    if !stop(port).await {
-        tokio::task::spawn_blocking(kill_service_processes)
-            .await
-            .ok();
-    }
+    stop(port).await;
     let dir = service_dir();
+    tokio::task::spawn_blocking(end_service_processes)
+        .await
+        .map_err(anyhow::Error::new)
+        .and_then(|r| r)
+        .map_err(|error| {
+            error.context(format!(
+                "WebUI 常驻服务仍在运行，没有删除 {}；登录项{}",
+                dir.display(),
+                if unregistered.is_ok() {
+                    "已注销"
+                } else {
+                    "也未能注销"
+                }
+            ))
+        })?;
     let mut attempt = 0;
     loop {
         match std::fs::remove_dir_all(&dir) {
@@ -768,14 +838,30 @@ mod tests {
     fn the_agent_keeps_the_product_directory_it_was_installed_with() {
         let spec = agent_spec(PathBuf::from("/x/atomcode"), 13457);
         let user = user_dir().to_string_lossy().into_owned();
-        assert!(spec.env.contains(&(HOME_ENV.to_string(), user.clone())));
-        if cfg!(windows) {
-            // A `Run` entry has no environment: it travels as an argument.
-            assert!(spec
-                .args
-                .windows(2)
-                .any(|w| w[0] == "--resident-home" && w[1] == user));
-        }
+        assert!(spec.env.contains(&(HOME_ENV.to_string(), user)));
+    }
+
+    #[test]
+    fn the_launcher_finds_the_product_directory_from_where_it_sits() {
+        // A `Run` entry carries no environment: the Windows launcher reads
+        // the product directory off its own path.
+        let home = Path::new("/u/custom home");
+        let binary = home.join("service").join("bin").join("atomcode.exe");
+        assert_eq!(home_of(&binary).as_deref(), Some(home));
+        assert_eq!(home_of(Path::new("/usr/local/bin/atomcode")), None);
+    }
+
+    #[test]
+    fn a_second_install_or_uninstall_waits_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("service.lock");
+        let held = lock_operation_at(&path).expect("first operation takes the lock");
+        let second = lock_operation_at(&path)
+            .err()
+            .expect("second one is refused");
+        assert!(second.to_string().contains("正在进行"), "{second}");
+        drop(held);
+        lock_operation_at(&path).expect("free again once the first is done");
     }
 
     #[test]

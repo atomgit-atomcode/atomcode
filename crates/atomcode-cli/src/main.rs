@@ -886,9 +886,6 @@ enum Commands {
         /// Windows 登录项内部使用：无窗口启动常驻服务后退出
         #[arg(long, hide = true)]
         resident_launch: bool,
-        /// 与 --resident-launch 同用：服务使用的产品目录（Windows 登录项不带环境变量）
-        #[arg(long, hide = true, requires = "resident_launch")]
-        resident_home: Option<std::path::PathBuf>,
     },
     /// Telemetry controls
     Telemetry {
@@ -2127,7 +2124,6 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 uninstall_service,
                 service_status,
                 resident_launch,
-                resident_home,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 use atomcode::webui_service;
@@ -2136,7 +2132,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     .unwrap_or(atomcode_config::distribution::WEBUI_PORT);
                 if resident_launch {
                     let exe = std::env::current_exe()?;
-                    let home = resident_home.unwrap_or_else(|| {
+                    // A `Run` entry carries no environment: the service binary
+                    // sits inside the product directory it belongs to.
+                    let home = webui_service::home_of(&exe).unwrap_or_else(|| {
                         atomcode_coding::config::product_dirs_from_env()
                             .user()
                             .to_path_buf()

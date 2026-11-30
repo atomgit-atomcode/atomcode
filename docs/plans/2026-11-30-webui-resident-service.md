@@ -211,9 +211,19 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
     二进制挪成 `.prev`；以新服务在端口上应答为提交点。之前任何一步失败：有旧服务就把二进制、端口、
     登录项恢复并重新启动它，没有就撤销本次安装。
   - **产品目录**：所有平台都把安装时解析出的产品目录显式写成 `ATOMCODE_HOME`；Windows 的 `Run`
-    项不带环境变量，改为参数 `--resident-home <dir>`，由启动器传给 daemon。
+    项不带环境变量，由启动器从自身位置（`<product>/service/bin/atomcode.exe`）推出产品目录（第三轮
+    去掉了 `--resident-home` 参数，见下）。
   - **`--port 0`**：常驻安装直接拒绝（daemon 会绑随机端口、按实际端口写 token 文件，安装器找不到）；
     前台模式照旧支持。
+- **第三轮审查的修正**：
+  - **互斥**：安装与卸载共用二进制、`.prev` 备份、`webui.json` 和登录项，现在全程持有
+    `<product>/service.lock` 排他锁（在 `service/` 外面，卸载会删那个目录）；第二个操作立即报错退出。
+  - **兜底停服要确认**：没有 token 文件、探测失败或停服超时时按路径结束进程；现在反复结束并检查，
+    直到没有进程在运行服务副本才动文件，5 秒后仍有残留就报错、不删目录（Windows 会锁文件，Unix 会
+    从已删除的文件继续运行）。安装前和回滚时用同一套。
+  - **首装回滚如实报告**：注销登录项或删目录失败不再被吞掉，而是报「撤销时出错」并提示手动清理。
+  - **`Run` 值长度**：Windows 只读 `Run` 值的前 260 个字符。去掉 `--resident-home`，参数只在含空格
+    时加引号；命令仍超过 260 字符就拒绝安装，不写进注册表。
 - 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
 - 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
   （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证
