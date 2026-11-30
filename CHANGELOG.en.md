@@ -28,7 +28,7 @@ For whoever edits this file; this block is never shown.
 
 ### Overview
 
-A security release; everyone should upgrade. Commands that come with a project (`.hooks.json`, and the shell snippets and tool grants of project skills and commands) no longer take effect on their own. Review and authorize them with `atomcode trust`.
+A security release; everyone should upgrade. Commands that come with a project (`.hooks.json`, and the shell snippets and tool grants of project skills and commands) no longer take effect on their own. Review and authorize them with `atomcode trust`. It also fixes a batch of well-scoped everyday defects: first-run provider configuration getting stuck, the WebUI file picker breadcrumb failing with "os error 123" on Windows, copy/paste breaking inside tmux, and streaming calls falsely timing out across machine sleep. Requirements you state in a compaction summary now carry their scope — one-shot requirements are dropped when the task ends, standing ones survive repeated compactions.
 
 ### Changes
 
@@ -37,6 +37,12 @@ A security release; everyone should upgrade. Commands that come with a project (
 - **New `atomcode trust`**: lists what a project wants to run and asks. `--yes` is for automation that has reviewed the files; `--revoke` takes it back.
 - **Skill shell snippets follow Bash deny rules**: a denied command does not run, and what a command prints is only ever text.
 - **A staged upgrade can no longer downgrade**: at startup only a staged version newer than the running one is applied; anything else is discarded. Before, a leftover package could replace a newer, manually installed version at the next launch.
+- **User requirements survive compaction**: Requirements stated by the user are written into the compaction summary with their scope — one-shot requirements are removed when the task ends, standing ones survive repeated compactions.
+- **First-run provider configuration fixes**: First-run configuration puts the cursor on the first provider and Esc can skip the guide; short mode labels match the approval policy, the auto-mode label notes the scheduled-task exception, and frontend tests exit with /quit.
+- **Windows file picker fixes**: Windows path separators are normalized, fixing the "os error 123" breadcrumb error in the WebUI file/directory picker ([#1850](https://atomgit.com/atomgit_atomcode/atomcode/issues/1850)); the picker's selectable state is driven explicitly by successful responses and navigation clears the old state immediately.
+- **tmux copy/paste fixes**: Copy inside tmux is handed to tmux for forwarding, a copy is forwarded to all terminals with multiple clients, remote state follows the currently attached terminal, and Ctrl+V no longer reads the clipboard under a lock.
+- **Other fixes**: Stream timeouts account for machine sleep, so waking no longer fakes a timeout; background review tolerates string scopes and tool failures are no longer misreported as ProviderError; the bash/pwsh tool descriptions state up front that git commit must run as its own call.
+- **Site and docs**: The theme defaults to dark, the workflow timeline became an "error timeline" that compares verification rhythms, the WebUI gained an npx start entry, and the changelog directory scrolling and issue wording were fixed.
 
 ## v5.2.9 (2026-11-26)
 

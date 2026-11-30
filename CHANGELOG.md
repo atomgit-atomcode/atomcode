@@ -26,7 +26,7 @@
 
 ### 概览
 
-安全修复版本，建议所有用户升级。项目自带的命令（`.hooks.json`，以及项目 skill / 命令里的 shell 片段与工具预授权）不再自动生效，须先用 `atomcode trust` 查看并授权。
+安全修复版本，建议所有用户升级。项目自带的命令（`.hooks.json`，以及项目 skill / 命令里的 shell 片段与工具预授权）不再自动生效，须先用 `atomcode trust` 查看并授权。此外还修掉了一批影响面明确的日常缺陷：首次启动 provider 配置被卡住、Windows 上 WebUI 文件选择器面包屑报「os error 123」、tmux 里复制粘贴失效、机器睡眠导致流式假超时；压缩摘要里用户提出的要求现在带适用范围，多次压缩后仍保留、随任务结束移除。
 
 ### 更新内容
 
@@ -35,6 +35,19 @@
 - **新增 `atomcode trust`**：列出项目要运行的命令并询问是否授权；`--yes` 供已审阅的自动化使用，`--revoke` 撤销。
 - **skill 的 shell 片段遵守 Bash 拒绝规则**：被 `deny` 的命令不再执行；命令的输出只作为文字，不会再被当作片段执行。
 - **暂存的升级包不再造成降级**：启动时只应用比当前更新的暂存版本，其余直接丢弃。此前手动安装新版后，遗留的旧暂存包会在下次启动时把它换回旧版。
+- **压缩后用户要求仍保留**：用户提出的要求带适用范围写进压缩摘要——仅限本次的要求随任务结束移除，持续性的要求在多次压缩后仍保留。
+- **首次启动 provider 配置修复**：首次配置光标落在首个服务商，Esc 可跳过引导；模式短文案与审批策略对齐，auto 模式文案注明定时任务变更例外；前端测试改用 /quit 正常退出。
+- **Windows 文件选择器修复**：归一化 Windows 路径分隔符，修复 WebUI 文件/目录选择器点击面包屑报「os error 123」的问题，选择器可选状态改由成功响应显式驱动，导航发起时立即清除旧状态（[#1850](https://atomgit.com/atomgit_atomcode/atomcode/issues/1850)）。
+- **tmux 复制粘贴修复**：tmux 内复制交给 tmux 转发，多客户端时复制转给所有终端，按当前 attach 的终端判断是否远端，修复本机重新 attach 后无法粘贴/复制、Ctrl+V 贴图持锁读剪贴板等问题。
+- **其他修复**：流超时计入机器睡眠时间，睡眠唤醒后不再假超时；后台审查容忍字符串 scope，工具失败不再误报成 ProviderError；bash/pwsh 工具描述提前说明 git commit 要单独执行。
+- **官网与文档**：主题默认深色，工作流程时间线改为「出错时间线」直观对比验证节奏，新增 WebUI 的 npx 启动入口，修复更新日志目录滚动与关联 Issues 文案。
+
+### Issues
+
+本节收录 [v5.2.10 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/1142325?iid=54)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
+
+- [#1849 [共创大赛]-[Feature] TUI无法粘贴密钥 | WebUI在无连通服务方密钥时无法启动 | 互斥](https://atomgit.com/atomgit_atomcode/atomcode/issues/1849)
+- [#1850 [Bug] WebUI 文件选择器在 Windows 下点击面包屑必现报错「os error 123」，且无法选择目录、不支持拖拽上传](https://atomgit.com/atomgit_atomcode/atomcode/issues/1850)
 
 ## v5.2.9 (2026-11-26)
 
