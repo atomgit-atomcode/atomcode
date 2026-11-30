@@ -438,7 +438,9 @@ section{position:relative;padding:150px var(--pad) 0}
 .sf-hd em{flex-basis:100%;font:normal 11px/1.5 var(--mono);color:var(--fg3)}
 .sf-b p{margin:10px 0 18px;font-size:14px;color:var(--fg2);flex:1}
 .sf-act{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.sf-act-web{column-gap:8px}
 .btn.sm{height:38px;padding:0 14px;font-size:13px;border-radius:8px}
+.sf-act-web .btn.sm{padding-inline:10px}
 .lnk{font:12.5px var(--mono);color:var(--fg2);transition:color .2s}.lnk:hover{color:var(--ph)}
 /* 封面：每张卡一幅动态图 */
 .cv{position:relative;height:340px;border-bottom:1px solid var(--line);background:radial-gradient(ellipse at 50% 115%,rgba(var(--accent-rgb),.1),transparent 60%),var(--bg);overflow:hidden;isolation:isolate}
@@ -890,8 +892,8 @@ footer nav a:hover{color:var(--ph)}
       </div>
       <div class="sf-b">
         <div class="sf-hd"><span class="sf-z">Wb</span><h3 data-i="u.n2">WebUI · 桌面应用</h3><em>/webui · Chrome / Edge</em></div>
-        <p data-i="u.d2">电脑上先安装 AtomCode。在系统终端运行 <code>atomcode webui</code>，或在 AtomCode TUI 内输入 <code>/webui</code>。浏览器打开后，可通过 Chrome / Edge 安装为桌面应用。</p>
-        <div class="sf-act"><a class="btn btn-p sm" data-doc="webui" href="docs/zh/webui.html" data-i="u.a2">安装与启动</a><button class="lnk" data-copy="atomcode webui" data-i="u.l2">已安装？复制启动命令</button></div>
+        <p><span data-i="u.d2">有 Node.js 18+ 就能直接启动。在系统终端运行复制的命令，首次运行可能需要确认下载。WebUI 启动后会尝试打开浏览器，也可通过 Chrome / Edge 安装为桌面应用。</span> <a class="lnk" data-doc="webui" href="docs/zh/webui.html" data-i="u.guide2">使用指南 ↗</a></p>
+        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx @atomgit.com/atomcode@latest webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
       </div>
     </article>
     <article class="sf">
@@ -1169,7 +1171,7 @@ const T={
  s1:'01 Element',s2:'02 Surfaces',s3:'03 Table',s4:'04 Reaction',s5:'05 Workflow',s6:'06 Synthesis',s7:'07 Docs','hud.doc':'Docs',mn1:'Docs',mn2:'Product',mn3:'Models',mn5:'SkillHub',mn6:'Changelog','u.esc':'esc interrupt','u.ph':'Ask anything, / for commands, @ for context…','u.loc':'Local','u.gh':';  // Ac: prefix fixed ✓',
  'u.eb':'§02 · Surfaces','u.h':'One core<span class="dim">, four surfaces</span>','u.t0':'fix the login callback 404',
  'u.n1':'Terminal TUI','u.d1':'A terminal UI for your shell, editor terminal, or remote server.','u.a1':'Install AtomCode','u.l1':'Download packages →',
- 'u.n2':'WebUI · Desktop app','u.d2':'Install AtomCode on your computer first. Run <code>atomcode webui</code> in your shell or <code>/webui</code> inside AtomCode. Once the browser opens, you can install it as a desktop app from Chrome or Edge.','u.a2':'Install and launch','u.l2':'Already installed? Copy launch command','u.w1':'match the mock spacing','u.w2':'3 edits · tests pass ✓',
+ 'u.n2':'WebUI · Desktop app','u.d2':'Run the copied command in your terminal with Node.js 18+. The first run may ask you to confirm the download. WebUI tries to open your browser once it starts, and you can install it as a desktop app from Chrome or Edge.','u.guide2':'WebUI guide ↗','u.a2':'Copy npx','u.l2':'Copy CLI','u.w1':'match the mock spacing','u.w2':'3 edits · tests pass ✓',
  'u.n3':'Mobile','u.d3':'Install and run AtomCode on your computer. Enter <code>/webui</code> inside AtomCode, then scan the QR code in the terminal or the WebUI Remote Access panel with your phone. Keep AtomCode running on your computer.','u.a3':'Connect your phone','u.m1':'Launch on desktop · Scan on phone',
  'u.n4':'IDE plugins','u.d4':'Call AtomCode without leaving your editor, sharing the same models and config as the terminal.',
  'u.sync':'<code>/sync</code> keeps terminal, browser and phone on the same live session, reusing your local login, models and history',
