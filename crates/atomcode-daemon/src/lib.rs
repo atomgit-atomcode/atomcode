@@ -7903,7 +7903,7 @@ pub fn normalize_dir_arg(arg: &str) -> PathBuf {
     {
         &arg[1..]
     } else {
-        arg
+        arg.as_str()
     };
 
     PathBuf::from(arg)
@@ -7967,6 +7967,8 @@ async fn fs_list(
             "dirs": dirs,
             // 文件列表供 webui 文件选择器使用；出错则空数组（不影响目录浏览）。
             "files": list_files(&dir).unwrap_or_default(),
+            // 宿主平台：webui 路径归一化以此为准（Windows 宿主才改写 `\`）。
+            "os": std::env::consts::OS,
         }))
         .into_response(),
         Err(e) => {

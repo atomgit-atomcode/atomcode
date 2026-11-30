@@ -1033,6 +1033,8 @@ export interface FsListResult {
   dirs: string[];
   /** Regular files in the directory (webui file picker). */
   files?: string[];
+  /** Daemon host OS (`std::env::consts::OS`); path normalization keys off it. */
+  os?: string;
 }
 
 export async function listDir(path: string): Promise<FsListResult> {

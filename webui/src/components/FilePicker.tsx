@@ -24,33 +24,44 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   // 用于拼接选中文件的绝对路径：始终用服务端归一化后的 browsePath。
   const resolvedPath = useRef(current || '');
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
     listDir(browsePath)
       .then((result) => {
+        // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
+        if (cancelled) return;
         resolvedPath.current = result.path;
+        setWindowsHost(result.os === 'windows');
         if (result.path !== browsePath) setBrowsePath(result.path);
         setDirs(result.dirs);
         setFiles(result.files ?? []);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setError(e instanceof Error ? e.message : String(e));
         setDirs([]);
         setFiles([]);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [browsePath]);
 
   function enterDir(name: string) {
-    setBrowsePath(joinPath(resolvedPath.current, name));
+    setBrowsePath(joinPath(resolvedPath.current, name, windowsHost));
   }
 
   function pickFile(name: string) {
-    onPick(joinPath(resolvedPath.current, name));
+    onPick(joinPath(resolvedPath.current, name, windowsHost));
     onClose();
   }
 
@@ -60,7 +71,10 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
     onClose();
   }
 
-  const crumbs = parseBreadcrumb(browsePath);
+  // 面包屑在加载中/出错时禁点：点击目标必须指向已成功加载的目录，
+  // 否则迟到的旧响应会把 resolvedPath 拉回上一个目录。
+  const browserReady = !loading && error === null;
+  const crumbs = parseBreadcrumb(browsePath, windowsHost);
 
   return (
     <ModalOverlay>
@@ -77,8 +91,9 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
               {crumbs.map((crumb, i) => (
                 <span key={i}>
                   <span
-                    onClick={() => setBrowsePath(crumb.fullPath)}
-                    class={'dir-crumb' + (i === crumbs.length - 1 ? ' current' : '')}
+                    onClick={() => browserReady && setBrowsePath(crumb.fullPath)}
+                    class={'dir-crumb' + (i === crumbs.length - 1 ? ' current' : '') + (browserReady ? '' : ' disabled')}
+                    style={browserReady ? undefined : 'pointer-events:none;opacity:0.5;'}
                   >
                     {crumb.label}
                   </span>
