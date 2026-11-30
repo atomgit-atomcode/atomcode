@@ -2424,14 +2424,29 @@ impl Host {
             // What the model (or the person) produced for the turn in flight —
             // a chunk, a reply, a call, a result, an answer — is a sign of life;
             // the verb on the live row comes from the fact, how long it has been
-            // since one came is this. Listed rather than "anything else": the
-            // harness's own bookkeeping (a retry, its resume nudge, the step and
-            // request headers of a continuation, usage of a discarded reply) is
-            // the provider still saying nothing, and each of those restarting the
-            // count kept `Esc 停止` off the row through a silence.
+            // since one came is this. A team member's report or note counts too:
+            // the turn is hearing from somebody. Listed rather than "anything
+            // else": the harness's own bookkeeping (a retry, its resume nudge,
+            // the step and request headers of a continuation, usage of a
+            // discarded reply, an empty truncated reply) is the provider still
+            // saying nothing, and each of those restarting the count kept
+            // `Esc 停止` off the row through a silence.
+            SessionEvent::AssistantMessage {
+                text,
+                reasoning,
+                tool_calls,
+                ..
+            } if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() => {}
             SessionEvent::UserMessage { .. }
             | SessionEvent::AssistantChunk { .. }
             | SessionEvent::AssistantMessage { .. }
+            | SessionEvent::Injected {
+                origin:
+                    atomcode_harness::session::InjectionOrigin::Peer { .. }
+                    | atomcode_harness::session::InjectionOrigin::PersonToMember { .. }
+                    | atomcode_harness::session::InjectionOrigin::TeamNote { .. },
+                ..
+            }
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::ToolResultLogged { .. }
             | SessionEvent::Asked { .. }
@@ -6328,6 +6343,25 @@ impl Host {
         let mut m = self.moment.write().expect("moment poisoned");
         let now = m.now;
         m.notice = Some(Notice::for_ms(text, refused, now, for_ms));
+    }
+
+    /// A prompt typed here is on its way. Before its `TurnStart` comes back, so
+    /// what belongs to the last turn is retired now rather than then:
+    ///
+    /// - `last_sent` is kept for an Escape that stops the next running turn to
+    ///   hand back (see the `Escape` arm in `plugin.rs`);
+    /// - the `已中断` note is stale the instant a new prompt is on its way;
+    /// - a retraction still owed by the last stop is off: an undo goes back by
+    ///   turns, and would take this one with it;
+    /// - a take-back receipt still in flight is about the screen before this
+    ///   send ([`Host::took_back`]): Esc is live before the turn opens, and a
+    ///   stop in that gap must keep its own `已中断`.
+    pub fn sending(&self, text: &str) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        m.last_sent = Some(Arc::new(text.to_string()));
+        m.interrupted = false;
+        m.retract = None;
+        m.screen_epoch = m.screen_epoch.wrapping_add(1);
     }
 
     /// What is on screen now, as [`Moment::screen_epoch`] reads it — for an
@@ -16246,8 +16280,18 @@ mod tests {
             Some(crate::moment::Timestamp::millis(0)),
             "the continuation nudge is not the model"
         );
-        // Nor the next round it opens: a truncation's continuation goes out as
-        // a new step and request, with nothing from the model in between.
+        // Nor a truncated reply that came back empty, nor the next round its
+        // continuation opens: a new step and request, with nothing from the
+        // model in between.
+        h.absorb(&SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        });
         h.absorb(&SessionEvent::StepStart { turn: 1, step: 2 });
         h.absorb(&SessionEvent::RequestHeader {
             turn: 1,
@@ -16258,7 +16302,22 @@ mod tests {
         assert_eq!(
             h.moment.read().unwrap().quiet_since,
             Some(crate::moment::Timestamp::millis(0)),
-            "a continuation's step and request are not the model either"
+            "an empty reply and a continuation's step and request are not the model either"
+        );
+        // A team member reporting in is somebody speaking to the turn.
+        at(20_800);
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            text: "done".into(),
+            origin: atomcode_harness::session::InjectionOrigin::Peer {
+                from: "lead~scout".into(),
+                source_turn: None,
+                outside: false,
+            },
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(20_800))
         );
         // What does arrive still counts.
         at(21_000);
@@ -16301,6 +16360,17 @@ mod tests {
         assert!(!h.took_back(epoch));
         let m = h.moment.read().unwrap();
         assert!(m.interrupted, "the next turn's note stays");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Same view, the next prompt sent but its `TurnStart` not back yet, and
+        // Esc already pressed in that gap: the receipt is still about before.
+        let epoch = h.screen_epoch();
+        h.sending("next");
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the stop in the gap keeps its note");
         assert_eq!(m.notice, None);
         drop(m);
 

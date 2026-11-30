@@ -9339,16 +9339,9 @@ impl Tui {
                 // opens a new turn and reaches the model immediately — there is
                 // no gap to fill, and `Steered` will never come to close a panel
                 // that was opened for it.
+                self.host.sending(&text);
                 let steering = {
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    // Kept for an Escape that stops the next running turn to hand
-                    // back (see the `Escape` arm); the `已中断` note is stale the
-                    // instant a new prompt is on its way.
-                    m.last_sent = Some(Arc::new(text.clone()));
-                    m.interrupted = false;
-                    // A retraction still owed by the last stop is off: an undo
-                    // goes back by turns, and would take this one with it.
-                    m.retract = None;
+                    let m = self.host.moment.read().expect("moment poisoned");
                     m.turn_in_flight()
                         || matches!(
                             client.status_of(&client.session()),
