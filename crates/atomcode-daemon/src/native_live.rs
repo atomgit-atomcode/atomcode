@@ -109,11 +109,10 @@ fn hub() -> Arc<LiveViewHub> {
 /// session's place for no reason.
 async fn evict_idle_runtimes(keep: Option<&str>) {
     let candidates: Vec<(
-        u64,
-        String,
         atomcode_coding::CodingRuntimeHandle,
         LiveBinding,
         Arc<LiveViewHub>,
+        String,
     )> = {
         let mut owner = headless().lock().await;
         if owner.len() <= HEADLESS_KEEP {
@@ -153,17 +152,22 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                 }
                 let session = headless_session(&runtime);
                 taken.push((
-                    hub_id,
-                    session,
                     runtime.handle.clone(),
                     runtime.binding.clone(),
                     runtime.hub.clone(),
+                    session,
                 ));
             }
         }
         taken
     };
-    for (hub_id, session, handle, binding, hub) in candidates {
+    for (handle, binding, hub, session) in candidates {
+        // The hub goes with its runtime: it holds the session's snapshot. Done
+        // **before** the shutdown is awaited, so a runtime that is slow to stop
+        // does not keep the hub — and the session it serves — registered.
+        // A runtime created for that session in the meantime then gets its own
+        // hub instead of finding a half-dead one.
+        hubs().forget_hub(&hub);
         // Bounded: a runtime that will not stop must not hold this up.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
         // Unbind through **this runtime's own hub**, not by looking the binding's
@@ -171,9 +175,7 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
         // bound under, and the runtime may have moved since — looking that name
         // up would find a different hub and leave this one bound.
         let _ = hub.unbind_retired(&binding);
-        // The hub goes with its runtime: it holds the session's snapshot.
-        hubs().forget_hub(&hub);
-        let _ = (hub_id, session);
+        let _ = session;
     }
 }
 
@@ -1409,9 +1411,21 @@ pub async fn respond_approval_confirmed(
     value: serde_json::Value,
     persist: bool,
 ) -> Result<(), crate::live_hub::HubError> {
-    hub()
-        .respond_approval_confirmed(id, token, call_id, value, persist)
-        .await
+    // The token names the approval request exactly, so the hub that raised it
+    // is found by that — not by the daemon's **current** session, which with
+    // more than one session live is whichever was served last. Answering
+    // through it would answer nobody, and the approval would wait for ever.
+    match hubs().hub_with_pending_approval(token) {
+        Some(hub) => {
+            hub.respond_approval_confirmed(id, token, call_id, value, persist)
+                .await
+        }
+        None => {
+            hub()
+                .respond_approval_confirmed(id, token, call_id, value, persist)
+                .await
+        }
+    }
 }
 
 /// Answer an approval, in the session that raised it.

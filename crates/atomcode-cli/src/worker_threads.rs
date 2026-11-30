@@ -200,9 +200,8 @@ pub fn plan_for(
 /// `"+4"`, `"4.5"`, `"0"`, `"-1"`, `"abc"`. A rejected value leaves the computed
 /// count in place.
 ///
-/// The count is also bounded: the runtime is built with this many worker
-/// threads, and a value past the machine's own core count would reserve threads
-/// no core can run — the build would fail, and the launch with it.
+/// The count is also bounded by [`MAX_WORKERS`]. A value past it is refused
+/// like any other unusable value: the computed count stays in place.
 fn parse_workers(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -214,10 +213,10 @@ fn parse_workers(raw: &str) -> Option<usize> {
 
 /// The most worker threads this process will be given.
 ///
-/// A fixed ceiling: more threads than this only adds contention, and a value
-/// the runtime cannot build on would take the launch down with it. It is not
-/// the machine's core count — that is what the share is computed from, and a
-/// person who asks for more threads than cores is asking for contention.
+/// A fixed ceiling, not the machine's core count: more threads than this only
+/// adds contention, and a value this large is a typo rather than an intent.
+/// It is not the core count because that is what the *share* is computed from
+/// — a person who asks for more threads than cores is asking for contention.
 const MAX_WORKERS: usize = 1024;
 
 /// How many AtomCode instances are running on this machine, including this one.
@@ -317,10 +316,11 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// the whole machine — and the server is the one doing work on everyone's
 /// behalf, so that cost reaches every client. A **false positive** (a client
 /// mistaken for a server) gives that one client the whole machine instead of
-/// its share: **it** is not slowed down, and the other clients get *more* than
-/// they would have — the share is divided by one more instance than there is.
-/// So the false positive is not a slowdown for anyone; it is a client that
-/// takes more than it needs while the rest get slightly more too.
+/// its share: **it** is not slowed down. And the others are not either: the
+/// share is `cores / instances`, and a client that no longer counts as an
+/// instance makes the divisor **smaller**, so the remaining clients each get
+/// *more* than they would have. So a false positive costs nobody a core — it
+/// hands one client more than it needs.
 ///
 /// So the check matches a subcommand name exactly and errs towards "not a
 /// server": a client whose arguments merely *contain* the word — a session
@@ -592,6 +592,41 @@ mod tests {
             "resume".into(),
             "daemon".into()
         ]));
+    }
+
+    /// The value of an option that takes one is not the subcommand.
+    ///
+    /// `--resume daemon` resumes a session *named* "daemon", and `-p webui`
+    /// prompts with the text "webui"; neither is the server. Without skipping
+    /// the value, both would be taken for the subcommand — and a terminal would
+    /// keep the whole machine instead of its share.
+    #[test]
+    fn an_options_value_is_not_the_subcommand() {
+        for option in options_with_separate_value() {
+            assert!(
+                !server_subcommand_in(vec![(*option).to_string(), "daemon".into()]),
+                "{option} daemon must not read as the server subcommand"
+            );
+            assert!(
+                !server_subcommand_in(vec![(*option).to_string(), "webui".into()]),
+                "{option} webui must not read as the server subcommand"
+            );
+        }
+        // The same option written with an attached value is fine either way.
+        assert!(server_subcommand_in(vec![
+            "--resume=abc".into(),
+            "daemon".into()
+        ]));
+    }
+
+    /// A value written attached to its option needs no help.
+    #[test]
+    fn an_attached_value_is_not_mistaken_for_the_subcommand() {
+        assert!(server_subcommand_in(vec![
+            "--resume=abc".into(),
+            "daemon".into()
+        ]));
+        assert!(!server_subcommand_in(vec!["--resume=abc".into()]));
     }
 
     /// A server is not a peer of the terminals: it keeps every core and does

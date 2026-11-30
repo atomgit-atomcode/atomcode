@@ -304,7 +304,12 @@ fn next_hub_id() -> u64 {
 /// covered — resume, fork, fresh, the event stream — not only the ones a
 /// caller remembered to report. Three of them were remembered and one was not,
 /// which is exactly how the gap happened.
-pub type SessionMoved = Arc<dyn Fn(&str, &str) + Send + Sync>;
+///
+/// The **hub's own id** travels with the report: the registry cannot look the
+/// hub up by the old session name, because by the time the report arrives that
+/// name may already point at a different hub — the report would then move the
+/// wrong hub's mapping, or find nothing and drop the move entirely.
+pub type SessionMoved = Arc<dyn Fn(u64, &str, &str) + Send + Sync>;
 
 pub struct LiveViewHub {
     /// This hub's own id, unique across the process.
@@ -375,7 +380,7 @@ impl LiveViewHub {
     /// Say that this hub moved from one session to another.
     fn report_moved(&self, previous: &str, session: &str) {
         if let Some(moved) = &self.moved {
-            moved(previous, session);
+            moved(self.id, previous, session);
         }
     }
 
@@ -1504,8 +1509,6 @@ impl LiveViewHub {
         Ok(id)
     }
 
-    /// The pending request of `kind`, as the runtime raised it: its id and
-    /// payload. `None` when nothing of that kind is waiting.
     /// Whether this hub holds a pending request with this id.
     ///
     /// The answer to a pending request belongs to the hub that raised it, which
@@ -1516,6 +1519,22 @@ impl LiveViewHub {
         state.pending_requests.contains_key(&id)
     }
 
+    /// Whether this hub holds a pending **approval** with this token.
+    ///
+    /// The token is the single-use credential of one approval request, so it
+    /// names the request exactly — which is what makes it a safe way to find
+    /// the hub that raised it. A request **id** would not: it is counted per
+    /// runtime, so two sessions can hold the same number.
+    pub fn has_pending_approval(&self, token: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.values().any(|pending| {
+            pending.kind == atomcode_capabilities::tools::APPROVAL_KIND
+                && pending.approval_id.as_deref() == Some(token)
+        })
+    }
+
+    /// The pending request of `kind`, as the runtime raised it: its id and
+    /// payload. `None` when nothing of that kind is waiting.
     pub fn pending_of_kind(&self, kind: &str) -> Option<(RequestId, serde_json::Value)> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state

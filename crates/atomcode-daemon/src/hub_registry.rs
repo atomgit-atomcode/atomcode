@@ -120,16 +120,12 @@ impl HubRegistry {
             })
             .unwrap_or(false);
         let hub = if reusable {
-            match state.hubs.get(session).cloned() {
-                Some(hub) => hub,
-                // It was forgotten between the two takes of the lock. This
-                // session gets its own hub rather than a panic.
-                None => {
-                    let hub = Arc::new(self.new_hub());
-                    state.hubs.insert(session.to_string(), hub.clone());
-                    hub
-                }
-            }
+            // The entry is there — it was just read under this same lock.
+            state
+                .hubs
+                .get(session)
+                .cloned()
+                .expect("the entry was just read from this map")
         } else {
             // This session's own hub. The alias it replaces is gone from under
             // that name; the hub it pointed at is still reachable under the
@@ -148,19 +144,27 @@ impl HubRegistry {
     /// the registry alive: the registry holds the hubs.
     fn new_hub(&self) -> LiveViewHub {
         let state = Arc::downgrade(&self.state);
-        LiveViewHub::with_mover(Arc::new(move |previous, session| {
+        LiveViewHub::with_mover(Arc::new(move |hub_id, previous, session| {
             let Some(state) = state.upgrade() else {
                 return;
             };
             let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(hub) = state.hubs.get(previous).cloned() else {
+            // The hub that moved is named by **its own id**: the old session name
+            // may already point at a different hub by the time the report
+            // arrives, and moving that one's mapping would be wrong.
+            let Some(hub) = state
+                .hubs
+                .values()
+                .find(|other| other.hub_id() == hub_id)
+                .cloned()
+            else {
                 return;
             };
             state.hubs.insert(session.to_string(), hub.clone());
             // What the hub speaks for is now the new session — the registry
             // knows it without asking the hub, which would mean taking the
             // hub's lock while holding this one.
-            state.speaks_for.insert(hub.hub_id(), session.to_string());
+            state.speaks_for.insert(hub_id, session.to_string());
             if state.current.as_deref() == Some(previous) {
                 state.current = Some(session.to_string());
             }
@@ -235,6 +239,20 @@ impl HubRegistry {
             .find(|hub| hub.pending_of_kind(kind).is_some())
     }
 
+    /// The hub holding a pending approval with this token.
+    ///
+    /// The token is the single-use credential of one approval request, so it
+    /// names the request exactly — which is what makes it a safe way to find
+    /// the hub that raised it. A request **id** would not: it is counted per
+    /// runtime, so two sessions can hold the same number, and taking the first
+    /// hub that has it would answer the wrong session's approval.
+    pub fn hub_with_pending_approval(&self, token: &str) -> Option<Arc<LiveViewHub>> {
+        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
+        candidates
+            .into_iter()
+            .find(|hub| hub.has_pending_approval(token))
+    }
+
     /// The hub of the session a request that names none is about.
     ///
     /// An empty hub when there is no current session: unbound, so the call
@@ -257,8 +275,6 @@ impl HubRegistry {
         self.lock().current.clone()
     }
 
-    /// Point `session` at the hub that spoke for `previous`.
-    ///
     /// Point `session` at `hub`, carrying "current" over from `previous`.
     ///
     /// A runtime that switches sessions keeps its hub — the hub's own binding
@@ -536,6 +552,35 @@ mod tests {
         assert!(
             registry.current_session().is_none(),
             "and the daemon is no longer serving a session that has no hub"
+        );
+    }
+
+    /// Pointing the new session at the hub is what the registry does for
+    /// itself; the hub says so too, and then it does not have to be told.
+    #[test]
+    fn attaching_a_replacing_session_points_the_new_name_at_the_same_hub() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let (control, _commands) = control();
+        let binding = bind(&registry, "a", control);
+        registry.set_current("a");
+
+        // The runtime moved to another session; the hub stays, and the new
+        // session has to reach it.
+        registry.attach_replacing("a", "b", hub.clone());
+
+        assert!(
+            Arc::ptr_eq(&registry.existing("b").expect("b has a hub"), &hub),
+            "the new session reaches the same hub"
+        );
+        assert_eq!(
+            registry.current_session().as_deref(),
+            Some("b"),
+            "the daemon is still serving this runtime, under its new name"
+        );
+        assert_eq!(
+            binding.session_id, "a",
+            "the binding the hub holds is the one it was bound under"
         );
     }
 

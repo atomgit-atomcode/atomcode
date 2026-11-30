@@ -2405,15 +2405,48 @@ fn split_live_inputs(
 /// **refused**, not treated as "no session named": the request meant to stop
 /// one session, and silently stopping the daemon's current one — another
 /// window's — is the opposite of what was asked.
-pub(crate) async fn live_stop(body: Option<Json<LiveStopReq>>) -> impl IntoResponse {
-    let session = match body {
-        Some(Json(body)) => parse_session_id(body.session_id),
-        None => None,
+/// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
+///
+/// The body may name the session to stop. A body that cannot be read is
+/// **refused**, not treated as "no session named": the request meant to stop
+/// one session, and silently stopping the daemon's current one — another
+/// window's — is the opposite of what was asked.
+///
+/// The body is read as bytes and parsed here rather than through
+/// `Option<Json<…>>`: that extractor turns a malformed body into `None`, which
+/// is exactly the "no session named" case above. An **empty** body still means
+/// "no session named" — that is what a client that names nothing sends.
+pub(crate) async fn live_stop(body: axum::body::Bytes) -> impl IntoResponse {
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(reason) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "accepted": false, "error": reason })),
+            )
+                .into_response();
+        }
     };
     let accepted = crate::native_live::cancel_confirmed_for(session)
         .await
         .is_ok();
-    Json(serde_json::json!({ "accepted": accepted }))
+    Json(serde_json::json!({ "accepted": accepted })).into_response()
+}
+
+/// The session a request names, read out of its body.
+///
+/// `Ok(None)` for an empty body (no session named) or a body that names none.
+/// `Err` for a body that cannot be read at all — a malformed one is a
+/// mistake, and answering it as "no session named" would act on the wrong
+/// session.
+fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<String>, String> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| format!("the request body could not be read: {error}"))?;
+    let session = value.get(field).and_then(serde_json::Value::as_str);
+    Ok(parse_session_id(session.map(str::to_string)))
 }
 
 #[derive(serde::Deserialize)]
@@ -2432,16 +2465,25 @@ pub(crate) struct LiveStopReq {
 /// The body may name the session to release. Without it, the daemon releases
 /// whichever session it last served — which may be another window's, so a
 /// window that knows its own session should say so.
-pub(crate) async fn live_release(body: Option<Json<LiveReleaseReq>>) -> impl IntoResponse {
-    // Normalized like every other session-naming entry point: an empty or
-    // blank id means "no session named", not "a session called \"\"".
-    let session = match body {
-        Some(Json(body)) => parse_session_id(body.session_id),
-        None => None,
+pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
+    // Read by hand, like `/live/stop`: a malformed body is a mistake, and
+    // answering it as "no session named" would release whichever session the
+    // daemon last served — another window's.
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(reason) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "released": false, "error": reason })),
+            )
+                .into_response();
+        }
     };
     match crate::native_live::force_release(session).await {
-        Ok(released) => Json(serde_json::json!({ "released": released })),
-        Err(reason) => Json(serde_json::json!({ "released": false, "error": reason })),
+        Ok(released) => Json(serde_json::json!({ "released": released })).into_response(),
+        Err(reason) => {
+            Json(serde_json::json!({ "released": false, "error": reason })).into_response()
+        }
     }
 }
 
@@ -3041,6 +3083,7 @@ pub(crate) struct UserInputAnswerReq {
     /// session held that number first.
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
     pub text: Option<String>,
     /// Present for a multi-question batch: one response object per question. When set,
     /// the daemon responds `{ "responses": [...] }`; otherwise the flat single shape.
