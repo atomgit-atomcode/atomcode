@@ -103,7 +103,11 @@ fn hub() -> Arc<LiveViewHub> {
 /// released before anything is awaited: stopping a runtime waits for its turn
 /// to end, and holding the lock through that would block every other headless
 /// request behind a runtime that is refusing to die.
-async fn evict_idle_runtimes() {
+///
+/// `keep` names a session this call is about: its runtime is not a candidate,
+/// even if it looks idle — tearing it down and building it again would lose the
+/// session's place for no reason.
+async fn evict_idle_runtimes(keep: Option<&str>) {
     let candidates: Vec<(
         u64,
         String,
@@ -123,6 +127,11 @@ async fn evict_idle_runtimes() {
         let mut taken = Vec::new();
         for (hub_id, _) in idle.into_iter().take(owner.len() - HEADLESS_KEEP) {
             if let Some(runtime) = owner.remove(&hub_id) {
+                // The session this call is about: not a candidate.
+                if keep.is_some_and(|keep| headless_session(&runtime) == keep) {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
                 // A runtime with a turn running is not idle: it belongs to
                 // whoever is watching it, and stopping it would cancel their
                 // work. It goes back into the map.
@@ -399,6 +408,15 @@ pub fn binding() -> Result<LiveBinding, HubError> {
     hub().binding()
 }
 
+/// The working directory of the session `session`, when it has one.
+///
+/// A request that names a session is about **that** session, so it is served
+/// from that session's directory — not from the daemon's current one, which may
+/// be another project's.
+pub fn working_dir_of(session: &str) -> Option<std::path::PathBuf> {
+    hubs().working_dir_of(session)
+}
+
 pub fn submit(input: UserInput) -> Result<(), HubError> {
     hub().submit(input)
 }
@@ -429,22 +447,36 @@ pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
     hub().accept_local_input(input)
 }
 
+/// Answer a pending request, in the hub that raised it.
+///
+/// Not the daemon's **current** hub: a pending question belongs to the session
+/// that asked it, and with more than one session live the current one is
+/// whichever was served last. Answering through it would answer nobody.
 pub fn respond(
     id: atomcode_kernel::event::RequestId,
     value: serde_json::Value,
 ) -> Result<(), HubError> {
-    hub().respond(id, value)
+    match hubs().hub_with_pending(id) {
+        Some(hub) => hub.respond(id, value),
+        None => hub().respond(id, value),
+    }
 }
 
 pub fn respond_pending_kind(kind: &str, value: serde_json::Value) -> Result<u64, HubError> {
-    hub().respond_pending_kind(kind, value)
+    match hubs().hub_with_pending_kind(kind) {
+        Some(hub) => hub.respond_pending_kind(kind, value),
+        None => hub().respond_pending_kind(kind, value),
+    }
 }
 
 pub async fn respond_confirmed(
     id: atomcode_kernel::event::RequestId,
     value: serde_json::Value,
 ) -> Result<(), HubError> {
-    hub().respond_confirmed(id, value).await
+    match hubs().hub_with_pending(id) {
+        Some(hub) => hub.respond_confirmed(id, value).await,
+        None => hub().respond_confirmed(id, value).await,
+    }
 }
 
 pub async fn resolve_policy_intervention(
@@ -457,10 +489,15 @@ pub async fn resolve_policy_intervention(
 }
 
 /// The pending request of `kind` as the runtime raised it (id and payload).
+///
+/// In the hub that raised it — see [`respond`].
 pub fn pending_of_kind(
     kind: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    hub().pending_of_kind(kind)
+    match hubs().hub_with_pending_kind(kind) {
+        Some(hub) => hub.pending_of_kind(kind),
+        None => hub().pending_of_kind(kind),
+    }
 }
 
 pub fn cancel() -> Result<(), HubError> {
@@ -988,17 +1025,6 @@ pub async fn ensure_headless_runtime(
         return join().map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
-    // The runtimes this daemon started and is not serving any more. A daemon
-    // that serves many sessions would otherwise hold one runtime — and the
-    // session's snapshot with it — for every session it ever opened.
-    //
-    // **Before** this function takes the headless lock: the sweep takes it
-    // itself, and this one is not reentrant — asking for it twice would wait
-    // for itself forever.
-    evict_idle_runtimes().await;
-
-    let mut owner = headless().lock().await;
-
     // Which session this request is about: the one it names, or the current
     // one. A request that names a session is about THAT session — so a second
     // window on another project does not disturb the first one's runtime.
@@ -1006,6 +1032,20 @@ pub async fn ensure_headless_runtime(
         Some(id) => Some(id.to_string()),
         None => hubs().current_session(),
     };
+
+    // The runtimes this daemon started and is not serving any more. A daemon
+    // that serves many sessions would otherwise hold one runtime — and the
+    // session's snapshot with it — for every session it ever opened.
+    //
+    // **Before** this function takes the headless lock: the sweep takes it
+    // itself, and this one is not reentrant — asking for it twice would wait
+    // for itself forever.
+    //
+    // The session this request is about is not a candidate: tearing its runtime
+    // down and building it again would lose the session's place for nothing.
+    evict_idle_runtimes(target.as_deref()).await;
+
+    let mut owner = headless().lock().await;
 
     // The runtime that is in that session, if this daemon started one. Found by
     // the session its hub now names — the hub is the authority on which
@@ -1065,10 +1105,12 @@ pub async fn ensure_headless_runtime(
         // hub still holds only means the terminal event never reached it, and
         // the plain `unbind` would refuse — leaving this dead runtime bound and
         // the bind below rejected. Someone else's binding is not ours to clear.
-        match hub_of(&old.binding)
-            .map(|hub| hub.unbind_retired(&old.binding))
-            .unwrap_or(Ok(()))
-        {
+        //
+        // Unbind through **this runtime's own hub**: the binding's session id
+        // is the one it was bound under, and the runtime may have moved since —
+        // looking that name up would find a different hub and leave this one
+        // bound.
+        match old.hub.unbind_retired(&old.binding) {
             Ok(()) | Err(HubError::Unbound) | Err(HubError::StaleBinding) => {}
             Err(error) => {
                 return Err(format!("failed to unbind previous live runtime: {error:?}").into())

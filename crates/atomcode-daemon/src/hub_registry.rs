@@ -71,6 +71,12 @@ struct RegistryState {
     hubs: HashMap<String, Arc<LiveViewHub>>,
     /// The session a request that names none is about.
     current: Option<String>,
+    /// What each hub speaks for, as the registry understands it.
+    ///
+    /// The registry is told when a hub moves, so it knows without asking the
+    /// hub — and asking would mean taking the hub's own lock while holding
+    /// this one. A hub with no entry here is unbound, and may be adopted.
+    speaks_for: HashMap<u64, String>,
 }
 
 impl HubRegistry {
@@ -94,25 +100,25 @@ impl HubRegistry {
     /// binding names another session is not this session's hub: this session
     /// gets its own.
     pub fn hub_for(&self, session: &str) -> Arc<LiveViewHub> {
-        // Whether the entry under this name may be reused is decided **without**
-        // this registry's lock: asking a hub for its binding takes the hub's own
-        // lock, and the hub calls back into this registry when it moves
-        // sessions — holding both at once is the classic deadlock.
-        let candidate = self.existing(session);
-        let reusable = candidate
-            .as_ref()
+        let mut state = self.lock();
+        // Whether the entry under this name may be reused is decided **under
+        // this lock**, from what the registry already knows about the hub — not
+        // by asking the hub, which would mean taking the hub's lock while
+        // holding this one (and deciding outside the lock would let the hub
+        // move in between: a runtime would then take over a hub that already
+        // speaks for another session).
+        let reusable = state
+            .hubs
+            .get(session)
             .map(|hub| {
-                // An unbound hub is nobody's: it may be adopted. A hub whose own
-                // binding names another session is an alias left behind by a
-                // session switch — handing it to a new runtime for this session
-                // would give that runtime a view that speaks for the session
-                // that moved.
-                hub.binding()
-                    .map(|binding| binding.session_id == session)
-                    .unwrap_or(true)
+                match state.speaks_for.get(&hub.hub_id()) {
+                    // The hub speaks for this session.
+                    Some(speaks) => speaks == session,
+                    // An unbound hub is nobody's: it may be adopted.
+                    None => true,
+                }
             })
             .unwrap_or(false);
-        let mut state = self.lock();
         let hub = if reusable {
             match state.hubs.get(session).cloned() {
                 Some(hub) => hub,
@@ -150,7 +156,11 @@ impl HubRegistry {
             let Some(hub) = state.hubs.get(previous).cloned() else {
                 return;
             };
-            state.hubs.insert(session.to_string(), hub);
+            state.hubs.insert(session.to_string(), hub.clone());
+            // What the hub speaks for is now the new session — the registry
+            // knows it without asking the hub, which would mean taking the
+            // hub's lock while holding this one.
+            state.speaks_for.insert(hub.hub_id(), session.to_string());
             if state.current.as_deref() == Some(previous) {
                 state.current = Some(session.to_string());
             }
@@ -160,6 +170,16 @@ impl HubRegistry {
     /// The hub for `session`, if that session is known.
     pub fn existing(&self, session: &str) -> Option<Arc<LiveViewHub>> {
         self.lock().hubs.get(session).cloned()
+    }
+
+    /// The working directory of the session `session`, when it has one.
+    ///
+    /// A request that names a session is about **that** session, so it must be
+    /// served from that session's directory — not from the daemon's current
+    /// one, which may be another project's.
+    pub fn working_dir_of(&self, session: &str) -> Option<std::path::PathBuf> {
+        let hub = self.existing(session)?;
+        hub.binding().ok().map(|binding| binding.working_dir)
     }
 
     /// The hub a binding belongs to.
@@ -176,6 +196,28 @@ impl HubRegistry {
     pub fn set_current(&self, session: &str) {
         let mut state = self.lock();
         state.current = Some(session.to_string());
+    }
+
+    /// The hub holding a pending request with this id.
+    ///
+    /// A pending question belongs to the hub that raised it — which is not
+    /// necessarily the daemon's current session: a window on another session
+    /// has questions of its own waiting, and answering them through the current
+    /// hub would answer nobody.
+    pub fn hub_with_pending(
+        &self,
+        id: atomcode_kernel::event::RequestId,
+    ) -> Option<Arc<LiveViewHub>> {
+        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
+        candidates.into_iter().find(|hub| hub.has_pending(id))
+    }
+
+    /// The hub holding a pending request of this kind.
+    pub fn hub_with_pending_kind(&self, kind: &str) -> Option<Arc<LiveViewHub>> {
+        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
+        candidates
+            .into_iter()
+            .find(|hub| hub.pending_of_kind(kind).is_some())
     }
 
     /// The hub of the session a request that names none is about.
@@ -216,7 +258,9 @@ impl HubRegistry {
     /// conversation.
     pub fn attach_replacing(&self, previous: &str, session: &str, hub: Arc<LiveViewHub>) {
         let mut state = self.lock();
-        state.hubs.insert(session.to_string(), hub);
+        state.hubs.insert(session.to_string(), hub.clone());
+        // What the hub speaks for is the new session now.
+        state.speaks_for.insert(hub.hub_id(), session.to_string());
         if state.current.as_deref() == Some(previous) {
             state.current = Some(session.to_string());
         }
@@ -242,6 +286,7 @@ impl HubRegistry {
         // The other names this hub answers to go with it.
         let hub_id = hub.hub_id();
         state.hubs.retain(|_, other| other.hub_id() != hub_id);
+        state.speaks_for.remove(&hub_id);
         // The current session may have been one of those other names: the hub
         // moved to another session, and `current` still named the old one.
         // Leaving it pointing at a session nobody has a hub for makes every
@@ -267,6 +312,7 @@ impl HubRegistry {
         let hub_id = hub.hub_id();
         let removed = state.hubs.values().any(|other| other.hub_id() == hub_id);
         state.hubs.retain(|_, other| other.hub_id() != hub_id);
+        state.speaks_for.remove(&hub_id);
         if state
             .current
             .as_deref()

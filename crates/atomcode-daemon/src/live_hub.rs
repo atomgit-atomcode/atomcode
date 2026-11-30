@@ -1506,6 +1506,16 @@ impl LiveViewHub {
 
     /// The pending request of `kind`, as the runtime raised it: its id and
     /// payload. `None` when nothing of that kind is waiting.
+    /// Whether this hub holds a pending request with this id.
+    ///
+    /// The answer to a pending request belongs to the hub that raised it, which
+    /// is not necessarily the daemon's current session: a window on another
+    /// session has questions of its own waiting.
+    pub fn has_pending(&self, id: RequestId) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.contains_key(&id)
+    }
+
     pub fn pending_of_kind(&self, kind: &str) -> Option<(RequestId, serde_json::Value)> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state

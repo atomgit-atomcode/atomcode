@@ -208,8 +208,10 @@ fn parse_workers(raw: &str) -> Option<usize> {
 
 /// The most worker threads this process will be given.
 ///
-/// The machine's own core count: more threads than cores only adds contention,
-/// and a value the runtime cannot build on would take the launch down with it.
+/// A fixed ceiling: more threads than this only adds contention, and a value
+/// the runtime cannot build on would take the launch down with it. It is not
+/// the machine's core count — that is what the share is computed from, and a
+/// person who asks for more threads than cores is asking for contention.
 const MAX_WORKERS: usize = 1024;
 
 /// How many AtomCode instances are running on this machine, including this one.
@@ -309,8 +311,10 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// the whole machine — and the server is the one doing work on everyone's
 /// behalf, so that cost reaches every client. A **false positive** (a client
 /// mistaken for a server) gives that one client the whole machine instead of
-/// its share: it is not slowed down, but the clients that counted it in their
-/// share get less than they should.
+/// its share: **it** is not slowed down, and the other clients get *more* than
+/// they would have — the share is divided by one more instance than there is.
+/// So the false positive is not a slowdown for anyone; it is a client that
+/// takes more than it needs while the rest get slightly more too.
 ///
 /// So the check matches a subcommand name exactly and errs towards "not a
 /// server": a client whose arguments merely *contain* the word — a session

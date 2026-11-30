@@ -73,6 +73,19 @@ fn live_current_working_dir(fallback: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|_| fallback.to_path_buf())
 }
 
+/// The working directory a request about `session` is served from.
+///
+/// A request that **names** a session is about that session, so it belongs to
+/// that session's directory — not to the daemon's current one, which may be
+/// another project's. Loading a session from the wrong directory gives it the
+/// wrong project, and replacing a runtime that is serving it tears that one
+/// down.
+fn live_working_dir_for(session: Option<&str>, fallback: &Path) -> std::path::PathBuf {
+    session
+        .and_then(crate::native_live::working_dir_of)
+        .unwrap_or_else(|| live_current_working_dir(fallback))
+}
+
 struct AuthoritativeTerminal {
     snapshot: SessionSnapshot,
 }
@@ -1675,7 +1688,7 @@ pub(crate) async fn live_stream(
     let working_dir = { state.project.read().await.working_dir.clone() };
     let sid = parse_session_id(q.session_id);
     let join = match crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
+        live_working_dir_for(sid.as_deref(), &working_dir),
         state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(live_current_approval_mode()),
@@ -2178,7 +2191,7 @@ pub(crate) async fn live_message(
         .clone()
         .unwrap_or_else(live_current_provider);
     let join = match crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
+        live_working_dir_for(sid.as_deref(), &working_dir),
         state.telemetry.clone(),
         bootstrap_provider,
         native_runtime_mode(live_current_approval_mode()),
@@ -2387,10 +2400,16 @@ fn split_live_inputs(
 }
 
 /// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
+///
+/// The body may name the session to stop. A body that cannot be read is
+/// **refused**, not treated as "no session named": the request meant to stop
+/// one session, and silently stopping the daemon's current one — another
+/// window's — is the opposite of what was asked.
 pub(crate) async fn live_stop(body: Option<Json<LiveStopReq>>) -> impl IntoResponse {
-    // Normalized like every other session-naming entry point: an empty or
-    // blank id means "no session named", not "a session called \"\"".
-    let session = parse_session_id(body.and_then(|Json(body)| body.session_id));
+    let session = match body {
+        Some(Json(body)) => parse_session_id(body.session_id),
+        None => None,
+    };
     let accepted = crate::native_live::cancel_confirmed_for(session)
         .await
         .is_ok();
@@ -2416,7 +2435,10 @@ pub(crate) struct LiveStopReq {
 pub(crate) async fn live_release(body: Option<Json<LiveReleaseReq>>) -> impl IntoResponse {
     // Normalized like every other session-naming entry point: an empty or
     // blank id means "no session named", not "a session called \"\"".
-    let session = parse_session_id(body.and_then(|Json(body)| body.session_id));
+    let session = match body {
+        Some(Json(body)) => parse_session_id(body.session_id),
+        None => None,
+    };
     match crate::native_live::force_release(session).await {
         Ok(released) => Json(serde_json::json!({ "released": released })),
         Err(reason) => Json(serde_json::json!({ "released": false, "error": reason })),
