@@ -27,11 +27,16 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   // 用于拼接选中文件的绝对路径：始终用服务端归一化后的 browsePath。
   const resolvedPath = useRef(current || '');
+  // 当前 browsePath 的列表是否已成功加载。只有成功响应能置 true，任何一次
+  // 新请求开始或失败都立即置 false——插入路径类操作只能针对服务端确认过的
+  // 目录，不靠字符串比较推断（那会在首次加载前或根路径 `/` 上误判）。
+  const [resolvedOk, setResolvedOk] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setResolvedOk(false);
     listDir(browsePath)
       .then((result) => {
         // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
@@ -41,12 +46,14 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
         if (result.path !== browsePath) setBrowsePath(result.path);
         setDirs(result.dirs);
         setFiles(result.files ?? []);
+        setResolvedOk(true);
       })
       .catch((e: unknown) => {
         if (cancelled) return;
         setError(e instanceof Error ? e.message : String(e));
         setDirs([]);
         setFiles([]);
+        setResolvedOk(false);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -57,19 +64,19 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   }, [browsePath]);
 
   function enterDir(name: string) {
-    if (!currentResolved) return;
+    if (!resolvedOk) return;
     setBrowsePath(joinPath(resolvedPath.current, name, windowsHost));
   }
 
   function pickFile(name: string) {
-    if (!currentResolved) return;
+    if (!resolvedOk) return;
     onPick(joinPath(resolvedPath.current, name, windowsHost));
     onClose();
   }
 
   // 选择当前目录：交给调用方一个目录引用（尾随 `/` 与 @ 语法的目录形态一致）。
   function pickCurrentDir() {
-    if (!currentResolved) return;
+    if (!resolvedOk) return;
     onPick(resolvedPath.current.replace(/\/+$/, '') + '/');
     onClose();
   }
@@ -78,12 +85,6 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   // 失败时保持可点，用户才能点父目录从不可读目录中恢复。只有「插入路径」类
   // 操作（enterDir/pickFile/pickCurrentDir）要求当前目录已成功加载。
   const crumbs = parseBreadcrumb(browsePath, windowsHost);
-  // resolvedPath 与 browsePath 是否一致：一致才允许读取/插入路径类操作。
-  // 用 state 而非 ref 比较，保证加载结果落定后重新渲染并解禁按钮。
-  const [currentResolved, setCurrentResolved] = useState(false);
-  useEffect(() => {
-    setCurrentResolved(resolvedPath.current === browsePath.replace(/\/+$/, ''));
-  }, [browsePath, loading, error]);
 
   return (
     <ModalOverlay>
@@ -138,7 +139,7 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
           <button class="btn" onClick={onClose}>
             {t('common.cancel')}
           </button>
-          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={!currentResolved} aria-busy={loading}>
+          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={!resolvedOk} aria-busy={loading}>
             {t('filepicker.pickDir')}
           </button>
         </div>
