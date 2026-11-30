@@ -5,7 +5,7 @@
 //! consumer names an implementation, which is why swapping a provider changes the
 //! product without touching anything that uses it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -786,19 +786,15 @@ impl Descriptions {
                 Said::Live(describe) => Err(describe.clone()),
             })
             .collect();
-        let mut seen: Vec<String> = Vec::new();
+        // A set of what has been said already: the lookup is by hash, so it
+        // does not compare every pair of sentences in full.
+        let mut seen: HashSet<String> = HashSet::new();
         said.into_iter()
             .filter_map(|s| match s {
                 Ok(text) => Some(text),
                 Err(describe) => describe(asking),
             })
-            .filter(|text| {
-                if seen.iter().any(|said| said == text) {
-                    return false;
-                }
-                seen.push(text.clone());
-                true
-            })
+            .filter(|text| seen.insert(text.clone()))
             .collect()
     }
 
