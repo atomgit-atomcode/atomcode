@@ -1949,7 +1949,7 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
-        m.view_epoch = m.view_epoch.wrapping_add(1);
+        m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
@@ -2383,6 +2383,9 @@ impl Host {
         match fact {
             SessionEvent::TurnStart { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
+                // A new turn is a new thing on screen: an answer about the last
+                // one (a take-back's receipt) must not land on it.
+                m.screen_epoch = m.screen_epoch.wrapping_add(1);
                 m.last_turn_stop = None;
                 let now = m.now;
                 m.provider_retry_started = None;
@@ -2418,23 +2421,28 @@ impl Host {
                 m.title = Some(title.clone());
                 m.title_user_set = *user_set;
             }
-            // The harness's own nudge after a stream recovery or a truncation:
-            // still nothing from the model, so the silence keeps counting.
-            SessionEvent::Injected {
-                origin:
-                    atomcode_harness::session::InjectionOrigin::Continuation
-                    | atomcode_harness::session::InjectionOrigin::InternalNudge,
-                ..
-            } => {}
-            // Anything else arriving for the turn in flight is a sign of life —
-            // a chunk, a call, a result. The verb on the live row comes from the
-            // fact; how long it has been since one came is this.
-            _ => {
+            // What the model (or the person) produced for the turn in flight —
+            // a chunk, a reply, a call, a result, an answer — is a sign of life;
+            // the verb on the live row comes from the fact, how long it has been
+            // since one came is this. Listed rather than "anything else": the
+            // harness's own bookkeeping (a retry, its resume nudge, the step and
+            // request headers of a continuation, usage of a discarded reply) is
+            // the provider still saying nothing, and each of those restarting the
+            // count kept `Esc 停止` off the row through a silence.
+            SessionEvent::UserMessage { .. }
+            | SessionEvent::AssistantChunk { .. }
+            | SessionEvent::AssistantMessage { .. }
+            | SessionEvent::ToolStarted { .. }
+            | SessionEvent::ToolResultLogged { .. }
+            | SessionEvent::Asked { .. }
+            | SessionEvent::Answered { .. }
+            | SessionEvent::Compacted { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
                 if m.turn_started.is_some() {
                     m.quiet_since = Some(m.now);
                 }
             }
+            _ => {}
         }
 
         // A request is the authority on the prompt it really sent, so its report
@@ -6322,21 +6330,22 @@ impl Host {
         m.notice = Some(Notice::for_ms(text, refused, now, for_ms));
     }
 
-    /// What is on screen now, as [`Moment::view_epoch`] reads it — for an async
-    /// answer to carry and hand back to [`Host::took_back`].
-    pub fn view_epoch(&self) -> u64 {
-        self.moment.read().expect("moment poisoned").view_epoch
+    /// What is on screen now, as [`Moment::screen_epoch`] reads it — for an
+    /// async answer to carry and hand back to [`Host::took_back`].
+    pub fn screen_epoch(&self) -> u64 {
+        self.moment.read().expect("moment poisoned").screen_epoch
     }
 
     /// A stop's take-back went through: the turn is gone, so nothing says it was
     /// stopped, and a tip says for a moment what happened instead — without it
-    /// the stop read as a key that did nothing. Only over the view it happened
-    /// in (`epoch` read before the undo was asked): the answer is async, and
-    /// after a switch both the `已中断` note and the tip would be about a
-    /// conversation that is no longer there. `false` when it did not land.
+    /// the stop read as a key that did nothing. Only over what was on screen
+    /// when the undo was asked (`epoch`): the answer is async, and after a
+    /// switch, or a next turn in the same view, both the `已中断` note and the
+    /// tip would be about something no longer there. `false` when it did not
+    /// land.
     pub fn took_back(&self, epoch: u64) -> bool {
         let mut m = self.moment.write().expect("moment poisoned");
-        if m.view_epoch != epoch {
+        if m.screen_epoch != epoch {
             return false;
         }
         m.interrupted = false;
@@ -16237,6 +16246,20 @@ mod tests {
             Some(crate::moment::Timestamp::millis(0)),
             "the continuation nudge is not the model"
         );
+        // Nor the next round it opens: a truncation's continuation goes out as
+        // a new step and request, with nothing from the model in between.
+        h.absorb(&SessionEvent::StepStart { turn: 1, step: 2 });
+        h.absorb(&SessionEvent::RequestHeader {
+            turn: 1,
+            round: 2,
+            model: "m".into(),
+            reason: atomcode_harness::session::HeaderReason::Append,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(0)),
+            "a continuation's step and request are not the model either"
+        );
         // What does arrive still counts.
         at(21_000);
         h.absorb(&SessionEvent::AssistantChunk {
@@ -16251,14 +16274,15 @@ mod tests {
         );
     }
 
-    /// A take-back answered after the view changed lands nowhere: neither the
-    /// tip nor clearing `已中断` touches the arriving conversation. The switch
+    /// A take-back answered after the screen moved on — another view, or a next
+    /// turn in this one — lands nowhere: neither the tip nor clearing `已中断`
+    /// touches what is there now. The switch
     /// bumps the epoch before it knows the new session's id, so a receipt in
     /// the middle of a `/clear` or `/resume` is caught too.
     #[test]
-    fn a_take_back_answered_after_a_switch_touches_nothing() {
+    fn a_take_back_answered_after_the_screen_moved_on_touches_nothing() {
         let h = host();
-        let epoch = h.view_epoch();
+        let epoch = h.screen_epoch();
         h.switch_view();
         // The arriving conversation's own stopped turn.
         h.moment.write().unwrap().interrupted = true;
@@ -16268,8 +16292,20 @@ mod tests {
         assert_eq!(m.notice, None);
         drop(m);
 
-        // Answered in the view it was asked from, it lands.
-        let epoch = h.view_epoch();
+        // Same view, but the person sent and stopped a next turn before the
+        // receipt was handled: the receipt is about the turn before, and the
+        // `已中断` on screen is the new one's.
+        let epoch = h.screen_epoch();
+        h.absorb(&SessionEvent::TurnStart { turn: 2 });
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the next turn's note stays");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Answered over what it was asked about, it lands.
+        let epoch = h.screen_epoch();
         assert!(h.took_back(epoch));
         let m = h.moment.read().unwrap();
         assert!(!m.interrupted);

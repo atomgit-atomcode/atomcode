@@ -7541,7 +7541,7 @@ impl Tui {
             return;
         };
         let based_on = self.client.root_high();
-        let epoch = self.host.view_epoch();
+        let epoch = self.host.screen_epoch();
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
