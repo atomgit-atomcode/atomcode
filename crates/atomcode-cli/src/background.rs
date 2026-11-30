@@ -398,9 +398,24 @@ fn completion_report(log: &[LoggedEvent], reason: &StopReason) -> String {
         } => Some(error.as_str()),
         _ => None,
     });
-    let reason = error
-        .map(|e| format!("{reason:?}: {e}"))
-        .unwrap_or_else(|| format!("{reason:?}"));
+    // A turn a host ended on a failed tool (a background review that runs
+    // code_review once) carries that tool's own message. It is not the
+    // provider's failure, and naming it one sent the caller off to blame the
+    // model service for a malformed argument.
+    let from_tool = |error: &str| {
+        log[start..].iter().any(|e| {
+            matches!(&e.event, SessionEvent::ToolResultLogged {
+                is_error: true,
+                content,
+                ..
+            } if content == error)
+        })
+    };
+    let reason = match error {
+        Some(e) if from_tool(e) => e.to_owned(),
+        Some(e) => format!("{reason:?}: {e}"),
+        None => format!("{reason:?}"),
+    };
     let partial = last_turn_answer(log).unwrap_or_default();
     t(Msg::BackgroundIncomplete {
         reason: &reason,
@@ -2940,6 +2955,43 @@ mod tests {
         ];
         assert_eq!(stats_of(&log, None).unwrap().elapsed_ms, 1_000);
         assert_eq!(stats_of(&log, Some(61_000)).unwrap().elapsed_ms, 60_000);
+    }
+
+    /// 后台审查只调一次 code_review,它报错时回合由宿主结束、记成 ProviderError。
+    /// 回传给调用方的要是工具自己的报错,不能说成模型服务出错——那次调用方
+    /// 就是被这个标签带偏,放弃了审查。
+    #[test]
+    fn a_turn_ended_on_a_failed_tool_reports_the_tool_not_the_provider() {
+        let logged = |event| LoggedEvent {
+            seq: 0,
+            at: 0,
+            event,
+        };
+        let failure = "code_review: invalid arguments: invalid type: string \"working_tree\"";
+        let mut log = vec![
+            logged(SessionEvent::TurnStart { turn: 1 }),
+            logged(SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: "c1".into(),
+                content: failure.into(),
+                is_error: true,
+                images: Vec::new(),
+            }),
+            logged(SessionEvent::TurnEnd {
+                turn: 1,
+                stop: StopReason::ProviderError,
+                error: Some(failure.into()),
+            }),
+        ];
+        let report = completion_report(&log, &StopReason::ProviderError);
+        assert!(report.contains(failure), "{report}");
+        assert!(!report.contains("ProviderError"), "{report}");
+
+        // A real provider failure, with no tool result behind it, keeps its name.
+        log.remove(1);
+        let report = completion_report(&log, &StopReason::ProviderError);
+        assert!(report.contains("ProviderError"), "{report}");
     }
 
     /// 投回去的是最后一个回合的结论;最后一个回合没出字,就没有结论可投。
