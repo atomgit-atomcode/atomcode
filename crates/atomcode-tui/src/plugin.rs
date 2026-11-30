@@ -7541,12 +7541,13 @@ impl Tui {
             return;
         };
         let based_on = self.client.root_high();
+        let epoch = self.host.view_epoch();
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
             let undone = control
                 .call(HostCommand::Undo {
-                    session: root.clone(),
+                    session: root,
                     turn: Some(turn),
                     based_on,
                 })
@@ -7557,26 +7558,9 @@ impl Tui {
             // the `已中断` note stays with it — cleared early, a turn the model
             // still has sat above the same words in the composer with nothing
             // saying so, one Enter from asking it twice.
-            if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. })) {
-                let mut m = host.moment.write().expect("moment poisoned");
-                m.interrupted = false;
-                // The turn leaves no mark of its own, so say for a moment what
-                // happened: without it the stop read as a key that did nothing.
-                // Only over the conversation it happened in — the receipt is
-                // async, and the person may have switched away meanwhile.
-                if m.viewing == root {
-                    let now = m.now;
-                    m.notice = Some(
-                        crate::moment::Notice::for_ms(
-                            t(Msg::PromptRetracted),
-                            false,
-                            now,
-                            crate::moment::NOTICE_MS,
-                        )
-                        .about_view(),
-                    );
-                }
-                drop(m);
+            if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. }))
+                && host.took_back(epoch)
+            {
                 if let Some(keys) = keys {
                     let _ = keys.send(Wake::Fact);
                 }

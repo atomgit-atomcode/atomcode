@@ -866,6 +866,12 @@ pub struct Moment {
     /// The session on screen — the lead, or one of its members the person
     /// switched to (`docs/adr/0023` §3). Everything drawn is this one's.
     pub viewing: String,
+    /// Bumped by every switch of what is on screen (`Host::switch_view`), under
+    /// the same lock that clears the view. An async answer about the view it
+    /// started in carries the reading from then and lands only if it still
+    /// matches — `viewing` alone cannot say, since a switch clears the old view
+    /// before it learns the new session's id.
+    pub view_epoch: u64,
     /// Navigation back to the conversation that opened this background
     /// session through the team strip. This is deliberately presentation
     /// state: both conversations remain ordinary top-level sessions and the

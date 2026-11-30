@@ -1949,6 +1949,7 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
+        m.view_epoch = m.view_epoch.wrapping_add(1);
         m.mascot_started = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
@@ -2417,6 +2418,14 @@ impl Host {
                 m.title = Some(title.clone());
                 m.title_user_set = *user_set;
             }
+            // The harness's own nudge after a stream recovery or a truncation:
+            // still nothing from the model, so the silence keeps counting.
+            SessionEvent::Injected {
+                origin:
+                    atomcode_harness::session::InjectionOrigin::Continuation
+                    | atomcode_harness::session::InjectionOrigin::InternalNudge,
+                ..
+            } => {}
             // Anything else arriving for the turn in flight is a sign of life —
             // a chunk, a call, a result. The verb on the live row comes from the
             // fact; how long it has been since one came is this.
@@ -6311,6 +6320,37 @@ impl Host {
         let mut m = self.moment.write().expect("moment poisoned");
         let now = m.now;
         m.notice = Some(Notice::for_ms(text, refused, now, for_ms));
+    }
+
+    /// What is on screen now, as [`Moment::view_epoch`] reads it — for an async
+    /// answer to carry and hand back to [`Host::took_back`].
+    pub fn view_epoch(&self) -> u64 {
+        self.moment.read().expect("moment poisoned").view_epoch
+    }
+
+    /// A stop's take-back went through: the turn is gone, so nothing says it was
+    /// stopped, and a tip says for a moment what happened instead — without it
+    /// the stop read as a key that did nothing. Only over the view it happened
+    /// in (`epoch` read before the undo was asked): the answer is async, and
+    /// after a switch both the `已中断` note and the tip would be about a
+    /// conversation that is no longer there. `false` when it did not land.
+    pub fn took_back(&self, epoch: u64) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        if m.view_epoch != epoch {
+            return false;
+        }
+        m.interrupted = false;
+        let now = m.now;
+        m.notice = Some(
+            Notice::for_ms(
+                crate::i18n::t(crate::i18n::Msg::PromptRetracted),
+                false,
+                now,
+                crate::moment::NOTICE_MS,
+            )
+            .about_view(),
+        );
+        true
     }
 
     /// Put a line in the conversation, the way a command's answer lands there.
@@ -16185,6 +16225,18 @@ mod tests {
                 "retry {attempt} at {ms}ms"
             );
         }
+        // Nor is the harness's own resume nudge after a stream recovery.
+        at(20_500);
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            text: "continue".into(),
+            origin: atomcode_harness::session::InjectionOrigin::Continuation,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(0)),
+            "the continuation nudge is not the model"
+        );
         // What does arrive still counts.
         at(21_000);
         h.absorb(&SessionEvent::AssistantChunk {
@@ -16197,6 +16249,31 @@ mod tests {
             h.moment.read().unwrap().quiet_since,
             Some(crate::moment::Timestamp::millis(21_000))
         );
+    }
+
+    /// A take-back answered after the view changed lands nowhere: neither the
+    /// tip nor clearing `已中断` touches the arriving conversation. The switch
+    /// bumps the epoch before it knows the new session's id, so a receipt in
+    /// the middle of a `/clear` or `/resume` is caught too.
+    #[test]
+    fn a_take_back_answered_after_a_switch_touches_nothing() {
+        let h = host();
+        let epoch = h.view_epoch();
+        h.switch_view();
+        // The arriving conversation's own stopped turn.
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the other conversation's note stays");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Answered in the view it was asked from, it lands.
+        let epoch = h.view_epoch();
+        assert!(h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(!m.interrupted);
+        assert!(m.notice.as_ref().is_some_and(|n| n.about_view));
     }
 
     /// A tip about the conversation on screen (`已撤回`) leaves with it; one
