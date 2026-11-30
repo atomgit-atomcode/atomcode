@@ -893,7 +893,7 @@ footer nav a:hover{color:var(--ph)}
       <div class="sf-b">
         <div class="sf-hd"><span class="sf-z">Wb</span><h3 data-i="u.n2">WebUI · 桌面应用</h3><em>/webui · Chrome / Edge</em></div>
         <p><span data-i="u.d2">有 Node.js 18+ 就能直接启动。在系统终端运行复制的命令，首次运行可能需要确认下载。WebUI 启动后会尝试打开浏览器，也可通过 Chrome / Edge 安装为桌面应用。</span> <a class="lnk" data-doc="webui" href="docs/zh/webui.html" data-i="u.guide2">使用指南 ↗</a></p>
-        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx @atomgit.com/atomcode@latest webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
+        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx &quot;@atomgit.com/atomcode@latest&quot; webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
       </div>
     </article>
     <article class="sf">
@@ -1156,7 +1156,7 @@ const DOWNLOADS=[
 ];
 const INSTALL=[
  {k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'},
- {k:'npm',cmd:'npm install -g @atomgit.com/atomcode',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}},
+ {k:'npm',cmd:'npm install -g "@atomgit.com/atomcode"',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}},
  {k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'},
  {k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'},
  {k:{zh:'源码',en:'source'},cmd:'git clone https://atomgit.com/atomgit_atomcode/atomcode.git\ncd atomcode\nnpm ci --prefix webui\nnpm run build --prefix webui\ncargo build --release -p atomcode',note:{zh:'需要 Rust 1.88+。仅使用终端可跳过 npm 命令；构建 WebUI 需要 Node.js 22.6+。',en:'Requires Rust 1.88+. Skip the npm commands for terminal-only use. WebUI builds require Node.js 22.6+.'}},
