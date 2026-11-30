@@ -1483,7 +1483,7 @@ async fn async_main(process_start: std::time::Instant) {
         let stage_start = std::time::Instant::now();
         // Capture current version BEFORE applying upgrade, so we can pass it to the re-exec'd child
         let current_version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        match atomcode_updater::apply_pending_upgrade() {
+        match atomcode_updater::apply_pending_upgrade(&current_version) {
             Ok(Some(applied)) => {
                 eprintln!("✓ Upgrading to {}...", applied.version);
                 // Pass the CURRENT version (before upgrade) to the re-exec'd child so the TUI

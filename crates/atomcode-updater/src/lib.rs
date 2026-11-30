@@ -1160,6 +1160,11 @@ pub fn read_pending() -> Result<Option<PendingUpgrade>> {
     Ok(Some(pending))
 }
 
+/// The staged upgrade, when it would move `current_version` forward.
+pub fn read_pending_newer_than(current_version: &str) -> Result<Option<PendingUpgrade>> {
+    Ok(read_pending()?.filter(|pending| is_newer(&pending.version, current_version)))
+}
+
 fn write_pending(pending: &PendingUpgrade) -> Result<()> {
     let dir = staged_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1282,8 +1287,13 @@ pub async fn prepare_deferred_upgrade(
 /// a session-external process (backup tool, AV software, buggy sync)
 /// could have touched the file between sessions. Verification is cheap
 /// compared to installing a corrupted binary.
+/// A staged version that is not newer than `current_version` is discarded, never
+/// applied. It was newer than whatever staged it, which need not be what runs now:
+/// the binary may since have been replaced by an installer, a package or a copy,
+/// none of which clear `staged_dir()`. Applying it would undo that upgrade, and
+/// with it any security fix the upgrade was for.
 /// In `distro-pm` builds this is a no-op returning `Ok(None)`.
-pub fn apply_pending_upgrade() -> Result<Option<AppliedUpgrade>> {
+pub fn apply_pending_upgrade(current_version: &str) -> Result<Option<AppliedUpgrade>> {
     if is_package_managed() {
         return Ok(None);
     }
@@ -1296,6 +1306,12 @@ pub fn apply_pending_upgrade() -> Result<Option<AppliedUpgrade>> {
             return Ok(None);
         }
     };
+
+    if !is_newer(&pending.version, current_version) {
+        let _ = std::fs::remove_file(&pending.staged_path);
+        clear_pending_pointer();
+        return Ok(None);
+    }
 
     if pending.attempts >= MAX_APPLY_ATTEMPTS {
         // Circuit-break: this staged upgrade has failed too many times.
@@ -2770,7 +2786,7 @@ mod tests {
     #[cfg(feature = "distro-pm")]
     #[test]
     fn apply_pending_upgrade_noop_when_package_managed() {
-        assert!(super::apply_pending_upgrade().unwrap().is_none());
+        assert!(super::apply_pending_upgrade("v0.0.1").unwrap().is_none());
     }
 
     #[cfg(feature = "distro-pm")]
