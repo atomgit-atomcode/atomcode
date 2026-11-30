@@ -612,7 +612,13 @@ impl SessionEvent {
 /// **14** — explicit original-context retention decisions.
 /// **15** — incremental reply checkpoints and SessionInterrupted notices for
 /// recovery after an abnormal exit.
-pub const SESSION_FORMAT_VERSION: u32 = 15;
+///
+/// **16** — a tool result's pictures are kept beside the log, not in it: the
+/// fact records how many it carried (`image_count`) and the bytes live in the
+/// session's `tool-images` sidecar. Same fact, different place — but an older
+/// reader would see a tool result claiming pictures and no bytes, which is a
+/// loss it cannot detect, so the file is refused by version instead.
+pub const SESSION_FORMAT_VERSION: u32 = 16;
 
 /// One replacement a [`SessionEvent::MessagesRewritten`] makes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

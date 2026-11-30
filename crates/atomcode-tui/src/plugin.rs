@@ -343,22 +343,63 @@ impl AgentClient {
             .unwrap_or(0)
     }
 
+    /// The facts of the session on screen, borrowed — no copy.
+    ///
+    /// [`Self::events`] clones the whole conversation: every message, every
+    /// tool output, every byte of it. On a long session that is megabytes per
+    /// call, and the callers below ask for it while a turn is going. This lends
+    /// the slice instead, so the reading happens in place and nothing is
+    /// copied.
+    ///
+    /// The lock is held while `read` runs, so `read` must not call back into
+    /// this client: the lock is not reentrant, and doing so would deadlock.
+    pub fn with_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        match views.screen() {
+            Some(view) => read(&view.events),
+            None => read(&[]),
+        }
+    }
+
+    /// The lead's facts, borrowed — no copy. See [`Self::with_events`].
+    pub fn with_root_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        match views.sessions.get(&views.root) {
+            Some(view) => read(&view.events),
+            None => read(&[]),
+        }
+    }
+
+    /// The screen's facts and the lead's, borrowed in one look.
+    ///
+    /// The two are the same conversation whenever the screen shows the lead —
+    /// which is the ordinary case — and the ask path used to copy them apart:
+    /// the same data, copied twice over. One look gives both.
+    ///
+    /// The lock is held while `read` runs; see [`Self::with_events`].
+    pub fn with_screen_and_root_events<R>(
+        &self,
+        read: impl FnOnce(&[LoggedEvent], &[LoggedEvent]) -> R,
+    ) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        let screen = views
+            .screen()
+            .map(|view| view.events.as_slice())
+            .unwrap_or(&[]);
+        let root = views
+            .sessions
+            .get(&views.root)
+            .map(|view| view.events.as_slice())
+            .unwrap_or(&[]);
+        read(screen, root)
+    }
+
     /// The facts of the session on screen so far, in log order.
     pub fn events(&self) -> Vec<LoggedEvent> {
         self.view
             .lock()
             .expect("client poisoned")
             .screen()
-            .map(|v| v.events.clone())
-            .unwrap_or_default()
-    }
-
-    /// The lead's log, whoever is on screen.
-    fn root_events(&self) -> Vec<LoggedEvent> {
-        let views = self.view.lock().expect("client poisoned");
-        views
-            .sessions
-            .get(&views.root)
             .map(|v| v.events.clone())
             .unwrap_or_default()
     }
@@ -7526,7 +7567,10 @@ impl Tui {
         };
         let root = self.client.root();
         let decision = if self.client.session() == root {
-            retract_decision(&self.client.events(), turn, &pending.text)
+            // Borrowed, not copied: the conversation can be megabytes and this
+            // runs while a turn is ending.
+            self.client
+                .with_events(|events| retract_decision(events, turn, &pending.text))
         } else {
             // A screen on a member: nothing of the lead's to take back.
             RetractDecision::Keep
@@ -7569,11 +7613,15 @@ impl Tui {
     }
 
     fn mark_undone(&self) -> bool {
-        let events = self.client.events();
-        self.host.mark_undone(
-            atomcode_kernel::session::undone_turns(&events),
-            atomcode_kernel::session::rewound_turns(&events),
-        )
+        // Borrowed, not copied: this runs on every turn that was taken back,
+        // and the conversation it reads can be megabytes.
+        let (undone, rewound) = self.client.with_events(|events| {
+            (
+                atomcode_kernel::session::undone_turns(events),
+                atomcode_kernel::session::rewound_turns(events),
+            )
+        });
+        self.host.mark_undone(undone, rewound)
     }
 
     /// A key while the team panel has the keyboard: move, switch, or give it back.
@@ -7800,13 +7848,22 @@ impl Tui {
         // this" and tells the model **interactive questions are not supported
         // in this environment**. A screen that is sitting right there, with a
         // question panel, saying it cannot ask.
-        if let Some(questions) = crate::ask::batch_for(kind, &payload, &self.client.events()) {
+        // One look at the log, borrowed: the screen's facts and the lead's are
+        // the same conversation whenever the screen shows the lead (the
+        // ordinary case), and copying them apart meant copying the same
+        // megabytes twice on every question.
+        let (questions, call) = self.client.with_screen_and_root_events(|screen, root| {
+            (
+                crate::ask::batch_for(kind, &payload, screen),
+                crate::ask::call_asking(kind, &payload, root),
+            )
+        });
+        if let Some(questions) = questions {
             // Put together, answered together: one panel with a page per
             // question and a page to check them on, sent back as one reply.
             // A question left unanswered — declined, or skipped on the way
             // to the review page — is that question declined, not the batch.
             let n = questions.len();
-            let call = crate::ask::call_asking(kind, &payload, &self.client.root_events());
             let (ask, answer) = self.host.asks.push_batch_with_id(questions);
             self.remember_ask(ask, &payload, call);
             let client = self.client.clone();
@@ -7822,13 +7879,19 @@ impl Tui {
             });
             return;
         }
-        let Some(asked) = crate::ask::question_for(kind, &payload, &self.client.events()) else {
+        // Borrowed, not copied: see the batch path above.
+        let (asked, call) = self.client.with_screen_and_root_events(|screen, root| {
+            (
+                crate::ask::question_for(kind, &payload, screen),
+                crate::ask::call_asking(kind, &payload, root),
+            )
+        });
+        let Some(asked) = asked else {
             // Nothing this screen knows how to put to a person: refused, never
             // left hanging.
             self.client.respond(id, Value::Null);
             return;
         };
-        let call = crate::ask::call_asking(kind, &payload, &self.client.root_events());
         let (ask, answer) = self.host.asks.push_with_id(asked);
         self.remember_ask(ask, &payload, call);
         let client = self.client.clone();

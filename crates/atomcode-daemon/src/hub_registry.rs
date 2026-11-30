@@ -1,0 +1,422 @@
+//! Several sessions' live views, each in its own hub.
+//!
+//! A [`LiveViewHub`] holds ONE runtime's view: its binding, its snapshot, its
+//! pending requests, its event stream. Several sessions each need their own,
+//! so this keeps one hub per session and says which one a request is about.
+//!
+//! **Why a registry rather than a hub with several bindings.** The hub's
+//! methods all speak about "the" binding — [`LiveViewHub::binding`],
+//! [`LiveViewHub::submit`], [`LiveViewHub::respond`],
+//! [`LiveViewHub::cancel`]. Rewriting them to take a session id would touch
+//! every one of them, and most would grow a parameter the caller usually
+//! already knows. One hub per session leaves `LiveViewHub` as it is: the
+//! routing happens here, in one place, and each hub keeps doing what it
+//! already did.
+//!
+//! **Which session a request is about.** Three shapes, in the order they are
+//! decided:
+//!
+//! 1. A request that names a session (`/live/message?session_id=…`,
+//!    `import_patch(session, …)`) goes to that session's hub.
+//! 2. A request that carries a binding (the event pump publishing a runtime's
+//!    events, a provider reload) goes to the hub that binding belongs to.
+//! 3. A request that names neither (`/live/stop`, `/live/cancel`) goes to the
+//!    **current** session — the one the daemon is currently serving. That is
+//!    what those endpoints always meant: "stop the turn this daemon is
+//!    running", which was unambiguous when there was only ever one.
+//!
+//! **The current session is a default, not a second owner.** It changes when
+//! a request names a different session, and it is dropped when that session's
+//! runtime goes away. A session that is not current keeps its hub, its
+//! runtime and its pending requests — so a second window on another project
+//! does not disturb the first one.
+//!
+//! **A request about no session at all** gets an empty hub: unbound, so
+//! every call on it answers `HubError::Unbound`. That is what the single hub
+//! used to answer before anything was bound, and it is what a client that
+//! asks about a session nobody started should hear.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::live_hub::{HubError, LiveBinding, LiveViewHub};
+
+/// The hubs of every session this daemon knows about.
+pub struct HubRegistry {
+    state: Mutex<RegistryState>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    /// One hub per session id.
+    hubs: HashMap<String, Arc<LiveViewHub>>,
+    /// The session a request that names none is about.
+    current: Option<String>,
+}
+
+impl HubRegistry {
+    /// A registry with no sessions yet.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(RegistryState::default()),
+        }
+    }
+
+    /// The hub for `session`, creating it if this session is new.
+    ///
+    /// The session becomes the current one: a request that names a session is
+    /// a request about the session the client is talking to.
+    pub fn hub_for(&self, session: &str) -> Arc<LiveViewHub> {
+        let mut state = self.lock();
+        let hub = state
+            .hubs
+            .entry(session.to_string())
+            .or_insert_with(|| Arc::new(LiveViewHub::new()))
+            .clone();
+        state.current = Some(session.to_string());
+        hub
+    }
+
+    /// The hub for `session`, if that session is known.
+    pub fn existing(&self, session: &str) -> Option<Arc<LiveViewHub>> {
+        self.lock().hubs.get(session).cloned()
+    }
+
+    /// The hub a binding belongs to.
+    ///
+    /// A binding that names a session nobody has a hub for is refused rather
+    /// than silently given a fresh hub: the runtime is live and publishing its
+    /// events, so dropping them would leave the screen waiting for facts that
+    /// were already sent.
+    pub fn hub_of_binding(&self, binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
+        self.existing(&binding.session_id).ok_or(HubError::Unbound)
+    }
+
+    /// The hub of the session a request that names none is about.
+    ///
+    /// An empty hub when there is no current session: unbound, so the call
+    /// answers `HubError::Unbound` — what the single hub answered before
+    /// anything was bound.
+    pub fn current(&self) -> Arc<LiveViewHub> {
+        let state = self.lock();
+        match state.current.as_ref().and_then(|id| state.hubs.get(id)) {
+            Some(hub) => hub.clone(),
+            None => Arc::new(LiveViewHub::new()),
+        }
+    }
+
+    /// The current session id, if there is one.
+    pub fn current_session(&self) -> Option<String> {
+        self.lock().current.clone()
+    }
+
+    /// Make `session` the current one.
+    pub fn set_current(&self, session: &str) {
+        let mut state = self.lock();
+        state.current = Some(session.to_string());
+    }
+
+    /// Point `session` at `hub`, carrying "current" over from `previous`.
+    ///
+    /// A runtime that switches sessions keeps its hub — the hub's own binding
+    /// changes to the new session, but the view (the pending requests, the
+    /// event stream, the clients watching it) is the same one. So the new
+    /// session has to reach that hub, and the old session id no longer means
+    /// a runtime of its own.
+    ///
+    /// `previous` is the session the hub spoke for before the switch. If that
+    /// was the current one, the new session is now — the runtime did not stop
+    /// being the one this daemon is serving, it just moved to another
+    /// conversation.
+    pub fn attach_replacing(&self, previous: &str, session: &str, hub: Arc<LiveViewHub>) {
+        let mut state = self.lock();
+        state.hubs.insert(session.to_string(), hub);
+        if state.current.as_deref() == Some(previous) {
+            state.current = Some(session.to_string());
+        }
+    }
+
+    /// Forget `session`: its hub and its current-ness go with it.
+    ///
+    /// The hub is dropped, so the runtime it held is released. Returns whether
+    /// there was anything to forget.
+    pub fn forget(&self, session: &str) -> bool {
+        let mut state = self.lock();
+        let existed = state.hubs.remove(session).is_some();
+        if state.current.as_deref() == Some(session) {
+            state.current = None;
+        }
+        existed
+    }
+
+    /// The session ids this registry knows about.
+    pub fn sessions(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.lock().hubs.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+impl Default for HubRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atomcode_coding::{
+        CodingRuntimeHandle, DriverCommand, RuntimePhase, RuntimeStatus, RuntimeUnavailable,
+    };
+    use atomcode_kernel::message::SessionSnapshot;
+
+    /// A control that records what it was told to do, and answers with a
+    /// status the hub can read.
+    #[derive(Clone)]
+    struct FakeControl {
+        status: Arc<Mutex<RuntimeStatus>>,
+        commands: Arc<Mutex<Vec<DriverCommand>>>,
+    }
+
+    impl crate::live_hub::LiveRuntimeControl for FakeControl {
+        fn status(&self) -> RuntimeStatus {
+            *self.status.lock().unwrap()
+        }
+
+        fn dispatch(&self, command: DriverCommand) -> Result<(), RuntimeUnavailable> {
+            self.commands.lock().unwrap().push(command);
+            Ok(())
+        }
+
+        fn handle(&self) -> Option<CodingRuntimeHandle> {
+            None
+        }
+    }
+
+    fn control() -> (Arc<FakeControl>, Arc<Mutex<Vec<DriverCommand>>>) {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        (
+            Arc::new(FakeControl {
+                status: Arc::new(Mutex::new(RuntimeStatus {
+                    generation: 1,
+                    phase: RuntimePhase::Ready,
+                })),
+                commands: commands.clone(),
+            }),
+            commands,
+        )
+    }
+
+    /// Bind a runtime to a session's hub, the way the daemon does.
+    fn bind(
+        registry: &HubRegistry,
+        session: &str,
+        control: Arc<dyn crate::live_hub::LiveRuntimeControl>,
+    ) -> LiveBinding {
+        registry
+            .hub_for(session)
+            .bind_with_provider(
+                session,
+                std::path::PathBuf::from("/work"),
+                "p",
+                "f",
+                SessionSnapshot::new(Vec::new()),
+                control,
+            )
+            .expect("binds")
+    }
+
+    #[test]
+    fn a_session_gets_its_own_hub() {
+        let registry = HubRegistry::new();
+        let first = registry.hub_for("a");
+        let second = registry.hub_for("b");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &registry.hub_for("a")));
+    }
+
+    #[test]
+    fn a_new_session_becomes_the_current_one() {
+        let registry = HubRegistry::new();
+        registry.hub_for("a");
+        assert_eq!(registry.current_session().as_deref(), Some("a"));
+        registry.hub_for("b");
+        assert_eq!(registry.current_session().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_current_hub_is_the_current_session_s_hub() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        assert!(Arc::ptr_eq(&hub, &registry.current()));
+    }
+
+    #[test]
+    fn a_request_that_names_no_session_gets_an_unbound_hub() {
+        let registry = HubRegistry::new();
+        // Nothing has been started, so there is no current session.
+        assert_eq!(registry.current_session(), None);
+        // The hub answers as an unbound one rather than panicking.
+        assert!(matches!(
+            registry.current().binding(),
+            Err(HubError::Unbound)
+        ));
+    }
+
+    #[test]
+    fn a_binding_routes_to_its_session_s_hub() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("session-a");
+        let binding = LiveBinding {
+            id: 1,
+            generation: 1,
+            session_id: "session-a".into(),
+            working_dir: std::path::PathBuf::from("/work"),
+            provider: "p".into(),
+            provider_fingerprint: "f".into(),
+        };
+        let routed = registry.hub_of_binding(&binding).expect("routes");
+        assert!(Arc::ptr_eq(&hub, &routed));
+    }
+
+    #[test]
+    fn a_binding_for_an_unknown_session_is_refused() {
+        let registry = HubRegistry::new();
+        let binding = LiveBinding {
+            id: 1,
+            generation: 1,
+            session_id: "never-started".into(),
+            working_dir: std::path::PathBuf::from("/work"),
+            provider: "p".into(),
+            provider_fingerprint: "f".into(),
+        };
+        assert!(matches!(
+            registry.hub_of_binding(&binding),
+            Err(HubError::Unbound)
+        ));
+    }
+
+    #[test]
+    fn forgetting_a_session_drops_its_hub() {
+        let registry = HubRegistry::new();
+        registry.hub_for("a");
+        assert!(registry.forget("a"));
+        assert!(!registry.forget("a"));
+        // `LiveViewHub` is not `Debug`, so the presence is asked rather than
+        // compared: `Option<Arc<..>>` would need it to print.
+        assert!(registry.existing("a").is_none());
+        assert_eq!(registry.current_session(), None);
+    }
+
+    #[test]
+    fn forgetting_a_session_that_is_not_current_leaves_the_current_one() {
+        let registry = HubRegistry::new();
+        registry.hub_for("a");
+        registry.hub_for("b");
+        registry.forget("a");
+        assert_eq!(registry.current_session().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_sessions_are_listed_in_order() {
+        let registry = HubRegistry::new();
+        registry.hub_for("c");
+        registry.hub_for("a");
+        registry.hub_for("b");
+        assert_eq!(registry.sessions(), vec!["a", "b", "c"]);
+    }
+
+    /// The point of the registry: two sessions are live at once and neither
+    /// disturbs the other. A second window on another project must not stop
+    /// the first one's turn, and must not see its state.
+    #[test]
+    fn two_sessions_are_live_at_once_without_disturbing_each_other() {
+        let registry = HubRegistry::new();
+        let (control_a, _commands_a) = control();
+        let (control_b, _commands_b) = control();
+        let binding_a = bind(&registry, "session-a", control_a);
+        let binding_b = bind(&registry, "session-b", control_b);
+
+        // Each session's hub speaks for its own runtime.
+        assert_eq!(
+            registry
+                .existing("session-a")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .id,
+            binding_a.id
+        );
+        assert_eq!(
+            registry
+                .existing("session-b")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .id,
+            binding_b.id
+        );
+
+        // The current session is the one last named — and asking for the other
+        // one does not change what the first one's hub says.
+        assert_eq!(registry.current_session().as_deref(), Some("session-b"));
+        assert_eq!(
+            registry
+                .existing("session-a")
+                .unwrap()
+                .binding()
+                .unwrap()
+                .session_id,
+            "session-a"
+        );
+    }
+
+    /// A command sent to one session's hub reaches that session's runtime and
+    /// not the other's.
+    #[test]
+    fn a_command_reaches_only_the_session_it_was_sent_to() {
+        let registry = HubRegistry::new();
+        let (control_a, commands_a) = control();
+        let (control_b, commands_b) = control();
+        bind(&registry, "session-a", control_a);
+        bind(&registry, "session-b", control_b);
+
+        let hub_a = registry.existing("session-a").unwrap();
+        hub_a.dispatch(DriverCommand::StopGoal).expect("dispatches");
+
+        assert_eq!(commands_a.lock().unwrap().len(), 1);
+        assert_eq!(
+            commands_b.lock().unwrap().len(),
+            0,
+            "the other session's runtime must not be touched"
+        );
+    }
+
+    /// A request that names no session is about the current one — and only
+    /// that one's runtime hears it.
+    #[test]
+    fn a_request_that_names_no_session_reaches_the_current_one() {
+        let registry = HubRegistry::new();
+        let (control_a, commands_a) = control();
+        let (control_b, commands_b) = control();
+        bind(&registry, "session-a", control_a);
+        bind(&registry, "session-b", control_b);
+
+        registry
+            .current()
+            .dispatch(DriverCommand::StopGoal)
+            .expect("dispatches");
+
+        assert_eq!(commands_b.lock().unwrap().len(), 1);
+        assert_eq!(
+            commands_a.lock().unwrap().len(),
+            0,
+            "the session that is not current must not be touched"
+        );
+    }
+}

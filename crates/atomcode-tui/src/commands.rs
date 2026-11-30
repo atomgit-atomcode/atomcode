@@ -129,7 +129,7 @@ impl CommandSet for ScreenCommands {
                 match verb.as_str() {
                     "" | "list" => match client {
                         Some(client) => {
-                            Outcome::Said(crate::modules::todo::plan_text(&client.events()))
+                            Outcome::Said(client.with_events(crate::modules::todo::plan_text))
                         }
                         None => Outcome::Refused(t(Msg::NoAgent).into_owned()),
                     },
@@ -455,12 +455,28 @@ impl CommandSet for TakeAwayCommands {
             // be run (2026-09-30, the user's call; it used to be the default,
             // and a reply with no block answered "no code block" to a plain
             // `/copy`).
-            "copy" => copy(&client.events(), args, ctx),
+            "copy" => {
+                // The text is read under the client's lock (so the copy is of
+                // one consistent conversation), but the clipboard write is not:
+                // it is terminal I/O, and holding the lock across it would
+                // block every other reader of the conversation for as long as
+                // the terminal takes to answer.
+                let copied = client.with_events(|events| copy_text(events, args));
+                match copied {
+                    CopyOutcome::Refused(reason) => Outcome::Refused(reason),
+                    CopyOutcome::Ready { text, said } => {
+                        let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
+                            return Outcome::Refused(t(Msg::NoClipboard).into_owned());
+                        };
+                        Outcome::Said(surface.copy(&text).words(said))
+                    }
+                }
+            }
             // Markdown rather than the screen's own rendering: what is saved is
             // read elsewhere — in an editor, in a review, in an issue — and the
             // gutters and the fold marks belong to this screen.
             "save" => {
-                let text = as_markdown(&client.events());
+                let text = client.with_events(as_markdown);
                 if text.trim().is_empty() {
                     return Outcome::Refused(t(Msg::SaveNothingYet).into_owned());
                 }
@@ -1627,19 +1643,21 @@ impl CommandSet for SessionCommands {
                         Err(error) => Outcome::Refused(refusal(error)),
                     };
                 }
-                let events = client.events();
-                let turn = events
-                    .iter()
-                    .filter_map(|logged| match logged.event {
-                        SessionEvent::TurnStart { turn } => Some(turn),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let (turn, messages, facts) = client.with_events(|events| {
+                    let turn = events
+                        .iter()
+                        .filter_map(|logged| match logged.event {
+                            SessionEvent::TurnStart { turn } => Some(turn),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    (turn, derive_messages(events).len(), events.len())
+                });
                 let mut said = t(Msg::ContextCounts {
                     turn,
-                    messages: derive_messages(&events).len(),
-                    facts: events.len(),
+                    messages,
+                    facts,
                 })
                 .into_owned();
                 // What the screen counted is not the budget: the host packs a
@@ -1671,11 +1689,13 @@ impl CommandSet for SessionCommands {
                 Outcome::Said(said)
             }
             "transcript" => {
-                let text = derive_messages(&client.events())
-                    .iter()
-                    .map(|m| format!("{:?}: {}", m.role, first_line(&m.text)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = client.with_events(|events| {
+                    derive_messages(events)
+                        .iter()
+                        .map(|m| format!("{:?}: {}", m.role, first_line(&m.text)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
                 Outcome::Said(if text.is_empty() {
                     t(Msg::NothingSaidYet).into_owned()
                 } else {
@@ -3887,15 +3907,28 @@ impl CopyWhat {
     }
 }
 
-fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Context) -> Outcome {
+/// What a `/copy` decided, before anything is handed to the clipboard.
+enum CopyOutcome {
+    /// The command cannot be answered: the words say why.
+    Refused(String),
+    /// The text to copy and the words to say about it.
+    Ready { text: String, said: String },
+}
+
+/// The text a `/copy` asks for, read from the conversation.
+///
+/// Deliberately does NOT touch the clipboard: this runs while the client's lock
+/// is held, and the clipboard write is terminal I/O. The caller does that part
+/// after the lock is released.
+fn copy_text(events: &[atomcode_kernel::session::LoggedEvent], args: &str) -> CopyOutcome {
     let Some(what) = CopyWhat::of(args) else {
-        return Outcome::Refused(t(Msg::CopyUsage).into_owned());
+        return CopyOutcome::Refused(t(Msg::CopyUsage).into_owned());
     };
     let reply = last_reply(events);
     let (text, said) = match what {
         CopyWhat::Reply => {
             if reply.is_empty() {
-                return Outcome::Refused(t(Msg::CopyNothingYet).into_owned());
+                return CopyOutcome::Refused(t(Msg::CopyNothingYet).into_owned());
             }
             let said = t(Msg::CopiedReply {
                 lines: reply.lines().count(),
@@ -3907,7 +3940,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
         block => {
             let blocks = code_blocks(&reply);
             if blocks.is_empty() {
-                return Outcome::Refused(t(Msg::CopyNoBlocks).into_owned());
+                return CopyOutcome::Refused(t(Msg::CopyNoBlocks).into_owned());
             }
             let count = blocks.len();
             let (text, n) = match block {
@@ -3915,7 +3948,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
                 CopyWhat::Block(asked) => match asked.parse::<usize>().ok().filter(|n| *n >= 1) {
                     Some(n) if n <= count => (blocks[n - 1].clone(), Some(n)),
                     _ => {
-                        return Outcome::Refused(
+                        return CopyOutcome::Refused(
                             t(Msg::CopyNoSuchBlock {
                                 count,
                                 asked: &asked,
@@ -3941,10 +3974,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
             (text, said)
         }
     };
-    let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
-        return Outcome::Refused(t(Msg::NoClipboard).into_owned());
-    };
-    Outcome::Said(surface.copy(&text).words(said))
+    CopyOutcome::Ready { text, said }
 }
 
 /// What the model said in the last turn: every assistant message after the
