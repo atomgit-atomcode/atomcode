@@ -27,16 +27,17 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   // 用于拼接选中文件的绝对路径：始终用服务端归一化后的 browsePath。
   const resolvedPath = useRef(current || '');
-  // 当前 browsePath 的列表是否已成功加载。只有成功响应能置 true，任何一次
-  // 新请求开始或失败都立即置 false——插入路径类操作只能针对服务端确认过的
-  // 目录，不靠字符串比较推断（那会在首次加载前或根路径 `/` 上误判）。
-  const [resolvedOk, setResolvedOk] = useState(false);
+  // 当前 browsePath 是否已有对应的成功响应。记录「成功响应对应的路径」，
+  // 可选状态在渲染期派生：点击面包屑切换 browsePath 的同一渲染周期内即失效
+  //（布尔标志要等 useEffect 跑完才清除，存在可插入旧目录的间隙）。两侧都是
+  // 服务端归一化后的字符串，根路径 `/` 直接相等，无需裁剪比较。
+  const [resolvedFor, setResolvedFor] = useState<string | null>(null);
+  const resolvedOk = resolvedFor === browsePath;
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    setResolvedOk(false);
     listDir(browsePath)
       .then((result) => {
         // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
@@ -46,14 +47,14 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
         if (result.path !== browsePath) setBrowsePath(result.path);
         setDirs(result.dirs);
         setFiles(result.files ?? []);
-        setResolvedOk(true);
+        setResolvedFor(result.path);
       })
       .catch((e: unknown) => {
         if (cancelled) return;
         setError(e instanceof Error ? e.message : String(e));
         setDirs([]);
         setFiles([]);
-        setResolvedOk(false);
+        setResolvedFor(null);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
