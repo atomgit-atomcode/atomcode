@@ -36,24 +36,35 @@ use super::manager::{
 use super::transcript::TurnRecord;
 
 const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
+/// How much of a log [`SessionManager::logs_a_prompt`] reads before giving
+/// up: room for the header and the context injected ahead of the prompt as
+/// well as a prompt as large as a record can be. Each record is held to
+/// `MAX_JSONL_LINE_BYTES` on its own.
+const PROMPT_PROBE_BYTES: u64 = 4 * MAX_JSONL_LINE_BYTES as u64;
 pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = 15;
 
+/// Read a log's records from the start until `preview` gives a value. Each
+/// record may take up to `record_limit` bytes and all of them together up to
+/// `total_limit`, so what comes before the prompt cannot eat the prompt's own
+/// allowance.
 fn first_prompt_in_prefix(
     path: &Path,
-    budget: u64,
+    record_limit: u64,
+    total_limit: u64,
     mut preview: impl FnMut(&[u8], usize) -> SessionResult<Option<String>>,
 ) -> SessionResult<Option<String>> {
     regular_file_len(path)?;
     let file = open_read_file(path)?;
     fs2::FileExt::try_lock_shared(&file).map_err(|error| io_at(path, error))?;
-    let mut reader = BufReader::new(file.take(budget));
+    let mut reader = BufReader::new(file.take(total_limit));
     let mut line = Vec::new();
     for index in 0.. {
         line.clear();
-        reader
+        (&mut reader)
+            .take(record_limit)
             .read_until(b'\n', &mut line)
             .map_err(|e| io_at(path, e))?;
-        // A torn append or the last bytes of the read budget are not a record.
+        // A torn append or the last bytes of a read budget are not a record.
         if line.last() != Some(&b'\n') {
             break;
         }
@@ -957,17 +968,22 @@ impl SessionManager {
         let preview = if self.is_event_session(id) {
             self.first_event_prompt_preview(id)?
         } else {
-            first_prompt_in_prefix(&self.jsonl_path(id)?, PROMPT_PREVIEW_BYTES, |raw, _| {
-                let record: TurnRecord = super::manager::deserialize(raw, "transcript record")?;
-                if record.v > super::transcript::RECORD_VERSION {
-                    return Err(SessionStoreError::FutureSchema {
-                        kind: "transcript record",
-                        found: record.v,
-                        supported: super::transcript::RECORD_VERSION,
-                    });
-                }
-                Ok(prompt_preview(&record.user))
-            })?
+            first_prompt_in_prefix(
+                &self.jsonl_path(id)?,
+                PROMPT_PREVIEW_BYTES,
+                PROMPT_PREVIEW_BYTES,
+                |raw, _| {
+                    let record: TurnRecord = super::manager::deserialize(raw, "transcript record")?;
+                    if record.v > super::transcript::RECORD_VERSION {
+                        return Err(SessionStoreError::FutureSchema {
+                            kind: "transcript record",
+                            found: record.v,
+                            supported: super::transcript::RECORD_VERSION,
+                        });
+                    }
+                    Ok(prompt_preview(&record.user))
+                },
+            )?
         };
         let Some(preview) = preview else {
             return Ok(None);
@@ -981,7 +997,12 @@ impl SessionManager {
     }
 
     fn first_event_prompt_preview(&self, id: &str) -> SessionResult<Option<String>> {
-        self.first_event_prompt(id, PROMPT_PREVIEW_BYTES, prompt_preview)
+        self.first_event_prompt(
+            id,
+            PROMPT_PREVIEW_BYTES,
+            PROMPT_PREVIEW_BYTES,
+            prompt_preview,
+        )
     }
 
     /// Whether the log records a prompt, including one whose turn never
@@ -989,11 +1010,16 @@ impl SessionManager {
     /// first turn cut off by a crash leaves a conversation the index calls
     /// empty (#1851); this is how a reader tells that apart from a session
     /// nothing was said in. A picture-only prompt counts. Reads up to the
-    /// first prompt, which may be one line as large as a record can be.
+    /// first prompt: any record up to the size a record can be, and at most
+    /// [`PROMPT_PROBE_BYTES`] in all.
+    ///
+    /// An `Io` error (the writer holds the log, a read failed) means "cannot
+    /// tell now", not "no prompt"; the caller decides what to do with that.
     pub fn logs_a_prompt(&self, id: &str) -> SessionResult<bool> {
-        let budget = MAX_JSONL_LINE_BYTES as u64 + PROMPT_PREVIEW_BYTES;
         Ok(self
-            .first_event_prompt(id, budget, |_| Some(String::new()))?
+            .first_event_prompt(id, MAX_JSONL_LINE_BYTES as u64, PROMPT_PROBE_BYTES, |_| {
+                Some(String::new())
+            })?
             .is_some())
     }
 
@@ -1001,12 +1027,13 @@ impl SessionManager {
     fn first_event_prompt(
         &self,
         id: &str,
-        budget: u64,
+        record_limit: u64,
+        total_limit: u64,
         pick: impl Fn(&str) -> Option<String>,
     ) -> SessionResult<Option<String>> {
         let path = self.events_path(id)?;
         let mut header = None;
-        first_prompt_in_prefix(&path, budget, |raw, index| {
+        first_prompt_in_prefix(&path, record_limit, total_limit, |raw, index| {
             let line: Line = super::manager::deserialize(raw, "session events")?;
             if let Some(found) = line.header {
                 if found.version > SESSION_FORMAT_VERSION {
@@ -3168,6 +3195,87 @@ mod tests {
         assert!(entry("large").has_conversation());
         assert!(!entry("empty").has_conversation());
         assert!(!manager.logs_a_prompt("empty").unwrap());
+    }
+
+    /// A scan that meets the log locked by its writer cannot tell; it must
+    /// not keep "no conversation" in the catalog cache. Unlocking changes
+    /// neither the log's size nor its time, so a cached answer would outlive
+    /// the lock until something else in the store changed.
+    #[test]
+    fn a_log_locked_during_a_scan_is_not_cached_as_empty() {
+        let (dir, manager) = store();
+        let lease = created(&manager, "writing");
+        manager
+            .append_events(
+                &lease,
+                &[logged(
+                    1,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "first question".into(),
+                        images: vec![],
+                    },
+                )],
+            )
+            .unwrap();
+        let path = manager.events_path("writing").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let writer = open_append_file(&path).unwrap();
+        fs2::FileExt::lock_exclusive(&writer).unwrap();
+        let scan = SessionManager::scan_catalog(dir.path());
+        let locked = scan.entries.iter().find(|e| e.id == "writing").unwrap();
+        assert!(!locked.has_conversation(), "nothing to tell while locked");
+        drop(writer);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (before.len(), before.modified().ok()),
+            (after.len(), after.modified().ok())
+        );
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = scan.entries.iter().find(|e| e.id == "writing").unwrap();
+        assert!(
+            entry.has_conversation(),
+            "the next scan reads the log again"
+        );
+    }
+
+    /// The harness writes injected context before the prompt. Each record has
+    /// its own size limit; what came before the prompt must not use up the
+    /// prompt's.
+    #[test]
+    fn a_prompt_near_the_record_limit_after_injected_context_is_found() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "context");
+        let context = "c".repeat(MAX_JSONL_LINE_BYTES / 2);
+        let prompt = "p".repeat(MAX_JSONL_LINE_BYTES - 4 * 1024);
+        manager
+            .append_events(
+                &lease,
+                &[
+                    logged(1, 0, SessionEvent::TurnStart { turn: 1 }),
+                    logged(
+                        2,
+                        0,
+                        SessionEvent::Injected {
+                            turn: 1,
+                            text: context,
+                            origin: atomcode_kernel::session::InjectionOrigin::Memory,
+                        },
+                    ),
+                    logged(
+                        3,
+                        0,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text: prompt,
+                            images: vec![],
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        assert!(manager.logs_a_prompt("context").unwrap());
     }
 
     /// Once a turn commits, the index is the authority: its count is used and
