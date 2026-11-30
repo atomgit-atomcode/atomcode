@@ -1381,7 +1381,10 @@ pub(crate) fn refusal(error: HostError) -> String {
         .into_owned(),
         HostError::Failed { message } => message,
         HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
-            job_id: &crate::text::for_buffer(&job_id),
+            // **The same fence the success branch uses.** An id is foreign
+            // text like any other: it goes through both layers, so a job id
+            // cannot carry a line break into a row of its own.
+            job_id: &crate::text::one_line(&crate::text::for_buffer(&job_id)),
         })
         .into_owned(),
         other => format!("{other:?}"),

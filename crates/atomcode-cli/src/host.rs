@@ -3419,21 +3419,10 @@ impl HostControl for RuntimeControl {
                     None => Err(HostError::NotFound),
                 }
             }
-            HostCommand::DropBackgroundJob { job_id } => {
-                match drop_job(&job_id).await {
-                    Some(DropOutcome::Dropped) => Ok(HostReply::BackgroundJobDropped {
-                        job_id,
-                        signalled: true,
-                    }),
-                    // **The fact, not a sentence.** The host could not signal
-                    // the tree safely, so the job stays in the table. A
-                    // `Failed` with an English message in it would reach a
-                    // Chinese screen as English; the fact itself is what a
-                    // front end needs to say this in its own language.
-                    Some(DropOutcome::Unreachable) => Err(HostError::BackgroundJobKept { job_id }),
-                    None => Err(HostError::NotFound),
-                }
-            }
+            HostCommand::DropBackgroundJob { job_id } => match drop_job(&job_id).await {
+                Some(outcome) => drop_reply(job_id, outcome),
+                None => Err(HostError::NotFound),
+            },
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3911,9 +3900,54 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
     }
 }
 
+/// What a drop of a background job reports.
+///
+/// **The fact, not a sentence.** When the host could not signal the tree
+/// safely, the job stays in the table — and a `Failed` with an English
+/// message in it would reach a Chinese screen as English. The fact itself is
+/// what a front end needs, so that it can say this in its own language.
+///
+/// A function rather than an inline match: the direction of that mapping *is*
+/// the contract, and a mapping nobody can call is a mapping nobody can check.
+fn drop_reply(job_id: String, outcome: DropOutcome) -> Result<HostReply, HostError> {
+    match outcome {
+        DropOutcome::Dropped => Ok(HostReply::BackgroundJobDropped {
+            job_id,
+            signalled: true,
+        }),
+        DropOutcome::Unreachable => Err(HostError::BackgroundJobKept { job_id }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job the host could not safely signal is **kept**, and the report says
+    /// so as a fact.
+    ///
+    /// **The production side of the contract, pinned.** The front end's tests
+    /// hand the error to it, so they only pin the consumer; if this mapping
+    /// went back to a `Failed` with an English sentence in it, every one of
+    /// them would still pass while a Chinese screen showed English again.
+    #[test]
+    fn a_job_that_could_not_be_signalled_is_reported_as_kept() {
+        assert_eq!(
+            drop_reply("bg-4".into(), DropOutcome::Unreachable),
+            Err(HostError::BackgroundJobKept {
+                job_id: "bg-4".into()
+            }),
+            "the fact is in the contract, so any front end can say it"
+        );
+        assert_eq!(
+            drop_reply("bg-5".into(), DropOutcome::Dropped),
+            Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-5".into(),
+                signalled: true,
+            }),
+            "and a job that was signalled says so"
+        );
+    }
 
     /// The three states the table can be in, each said in the contract's own
     /// words.
