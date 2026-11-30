@@ -4,14 +4,16 @@
 //!
 //! NEUTRAL boundary: this crate loads + expands skills from directories the CALLER
 //! supplies; the standard `~/.claude/skills` etc. precedence is a driver concern (use
-//! [`standard_skill_dirs`] or pass your own). Skill CONTENT is user-authored and trusted
-//! — `expand` runs a skill's `` !`cmd` `` blocks through a shell by design.
+//! [`standard_skill_dirs`] or pass your own). `expand` runs a skill's `` !`cmd` `` blocks
+//! through a shell only when the skill has the [`authority`] to: the person's own do, a
+//! project's do once the person authorized that exact content.
 //!
-//! Behind the opt-in `skills` cargo feature (no extra dependencies).
+//! Behind the opt-in `skills` cargo feature.
 
 use atomcode_kernel::tool::{ToolRegistry, ToolResult};
 use std::sync::Arc;
 
+pub mod authority;
 pub mod auto_load;
 pub mod catalog_hook;
 pub mod registry;
@@ -20,6 +22,7 @@ pub mod skill;
 pub mod spelling;
 pub mod use_skill;
 
+pub use authority::{SkillAuthority, SkillTrust};
 pub use catalog_hook::SkillCatalogHook;
 pub use registry::{
     skill_install_dirs, standard_skill_dirs, DiscoveredTemplate, EntryKind, FailedAsset,

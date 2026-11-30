@@ -23,6 +23,7 @@ mod lsp_cmd;
 mod review;
 mod schedule_cmd;
 mod telemetry_cmd;
+mod trust_cmd;
 mod vision;
 use atomcode::uninstall;
 
@@ -924,6 +925,15 @@ enum Commands {
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
     Hooks(HookCommands),
+    /// Review and authorize the commands this project brought (.hooks.json, skills)
+    Trust {
+        /// Authorize without asking. For automation that has reviewed the files.
+        #[arg(long, conflicts_with = "revoke")]
+        yes: bool,
+        /// Remove this directory's authorization.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -4442,6 +4452,18 @@ async fn handle_command(
             unreachable!("completion is handled before runtime startup")
         }
         Commands::Hooks(subcmd) => handle_hooks(subcmd).await,
+        Commands::Trust { yes, revoke } => {
+            HEADLESS_MODE.store(true, Ordering::Relaxed);
+            let config = Config::load(&Config::default_path()).unwrap_or_default();
+            trust_cmd::run(
+                &std::env::current_dir()?,
+                &atomcode_coding::config::product_dirs_from_env(),
+                dirs::home_dir().as_deref(),
+                &config.skills.extra_dirs,
+                yes,
+                revoke,
+            )
+        }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
         }

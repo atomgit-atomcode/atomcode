@@ -2,6 +2,7 @@
 //! directories (the standard `~/.claude/skills` etc. precedence is a driver concern —
 //! see [`standard_skill_dirs`], which takes our own dirs from the caller too). Ported from production `skill.rs` `SkillRegistry`.
 
+use super::authority::SkillTrust;
 use super::skill::{parse_skill_dir, parse_skill_file, Parsed, Skill};
 use crate::ProductDirs;
 use std::collections::{BTreeMap, BTreeSet};
@@ -281,11 +282,19 @@ pub struct SkillRegistry {
     /// are — [`Self::reload`] takes them from its [`SkillRoots`].
     native_roots: RwLock<Vec<PathBuf>>,
     notified: RwLock<BTreeSet<String>>,
+    /// Which of the skills loaded here may act. Kept across a reload.
+    trust: SkillTrust,
 }
 
 impl SkillRegistry {
+    /// A registry whose skills may be read but not act (see [`SkillTrust`]).
     pub fn new() -> Self {
+        Self::with_trust(SkillTrust::default())
+    }
+
+    pub fn with_trust(trust: SkillTrust) -> Self {
         Self {
+            trust,
             skills: RwLock::new(SkillIndex::default()),
             native_roots: RwLock::new(Vec::new()),
             notified: RwLock::new(BTreeSet::new()),
@@ -324,7 +333,7 @@ impl SkillRegistry {
         namespaced: &[TemplateDirectory],
         explicit: &[PathBuf],
     ) {
-        let fresh = Self::load_with_explicit(dirs, explicit);
+        let fresh = Self::load_trusting(dirs, explicit, self.trust.clone());
         for (dir, namespace, kind) in namespaced {
             fresh.load_template_dir(dir, Some(namespace), *kind);
         }
@@ -355,7 +364,13 @@ impl SkillRegistry {
     /// Explicitly configured roots must report missing paths; implicit compatibility
     /// roots may legitimately not exist.
     pub fn load_with_explicit(dirs: &[PathBuf], explicit: &[PathBuf]) -> Self {
-        let reg = Self::new();
+        Self::load_trusting(dirs, explicit, SkillTrust::default())
+    }
+
+    /// Load with a decision about which skills may act. The loads above make
+    /// none, which is right for listing and wrong for running.
+    pub fn load_trusting(dirs: &[PathBuf], explicit: &[PathBuf], trust: SkillTrust) -> Self {
+        let reg = Self::with_trust(trust);
         reg.write().directories = dirs.to_vec();
         for dir in dirs {
             if explicit.contains(dir) && matches!(dir.try_exists(), Ok(false)) {
@@ -369,6 +384,24 @@ impl SkillRegistry {
             }
         }
         reg
+    }
+
+    /// Hold every skill's shell snippets to the rules the mounted tree enforces
+    /// on the shell tool: `true` refuses the command.
+    pub fn set_shell_deny(&self, deny: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
+        self.trust.set_deny(deny);
+    }
+
+    /// Skills that ask to act and are not authorized to.
+    pub fn withheld(&self) -> Vec<Arc<Skill>> {
+        let index = self.read();
+        index
+            .skills
+            .values()
+            .chain(index.commands.values())
+            .filter(|skill| skill.wants_authority() && !skill.authority.is_granted())
+            .cloned()
+            .collect()
     }
 
     pub fn directories(&self) -> Vec<PathBuf> {
@@ -440,7 +473,10 @@ impl SkillRegistry {
         match parsed {
             Ok(parsed) => {
                 let mut index = self.write();
-                let skill = parsed.skill;
+                let mut skill = parsed.skill;
+                skill.authority =
+                    self.trust
+                        .authority(root, &skill.source_path, &skill.content_hash);
                 let name = skill.name.clone();
                 let source = skill.source_path.clone();
                 // A bad `args:` value is a warning, not a load failure: the
@@ -957,13 +993,15 @@ impl SkillRoots<'_> {
 /// The standard skill directories (LOW→HIGH priority), Claude-Code-compatible. A driver
 /// may pass this to [`SkillRegistry::load`] or supply its own.
 pub fn standard_skill_dirs(roots: SkillRoots<'_>) -> Vec<PathBuf> {
-    let SkillRoots {
-        home,
-        project,
-        dirs,
-    } = roots;
+    let mut dirs = user_skill_dirs(roots);
+    dirs.extend(project_skill_dirs(roots));
+    dirs
+}
+
+/// The half of [`standard_skill_dirs`] that is the person's own.
+pub(super) fn user_skill_dirs(roots: SkillRoots<'_>) -> Vec<PathBuf> {
+    let SkillRoots { home, dirs, .. } = roots;
     let user_dir = dirs.user();
-    let project_dir = dirs.project(project);
     vec![
         home.join(".claude/commands"),
         user_dir.join("commands"),
@@ -972,6 +1010,14 @@ pub fn standard_skill_dirs(roots: SkillRoots<'_>) -> Vec<PathBuf> {
         // `.claude` and ours so our native skills win a same-name collision.
         home.join(".agents/skills"),
         user_dir.join("skills"),
+    ]
+}
+
+/// The half that arrives with the project.
+pub(super) fn project_skill_dirs(roots: SkillRoots<'_>) -> Vec<PathBuf> {
+    let SkillRoots { project, dirs, .. } = roots;
+    let project_dir = dirs.project(project);
+    vec![
         project.join(".claude/commands"),
         project_dir.join("commands"),
         project.join(".claude/skills"),
@@ -1365,6 +1411,8 @@ mod tests {
             args_requirement: atomcode_kernel::agent::ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("a"),
             source_path: PathBuf::from("a"),
+            content_hash: String::new(),
+            authority: Default::default(),
         });
         reg.register(Skill {
             name: "plugin:dup".into(),
@@ -1377,6 +1425,8 @@ mod tests {
             args_requirement: atomcode_kernel::agent::ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("b"),
             source_path: PathBuf::from("b"),
+            content_hash: String::new(),
+            authority: Default::default(),
         });
         assert!(reg.get("dup").is_none(), "ambiguous bare name must decline");
         // Qualified names still resolve exactly.
@@ -1402,6 +1452,8 @@ mod tests {
             args_requirement: atomcode_kernel::agent::ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("v"),
             source_path: PathBuf::from("v"),
+            content_hash: String::new(),
+            authority: Default::default(),
         });
         reg.register(Skill {
             name: "plugin:review".into(),
@@ -1414,6 +1466,8 @@ mod tests {
             args_requirement: atomcode_kernel::agent::ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("h"),
             source_path: PathBuf::from("h"),
+            content_hash: String::new(),
+            authority: Default::default(),
         });
         assert_eq!(
             reg.get("review").map(|s| s.name.clone()),

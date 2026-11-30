@@ -29,7 +29,7 @@ use atomcode_capabilities::session::{
     SnapshotHook, StorageOwner,
 };
 use atomcode_capabilities::skills::{
-    register_skill_tools, standard_skill_dirs, SkillRegistry, SkillRoots,
+    register_skill_tools, standard_skill_dirs, SkillRegistry, SkillRoots, SkillTrust,
 };
 use atomcode_capabilities::tools::{
     register_coding_tools_with_vision, ApprovalMiddleware, WebFetchTool, WebSearchTool,
@@ -791,11 +791,21 @@ pub struct CodingParts {
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
 /// looks exactly like one that passed.
-fn project_code_warning(hooks: usize) -> Option<String> {
-    (hooks > 0).then(|| {
+fn project_code_warning(hooks: usize, skills: usize) -> Option<String> {
+    let mut what = Vec::new();
+    if hooks > 0 {
+        what.push(format!("{hooks} hook(s) in .hooks.json"));
+    }
+    if skills > 0 {
+        what.push(format!(
+            "the shell snippets and tool grants of {skills} project skill(s)"
+        ));
+    }
+    (!what.is_empty()).then(|| {
         format!(
-            "[trust] Not authorized, so not active: {hooks} hook(s) in .hooks.json. Review and \
-             authorize them with `atomcode trust` in this directory, then start a new session."
+            "[trust] Not authorized, so not active: {}. Review and authorize them with \
+             `atomcode trust` in this directory, then start a new session.",
+            what.join("; ")
         )
     })
 }
@@ -1080,7 +1090,19 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // `<namespace>:<skill-name>`, matching the slash-menu's core registry
     // convention. Empty when the driver saw no installed plugins (the L1
     // capabilities crate cannot reach the core plugin loader by design).
-    let skills = SkillRegistry::load_with_explicit(&skill_dirs, &explicit_skill_dirs);
+    // What came with the project may be read; it acts only once authorized. With
+    // no home directory the product's own tree stands in: "." would name the
+    // project's skill directories as the person's.
+    let home = dirs::home_dir();
+    let skills = SkillRegistry::load_trusting(
+        &skill_dirs,
+        &explicit_skill_dirs,
+        SkillTrust::project(SkillRoots {
+            home: home.as_deref().unwrap_or_else(|| cfg.dirs.user()),
+            project: &cfg.working_dir,
+            dirs: &cfg.dirs,
+        }),
+    );
     // Our own trees rank first in the catalog, whatever they are named — the
     // host handed them in, so this is the one place that knows. Set whether or
     // not the driver named its own dirs: a skill under our tree is ours either
@@ -1099,7 +1121,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // leading system message by SkillCatalogHook below (without it the model never
     // learns which skills exist — only the use_skill/list_skills tools were mounted).
     startup_warnings.extend(skills.take_new_warnings());
-    startup_warnings.extend(project_code_warning(cc_hooks.withheld_project_hooks()));
+    startup_warnings.extend(project_code_warning(
+        cc_hooks.withheld_project_hooks(),
+        skills.withheld().len(),
+    ));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {
         registry: Arc::clone(&skills),

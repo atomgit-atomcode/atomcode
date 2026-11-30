@@ -27,6 +27,10 @@ pub(crate) fn rules(skill: &Skill) -> Result<PermissionRules, String> {
             invalid.join(", ")
         ));
     }
+    // Checked first, granted second: a bad declaration is reported either way.
+    if !skill.authority.is_granted() {
+        return Ok(PermissionRules::default());
+    }
     Ok(rules)
 }
 
