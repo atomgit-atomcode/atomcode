@@ -4,10 +4,14 @@
 // assume `/` — which is what turned `C:\Users\…` into `/C:\Users\…` and made
 // `/fs/list` fail with `os error 123` on Windows.
 //
-// Rewriting runs on Windows-shaped paths ONLY. On POSIX a backslash is a legal
-// filename character (`/tmp/a\b`), so blanket normalization would silently
-// split one directory into two. Same reasoning as `normalize_dir_arg` on the
-// daemon side.
+// Whether `\` may be rewritten is a property of the DAEMON's host platform,
+// not of the path's shape: on a POSIX host `/tmp/a\b` is one directory and
+// `/C:/work` is a legal absolute path. Callers pass `windowsHost` from the
+// `/fs/list` response (`os` field, `std::env::consts::OS`). The flag is
+// optional and defaults to true so the legacy Windows-shaped forms
+// (`C:\…`, `\\server\…`, the `/C:\…` artifact) still normalize when the
+// caller has no response yet — the browser running on Windows reports the
+// same platform via navigator, which is what most callers fall back to.
 
 export interface Crumb {
   label: string;
@@ -15,7 +19,7 @@ export interface Crumb {
 }
 
 /** Does this look like a Windows drive or UNC path? These are the only shapes
- *  whose separators may be rewritten. */
+ *  whose separators may be rewritten (and only on a Windows host). */
 function isWindowsShaped(path: string): boolean {
   // `C:\…`, `C:/…`, `C:`, and the concatenation artifact `/C:\…`.
   if (/^\/?[A-Za-z]:([\\/]|$)/.test(path)) return true;
@@ -25,9 +29,11 @@ function isWindowsShaped(path: string): boolean {
 
 /** Turn backslashes into forward slashes and drop the `/C:/…` artifact that
  *  prepending a POSIX root to a Windows path used to produce. POSIX paths are
- *  returned untouched. */
-export function normalizeSeparators(path: string): string {
-  if (!isWindowsShaped(path)) return path;
+ *  returned untouched. `windowsHost` comes from the daemon's `/fs/list` `os`
+ *  field; when unknown, fall back to the browser's own platform. */
+export function normalizeSeparators(path: string, windowsHost?: boolean): string {
+  const isWin = windowsHost ?? (typeof navigator !== 'undefined' && /^Win/.test(navigator.platform || ''));
+  if (!isWin || !isWindowsShaped(path)) return path;
   const s = path.includes('\\') ? path.replace(/\\/g, '/') : path;
   // `/C:/Users` → `C:/Users`: a POSIX root in front of a drive letter is a
   // concatenation artifact, not a real path.
@@ -36,10 +42,11 @@ export function normalizeSeparators(path: string): string {
 }
 
 /** Split a display path into clickable breadcrumbs. Accepts POSIX paths,
- *  `~`-prefixed paths, Windows drive paths, UNC paths, and mixed separators. */
-export function parseBreadcrumb(raw: string): Crumb[] {
+ *  `~`-prefixed paths, Windows drive paths, UNC paths, and mixed separators.
+ *  `windowsHost`: see {@link normalizeSeparators}. */
+export function parseBreadcrumb(raw: string, windowsHost?: boolean): Crumb[] {
   // Trim trailing slashes, but never collapse a bare UNC root (`//`) to `/`.
-  let clean = normalizeSeparators(raw);
+  let clean = normalizeSeparators(raw, windowsHost);
   while (clean.length > 1 && clean.endsWith('/') && clean !== '//') {
     clean = clean.slice(0, -1);
   }
@@ -93,9 +100,10 @@ export function parseBreadcrumb(raw: string): Crumb[] {
 }
 
 /** Join a base directory and a child entry name. Separators are normalized
- *  only for Windows-shaped bases, so a POSIX directory name may keep its `\`. */
-export function joinPath(base: string, name: string): string {
-  let b = normalizeSeparators(base);
+ *  only for Windows-shaped bases on a Windows host, so a POSIX directory name
+ *  may keep its `\`. */
+export function joinPath(base: string, name: string, windowsHost?: boolean): string {
+  let b = normalizeSeparators(base, windowsHost);
   // Trim trailing slashes, but never collapse a bare UNC root (`//`) or the
   // POSIX root (`/`).
   while (b.length > 1 && b.endsWith('/') && b !== '//') {
