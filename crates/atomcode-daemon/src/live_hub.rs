@@ -41,6 +41,12 @@ impl LiveRuntimeControl for CodingRuntimeHandle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveBinding {
+    /// The hub's own id, unique across the process.
+    ///
+    /// A binding's `id` is counted **per hub**, so two hubs both have a binding
+    /// with id 1 — it says which binding within its hub, not which hub. This one
+    /// says which hub, and it is what makes a binding findable.
+    pub hub_id: u64,
     pub id: u64,
     pub generation: u64,
     pub session_id: String,
@@ -649,6 +655,7 @@ impl LiveViewHub {
         }
         state.next_binding_id += 1;
         let identity = LiveBinding {
+            hub_id: self.id,
             id: state.next_binding_id,
             generation: status.generation,
             session_id: session_id.into(),
@@ -1725,6 +1732,11 @@ impl LiveViewHub {
                 state.pending_requests.insert(
                     request.id,
                     PendingRequest {
+                        // A **fresh** token every time, even for a request id
+                        // seen before: a reused runtime id must not be able to
+                        // reuse an approval identity, or a stale answer — one
+                        // given for the earlier request — would be accepted for
+                        // this one.
                         approval_id: (request.kind == atomcode_capabilities::tools::APPROVAL_KIND)
                             .then(|| uuid::Uuid::new_v4().to_string()),
                         kind: request.kind.clone(),
@@ -2869,6 +2881,7 @@ mod tests {
     #[test]
     fn same_generation_and_identity_is_a_noop_session_change() {
         let binding = LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 7,
             session_id: "session-1".into(),

@@ -134,6 +134,15 @@ impl HubRegistry {
             state.hubs.insert(session.to_string(), hub.clone());
             hub
         };
+        // What this hub speaks for, from the start: a hub is created for **this**
+        // session, and it is bound to it. Without this the registry would only
+        // know a hub's session after it moved — and a hub bound to one session
+        // would still look adoptable by another, so `hub_for` would hand out a
+        // hub already bound to somebody else.
+        state
+            .speaks_for
+            .entry(hub.hub_id())
+            .or_insert_with(|| session.to_string());
         state.current = Some(session.to_string());
         hub
     }
@@ -222,33 +231,22 @@ impl HubRegistry {
     /// events, so dropping them would leave the screen waiting for facts that
     /// were already sent.
     pub fn hub_of_binding(&self, binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
-        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
-        // The hub whose **own binding** is this one: the binding's id and
-        // generation, plus the session it was bound under. This is the hub the
-        // runtime publishes through, and the one whose `publish` would accept
-        // the binding (it checks the id, not the name).
-        if let Some(hub) = candidates.iter().find(|hub| {
-            hub.binding().is_ok_and(|bound| {
-                bound.id == binding.id
-                    && bound.generation == binding.generation
-                    && bound.session_id == binding.session_id
-            })
-        }) {
-            return Ok(hub.clone());
+        // The hub that owns this binding, found by the binding's **hub id**:
+        // the binding's own `id` counts from one *per hub*, so two hubs both
+        // have a binding with id 1, and matching on it would route this
+        // runtime's events to another session's hub.
+        let hub = self
+            .lock()
+            .hubs
+            .values()
+            .find(|hub| hub.hub_id() == binding.hub_id)
+            .cloned();
+        match hub {
+            Some(hub) => Ok(hub),
+            // No hub with that id — the binding was never bound, or its hub is
+            // gone. The name is all that is left to go on.
+            None => self.existing(&binding.session_id).ok_or(HubError::Unbound),
         }
-        // The hub moved to another session since the binding was taken: the
-        // binding is still its own — the hub keeps accepting late events for
-        // the session it was bound under — but the session name no longer
-        // matches.
-        if let Some(hub) = candidates.iter().find(|hub| {
-            hub.binding()
-                .is_ok_and(|bound| bound.id == binding.id && bound.generation == binding.generation)
-        }) {
-            return Ok(hub.clone());
-        }
-        // Nothing holds this binding — it was never bound, or its hub is gone.
-        // The name is all that is left to go on.
-        self.existing(&binding.session_id).ok_or(HubError::Unbound)
     }
 
     /// Make `session` the current one.
@@ -633,6 +631,7 @@ mod tests {
         let registry = HubRegistry::new();
         let hub = registry.hub_for("session-a");
         let binding = LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "session-a".into(),
@@ -648,6 +647,7 @@ mod tests {
     fn a_binding_for_an_unknown_session_is_refused() {
         let registry = HubRegistry::new();
         let binding = LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "never-started".into(),

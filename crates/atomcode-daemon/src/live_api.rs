@@ -2441,7 +2441,16 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
     }
     let value: serde_json::Value = serde_json::from_slice(body)
         .map_err(|error| format!("the request body could not be read: {error}"))?;
-    let Some(named) = value.get(field) else {
+    // The body has to be an **object**: an array or a bare string cannot name
+    // a session, and treating it as "no session named" would act on the
+    // daemon's current session — another window's.
+    let object = value.as_object().ok_or_else(|| {
+        format!(
+            "the request body must be an object, not {}",
+            kind_of(&value)
+        )
+    })?;
+    let Some(named) = object.get(field) else {
         return Ok(None);
     };
     if named.is_null() {
@@ -2450,6 +2459,8 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
     let session = named
         .as_str()
         .ok_or_else(|| format!("`{field}` must be a session id, not {}", kind_of(named)))?;
+    // An empty or blank id names no session — that is what a client that names
+    // nothing sends.
     Ok(parse_session_id(Some(session.to_string())))
 }
 
@@ -2573,7 +2584,7 @@ pub(crate) async fn live_provider(
         Ok(join) => join,
         Err(crate::live_hub::HubError::Unbound) => {
             match crate::native_live::ensure_headless_runtime(
-                live_current_working_dir(&working_dir),
+                live_working_dir_for(requested_session_id.as_deref(), &working_dir),
                 state.telemetry.clone(),
                 req.provider.clone(),
                 native_runtime_mode(live_current_approval_mode()),
@@ -3207,7 +3218,7 @@ pub(crate) async fn live_goal_start(
     let working_dir = { state.project.read().await.working_dir.clone() };
     let sid = parse_session_id(req.session_id);
     if let Err(error) = crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
+        live_working_dir_for(sid.as_deref(), &working_dir),
         state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(live_current_approval_mode()),

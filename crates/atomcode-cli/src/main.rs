@@ -5412,31 +5412,34 @@ mod tests {
         let listed = atomcode::worker_threads::options_with_separate_value();
         let mut missing: Vec<String> = Vec::new();
         for argument in command.get_arguments() {
+            // An option that takes no value is never mistaken for the
+            // subcommand.
             let takes_value = argument
                 .get_num_args()
-                .map(|range| range.min_values() > 0)
+                .map(|range| range.max_values() > 0)
                 .unwrap_or(false);
             if !takes_value {
                 continue;
             }
+            // **Every** option that takes a value needs an entry: clap accepts
+            // both `--opt value` and `--opt=value`, and only the separated form
+            // can be mistaken for the subcommand. So an option missing from the
+            // table is a gap — not a proxy to be excused.
             let long = argument.get_long().map(|long| long.to_string());
             let short = argument.get_short().map(|short| format!("-{short}"));
-            // An option whose value can only be attached (`--opt=value`) cannot
-            // be mistaken for the subcommand, so it needs no entry.
-            let attached_only = argument.is_allow_hyphen_values_set();
             let named = long
                 .as_ref()
                 .is_none_or(|long| listed.contains(&long.as_str()))
                 && short
                     .as_ref()
                     .is_none_or(|short| listed.contains(&short.as_str()));
-            if !named && !attached_only {
+            if !named {
                 missing.push(long.unwrap_or_else(|| short.unwrap_or_default()));
             }
         }
         assert!(
             missing.is_empty(),
-            "these options take a separate value but are not in the table: {missing:?}"
+            "these options take a value but are not in the table: {missing:?}"
         );
     }
 

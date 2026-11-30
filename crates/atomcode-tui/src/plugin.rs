@@ -368,7 +368,10 @@ impl AgentClient {
     /// the same data, copied twice over. One look gives both.
     ///
     /// A caller that needs only one of them may ignore the other: the look is
-    /// one lock, and the copy that matters is the one it takes.
+    /// one lock, and the copy that matters is the one it takes. The ask path
+    /// takes them in **two** looks, one per fact — each holding the lock while it
+    /// reads — because the second one is only needed once the first has found a
+    /// question to ask.
     ///
     /// The lock is held while `read` runs; see [`Self::with_events`].
     pub fn with_screen_and_root_events<R>(

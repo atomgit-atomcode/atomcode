@@ -11415,6 +11415,7 @@ mod tests {
 
         assert_eq!(location.project_bucket, historical_bucket);
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "resumed-session".into(),

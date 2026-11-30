@@ -264,7 +264,11 @@ fn running_instances() -> Option<usize> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::new().with_cmd(sysinfo::UpdateKind::Always),
+        ProcessRefreshKind::new()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .without_cpu()
+            .without_memory()
+            .without_disk_usage(),
     );
     let name = current_exe_name()?;
     let count = system
@@ -284,20 +288,9 @@ fn running_instances() -> Option<usize> {
 /// core and does not divide them, so counting it would cut a terminal's share
 /// for a process that never took one.
 ///
-/// Separate from [`process_is_server`] so the rule can be tested without a
-/// process table.
+/// Separate from the probing so the rule can be tested without a process table.
 fn counts_as_instance(process_name: &str, args: &[String], our_name: &str) -> bool {
-    strip_exe_suffix(process_name).eq_ignore_ascii_case(our_name)
-        && !server_subcommand_in(args.to_vec())
-}
-
-/// Whether this process is one of the server subcommands.
-///
-/// The command line is read from the process itself, not from this process's
-/// own arguments: the question is what **that** process is, and a server
-/// started with different arguments is still a server.
-fn process_is_server(process: &sysinfo::Process) -> bool {
-    server_subcommand_in(process_args(process))
+    strip_exe_suffix(process_name).eq_ignore_ascii_case(our_name) && !server_subcommand_in(args)
 }
 
 /// The arguments of a process, without the executable itself.
@@ -367,12 +360,11 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// non-UTF-8 argument, and this runs at the very start of the process — before
 /// anything else has had a chance to report an error.
 fn is_server_invocation() -> bool {
-    server_subcommand_in(
-        std::env::args_os()
-            .skip(1)
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect(),
-    )
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    server_subcommand_in(&args)
 }
 
 /// Whether `args` name a server subcommand.
@@ -386,9 +378,10 @@ fn is_server_invocation() -> bool {
 /// that value look like the subcommand: `atomcode --resume daemon` resumes a
 /// session named "daemon", and `atomcode -p webui` prompts with the text
 /// "webui". The options that take a separate value are listed here.
-fn server_subcommand_in(args: Vec<String>) -> bool {
-    let mut args = args.into_iter();
+fn server_subcommand_in(args: &[String]) -> bool {
+    let mut args = args.iter();
     while let Some(arg) = args.next() {
+        let arg = arg.as_str();
         if arg == "--" {
             // Everything after `--` is positional — but the subcommand is the
             // first **argument**, and `--` itself is one. So there is nothing
@@ -396,11 +389,11 @@ fn server_subcommand_in(args: Vec<String>) -> bool {
             break;
         }
         if !arg.starts_with('-') {
-            return SERVER_SUBCOMMANDS.contains(&arg.as_str());
+            return SERVER_SUBCOMMANDS.contains(&arg);
         }
         // A flag whose value is the next argument: that value is not the
         // subcommand.
-        if options_with_separate_value().contains(&arg.as_str()) {
+        if options_with_separate_value().contains(&arg) {
             args.next();
         }
     }
@@ -609,18 +602,18 @@ mod tests {
 
     #[test]
     fn the_server_subcommand_is_recognised() {
-        assert!(server_subcommand_in(vec!["daemon".into()]));
-        assert!(server_subcommand_in(vec!["webui".into()]));
+        assert!(server_subcommand_in(&["daemon".into()]));
+        assert!(server_subcommand_in(&["webui".into()]));
         // `acp` serves an editor for as long as it stays connected.
-        assert!(server_subcommand_in(vec!["acp".into()]));
+        assert!(server_subcommand_in(&["acp".into()]));
         // The subcommand's own options come **after** it.
-        assert!(server_subcommand_in(vec![
+        assert!(server_subcommand_in(&[
             "daemon".into(),
             "--port".into(),
             "13456".into()
         ]));
         // The one global option takes no value, so it never hides the subcommand.
-        assert!(server_subcommand_in(vec![
+        assert!(server_subcommand_in(&[
             "--no-telemetry".into(),
             "daemon".into()
         ]));
@@ -628,17 +621,14 @@ mod tests {
 
     #[test]
     fn an_ordinary_invocation_is_not_a_server() {
-        assert!(!server_subcommand_in(vec![]));
-        assert!(!server_subcommand_in(vec!["--continue".into()]));
-        assert!(!server_subcommand_in(vec!["resume".into(), "abc".into()]));
+        assert!(!server_subcommand_in(&[]));
+        assert!(!server_subcommand_in(&["--continue".into()]));
+        assert!(!server_subcommand_in(&["resume".into(), "abc".into()]));
         // A path that merely CONTAINS a server name is not the subcommand.
-        assert!(!server_subcommand_in(vec!["daemon-notes.txt".into()]));
+        assert!(!server_subcommand_in(&["daemon-notes.txt".into()]));
         // A session **named** like a server is not the server: the subcommand
         // comes first, and this one is `resume`.
-        assert!(!server_subcommand_in(vec![
-            "resume".into(),
-            "daemon".into()
-        ]));
+        assert!(!server_subcommand_in(&["resume".into(), "daemon".into()]));
     }
 
     /// The value of an option that takes one is not the subcommand.
@@ -651,16 +641,16 @@ mod tests {
     fn an_options_value_is_not_the_subcommand() {
         for option in options_with_separate_value() {
             assert!(
-                !server_subcommand_in(vec![(*option).to_string(), "daemon".into()]),
+                !server_subcommand_in(&[(*option).to_string(), "daemon".into()]),
                 "{option} daemon must not read as the server subcommand"
             );
             assert!(
-                !server_subcommand_in(vec![(*option).to_string(), "webui".into()]),
+                !server_subcommand_in(&[(*option).to_string(), "webui".into()]),
                 "{option} webui must not read as the server subcommand"
             );
         }
         // The same option written with an attached value is fine either way.
-        assert!(server_subcommand_in(vec![
+        assert!(server_subcommand_in(&[
             "--resume=abc".into(),
             "daemon".into()
         ]));
@@ -669,11 +659,11 @@ mod tests {
     /// A value written attached to its option needs no help.
     #[test]
     fn an_attached_value_is_not_mistaken_for_the_subcommand() {
-        assert!(server_subcommand_in(vec![
+        assert!(server_subcommand_in(&[
             "--resume=abc".into(),
             "daemon".into()
         ]));
-        assert!(!server_subcommand_in(vec!["--resume=abc".into()]));
+        assert!(!server_subcommand_in(&["--resume=abc".into()]));
     }
 
     /// A server is not a peer of the terminals: it keeps every core and does

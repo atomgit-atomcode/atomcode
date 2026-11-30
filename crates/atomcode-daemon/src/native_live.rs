@@ -11,15 +11,10 @@ use tokio::sync::Mutex;
 use crate::hub_registry::HubRegistry;
 use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveViewHub};
 
-/// Every session's live view, each in its own hub.
+/// The embedded runtime's binding, when this process hosts one.
 ///
-/// One hub per session, so several sessions can be live at once — each with
-/// its own runtime, its own pending requests and its own event stream. See
-/// [`HubRegistry`] for how a request finds the session it is about.
-///
-/// The registry itself lives in [`crate::hub_registry`], which owns the one
-/// instance of this process: the hubs report their session moves to it, so it
-/// has to be the same one they reach.
+/// The embedded runtime is the in-process TUI's: it lives in the terminal, not
+/// in the daemon, and the daemon only mirrors its live view.
 static EMBEDDED_BINDING: StdMutex<Option<LiveBinding>> = StdMutex::new(None);
 /// The daemon's own runtimes, keyed by **hub id** — see [`headless`].
 static HEADLESS: OnceLock<Mutex<std::collections::HashMap<u64, HeadlessRuntime>>> = OnceLock::new();
@@ -86,6 +81,10 @@ fn hubs() -> &'static HubRegistry {
 /// A request that names no session is about the daemon's current one — what
 /// `/live/stop` and `/live/cancel` always meant. With nothing current there
 /// is no hub to speak for, and the empty one answers `Unbound`.
+///
+/// **One hub per session**, so several sessions can be live at once — each with
+/// its own runtime, its own pending requests and its own event stream. See
+/// [`HubRegistry`] for how a request finds the session it is about.
 ///
 /// Owned rather than borrowed: the current hub changes as sessions come and
 /// go, so there is no one `&'static` hub to hand out. The registry owns it.
@@ -160,18 +159,25 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
     };
     for (handle, binding, hub) in candidates {
         // The hub goes with its runtime: it holds the session's snapshot. Done
-        // **before** the shutdown is awaited, so a runtime that is slow to stop
+        // **before** the shutdown is started, so a runtime that is slow to stop
         // does not keep the hub — and the session it serves — registered.
         // A runtime created for that session in the meantime then gets its own
         // hub instead of finding a half-dead one.
         hubs().forget_hub(&hub);
-        // Bounded: a runtime that will not stop must not hold this up.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
-        // Unbind through **this runtime's own hub**, not by looking the binding's
-        // session up in the registry: the binding's session id is the one it was
-        // bound under, and the runtime may have moved since — looking that name
-        // up would find a different hub and leave this one bound.
-        let _ = hub.unbind_retired(&binding);
+        // The stop itself is **not** awaited here: this runs on the request
+        // path, and a runtime that will not stop would hold every request
+        // behind it for the whole bound. It is stopped in the background, with
+        // the same bound.
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
+            // Unbind through **this runtime's own hub**, not by looking the
+            // binding's session up in the registry: the binding's session id is
+            // the one it was bound under, and the runtime may have moved since —
+            // looking that name up would find a different hub and leave this one
+            // bound.
+            let _ = hub.unbind_retired(&binding);
+        });
     }
 }
 
@@ -1264,6 +1270,7 @@ mod tests {
     #[test]
     fn a_refused_rebind_names_the_runtime_in_the_way() {
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 3,
             generation: 1,
             session_id: "session-held".into(),
