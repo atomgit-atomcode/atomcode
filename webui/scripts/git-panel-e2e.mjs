@@ -60,7 +60,9 @@ await writeFile(resolve(root, "tracked.txt"), "one\ntwo changed\n");
 await writeFile(resolve(root, "added.txt"), "staged content\n");
 git(["add", "--", "added.txt"]);
 await writeFile(resolve(root, "added.txt"), "later worktree edit\n");
-await writeFile(resolve(root, "fresh.txt"), "untracked content\n");
+await mkdir(resolve(root, "logs"));
+const untrackedPath = "logs/fresh.txt";
+await writeFile(resolve(root, untrackedPath), "untracked content\n");
 await rm(resolve(root, "gone.txt"));
 
 const portServer = createServer();
@@ -184,10 +186,21 @@ try {
   await changesSection.locator(".git-row").filter({ hasText: "gone.txt" }).first().waitFor();
   assert.equal(await stagedSection.locator(".git-row").filter({ hasText: "tracked.txt" }).count(), 0);
 
+  const logsHeader = changesSection.locator("summary.git-group-head").filter({ hasText: "logs/" });
+  const logRow = rowIn(changesSection, "fresh.txt");
+  await logRow.waitFor();
+  await logsHeader.click();
+  await logRow.waitFor({ state: "hidden" });
+  assert.equal((await row(untrackedPath))?.index, "?");
+  assert.equal(await rowIn(changesSection, "tracked.txt").isVisible(), true);
+
   // Discard only the later worktree edit of a file that is already staged.
   await rowIn(changesSection, "added.txt").locator('.git-row-actions button[title="Discard changes"]').click();
   await page.getByRole("button", { name: "Discard", exact: true }).click();
   await until(async () => (await row("added.txt"))?.worktree === " ", "only the staged addition remains");
+  assert.equal(await logRow.isVisible(), false);
+  await logsHeader.press("Space");
+  await logRow.waitFor();
   assert.equal(git(["show", ":added.txt"]), "staged content\n");
   assert.equal(await readFile(resolve(root, "added.txt"), "utf8"), "staged content\n");
 
@@ -217,7 +230,7 @@ try {
     }
     return false;
   }, "the commit");
-  assert.equal((await status()).length, 2, "only fresh.txt and gone.txt should be left");
+  assert.equal((await status()).length, 2, "only logs/fresh.txt and gone.txt should be left");
   await historySection.locator("button").filter({ hasText: "feat: commit from the panel" }).first().waitFor();
 
   // History detail: the commit's files and diff are shown read-only.
@@ -243,8 +256,8 @@ try {
   const dialog = page.locator(".modal-overlay, dialog, .confirm-dialog").first();
   await until(async () => (await dialog.count()) > 0, "the discard confirmation");
   await page.getByRole("button", { name: "Discard", exact: true }).click();
-  await until(() => !existsSync(resolve(root, "fresh.txt")), "the discarded file to disappear");
-  await until(async () => !(await status()).some((change) => change.path === "fresh.txt"), "the row to vanish");
+  await until(() => !existsSync(resolve(root, untrackedPath)), "the discarded file to disappear");
+  await until(async () => !(await row(untrackedPath)), "the row to vanish");
 
   // Branch creation from the toolbar switches the repository branch.
   await panel.locator(".git-branch-button").click();

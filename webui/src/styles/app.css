@@ -683,6 +683,14 @@ body {
   margin-left: 4px;
   vertical-align: text-bottom;
 }
+.assistant-waiting-dots {
+  display: flex;
+  width: fit-content;
+  margin-block-start: 8px;
+}
+.assistant-waiting-dots:first-child {
+  margin-block-start: 0;
+}
 .waiting-dot {
   width: 5px;
   height: 5px;
@@ -4181,11 +4189,15 @@ body {
   .live-goal-actions button { min-height: 32px; }
 }
 
-.goal-recovery-status {
+.goal-recovery-status,
+.chat-recovery-status {
   padding: 8px 12px;
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
+}
+.chat-recovery-status {
+  color: var(--app-error-foreground, currentColor);
 }
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }

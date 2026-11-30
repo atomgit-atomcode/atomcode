@@ -616,11 +616,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
   const [chatRecovery, setChatRecovery] = useState<ChatRecoveryState>('ready');
   const chatRecoveryRef = useRef<ChatRecoveryState>('ready');
+  const chatRecoveryRevision = useRef(0);
   chatRecoveryRef.current = chatRecovery;
   const recoveryPolicy = chatRecoveryPolicy(chatRecovery);
 
   function transitionChatRecovery(event: ChatRecoveryEvent): ChatRecoveryState {
     const next = reduceChatRecovery(chatRecoveryRef.current, event);
+    chatRecoveryRevision.current += 1;
     chatRecoveryRef.current = next;
     setChatRecovery(next);
     return next;
@@ -1064,7 +1066,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       requestIdRef.current = sessionId;
       abortRef.current = null;
       transitionChatRecovery({ type: 'session_switch', hasSession: sessionId !== null });
-      if (!syncRef.current && detachedRequestId) {
+      // A canonical alias discovered through /chat/active or a rejected send
+      // can belong to another tab. Only cancel our own request on navigation.
+      if (!syncRef.current && detachedRequestId && detachedRequestId !== prevId) {
         const cancellation = detachedController
           ? cancelDetachedChat(detachedRequestId, detachedController)
           : stopChat(detachedRequestId);
@@ -1212,6 +1216,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     }
     const loadId = sessionId;
     const loadGeneration = sessionGenerationRef.current;
+    const loadRecoveryRevision = chatRecoveryRevision.current;
     const historyController = new AbortController();
     historyAbortRef.current?.abort();
     historyAbortRef.current = historyController;
@@ -1224,7 +1229,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       () => activeIdRef.current === loadId && sessionGenerationRef.current === loadGeneration,
       () => Promise.allSettled([getActiveChatSessions()]))
       .then(results => {
-        if (!results || activeIdRef.current !== loadId || sessionGenerationRef.current !== loadGeneration) return;
+        // A Stop can resolve while the initial registry check is still in flight.
+        if (!results || activeIdRef.current !== loadId || sessionGenerationRef.current !== loadGeneration
+          || chatRecoveryRevision.current !== loadRecoveryRevision) return;
         const [activeResult] = results;
         let nextHint: string | null = null;
         if (activeResult.status === 'fulfilled') {
@@ -3281,11 +3288,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     requestIdRef.current = requestId;
     const requestGeneration = sessionGenerationRef.current;
     let keepStopAlias = false;
+    const requestedSessionId = sessionId;
 
     try {
       const body = {
         message: text,
-        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(requestedSessionId ? { session_id: requestedSessionId } : {}),
         request_id: requestId,
         ...(cwd ? { working_dir: cwd } : {}),
         ...(provider ? { provider } : {}),
@@ -3328,6 +3336,21 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         showOversizedDraft(text, images);
         return false;
       }
+      if (stillCurrent && requestedSessionId && err instanceof ApiCallError && err.status === 409 && err.code === 'session_busy') {
+        // Admission rejected this request. Only the session alias addresses the
+        // existing operation. Keep the rejected prompt available to send again.
+        keepStopAlias = true;
+        requestIdRef.current = requestedSessionId;
+        transitionChatRecovery({ type: 'active_check_succeeded', active: true });
+        setMessages((prev) => prev.filter((message) => message.chatRequestId !== requestId));
+        setBusy(false);
+        setQueued([]);
+        notificationTurnActiveRef.current = false;
+        turnStartedAtRef.current = null;
+        restoreDraft(text, images);
+        reportFailure(t('chat.sessionBusy'));
+        return false;
+      }
       if (!aborted && stillCurrent) {
         // Transport loss is not a turn terminal. Keep the request alias so the
         // user can retry the existing stop protocol, but release the visual
@@ -3343,6 +3366,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // 中止/连接错误时流被掐断，不会再有 done/stopped 事件 → 兜底清掉审批卡片，
         // 否则点「停止」时若正挂着审批卡片，它会一直残留。
         onPermissionResolved?.(null);
+        setUserInputReq(null);
+        setPolicyIntervention(null);
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -3557,15 +3582,24 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   async function handleStop() {
+    const stopGeneration = sessionGenerationRef.current;
+    const recoveryNeedsStop = chatRecoveryPolicy(chatRecoveryRef.current).allowStop;
+    const requestAlias = !sync || recoveryNeedsStop ? requestIdRef.current : null;
+    const stillCurrent = () => stopGeneration === sessionGenerationRef.current
+      && (requestAlias === null || requestIdRef.current === requestAlias);
     try {
-      const recoveryNeedsStop = chatRecoveryPolicy(
-        chatRecoveryRef.current,
-      ).allowStop;
-      if (requestIdRef.current && (!sync || recoveryNeedsStop)) {
-        const requestAlias = requestIdRef.current;
+      if (requestAlias) {
         const detached = abortRef.current === null;
+        const stopSession = activeIdRef.current;
         await stopChat(requestAlias);
-        if (detached && requestIdRef.current === requestAlias) {
+        if (detached && stillCurrent()) {
+          // Stop acknowledges cancellation, which may precede registry cleanup.
+          const active = stopSession && (await getActiveChatSessions()).includes(stopSession);
+          if (!stillCurrent()) return;
+          if (active) {
+            pushCommandNotice(t('chat.detachedStopping'));
+            return;
+          }
           transitionChatRecovery({ type: 'stop_succeeded' });
           requestIdRef.current = null;
           if (!sync) setBusy(false);
@@ -3577,6 +3611,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         await postLiveStop();
       }
     } catch (error) {
+      if (!stillCurrent()) return;
       setQueued([]);
       pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
       if (!sync) {
@@ -4944,6 +4979,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         </div>
       )}
       <div class="input-container">
+        {(chatRecovery === 'terminal_unknown' || chatRecovery === 'detached_active') && (
+          <div class="chat-recovery-status" role="alert">
+            {t(chatRecovery === 'detached_active' ? 'chat.sessionBusy' : 'chat.recoveryBlocked')}
+          </div>
+        )}
         {showGoalBar && goalProgress && (
           <LiveGoalBar
             key={`${goalBarSession}:${goalControlId}`}
@@ -5316,7 +5356,7 @@ function AssistantMessageView({
               matching the TUI. Consecutive tools share one tool-list. */}
           {renderAssistantParts(msg.parts, search, groups, sessionId)}
           {streaming && (
-            <span class="waiting-dots" role="status" aria-label={t('chat.waiting')}>
+            <span class="waiting-dots assistant-waiting-dots" role="status" aria-label={t('chat.waiting')}>
               <span class="waiting-dot" />
               <span class="waiting-dot" />
               <span class="waiting-dot" />
