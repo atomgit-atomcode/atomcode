@@ -128,15 +128,16 @@ impl HubRegistry {
                 }
             })
             .unwrap_or(false);
-        let hub = if reusable {
-            existing.expect("the entry was just read from this map")
-        } else {
+        let hub = match existing {
+            Some(hub) if reusable => hub,
             // This session's own hub. The alias it replaces is gone from under
             // that name; the hub it pointed at is still reachable under the
             // session it speaks for.
-            let hub = Arc::new(self.new_hub());
-            state.hubs.insert(session.to_string(), hub.clone());
-            hub
+            _ => {
+                let hub = Arc::new(self.new_hub());
+                state.hubs.insert(session.to_string(), hub.clone());
+                hub
+            }
         };
         // What this hub speaks for, from the start: a hub is created for **this**
         // session, and it is bound to it. Without this the registry would only
@@ -162,48 +163,7 @@ impl HubRegistry {
                 return;
             };
             let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-            // The hub that moved is named by **its own id**: the old session name
-            // may already point at a different hub by the time the report
-            // arrives, and moving that one's mapping would be wrong.
-            let Some(hub) = state
-                .hubs
-                .values()
-                .find(|other| other.hub_id() == hub_id)
-                .cloned()
-            else {
-                return;
-            };
-            // A report **older** than the one already applied is ignored: the
-            // move is reported after the hub's lock is released, so two moves can
-            // arrive out of order, and applying the older one would route the
-            // session back to where it came from.
-            let applied = state.move_sequences.get(&hub_id).copied().unwrap_or(0);
-            if sequence < applied {
-                return;
-            }
-            state.move_sequences.insert(hub_id, sequence);
-            // The session the hub moved **from** keeps pointing at it: that entry
-            // is an alias, and a late event carrying the old binding — or a
-            // `/resume` naming it — must still find the hub that owns it.
-            //
-            // The session the hub moved **to** may already have a hub of its
-            // own. It keeps it: this one is the newcomer, and taking the name
-            // would leave that hub unreachable — its snapshot resident for as
-            // long as the daemon runs, with no way to release it.
-            if !state
-                .hubs
-                .get(session)
-                .is_some_and(|other| other.hub_id() == hub_id)
-            {
-                state.hubs.insert(session.to_string(), hub.clone());
-            }
-            // What the hub speaks for is now the new session — the registry
-            // knows it without asking the hub, which would mean taking the
-            // hub's lock while holding this one.
-            state.speaks_for.insert(hub_id, session.to_string());
-            if state.current.as_deref() == Some(previous) {
-                state.current = Some(session.to_string());
-            }
+            apply_move(&mut state, hub_id, sequence, previous, session);
         }))
     }
 
@@ -340,9 +300,24 @@ impl HubRegistry {
     /// conversation.
     pub fn attach_replacing(&self, previous: &str, session: &str, hub: Arc<LiveViewHub>) {
         let mut state = self.lock();
+        // The session may already have a hub of its own. It keeps it: taking
+        // the name would leave that hub **unreachable** — nothing would route
+        // to it, and its snapshot would stay resident for as long as the daemon
+        // runs, with no way to release it.
+        let displaced = state
+            .hubs
+            .get(session)
+            .filter(|other| other.hub_id() != hub.hub_id())
+            .map(|other| other.hub_id());
         state.hubs.insert(session.to_string(), hub.clone());
         // What the hub speaks for is the new session now.
         state.speaks_for.insert(hub.hub_id(), session.to_string());
+        if let Some(displaced) = displaced {
+            // The hub that was there is not reachable under any name now, so
+            // its bookkeeping goes with it — and it is not forgotten as a
+            // session, because another name may still lead to it.
+            state.speaks_for.remove(&displaced);
+        }
         if state.current.as_deref() == Some(previous) {
             state.current = Some(session.to_string());
         }
@@ -369,6 +344,7 @@ impl HubRegistry {
         let hub_id = hub.hub_id();
         state.hubs.retain(|_, other| other.hub_id() != hub_id);
         state.speaks_for.remove(&hub_id);
+        state.move_sequences.remove(&hub_id);
         // The current session may have been one of those other names: the hub
         // moved to another session, and `current` still named the old one.
         // Leaving it pointing at a session nobody has a hub for makes every
@@ -395,6 +371,7 @@ impl HubRegistry {
         let removed = state.hubs.values().any(|other| other.hub_id() == hub_id);
         state.hubs.retain(|_, other| other.hub_id() != hub_id);
         state.speaks_for.remove(&hub_id);
+        state.move_sequences.remove(&hub_id);
         if state
             .current
             .as_deref()
@@ -424,6 +401,60 @@ impl HubRegistry {
 impl Default for HubRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Apply a hub's move report to the registry.
+///
+/// Split out of the mover callback so the ordering rule can be tested
+/// directly: a report **older** than the one already applied is ignored,
+/// because the move is reported after the hub's lock is released, so two moves
+/// can arrive out of order and applying the older one would route the session
+/// back to where it came from.
+fn apply_move(
+    state: &mut RegistryState,
+    hub_id: u64,
+    sequence: u64,
+    previous: &str,
+    session: &str,
+) {
+    // The hub that moved is named by **its own id**: the old session name
+    // may already point at a different hub by the time the report
+    // arrives, and moving that one's mapping would be wrong.
+    let Some(hub) = state
+        .hubs
+        .values()
+        .find(|other| other.hub_id() == hub_id)
+        .cloned()
+    else {
+        return;
+    };
+    let applied = state.move_sequences.get(&hub_id).copied().unwrap_or(0);
+    if sequence < applied {
+        return;
+    }
+    state.move_sequences.insert(hub_id, sequence);
+    // The session the hub moved **from** keeps pointing at it: that entry
+    // is an alias, and a late event carrying the old binding — or a
+    // `/resume` naming it — must still find the hub that owns it.
+    //
+    // The session the hub moved **to** may already have a hub of its
+    // own. It keeps it: this one is the newcomer, and taking the name
+    // would leave that hub unreachable — its snapshot resident for as
+    // long as the daemon runs, with no way to release it.
+    if !state
+        .hubs
+        .get(session)
+        .is_some_and(|other| other.hub_id() == hub_id)
+    {
+        state.hubs.insert(session.to_string(), hub.clone());
+    }
+    // What the hub speaks for is now the new session — the registry
+    // knows it without asking the hub, which would mean taking the
+    // hub's lock while holding this one.
+    state.speaks_for.insert(hub_id, session.to_string());
+    if state.current.as_deref() == Some(previous) {
+        state.current = Some(session.to_string());
     }
 }
 
@@ -662,8 +693,13 @@ mod tests {
     fn a_binding_routes_to_its_session_s_hub() {
         let registry = HubRegistry::new();
         let hub = registry.hub_for("session-a");
+        // The binding carries the **hub's own** id — not a made-up one. A
+        // binding's `id` counts from one per hub, so two hubs both have a
+        // binding with id 1; only the hub id says which hub owns it. With a
+        // made-up id this test would fall through to the name-based fallback
+        // and never cover the lookup the routing actually uses.
         let binding = LiveBinding {
-            hub_id: 1,
+            hub_id: hub.hub_id(),
             id: 1,
             generation: 1,
             session_id: "session-a".into(),
@@ -673,6 +709,31 @@ mod tests {
         };
         let routed = registry.hub_of_binding(&binding).expect("routes");
         assert!(Arc::ptr_eq(&hub, &routed));
+    }
+
+    #[test]
+    fn a_binding_routes_to_its_own_hub_and_not_to_another_sessions() {
+        let registry = HubRegistry::new();
+        let mine = registry.hub_for("session-a");
+        let other = registry.hub_for("session-b");
+        // A binding that names one session, with another hub's id: the hub it
+        // belongs to is the one its `hub_id` says — not the one its name says,
+        // and not the first one that happens to match.
+        let binding = LiveBinding {
+            hub_id: mine.hub_id(),
+            id: 1,
+            generation: 1,
+            session_id: "session-b".into(),
+            working_dir: std::path::PathBuf::from("/work"),
+            provider: "p".into(),
+            provider_fingerprint: "f".into(),
+        };
+        let routed = registry.hub_of_binding(&binding).expect("routes");
+        assert!(
+            Arc::ptr_eq(&mine, &routed),
+            "the binding's own hub answers for it, not the hub named by its session"
+        );
+        assert!(!Arc::ptr_eq(&other, &routed));
     }
 
     #[test]
@@ -809,6 +870,78 @@ mod tests {
             commands_a.lock().unwrap().len(),
             0,
             "the session that is not current must not be touched"
+        );
+    }
+
+    /// A move report that is older than the one already applied is dropped.
+    ///
+    /// The move is reported after the hub's lock is released, so two moves can
+    /// reach the registry out of order. Applying the older one would route the
+    /// session back to where it came from — the hub would speak for a session
+    /// it left.
+    #[test]
+    fn an_older_move_report_is_dropped() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let hub_id = hub.hub_id();
+
+        {
+            let mut state = registry.lock();
+            apply_move(&mut state, hub_id, 5, "a", "b");
+        }
+        assert_eq!(
+            registry.current_session().as_deref(),
+            Some("b"),
+            "the newer move must be applied"
+        );
+
+        {
+            let mut state = registry.lock();
+            apply_move(&mut state, hub_id, 3, "b", "a");
+        }
+        assert_eq!(
+            registry.current_session().as_deref(),
+            Some("b"),
+            "an older report must not route the session back"
+        );
+        assert_eq!(
+            registry.lock().speaks_for.get(&hub_id).map(String::as_str),
+            Some("b"),
+            "an older report must not change what the hub speaks for"
+        );
+    }
+
+    /// A move report that is newer than the one already applied is applied.
+    ///
+    /// The guard must not drop every later report — only the ones that arrive
+    /// out of order.
+    #[test]
+    fn a_newer_move_report_is_applied() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let hub_id = hub.hub_id();
+
+        {
+            let mut state = registry.lock();
+            apply_move(&mut state, hub_id, 3, "a", "b");
+        }
+        {
+            let mut state = registry.lock();
+            apply_move(&mut state, hub_id, 7, "b", "c");
+        }
+
+        assert_eq!(
+            registry.current_session().as_deref(),
+            Some("c"),
+            "the newer report must take effect"
+        );
+        assert_eq!(
+            registry.lock().speaks_for.get(&hub_id).map(String::as_str),
+            Some("c")
+        );
+        assert!(
+            registry.existing("c").is_some(),
+            "the session the hub moved to must reach that hub"
         );
     }
 }

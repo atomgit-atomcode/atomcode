@@ -1390,10 +1390,11 @@ export async function postLiveGoalAction(sessionId: string, controlId: string, a
 
 /** Sync-mode manual compaction: dispatch a compaction against the shared live
  *  runtime. `accepted:false` means no live runtime is bound (nothing to compact). */
-export async function postLiveCompact(): Promise<{ accepted: boolean }> {
+export async function postLiveCompact(sessionId?: string): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/compact', {
     method: 'POST',
     headers: authHeaders(),
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   return { accepted: body.accepted === true };

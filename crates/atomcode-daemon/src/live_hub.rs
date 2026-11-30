@@ -391,15 +391,26 @@ impl LiveViewHub {
     }
 
     /// Say that this hub moved from one session to another.
-    fn report_moved(&self, previous: &str, session: &str) {
-        let sequence = {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            state.move_sequence += 1;
-            state.move_sequence
-        };
+    ///
+    /// `sequence` is the move number, claimed **while the hub's lock was held**
+    /// by the change that caused the move — not here. Two moves can be
+    /// reported out of order (the report happens after the lock is released),
+    /// and only a number taken at the moment of the change says which is newer.
+    /// A number claimed here would be taken *after* the release, so a later
+    /// move could claim a smaller number and look older than it is.
+    fn notify_moved(&self, sequence: u64, previous: &str, session: &str) {
         if let Some(moved) = &self.moved {
             moved(self.id, sequence, previous, session);
         }
+    }
+
+    /// Claim the next move number for this hub.
+    ///
+    /// Called with the hub's lock held, so the number is claimed in the same
+    /// critical section as the change that caused the move.
+    fn claim_move_sequence(state: &mut HubState) -> u64 {
+        state.move_sequence += 1;
+        state.move_sequence
     }
 
     #[cfg(test)]
@@ -612,6 +623,14 @@ impl LiveViewHub {
             .binding
             .as_ref()
             .map(|bound| bound.identity.session_id.clone());
+        // The move number is claimed **here**, in the same critical section as
+        // the change that caused the move. The report itself happens after the
+        // lock is released, so two moves can reach the registry out of order —
+        // and only a number taken at the moment of the change says which is
+        // newer. The staging hub's own counter is not this hub's, so it does
+        // not carry over.
+        next.move_sequence = state.move_sequence;
+        let sequence = Self::claim_move_sequence(&mut next);
         *state = next;
         commit();
         if let Some(previous) = expected {
@@ -638,7 +657,7 @@ impl LiveViewHub {
         drop(state);
         if let Some(previous_session) = previous_session {
             if previous_session != binding.session_id {
-                self.report_moved(&previous_session, &binding.session_id);
+                self.notify_moved(sequence, &previous_session, &binding.session_id);
             }
         }
         Ok(binding)
@@ -678,6 +697,9 @@ impl LiveViewHub {
             .binding
             .as_ref()
             .map(|bound| bound.identity.session_id.clone());
+        // The move number is claimed **here**, in the same critical section as
+        // the bind that caused the move.
+        let sequence = Self::claim_move_sequence(&mut state);
         state.next_binding_id += 1;
         let identity = LiveBinding {
             hub_id: self.id,
@@ -712,7 +734,7 @@ impl LiveViewHub {
         drop(state);
         if let Some(previous) = previous_session {
             if previous != moved_to {
-                self.report_moved(&previous, &moved_to);
+                self.notify_moved(sequence, &previous, &moved_to);
             }
         }
         Ok(identity)
@@ -879,15 +901,23 @@ impl LiveViewHub {
         announce: bool,
     ) -> Result<LiveBinding, HubError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        // What the hub speaks for now, read before the binding is borrowed for
+        // writing.
+        let (previous_session, clear_model) = {
+            let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
+            if current.identity.id != binding.id {
+                return Err(HubError::StaleBinding);
+            }
+            (
+                current.identity.session_id.clone(),
+                current.identity.session_id != session_id
+                    || current.identity.generation != current.control.status().generation,
+            )
+        };
+        // The move number is claimed **here**, in the same critical section as
+        // the rebind that caused the move.
+        let sequence = Self::claim_move_sequence(&mut state);
         let current = state.binding.as_mut().ok_or(HubError::Unbound)?;
-        if current.identity.id != binding.id {
-            return Err(HubError::StaleBinding);
-        }
-        let clear_model = current.identity.session_id != session_id
-            || current.identity.generation != current.control.status().generation;
-        // The session this hub spoke for before it moves: the registry routes
-        // by session id, so it has to be told where the hub went.
-        let previous_session = current.identity.session_id.clone();
         current.identity.generation = current.control.status().generation;
         current.identity.session_id = session_id;
         current.identity.working_dir = working_dir;
@@ -924,7 +954,7 @@ impl LiveViewHub {
         // orders — the classic deadlock. The hub lock is released here.
         drop(state);
         if previous_session != identity.session_id {
-            self.report_moved(&previous_session, &identity.session_id);
+            self.notify_moved(sequence, &previous_session, &identity.session_id);
         }
         Ok(identity)
     }
@@ -1738,6 +1768,9 @@ impl LiveViewHub {
         // registry's own lookups (which take a hub's lock) would deadlock
         // against it.
         let mut moved_from: Option<String> = None;
+        // The move number claimed with the change that caused the move — see
+        // `claim_move_sequence`.
+        let mut moved_sequence: Option<u64> = None;
         match &event {
             CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) => {
                 // A new turn closes the prior driver-owned recovery window. A turn
@@ -1860,6 +1893,9 @@ impl LiveViewHub {
                 current.identity.working_dir = changed.working_dir.clone();
                 if previous_session != current.identity.session_id {
                     moved_from = Some(previous_session);
+                    // The move number is claimed **here**, in the same critical
+                    // section as the change that caused the move.
+                    moved_sequence = Some(Self::claim_move_sequence(&mut state));
                 }
                 if identity_changed {
                     // The identity changes before the owner can asynchronously fetch
@@ -1935,9 +1971,11 @@ impl LiveViewHub {
             .as_ref()
             .map(|bound| bound.identity.session_id.clone());
         drop(state);
-        if let (Some(previous), Some(session)) = (moved_from, moved_to) {
+        if let (Some(previous), Some(session), Some(sequence)) =
+            (moved_from, moved_to, moved_sequence)
+        {
             if previous != session {
-                self.report_moved(&previous, &session);
+                self.notify_moved(sequence, &previous, &session);
             }
         }
         Ok(())
@@ -2856,6 +2894,133 @@ mod tests {
 
     fn snapshot(text: &str) -> SessionSnapshot {
         SessionSnapshot::new(vec![Message::user(text)])
+    }
+
+    /// A hub that records every move it reports.
+    ///
+    /// The record is what the registry acts on: the hub tells it which
+    /// session it now speaks for, and in which order the moves happened.
+    fn recording_hub() -> (LiveViewHub, Arc<Mutex<Vec<(u64, u64, String, String)>>>) {
+        let moves = Arc::new(Mutex::new(Vec::new()));
+        let recorded = moves.clone();
+        let hub = LiveViewHub::with_mover(Arc::new(move |hub_id, sequence, previous, session| {
+            recorded.lock().unwrap().push((
+                hub_id,
+                sequence,
+                previous.to_string(),
+                session.to_string(),
+            ));
+        }));
+        (hub, moves)
+    }
+
+    /// A rebind to another session tells the registry where the hub went.
+    ///
+    /// The registry routes by session id, so a hub that moved and stayed
+    /// behind would leave every request about the new session unbound.
+    #[test]
+    fn a_rebind_to_another_session_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        hub.bind("a", "/work".into(), snapshot("a"), first)
+            .unwrap();
+        let (next, _) = control();
+        hub.bind_with_provider("b", "/work".into(), "p", "f", snapshot("b"), next)
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the rebind must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id(), "the report names its own hub");
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        // The first bind already claimed number 1, so this move must claim a
+        // later one — a number taken from a fresh counter would be 1 again,
+        // and the registry could no longer tell the two reports apart.
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// A session change on a bound hub tells the registry where the hub went.
+    ///
+    /// This is the path a resume, a fork and a fresh session take.
+    #[test]
+    fn a_session_change_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        let binding = hub
+            .bind("a", "/work".into(), snapshot("a"), first)
+            .unwrap();
+        hub.replace_snapshot(&binding, "b".into(), "/work".into(), snapshot("b"))
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the session change must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id());
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// A view installed for another session tells the registry where the hub
+    /// went.
+    ///
+    /// This is the path a terminal host takes when it hands its shared view
+    /// to another runtime.
+    #[test]
+    fn a_view_installed_for_another_session_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        let binding = hub
+            .bind("a", "/work".into(), snapshot("a"), first)
+            .unwrap();
+        let view = atomcode_coding::runtime::RuntimeLiveView::from_snapshot(
+            1,
+            "b".into(),
+            "/work".into(),
+            snapshot("b"),
+        );
+        let (next, _) = control();
+        hub.replace_live_view(&binding, view, "p".into(), "f".into(), next)
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the install must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id());
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        // The view is built in a **staging hub** with its own counter, so the
+        // number must be carried over from this hub — a number taken from the
+        // staging hub's counter would be 1 again, and the registry could no
+        // longer tell which of two reports is the newer one.
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// Each move on a hub claims a later number than the one before it.
+    ///
+    /// The registry drops a report that is older than the one it already
+    /// applied: two moves can be reported out of order, and only a number
+    /// taken at the moment of the change says which is newer.
+    #[test]
+    fn each_move_on_a_hub_claims_a_later_number() {
+        let (hub, moves) = recording_hub();
+        let (control, _) = control();
+        let binding = hub
+            .bind("a", "/work".into(), snapshot("a"), control)
+            .unwrap();
+        hub.replace_snapshot(&binding, "b".into(), "/work".into(), snapshot("b"))
+            .unwrap();
+        hub.replace_snapshot(&binding, "c".into(), "/work".into(), snapshot("c"))
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 2, "both moves must be reported");
+        assert!(
+            moves[0].1 < moves[1].1,
+            "move numbers must increase: {:?}",
+            moves
+        );
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

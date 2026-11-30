@@ -2459,15 +2459,17 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
             return Err(format!("the request body could not be read: {error}"));
         }
     };
-    // The body has to be an **object**: an array or a bare string cannot name
-    // a session, and treating it as "no session named" would act on the
-    // daemon's current session — another window's.
-    let object = value.as_object().ok_or_else(|| {
-        format!(
-            "the request body must be an object, not {}",
-            kind_of(&value)
-        )
-    })?;
+    // A body that is not an **object** cannot name a session — and an older
+    // client sends one (it has no named-session convention to follow). It
+    // named no session, and the historical meaning of that is the daemon's
+    // current one — the same as a body that *is* an object without the field.
+    //
+    // A field that **is** there but of the wrong type is a different thing:
+    // that client meant to name a session and got it wrong, and saying so
+    // beats acting on a session nobody named.
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
     let Some(named) = object.get(field) else {
         return Ok(None);
     };
@@ -3301,9 +3303,24 @@ pub(crate) async fn live_goal_arm(State(_state): State<AppState>) -> impl IntoRe
 /// 手动压缩。派发 `DriverCommand::Compact(None)` 到 live hub；压缩结果经既有的
 /// `NativeLiveWireProjector`（CompactionFinished → Warning）回流到各视图。
 /// 返回 `{"accepted": bool}`：false 表示当前没有绑定的实时运行时（无可压缩对象）。
-pub(crate) async fn live_compact(State(_state): State<AppState>) -> impl IntoResponse {
-    let accepted =
-        crate::native_live::dispatch(atomcode_coding::DriverCommand::Compact(None)).is_ok();
+pub(crate) async fn live_compact(
+    State(_state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    // The session the compaction is about. A client that names none means the
+    // daemon's current one — what this always meant. A client that names one
+    // means **that** session: with more than one live, "the current one" is
+    // whichever was served last, and compacting that would be another
+    // window's work.
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(error) => return Json(serde_json::json!({ "accepted": false, "error": error })),
+    };
+    let accepted = crate::native_live::dispatch_in_session(
+        session.as_deref(),
+        atomcode_coding::DriverCommand::Compact(None),
+    )
+    .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
 }
 

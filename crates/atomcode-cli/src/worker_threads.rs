@@ -80,6 +80,12 @@ pub enum Reason {
     Server,
     /// The instance count could not be determined, so the cores were not shared.
     Unshared,
+    /// This invocation runs no agent, so it takes the floor.
+    ///
+    /// Its own reason because it is not a share and not a fallback: nothing was
+    /// asked of the machine and nothing was divided. A local command answers and
+    /// exits, so the floor is both all it needs and all it should reserve.
+    Local,
     /// The core count could not be determined, so the floor was used.
     ///
     /// Its own reason because the two "we did not share" outcomes are
@@ -103,48 +109,66 @@ pub enum Reason {
 /// one turn.
 const SERVER_SUBCOMMANDS: [&str; 3] = ["daemon", "webui", "acp"];
 
+/// What this invocation is here to do, from the worker count's point of view.
+///
+/// Decided by the caller from the **parsed** command line, because the command
+/// line cannot be read as text: only the parser knows which argument is a
+/// subcommand and which is an option's value. Being an enum rather than a
+/// pair of flags also means a new subcommand cannot be left unclassified — the
+/// match in `main.rs` does not compile until it is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workload {
+    /// A server: it serves every client, so it keeps the whole machine.
+    Server,
+    /// An invocation that can run an agent: the screen, a headless run, or a
+    /// subcommand that drives one. It takes a share of the cores.
+    Agent,
+    /// An invocation that answers and exits without an agent: `--version`,
+    /// `--help`, or a local subcommand that manages state.
+    ///
+    /// It takes no share, so nobody's share is computed for it — and the
+    /// process-table probe behind that computation is never run.
+    Local,
+}
+
 /// The worker count for this process, read from the environment and the
 /// machine.
 ///
 /// The order is: an explicit environment variable wins; then a server keeps
-/// the whole machine; otherwise the cores are split among the running
-/// instances. The last fallback — when the instance count cannot be
-/// determined — is to **not** share, because a failed probe must never cost
-/// someone a working program.
-pub fn plan() -> WorkerPlan {
+/// the whole machine; then a local command takes the floor; otherwise the
+/// cores are split among the running instances. The last fallback — when the
+/// instance count cannot be determined — is to **not** share, because a failed
+/// probe must never cost someone a working program.
+pub fn plan(workload: Workload) -> WorkerPlan {
     let explicit = env::var(WORKER_THREADS_ENV).ok();
-    let server = is_server_invocation();
     // Harvesting the process table is the expensive part (it enumerates every
-    // process on the machine), and two of the outcomes never look at it: an
-    // explicit count wins outright, and a server keeps every core. So the probe
-    // happens only when it can change the answer — this is the startup path,
-    // and `--version` and `--help` pay for it too.
-    let instances =
-        if server || explicit.as_deref().and_then(parse_workers).is_some() || only_prints_text() {
-            None
-        } else {
-            running_instances()
-        };
+    // process on the machine), so it happens only when the answer can change:
+    // an explicit count wins outright, a server keeps every core, and a local
+    // command takes no share. This is the startup path — `--version` and
+    // `atomcode browser status` reach it too.
+    let instances = if needs_instance_probe(explicit.as_deref(), workload) {
+        running_instances()
+    } else {
+        None
+    };
     plan_for(
         explicit.as_deref(),
         std::thread::available_parallelism().map(|n| n.get()).ok(),
         instances,
-        server,
+        workload,
     )
 }
 
-/// Whether this invocation only prints text and exits.
+/// Whether the process table has to be read to answer this invocation.
 ///
-/// `--version` and `--help` never build a runtime, so the worker count cannot
-/// matter to them — and the process-table probe they would otherwise pay for
-/// is the most expensive thing this module does.
-fn only_prints_text() -> bool {
-    std::env::args_os().any(|arg| {
-        matches!(
-            arg.to_str(),
-            Some("--version") | Some("-V") | Some("--help") | Some("-h")
-        )
-    })
+/// Only an agent invocation that has no explicit count can change its answer
+/// because of it. The two other kinds never look at the number: a server keeps
+/// every core whatever it is, and a local command reserves the floor.
+fn needs_instance_probe(explicit: Option<&str>, workload: Workload) -> bool {
+    match workload {
+        Workload::Server | Workload::Local => false,
+        Workload::Agent => explicit.and_then(parse_workers).is_none(),
+    }
 }
 
 /// The same decision, from parts that can be supplied — so the rules can be
@@ -154,12 +178,22 @@ pub fn plan_for(
     explicit: Option<&str>,
     cores: Option<usize>,
     instances: Option<usize>,
-    server: bool,
+    workload: Workload,
 ) -> WorkerPlan {
     if let Some(workers) = explicit.and_then(parse_workers) {
         return WorkerPlan {
             workers,
             reason: Reason::Explicit,
+        };
+    }
+    if workload == Workload::Local {
+        // No agent runs in this process, so the machine's size is irrelevant:
+        // the floor is all this runtime needs, and reserving a core's worth of
+        // threads for something that prints an answer and exits is the very
+        // cost this module exists to avoid.
+        return WorkerPlan {
+            workers: MIN_WORKERS,
+            reason: Reason::Local,
         };
     }
     let Some(cores) = cores.filter(|cores| *cores > 0) else {
@@ -169,7 +203,7 @@ pub fn plan_for(
             reason: Reason::UnknownCores,
         };
     };
-    if server {
+    if workload == Workload::Server {
         // A server is not one of several peers: it serves all of them. Sharing
         // its cores with the terminals it serves would leave the machine short
         // exactly when the server has work to do.
@@ -228,10 +262,14 @@ fn parse_workers(raw: &str) -> Option<usize> {
 
 /// The most worker threads this process will be given.
 ///
-/// A fixed ceiling, not the machine's core count: more threads than this only
-/// adds contention, and a value this large is a typo rather than an intent.
-/// It is not the core count because that is what the *share* is computed from
-/// — a person who asks for more threads than cores is asking for contention.
+/// A fixed ceiling on the **explicit** count: more threads than this only adds
+/// contention, and a value this large is a typo rather than an intent. It is
+/// not the core count because that is what the *share* is computed from — a
+/// person who asks for more threads than cores is asking for contention.
+///
+/// The computed share is not bounded by this: it is `cores / instances`, and
+/// the cores are what they are. The ceiling is here for the number a person
+/// typed.
 const MAX_WORKERS: usize = 1024;
 
 /// How many AtomCode instances are running on this machine, including this one.
@@ -365,46 +403,13 @@ fn strip_exe_suffix(name: &str) -> &str {
     trimmed
 }
 
-/// Whether this invocation makes the process a **server** rather than a client.
-///
-/// Read from the command line rather than from the parsed `Cli`, because the
-/// runtime is built before the arguments are parsed (the parser needs the
-/// runtime's locale, and the runtime needs to know how many workers it should
-/// have — so the command line is read directly, here).
-///
-/// The check is for a subcommand name appearing as its own argument. It does
-/// not try to understand the whole command line: the only thing it has to get
-/// right is "is this a server".
-///
-/// The two ways of being wrong cost different things. A **false negative** (a
-/// server not recognised) gives the server a *share* of the cores instead of
-/// the whole machine — and the server is the one doing work on everyone's
-/// behalf, so that cost reaches every client. A **false positive** (a client
-/// mistaken for a server) gives that one client the whole machine instead of
-/// its share: **it** is not slowed down. And the others are not either: the
-/// share is `cores / instances`, and a client that no longer counts as an
-/// instance makes the divisor **smaller**, so the remaining clients each get
-/// *more* than they would have. So a false positive costs nobody a core — it
-/// hands one client more than it needs.
-///
-/// So the check matches a subcommand name exactly and errs towards "not a
-/// server": a client whose arguments merely *contain* the word — a session
-/// named `daemon`, say — is not mistaken for one. The price of that
-/// direction is the false negative above; it is the rarer of the two, because
-/// the server is always invoked with its subcommand as its own argument.
-///
-/// The arguments are read as OS strings: `std::env::args()` **panics** on a
-/// non-UTF-8 argument, and this runs at the very start of the process — before
-/// anything else has had a chance to report an error.
-fn is_server_invocation() -> bool {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    server_subcommand_in(&args)
-}
-
 /// Whether `args` name a server subcommand.
+///
+/// The server check answers a different question from the one the parser
+/// answers now: this reads the command line of **another** process, found by
+/// name in the process table, where there is no `Cli` to ask. `plan()` does
+/// not use it — the workload of this process comes from the parsed command
+/// line, which is exact.
 ///
 /// The subcommand is the **first** non-flag argument, not just any argument:
 /// `atomcode resume daemon` resumes a session *named* "daemon" and is a
@@ -480,7 +485,7 @@ mod tests {
         cores: Option<usize>,
         instances: Option<usize>,
     ) -> WorkerPlan {
-        plan_for(explicit, cores, instances, false)
+        plan_for(explicit, cores, instances, Workload::Agent)
     }
 
     #[test]
@@ -625,16 +630,62 @@ mod tests {
         // A server serves every client, so sharing its cores with the
         // terminals it serves would leave the machine short when it has work
         // to do.
-        let plan = plan_for(None, Some(24), Some(8), true);
+        let plan = plan_for(None, Some(24), Some(8), Workload::Server);
         assert_eq!(plan.workers, 24);
         assert_eq!(plan.reason, Reason::Server);
     }
 
     #[test]
     fn an_explicit_value_still_wins_for_a_server() {
-        let plan = plan_for(Some("6"), Some(24), Some(8), true);
+        let plan = plan_for(Some("6"), Some(24), Some(8), Workload::Server);
         assert_eq!(plan.workers, 6);
         assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    /// A command that runs no agent reserves the floor, not a share.
+    ///
+    /// It answers and exits, so a core's worth of threads would be reserved for
+    /// work that never happens — and that reservation is exactly what this
+    /// module exists to stop paying.
+    #[test]
+    fn a_local_command_takes_the_floor() {
+        let plan = plan_for(None, Some(24), Some(8), Workload::Local);
+        assert_eq!(plan.workers, MIN_WORKERS);
+        assert_eq!(plan.reason, Reason::Local);
+        // Its own reason, not `Unshared` (every core) and not `UnknownCores`
+        // (which would mean the machine could not be measured).
+        assert_ne!(plan.workers, 24);
+    }
+
+    /// An explicit count is still the answer a person asked for.
+    #[test]
+    fn an_explicit_value_still_wins_for_a_local_command() {
+        let plan = plan_for(Some("6"), Some(24), Some(8), Workload::Local);
+        assert_eq!(plan.workers, 6);
+        assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    /// The probe runs only when its answer can change the count.
+    ///
+    /// Reading the process table enumerates every process on the machine, so it
+    /// must not happen for an invocation that throws the answer away. An agent
+    /// invocation does need it — unless someone already said how many threads
+    /// they want, or the value they typed is not a count at all.
+    #[test]
+    fn only_an_agent_without_an_explicit_count_reads_the_process_table() {
+        for workload in [Workload::Server, Workload::Local] {
+            assert!(
+                !needs_instance_probe(None, workload),
+                "{workload:?} never looks at the instance count"
+            );
+            assert!(!needs_instance_probe(Some("6"), workload));
+        }
+        assert!(needs_instance_probe(None, Workload::Agent));
+        assert!(!needs_instance_probe(Some("6"), Workload::Agent));
+        // A value that is not a count is not an answer: the computed share is
+        // still what the process gets.
+        assert!(needs_instance_probe(Some("zero"), Workload::Agent));
+        assert!(needs_instance_probe(Some("0"), Workload::Agent));
     }
 
     #[test]

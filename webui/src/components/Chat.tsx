@@ -3583,16 +3583,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // while a turn runs here, and stopping the one they are reading would
         // leave the running turn alone.
         //
-        // So the fallback chain stops at the live stream's session. The canvas
-        // session (`sessionId`) is **not** a fallback: it is the history the
-        // person is reading, which may be a different session entirely — and
-        // stopping that one would cancel another session's turn while leaving
-        // the running one alone.
+        // So there is no fallback: the live stream's own session is the only
+        // one that can be named. `activeIdRef` follows the canvas, and the
+        // canvas may be showing another session's history entirely.
         //
         // The button is only on screen when there is a session to name (see
         // `canStop`), so this is the one case that cannot happen — and if it
         // somehow does, the daemon is told rather than the turn left running.
-        const stopId = liveSessionIdRef.current ?? activeIdRef.current;
+        const stopId = liveSessionIdRef.current;
         if (!stopId) {
           pushCommandNotice(t('chat.sessionUnknownToStop'));
           return;
@@ -4213,7 +4211,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // stop whichever the daemon served last — another window's. So while the
   // session is still unknown, there is no stop button to press: offering one
   // that cannot say what it would stop is worse than offering none.
-  const stopSessionId = liveSessionIdRef.current ?? activeIdRef.current;
+  const stopSessionId = liveSessionIdRef.current;
   const canStop = (sync
     ? Boolean(stopSessionId)
     : true) &&

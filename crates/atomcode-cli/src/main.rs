@@ -1265,6 +1265,84 @@ fn main() {
     }
 }
 
+/// What this invocation is here to do, from the worker count's point of view.
+///
+/// The command line is **parsed** here rather than read as text: only the
+/// parser knows which argument is a subcommand and which is an option's value
+/// (`--resume daemon` names a session, it is not the server). The parse is the
+/// same one the run path makes a moment later; it is cheap next to the
+/// process-table probe it lets us skip.
+///
+/// The match in [`workload_of`] is exhaustive on purpose: a new subcommand does
+/// not compile until someone says whether it runs an agent, so "a local command
+/// quietly became an agent" cannot happen by omission — that direction would
+/// hand an agent every core instead of its share.
+fn workload() -> atomcode::worker_threads::Workload {
+    // The detached upgrade-prep child (see `spawn_detached_upgrade_prep`) is
+    // handed no arguments — it runs this same binary with only the marker
+    // variable set — so its command line is the bare launch, which by itself
+    // says "the screen". It downloads one release and exits; no agent.
+    if std::env::var(INTERNAL_PREPARE_UPGRADE_ENV).is_ok() {
+        return atomcode::worker_threads::Workload::Local;
+    }
+    match Cli::try_parse() {
+        Ok(cli) => workload_of(cli.command.as_ref()),
+        // `--help` and `--version` answer and exit. Any other parse failure is
+        // reported by the run path a moment later, in the localised parser —
+        // and it exits there without running an agent either.
+        Err(_) => atomcode::worker_threads::Workload::Local,
+    }
+}
+
+/// Which of the three kinds of invocation this is.
+///
+/// Errs towards `Agent`: that keeps the probe and the share, which is what the
+/// program had before this distinction existed. The other direction — calling an
+/// agent a local command — would give it every core and oversubscribe the
+/// machine, which is the problem this module exists to fix.
+fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload {
+    use atomcode::worker_threads::Workload;
+    match command {
+        // The servers answer clients for as long as those stay connected, and
+        // may be doing work on everyone's behalf, so they keep the machine.
+        Some(Commands::Daemon { .. } | Commands::Webui { .. } | Commands::Acp) => Workload::Server,
+        // No subcommand is the screen (or a headless `-p` run). These drive an
+        // agent from the command line: a resumed session, the login flow that
+        // then opens the screen, and the one-shot review.
+        None
+        | Some(
+            Commands::Resume { .. } | Commands::Login | Commands::Codingplan | Commands::Review(_),
+        ) => Workload::Agent,
+        // A scheduled task is an agent run — the store carries the prompt and
+        // the lease; it is the same turn, reached from the scheduler.
+        Some(Commands::Schedule(schedule_cmd::ScheduleCli::Run { .. })) => Workload::Agent,
+        // What is left reads or writes local state and exits: it configures a
+        // tool, prints a report, installs a plugin, swaps the binary. None of
+        // them runs a turn, so none of them needs a share of the cores.
+        Some(
+            Commands::Import { .. }
+            | Commands::Browser(_)
+            | Commands::Cloud(_)
+            | Commands::Grape(_)
+            | Commands::GitAuth(_)
+            | Commands::Logout
+            | Commands::Status
+            | Commands::Upgrade { .. }
+            | Commands::Rollback
+            | Commands::Mcp(_)
+            | Commands::Lsp(_)
+            | Commands::Telemetry { .. }
+            | Commands::Plugin(_)
+            | Commands::Uninstall { .. }
+            | Commands::Setup { .. }
+            | Commands::Hooks(_)
+            | Commands::Completion(_)
+            | Commands::Askpass { .. }
+            | Commands::Schedule(_),
+        ) => Workload::Local,
+    }
+}
+
 fn real_main(process_start: std::time::Instant) {
     // The worker count is shared out among the instances running on this
     // machine: one instance still gets every core (nothing changes for the
@@ -1277,7 +1355,7 @@ fn real_main(process_start: std::time::Instant) {
     // line saying so is written later, once the log subscriber exists: said
     // here it would go to a dispatcher that is still a no-op, and at `debug`
     // it would not have been written down either.
-    let plan = atomcode::worker_threads::plan();
+    let plan = atomcode::worker_threads::plan(workload());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.workers)
@@ -5407,7 +5485,7 @@ mod tests {
     /// knows, so this is what keeps the copy honest.
     #[test]
     fn the_worker_option_table_matches_the_parser() {
-        use clap::{CommandFactory, Parser};
+        use clap::CommandFactory;
         let command = super::Cli::command();
         let listed = atomcode::worker_threads::options_with_separate_value();
         let mut missing: Vec<String> = Vec::new();
@@ -5450,6 +5528,101 @@ mod tests {
             missing.is_empty(),
             "these options take a value but are not in the table: {missing:?}"
         );
+    }
+
+    /// The option table has no **stale** entries.
+    ///
+    /// The other guard catches an option the parser has and the table does not.
+    /// This one catches the opposite: an entry left in the table after the
+    /// option was renamed or removed. A stale entry is harmless to the parser
+    /// but lies to the reader — it says an option whose value is not there any
+    /// more can be mistaken for the subcommand.
+    #[test]
+    fn the_worker_option_table_has_no_stale_entries() {
+        use clap::CommandFactory;
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        // Every option the parser knows, in the shape the table spells them.
+        let mut known: Vec<String> = Vec::new();
+        for argument in command.get_arguments() {
+            if let Some(long) = argument.get_long() {
+                known.push(format!("--{long}"));
+            }
+            if let Some(short) = argument.get_short() {
+                known.push(format!("-{short}"));
+            }
+        }
+        let stale: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|option| !known.iter().any(|known| known == option))
+            .collect();
+        assert!(
+            !known.is_empty(),
+            "the guard must know the parser's options, not none of them"
+        );
+        assert!(
+            stale.is_empty(),
+            "these entries are in the table but not in the parser: {stale:?}"
+        );
+    }
+
+    /// What each subcommand is, for the worker count.
+    ///
+    /// The classification decides two things at once — whether the cores are
+    /// shared, and whether the process table is read at all — and the two ways
+    /// of being wrong are not symmetric. Calling a local command an agent costs
+    /// a probe and a share it cannot use. Calling an agent command local gives
+    /// it the floor instead of its share: it still runs, on two threads, and
+    /// nothing tells anyone why. So the commands that look local but run an
+    /// agent are pinned here, through the real parser.
+    #[test]
+    fn only_a_command_that_runs_no_agent_is_a_local_command() {
+        use super::workload_of;
+        use atomcode::worker_threads::Workload;
+        let workload = |args: &[&str]| {
+            use clap::Parser;
+            let parsed =
+                super::Cli::try_parse_from(std::iter::once("atomcode").chain(args.iter().copied()))
+                    .unwrap_or_else(|error| panic!("{args:?} must parse: {error}"));
+            workload_of(parsed.command.as_ref())
+        };
+        // A scheduled task is one turn, reached from the scheduler instead of
+        // from the keyboard.
+        assert_eq!(workload(&["schedule", "run", "task-1"]), Workload::Agent);
+        assert_eq!(workload(&["schedule", "list"]), Workload::Local);
+        // The one-shot review drives an agent, and `login` ends by opening the
+        // screen.
+        assert_eq!(workload(&["review"]), Workload::Agent);
+        assert_eq!(workload(&["login"]), Workload::Agent);
+        // A resumed session is a turn too — including one *named* like a local
+        // command, and one whose prompt reads like a subcommand.
+        assert_eq!(workload(&["resume", "status"]), Workload::Agent);
+        assert_eq!(workload(&["--resume", "daemon"]), Workload::Agent);
+        assert_eq!(workload(&["-p", "webui"]), Workload::Agent);
+        // The screen, and the three servers.
+        assert_eq!(workload(&[]), Workload::Agent);
+        assert_eq!(workload(&["daemon"]), Workload::Server);
+        assert_eq!(workload(&["webui"]), Workload::Server);
+        assert_eq!(workload(&["acp"]), Workload::Server);
+        // These answer and exit without a turn.
+        for local in [
+            &["status"][..],
+            &["logout"][..],
+            &["browser", "status"][..],
+            &["git-auth", "status"][..],
+            &["telemetry", "status"][..],
+            &["hooks", "list"][..],
+            &["import"][..],
+            &["upgrade"][..],
+            &["rollback"][..],
+        ] {
+            assert_eq!(
+                workload(local),
+                Workload::Local,
+                "{local:?} runs no agent, so it takes no share"
+            );
+        }
     }
 
     #[test]

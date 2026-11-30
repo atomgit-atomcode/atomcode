@@ -665,6 +665,29 @@ pub fn dispatch(command: DriverCommand) -> Result<(), HubError> {
     hub().dispatch(command)
 }
 
+/// Dispatch to the session it names, or to the current one.
+///
+/// A named session is the one the command is about: with more than one
+/// session live, "the current one" is whichever was served last — another
+/// window's. The hub must still be **that** session's: one that moved leaves
+/// its old name behind, and dispatching through it would act on the session it
+/// moved to.
+pub fn dispatch_in_session(session: Option<&str>, command: DriverCommand) -> Result<(), HubError> {
+    match session {
+        Some(session) => {
+            let hub = hubs()
+                .existing(session)
+                .filter(|hub| {
+                    hub.binding()
+                        .is_ok_and(|binding| binding.session_id == session)
+                })
+                .ok_or(HubError::Unbound)?;
+            hub.dispatch(command)
+        }
+        None => hub().dispatch(command),
+    }
+}
+
 pub(crate) async fn control_goal(
     session_id: &str,
     control_id: uuid::Uuid,
@@ -1079,20 +1102,9 @@ pub async fn ensure_headless_runtime(
     // that serves many sessions would otherwise hold one runtime — and the
     // session's snapshot with it — for every session it ever opened.
     //
-    // **Before** this function takes the headless lock: the sweep takes it
-    // itself, and this one is not reentrant — asking for it twice would wait
-    // for itself forever.
-    //
-    // The session this request is about is not a candidate: tearing its runtime
-    // down and building it again would lose the session's place for nothing.
-    //
-    // The sweep itself is **not** on this path: it walks the whole table, and
-    // every request would pay for it. It runs when a runtime is added — the
-    // moment the table can have outgrown its limit.
-    if headless_over_limit().await {
-        evict_idle_runtimes(target.as_deref()).await;
-    }
-
+    // The sweep is **not** on this path: it walks the whole table, and every
+    // request would pay for it. It runs when a runtime is added — the moment
+    // the table can have outgrown its limit.
     let mut owner = headless().lock().await;
 
     // The runtime that is in that session, if this daemon started one. Found by
@@ -1302,6 +1314,14 @@ pub async fn ensure_headless_runtime(
         },
     );
     drop(owner);
+    // The sweep runs **here**, at the moment the table can have outgrown its
+    // limit — not on the request path. Every request would otherwise pay for
+    // a walk of the whole table, and a daemon whose candidates all refuse to
+    // go (a turn running, a window watching) would pay it on every request
+    // for ever.
+    if headless_over_limit().await {
+        evict_idle_runtimes(Some(&runtime_session)).await;
+    }
     join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
 }
 
@@ -1495,5 +1515,12 @@ pub fn pending_approval_of(
     session: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
     use atomcode_capabilities::tools::APPROVAL_KIND;
-    hubs().existing(session)?.pending_of_kind(APPROVAL_KIND)
+    // The hub must still be **this** session's: a hub that moved leaves its old
+    // name behind, and reading through it would hand back the pending request
+    // of the session it moved to.
+    let hub = hubs().existing(session).filter(|hub| {
+        hub.binding()
+            .is_ok_and(|binding| binding.session_id == session)
+    })?;
+    hub.pending_of_kind(APPROVAL_KIND)
 }

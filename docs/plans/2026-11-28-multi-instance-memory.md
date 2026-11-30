@@ -154,7 +154,7 @@ worker 数默认等于核数（`crates/atomcode-cli/src/main.rs:1269` 的
 **兼容性**：不改默认行为（第 3 条保证了单开时逐位一致）。不新增依赖
 （`sysinfo` 已在 cli 的依赖里）。
 
-### 第二片：多实例共享 daemon（后做，需要先拆 `RuntimeControl`）
+### 第二片：多实例共享 daemon（daemon 侧已交付，客户端另开 PR）
 
 **状态 owner**：共享 daemon 进程是**唯一**的 runtime owner。多个 TUI 各自
 持有一条到它的连接；每条连接对应一个 session id。
@@ -250,7 +250,7 @@ tokio worker。旧的 26–35 里那 20 个 worker 就是被省掉的部分。
 会带回一个换行），拒绝它反而会坑人。真正该拒的是**另一个数**（`4.5`、`0`、
 `abc`、`+4`）。现在接受首尾空白，拒绝不同的数。
 
-### 第四片：TUI 客户端连 daemon（已交付，另开 PR）
+### 第四片：TUI 客户端连 daemon（daemon 侧已交付；客户端这一半另开 PR）
 
 多窗口连同一个 daemon，两个窗口各跑各的会话；一个会话被两个窗口打开时明确
 拒绝；daemon 挂掉时 TUI 明确报错而不是静默退回本地。
