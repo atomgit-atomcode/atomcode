@@ -229,6 +229,9 @@ pub struct Notice {
     /// are drawn by different modules — so the module reads this rather than the
     /// wording to decide whether the line is its to draw.
     pub below: bool,
+    /// It is about the conversation on screen, so leaving that conversation
+    /// takes it down (see [`Notice::about_view`]).
+    pub about_view: bool,
 }
 
 impl Notice {
@@ -239,7 +242,16 @@ impl Notice {
             until: Timestamp::millis(now.0.saturating_add(for_ms)),
             refused,
             below: false,
+            about_view: false,
         }
+    }
+
+    /// The same notice, scoped to the conversation on screen: a switch to
+    /// another one (`/clear`, `/resume`, a member) clears it rather than
+    /// letting it read as said about the arriving one.
+    pub fn about_view(mut self) -> Self {
+        self.about_view = true;
+        self
     }
 
     /// The same notice, drawn below the box rather than in the tip row above.

@@ -1010,15 +1010,16 @@ mod tests {
         let mut moment = Moment::default().working().at_tick(0);
         moment.provider_retry_started = Some(Timestamp::millis(10_000));
         // The retry itself is never said; a long silence only adds the way out.
+        // The silence runs from the last real fact, not from the retry (the
+        // host leaves `quiet_since` alone on one: `a_retry_does_not_restart_the_silence`).
+        moment.quiet_since = Some(Timestamp::millis(4_000));
         for (ms, expected) in [
             (10_500, Msg::LiveWaiting),
-            (13_000, Msg::LiveWaiting),
-            (17_999, Msg::LiveWaiting),
-            (18_000, Msg::LiveWaitingLong),
+            (11_999, Msg::LiveWaiting),
+            (12_000, Msg::LiveWaitingLong),
             (300_000, Msg::LiveWaitingLong),
         ] {
             moment.now = Timestamp::millis(ms);
-            moment.quiet_since = moment.provider_retry_started;
             assert_eq!(doing(&state, &moment).unwrap(), t(expected), "at {ms}ms");
         }
         Live::absorb(&mut state, &notice(2, 6));

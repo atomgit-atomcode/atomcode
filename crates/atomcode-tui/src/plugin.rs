@@ -7546,7 +7546,7 @@ impl Tui {
         tokio::spawn(async move {
             let undone = control
                 .call(HostCommand::Undo {
-                    session: root,
+                    session: root.clone(),
                     turn: Some(turn),
                     based_on,
                 })
@@ -7558,10 +7558,25 @@ impl Tui {
             // still has sat above the same words in the composer with nothing
             // saying so, one Enter from asking it twice.
             if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. })) {
-                host.moment.write().expect("moment poisoned").interrupted = false;
+                let mut m = host.moment.write().expect("moment poisoned");
+                m.interrupted = false;
                 // The turn leaves no mark of its own, so say for a moment what
                 // happened: without it the stop read as a key that did nothing.
-                host.say(t(Msg::PromptRetracted), false);
+                // Only over the conversation it happened in — the receipt is
+                // async, and the person may have switched away meanwhile.
+                if m.viewing == root {
+                    let now = m.now;
+                    m.notice = Some(
+                        crate::moment::Notice::for_ms(
+                            t(Msg::PromptRetracted),
+                            false,
+                            now,
+                            crate::moment::NOTICE_MS,
+                        )
+                        .about_view(),
+                    );
+                }
+                drop(m);
                 if let Some(keys) = keys {
                     let _ = keys.send(Wake::Fact);
                 }

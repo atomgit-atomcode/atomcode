@@ -1991,6 +1991,11 @@ impl Host {
         m.todo_expanded = false;
         m.todo_offset = 0;
         m.retract = None;
+        // A tip about the conversation being left (`已撤回`) is not about the
+        // arriving one; copy and exit hints are about the screen and stay.
+        if m.notice.as_ref().is_some_and(|notice| notice.about_view) {
+            m.notice = None;
+        }
         // The guess at what to say next was sampled from the conversation being
         // left. Carried across `/resume`, `/clear` or a member switch it sat in the
         // arriving session's empty composer, one Tab or → from being sent there.
@@ -2396,9 +2401,11 @@ impl Host {
                 notice: atomcode_harness::session::NoticeKind::ProviderRetry,
                 ..
             } => {
+                // Not a sign of life: a retry is the provider still saying
+                // nothing, so the silence keeps counting and the live row's
+                // `Esc 停止` stays up across it.
                 let mut m = self.moment.write().expect("moment poisoned");
                 m.provider_retry_started = Some(m.now);
-                m.quiet_since = Some(m.now);
             }
             // The newest wins, which is the whole rule the fact carries. The window
             // title takes any name; the composer pill reads `user_set` to show only
@@ -16142,6 +16149,80 @@ mod tests {
         );
         h.absorb(&SessionEvent::TurnStart { turn: 2 });
         assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
+    }
+
+    /// A retry is the provider still silent, not a sign of life: through the
+    /// host's own entry, it leaves the silence counting from the last real fact,
+    /// so the live row's `Esc 停止` does not drop for another 8s at each retry.
+    #[test]
+    fn a_retry_does_not_restart_the_silence() {
+        use atomcode_harness::session::{NoticeKind, RetryAttempt};
+        let h = host();
+        let at = |ms: u64| h.moment.write().unwrap().now = crate::moment::Timestamp::millis(ms);
+        at(0);
+        h.absorb(&SessionEvent::TurnStart { turn: 1 });
+        h.absorb(&SessionEvent::RequestHeader {
+            turn: 1,
+            round: 1,
+            model: "m".into(),
+            reason: atomcode_harness::session::HeaderReason::Series,
+        });
+        for (ms, attempt) in [(12_000, 1), (20_000, 2)] {
+            at(ms);
+            h.absorb(&SessionEvent::Notice {
+                turn: 1,
+                notice: NoticeKind::ProviderRetry,
+                detail: "timeout".into(),
+                retry: Some(RetryAttempt {
+                    attempt,
+                    max_attempts: 3,
+                    backoff_secs: 3,
+                }),
+            });
+            assert_eq!(
+                h.moment.read().unwrap().quiet_since,
+                Some(crate::moment::Timestamp::millis(0)),
+                "retry {attempt} at {ms}ms"
+            );
+        }
+        // What does arrive still counts.
+        at(21_000);
+        h.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "a".into(),
+            reasoning: false,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(21_000))
+        );
+    }
+
+    /// A tip about the conversation on screen (`已撤回`) leaves with it; one
+    /// about the screen itself (a copy hint) does not.
+    #[test]
+    fn a_switch_takes_down_only_a_tip_about_the_conversation_left() {
+        use crate::moment::{Notice, Timestamp};
+        let h = host();
+        let now = Timestamp::millis(1_000);
+        h.moment.write().unwrap().now = now;
+        h.moment.write().unwrap().notice =
+            Some(Notice::for_ms("已撤回，可修改后重发", false, now, 3_000).about_view());
+        h.switch_view();
+        assert_eq!(h.moment.read().unwrap().notice, None);
+
+        h.say("已复制", false);
+        h.switch_view();
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .notice
+                .as_ref()
+                .map(|n| n.text.as_str()),
+            Some("已复制")
+        );
     }
 
     #[test]
