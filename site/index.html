@@ -329,32 +329,70 @@ section{position:relative;padding:150px var(--pad) 0}
 .tasks button{height:38px;padding:0 14px;border:1px solid var(--line2);border-radius:8px;font:12.5px var(--mono);color:var(--fg2);transition:.2s}
 .tasks button:hover{color:var(--ink);border-color:var(--line3)}
 .tasks button.on{color:var(--on-ink);background:var(--ink);border-color:var(--ink)}
-.iso{position:relative;height:clamp(320px,42vw,460px);border:1px solid var(--line2);border-radius:18px;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:pan-y;cursor:ew-resize;--s:50%}
-.iso-l{position:absolute;inset:0;display:flex;flex-direction:column;padding:22px 26px 20px}
-.iso-a{background:radial-gradient(ellipse at 20% 100%,rgba(var(--accent-rgb),.1),transparent 60%),var(--bg2)}
-.iso-b{background:var(--bg);clip-path:inset(0 0 0 var(--s));-webkit-clip-path:inset(0 0 0 var(--s))}
-.iso-lab{display:flex;align-items:center;gap:12px}
-.iso-b .iso-lab{justify-content:flex-end;text-align:right}
-.iso-lab .cellm{position:relative;display:grid;place-items:center;width:52px;height:52px;border-radius:9px;border:1px solid var(--line3);font:700 20px var(--mono);color:var(--ink)}
-.iso-a .cellm{border-color:rgba(var(--accent-rgb),.55);color:var(--ph);box-shadow:0 0 24px rgba(var(--accent-rgb),.2)}
-.iso-lab .cellm img{width:30px;height:30px;object-fit:contain}
-.iso-lab .cellm sup{position:absolute;left:4px;top:2px;font:8px var(--mono);color:var(--fg3)}
-.iso-lab b{display:block;font:600 17px var(--sans);color:var(--ink)}
-.iso-lab span{font:11.5px var(--mono);color:var(--fg3)}
-.blocks{flex:1;display:flex;align-items:flex-end;gap:6px;padding:24px 0 4px;border-bottom:1px solid var(--line2)}
-.blk{position:relative;flex:1;min-width:0;border-radius:5px 5px 2px 2px;animation:grow .6s var(--spring) both;transform-origin:bottom}
-.blk.a{background:linear-gradient(180deg,rgba(var(--accent-rgb),.4),rgba(var(--accent-rgb),.08));border:1px solid rgba(var(--accent-rgb),.6)}
-.blk.a::after,.blk.b.last::after{content:"✓";position:absolute;left:50%;top:-20px;transform:translateX(-50%);font:11px var(--mono);color:var(--ph)}
-.blk.b{background:linear-gradient(180deg,#3a3d39,#1b1d1b);border:1px solid #4a4e48}
-.blk.b.last::after{color:var(--fg2)}
-@keyframes grow{from{transform:scaleY(0)}}
-.iso-ax{display:flex;justify-content:space-between;padding-top:8px;font:10.5px var(--mono);color:var(--fg3)}
-.iso-h{position:absolute;top:0;bottom:0;left:var(--s);width:0;z-index:3}
-.iso-h::before{content:"";position:absolute;top:0;bottom:0;left:-.5px;width:1px;background:var(--ph);box-shadow:0 0 14px var(--ph)}
-.iso-h button{position:absolute;top:50%;left:0;transform:translate(-50%,-50%);width:46px;height:46px;border-radius:50%;background:var(--ph);color:var(--on-accent);font:600 15px var(--mono);box-shadow:0 0 0 6px rgba(var(--accent-rgb),.15),0 0 30px rgba(var(--accent-rgb),.5);cursor:ew-resize}
-.iso-meta{display:grid;grid-template-columns:1fr 1fr;margin-top:14px;font:12.5px var(--mono);color:var(--fg2)}
-.iso-meta div:last-child{text-align:right}
-.iso-meta b{color:var(--ink);font-weight:500}
+/* 出错时间线：两条泳道共用一根时间轴，播放头同步推进，对比「何时发现错误」 */
+.iso-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:16px}
+.iso-top .tasks{margin-bottom:0}
+.iso-play{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 14px;border:1px solid var(--line2);border-radius:8px;font:12.5px var(--mono);color:var(--fg2);transition:.2s}
+.iso-play:hover{color:var(--ink);border-color:var(--line3)}
+.tl{position:relative;--lab:210px;--tp:26px;--tg:22px;padding:var(--tp);border:1px solid var(--line2);border-radius:18px;background:radial-gradient(ellipse at 10% 0%,rgba(var(--accent-rgb),.07),transparent 55%),var(--bg2)}
+.tl-lane{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);gap:var(--tg);align-items:end;padding-top:34px}
+.tl-lane+.tl-lane{margin-top:14px;padding-top:44px;border-top:1px dashed var(--line)}
+.tl-lab{display:flex;align-items:center;gap:12px;min-width:0;padding-bottom:4px}
+.tl-lab .cellm{position:relative;flex:none;display:grid;place-items:center;width:46px;height:46px;border-radius:9px;border:1px solid var(--line3);font:700 18px var(--mono);color:var(--ink)}
+.tl-a .cellm{border-color:rgba(var(--accent-rgb),.55);box-shadow:0 0 24px rgba(var(--accent-rgb),.2)}
+.tl-lab .cellm img{width:26px;height:26px;object-fit:contain}
+.tl-lab b{display:block;font:600 16px var(--sans);color:var(--ink)}
+.tl-lab span{display:block;font:11.5px/1.45 var(--mono);color:var(--fg3)}
+.tl-tr{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:3px;height:54px}
+.tl-c{position:relative;display:grid;place-items:center;min-width:0;border-radius:5px;font:600 12px var(--mono);opacity:.14;transform:scaleY(.6);transform-origin:bottom;transition:opacity .25s,transform .4s var(--spring),background .3s,border-color .3s}
+.tl-c.on{opacity:1;transform:none}
+.tl-c.ed{background:linear-gradient(180deg,rgba(var(--accent-rgb),.38),rgba(var(--accent-rgb),.1));border:1px solid rgba(var(--accent-rgb),.55);color:var(--ph)}
+.tl-c.bd{background:linear-gradient(180deg,rgba(var(--ink-rgb),.16),rgba(var(--ink-rgb),.05));border:1px solid var(--line3);color:var(--fg3)}
+.tl-c.bd.bad{border-color:color-mix(in srgb,var(--error) 70%,transparent);background:color-mix(in srgb,var(--error) 14%,transparent)}
+.tl-c.vf{background:rgba(var(--accent-rgb),.16);border:1px solid rgba(var(--accent-rgb),.7);color:var(--ph)}
+.tl-c.er{background:color-mix(in srgb,var(--error) 24%,transparent);border:1px solid var(--error);color:var(--error)}
+.tl-c.er.on{animation:tlHit .6s ease-out}
+@keyframes tlHit{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--error) 60%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
+.tl-c.fx{background:color-mix(in srgb,var(--syntax-type) 20%,transparent);border:1px solid var(--syntax-type);color:var(--syntax-type)}
+.tl-c.bt{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--error) 22%,transparent) 0 5px,transparent 5px 10px);border:1px dashed color-mix(in srgb,var(--error) 60%,transparent);color:var(--error)}
+.tl-c.dn{background:var(--ph);border:1px solid var(--ph);color:var(--on-accent)}
+/* 关键时刻的标注：贴在对应格子上方 */
+.tl-call{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translate(-50%,4px);padding:4px 9px;border-radius:6px;font:500 11.5px var(--mono);white-space:nowrap;opacity:0;pointer-events:none;transition:.35s var(--ease);z-index:2}
+.tl-call::after{content:"";position:absolute;left:50%;top:100%;margin-left:-4px;border:4px solid transparent;border-top-color:inherit}
+.tl-c.on .tl-call{opacity:1;transform:translate(-50%,0)}
+.tl-call.dw{bottom:auto;top:calc(100% + 8px);transform:translate(-50%,-4px)}.tl-c.on .tl-call.dw{transform:translate(-50%,0)}
+.tl-call.dw::after{top:auto;bottom:100%;border-top-color:transparent;border-bottom-color:inherit}
+.tl-a .tl-tr{margin-bottom:30px}.tl-a .tl-lab{margin-bottom:34px}
+.tl-call.ok{background:var(--ph);color:var(--on-accent);border-color:var(--ph)}
+.tl-call.bad{background:var(--error);color:#fff;border-color:var(--error)}
+.tl-call.l{left:0;transform:translate(0,4px)}.tl-c.on .tl-call.l{transform:none}.tl-call.l::after{left:12px}
+.tl-call.r{left:auto;right:0;transform:translate(0,4px)}.tl-c.on .tl-call.r{transform:none}.tl-call.r::after{left:auto;right:8px}
+/* 回溯箭头：从「最后才发现」指回出错的那一步 */
+.tl-bk{position:absolute;bottom:-14px;height:10px;border:1.5px solid var(--error);border-top:0;border-radius:0 0 8px 8px;opacity:0;transition:opacity .4s}
+.tl-bk.on{opacity:1}
+.tl-bk span{position:absolute;left:50%;top:100%;transform:translate(-50%,5px);padding:2px 8px;border-radius:5px;background:var(--error);color:#fff;font:500 11px var(--mono);white-space:nowrap}
+.tl-b .tl-tr{margin-bottom:34px}
+.tl-lane{align-items:end}.tl-b .tl-lab{margin-bottom:38px}
+.tl-bk::before{content:"";position:absolute;left:-5px;top:-6px;border:4.5px solid transparent;border-bottom-color:var(--error)}
+.tl-ax{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);gap:var(--tg);margin-top:4px;font:10.5px var(--mono);color:var(--fg3)}
+.tl-ax div{display:flex;justify-content:space-between}
+.tl-ov{position:absolute;top:calc(var(--tp) + 20px);bottom:calc(var(--tp) + 20px);left:calc(var(--tp) + var(--lab) + var(--tg));right:var(--tp);pointer-events:none}
+.tl-head{position:absolute;top:0;bottom:0;left:calc(var(--p,0) * 100%);width:1px;background:var(--ph);box-shadow:0 0 12px var(--ph);opacity:0;transition:opacity .3s}
+.tl-head.on{opacity:.9}
+.tl-head::after{content:attr(data-t);position:absolute;top:100%;left:50%;transform:translate(-50%,4px);padding:1px 6px;border-radius:4px;background:var(--ph);color:var(--on-accent);font:600 10px var(--mono);white-space:nowrap}
+/* 结论 */
+.tl-sum{margin-top:18px}
+.tl-sum h3{font:500 clamp(17px,1.8vw,21px)/1.5 var(--sans);color:var(--ink);letter-spacing:-.01em}
+.tl-sum h3 em{font-style:normal;color:var(--ph)}.tl-sum h3 i{font-style:normal;color:var(--error)}
+.tl-st{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;margin-top:14px;border:1px solid var(--line2);border-radius:12px;overflow:hidden;background:var(--line)}
+.tl-st div{padding:14px 16px;background:var(--bg2)}
+.tl-st small{display:block;font:11px var(--mono);color:var(--fg3);margin-bottom:6px}
+.tl-st p{display:flex;align-items:baseline;gap:8px;font:12px var(--mono);color:var(--fg3)}
+.tl-st p b{font:600 20px var(--mono);color:var(--ph)}
+.tl-st p+p b{color:var(--fg2)}
+.tl-lg{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px;font:11px var(--mono);color:var(--fg3)}
+.tl-lg span{display:inline-flex;align-items:center;gap:6px}
+.tl-lg i{display:inline-grid;place-items:center;width:16px;height:14px;border-radius:3px;font:600 9px var(--mono);font-style:normal}
 /* 物性表 */
 
 /* ==================== §05 合成路线（安装） ==================== */
@@ -634,13 +672,19 @@ footer nav a:hover{color:var(--ph)}
   .op{width:100%;height:52px}
   .op small{top:auto;left:calc(50% + 30px)}
   .energy{display:none}
-  .iso{height:240px}
-  .iso-l{padding:14px 12px}
-  .iso-lab .cellm,.iso-lab span{display:none}
-  .iso-lab b{font-size:12px}
-  .iso-h button{width:44px;height:44px}
-  .iso-meta{gap:10px;font-size:11px}
-  .blocks{gap:3px}
+  .tl{--lab:0px;--tg:0px;--tp:14px}
+  .tl-lane{grid-template-columns:minmax(0,1fr);gap:8px;padding-top:6px}
+  .tl-lane+.tl-lane{padding-top:14px}
+  .tl-lab .cellm{width:34px;height:34px;font-size:14px}.tl-lab .cellm img{width:20px;height:20px}
+  .tl-lab b{font-size:14px}
+  .tl-tr{height:40px;gap:2px;margin-top:26px}
+  .tl-c{font-size:0;border-radius:3px}
+  .tl-call{font-size:10.5px;padding:3px 7px}
+  .tl-ax{grid-template-columns:minmax(0,1fr);gap:0}.tl-ax>span{display:none}
+  .tl-ov{display:none}
+  .tl-st{grid-template-columns:minmax(0,1fr)}
+  .tl-st div>span{display:flex;flex-wrap:wrap;gap:4px 18px}
+  .tl-st p b{font-size:18px}
   .syn{gap:20px}
   .flask-h{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:8px;overflow:visible}
   .flask-h button{height:auto;padding:6px 3px;font-size:11px;overflow-wrap:anywhere}
@@ -686,6 +730,7 @@ footer nav a:hover{color:var(--ph)}
   .btn.sm,.split .caret,.mini-ins .tabs button,.mini-ins .cp,.tasks button,.legend button,.flask-h button,.rx-steps button{min-height:44px}
   .split .caret{min-width:44px}
   .rx-ctl button{width:44px;height:44px}
+  .iso-play{min-height:44px}
   .lnk,footer nav a{display:inline-flex;align-items:center;min-height:44px}
   footer nav a{min-width:44px;justify-content:center}
   footer nav{gap:0 12px}
@@ -709,7 +754,6 @@ footer nav a:hover{color:var(--ph)}
 .anchor-alias{position:absolute;top:0}
 .light .p-ghost,.light .tui-ghost,.light .ide-gh{color:var(--fg2);background:none}
 .light .wm-t{background-image:linear-gradient(100deg,#42610f,#236e59,#42610f);color:transparent}
-.light .blk.b{background:linear-gradient(#dde5d6,#aebba7);border-color:var(--line3)}
 .code-copy{width:min(560px,calc(100% - 32px));margin:auto;padding:20px;border:1px solid var(--line3);border-radius:14px;background:var(--bg2);color:var(--ink)}
 .code-copy::backdrop{background:rgba(0,0,0,.55)}
 .code-copy textarea{display:block;width:100%;margin:12px 0;padding:10px;font:13px/1.5 var(--mono);background:var(--bg3);color:var(--ink);border:1px solid var(--line3);border-radius:8px}
@@ -939,25 +983,25 @@ footer nav a:hover{color:var(--ph)}
   <header class="sh rv">
     <div class="sh-cell"><span>05</span><b>Is</b></div>
     <div><p class="eyebrow" data-i="i.eb">§05 · 工作流程</p><h2 data-i="i.h">同一个任务<span class="dim">，两种验证节奏</span></h2></div>
-    <p class="sh-meta">FIG.05 — workflow illustration</p>
+    <p class="sh-meta">FIG.05 — error timeline</p>
   </header>
   <div class="iso-wrap rv">
-    <div class="tasks" id="tasks"></div>
-    <div class="iso" id="isoBox">
-      <div class="iso-l iso-a">
-        <div class="iso-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
-        <div class="blocks" id="blkA"></div>
-        <div class="iso-ax"><span>t₀</span><span data-i="i.t">时间 →</span></div>
+    <div class="iso-top"><div class="tasks" id="tasks" role="tablist"></div><button class="iso-play" id="isoPlay" type="button">↻ <span data-i="i.play">重播</span></button></div>
+    <div class="tl" id="isoBox">
+      <div class="tl-lane tl-a">
+        <div class="tl-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
+        <div class="tl-tr" id="trA"></div>
       </div>
-      <div class="iso-l iso-b">
-        <div class="iso-lab"><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div><span class="cellm"><sup>—</sup>B</span></div>
-        <div class="blocks" id="blkB"></div>
-        <div class="iso-ax"><span>t₀</span><span data-i="i.t2">时间 →</span></div>
+      <div class="tl-lane tl-b">
+        <div class="tl-lab"><span class="cellm">B</span><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div></div>
+        <div class="tl-tr" id="trB"></div>
       </div>
-      <div class="iso-h"><button role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" id="isoKnob">⇆</button></div>
+      <div class="tl-ax"><span></span><div><span>t₀</span><span data-i="i.t">时间 →</span></div></div>
+      <div class="tl-ov" aria-hidden="true"><i class="tl-head" id="tlHead"></i></div>
     </div>
-    <div class="iso-meta" id="isoMeta"></div>
-    <p class="compare-note" data-i="i.note">流程示意。步骤数与验证次数用于解释工作方式。</p>
+    <div class="tl-sum" id="isoMeta" aria-live="polite"></div>
+    <div class="tl-lg" id="tlLg"></div>
+    <p class="compare-note" data-i="i.note">示意图：每格代表一个操作，同一任务里预设在同一步引入一个错误，用来对比两种节奏发现错误的时机。</p>
   </div>
 </section>
 
@@ -1144,7 +1188,7 @@ const T={
  d1:'Series',d2:'Period · Group',
  'r.hint':'Keep scrolling — the reaction moves right','r.eb':'§04 · The reaction','r.h':'Small steps<span class="dim">, self-repair on failure</span>',
  'i.eb':'§05 · Workflow','i.h':'Same task<span class="dim">, two ways to verify changes</span>',
- 'i.a':'small steps · verify each','i.alt':'Batch edits','i.b':'batch edits · verify at end','i.note':'Illustrative workflows. Step and check counts describe the examples shown.','i.t':'time →','i.t2':'time →',
+ 'i.a':'small steps · verify each','i.alt':'Batch edits','i.b':'batch edits · verify at end','i.note':'Illustration: each cell is one operation. Both lanes introduce the same bug at the same step, to compare when each rhythm catches it.','i.play':'Replay','i.t':'time →','i.t2':'time →',
  'y.eb':'§06 · Synthesis route','y.h':'Three steps<span class="dim"> to your coding agent</span>',
  f1:'Run the installer',f1p:'Choose a command or package for your operating system',f2:'Configure a model',f2p:'Use <code>/login</code> in an official build to claim the free quota, or configure a model with <code>/provider</code>',f3:'Start coding',f3p:'<code>cd</code> into a project and run <code>atomcode</code>',
  'cta.t':'Run <code>/login</code> in AtomCode<br>to claim your free CodingPlan quota','cta.p':'You can also configure your own model and API key.','cta.b1':'Claim free quota →','cta.b2':'Read the docs',
@@ -1554,28 +1598,80 @@ function rxScroll(){
 }
 
 /* ==================== §04 同位素：拖动分割对比 ==================== */
-const PERF=[[{zh:'简单编辑',en:'Simple edit'},3,3],[{zh:'模块重构',en:'Refactor'},7,6],[{zh:'启动开发服务器',en:'Dev server'},4,4],[{zh:'Bug 修复',en:'Bug fix'},5,5],[{zh:'复杂任务',en:'Complex task'},13,10]];
-
+/* 任务：[名称, 修改步数 N, 第 e 步引入错误] */
+/* 双语短句：LL(中文, 英文) */
+const LL=(zh,en)=>lang==='zh'?zh:en;
+const PERF=[[{zh:'简单编辑',en:'Simple edit'},3,2],[{zh:'模块重构',en:'Refactor'},7,3],[{zh:'启动开发服务器',en:'Dev server'},4,2],[{zh:'Bug 修复',en:'Bug fix'},5,2],[{zh:'复杂任务',en:'Complex task'},13,4]];
 let task=4;
-function renderIso(){
-  $('#tasks').innerHTML=PERF.map(([n],i)=>`<button data-t="${i}" class="${i===task?'on':''}">${esc(L(n))}</button>`).join('');
-  const [,a,c]=PERF[task];
-  // 小步：矮而均匀、每块带 ✓；一步到位：块更高更「重」，只在末尾验证
-  $('#blkA').innerHTML=Array.from({length:a},(_,i)=>`<div class="blk a" style="height:${30+((i*37)%5)*7}%;animation-delay:${i*40}ms"></div>`).join('');
-  $('#blkB').innerHTML=Array.from({length:c},(_,i)=>`<div class="blk b${i===c-1?' last':''}" style="height:${58+((i*53)%4)*11}%;animation-delay:${i*40}ms"></div>`).join('');
-  $('#isoMeta').innerHTML=lang==='zh'
-    ?`<div>Ac · <b>${a}</b> 步 · 验证 <b>${a}</b> 次</div><div>B · <b>${c}</b> 步 · 验证 <b>1</b> 次</div>`
-    :`<div>Ac · <b>${a}</b> steps · <b>${a}</b> checks</div><div>B · <b>${c}</b> steps · <b>1</b> check</div>`;
+/* 生成两条泳道的格子序列（每格一个时间单位）
+   AtomCode：改一步验一步，第 e 步验证失败 → 当场修 → 继续
+   集中修改：N 步一口气改完 → 最后验证失败 → 回溯第 e..N 步排查 → 修 → 再验证 */
+function isoPlan(N,e){
+  const A=[];
+  for(let i=1;i<=N;i++){A.push(i===e?{k:'er',g:'✗',call:['bad',LL(`第 ${e} 步 · 当场发现`,`step ${e} · caught now`)]}:{k:'ed',g:'✓'});if(i===e)A.push({k:'fx',g:'↻'})}
+  A[A.length-1]={...A[A.length-1],k:'dn',call:['ok dw',LL('完成','done')]};
+  const k=N-e+1,B=[];
+  for(let i=1;i<=N;i++)B.push({k:'bd',g:'',bad:i>=e});
+  B.push({k:'er',g:'✗',call:['bad',LL(`跑完 ${N} 步才发现`,`found after ${N} steps`)]});
+  for(let i=0;i<k;i++)B.push({k:'bt',g:'?'});
+  B.push({k:'fx',g:'↻'},{k:'dn',g:'✓',call:['ok',LL('完成','done')]});
+  return {A,B,k};
 }
-$('#tasks').addEventListener('click',e=>{const b=e.target.closest('button');if(b){task=+b.dataset.t;renderIso()}});
-const isoBox=$('#isoBox'),knob=$('#isoKnob');
-let split=50,drag=false;
-function setSplit(v){split=clamp(v,4,96);isoBox.style.setProperty('--s',split+'%');knob.setAttribute('aria-valuenow',Math.round(split))}
-const fromEv=e=>{const r=isoBox.getBoundingClientRect();setSplit((e.clientX-r.left)/r.width*100)};
-isoBox.addEventListener('pointerdown',e=>{drag=true;try{isoBox.setPointerCapture(e.pointerId)}catch(_){}fromEv(e)});
-isoBox.addEventListener('pointermove',e=>{if(drag)fromEv(e)});
-['pointerup','pointercancel'].forEach(t=>isoBox.addEventListener(t,()=>drag=false));
-knob.addEventListener('keydown',e=>{const d={ArrowLeft:-5,ArrowRight:5}[e.key];if(d){e.preventDefault();setSplit(split+d)}});
+const trA=$('#trA'),trB=$('#trB'),tlHead=$('#tlHead');
+let plan=null,isoT=0,isoRaf=0,isoPlayed=false;
+function laneHTML(cells,n){
+  return cells.map((c,i)=>{
+    const side=i<2?' l':i>n-3?' r':'';
+    return `<div class="tl-c ${c.k}${c.bad?' bad-src':''}" data-i="${i}">${esc(c.g)}${c.call?`<span class="tl-call ${c.call[0]}${side}">${esc(c.call[1])}</span>`:''}</div>`;
+  }).join('');
+}
+function renderIso(){
+  $('#tasks').innerHTML=PERF.map(([n],i)=>`<button data-t="${i}" role="tab" aria-selected="${i===task}" class="${i===task?'on':''}">${esc(L(n))}</button>`).join('');
+  const [,N,e]=PERF[task];plan=isoPlan(N,e);
+  const n=plan.B.length;isoBox.style.setProperty('--n',n);
+  trA.innerHTML=laneHTML(plan.A,n);trB.innerHTML=laneHTML(plan.B,n);
+  // 回溯箭头：从「最后验证失败」那格指回第 e 步
+  const bk=document.createElement('i');bk.className='tl-bk';bk.innerHTML=`<span>${esc(LL(`回溯 ${plan.k} 步排查`,`backtrack ${plan.k} steps`))}</span>`;bk.style.left=`calc(${(e-1)/n*100}% + ${100/n/2}%)`;bk.style.width=`${(N-e+1)/n*100}%`;trB.style.position='relative';trB.appendChild(bk);
+  const tA=plan.A.length,tB=n,fast=Math.round((1-tA/tB)*100);
+  $('#isoMeta').innerHTML=LL(
+    `<h3>同样在第 ${e} 步出错：<em>AtomCode 当场发现、修完继续</em>；集中修改要跑完 ${N} 步才发现，<i>再回溯 ${plan.k} 步排查</i>。</h3>`,
+    `<h3>Same bug at step ${e}: <em>AtomCode catches and fixes it on the spot</em>; batch edits only notice after all ${N} steps <i>and backtrack ${plan.k} steps</i>.</h3>`)+
+    `<div class="tl-st">
+      <div><small>${LL('第几个操作发现错误','Bug caught at operation')}</small><span><p><b>#${e}</b>AtomCode</p><p><b>#${N+1}</b>${LL('集中修改','Batch')}</p></span></div>
+      <div><small>${LL('需要排查的修改','Edits to inspect')}</small><span><p><b>1</b>AtomCode</p><p><b>${plan.k}</b>${LL('集中修改','Batch')}</p></span></div>
+      <div><small>${LL('完成所需操作','Operations to finish')}</small><span><p><b>${tA}</b>AtomCode · ${LL(`少 ${fast}%`,`${fast}% fewer`)}</p><p><b>${tB}</b>${LL('集中修改','Batch')}</p></span></div>
+    </div>`;
+  $('#tlLg').innerHTML=[['ed','✓',LL('修改 + 验证通过','edit + check passed')],['bd','',LL('修改（未验证）','edit (unchecked)')],['er','✗',LL('验证失败','check failed')],['bt','?',LL('回溯排查','backtrack')],['fx','↻',LL('修复','fix')]]
+    .map(([k,g,t])=>`<span><i class="tl-c on ${k}">${g}</i>${t}</span>`).join('');
+  isoDraw(isoPlayed&&!isoRaf?n+1:isoT);
+}
+/* 把时间 t 画出来：t 之前的格子亮起，播放头停在 t */
+function isoDraw(t){
+  isoT=t;const n=plan.B.length;
+  $$('.tl-c',trA).forEach((c,i)=>c.classList.toggle('on',i<t));
+  $$('.tl-c',trB).forEach((c,i)=>{c.classList.toggle('on',i<t);if(c.classList.contains('bd'))c.classList.toggle('bad',c.classList.contains('bad-src')&&t>PERF[task][1]+1)});
+  const bk=$('.tl-bk',trB);if(bk)bk.classList.toggle('on',t>PERF[task][1]+1);
+  tlHead.style.setProperty('--p',Math.min(1,t/n));tlHead.dataset.t='t'+Math.min(n,Math.floor(t));tlHead.classList.toggle('on',t>0&&t<=n);
+}
+/* 播放：每格 240ms，遇到「发现错误」的格子停顿一下 */
+function isoPlay(){
+  cancelAnimationFrame(isoRaf);isoPlayed=true;
+  const [,N,e]=PERF[task],n=plan.B.length;
+  if(reduce){isoRaf=0;isoDraw(n+1);return}
+  const holds=new Set([e,N+1]);let t=0,last=0,hold=0;
+  const step=ts=>{
+    if(!last)last=ts;const dt=ts-last;last=ts;
+    if(hold>0)hold-=dt;else{const prev=Math.floor(t);t+=dt/240;if(Math.floor(t)!==prev&&holds.has(Math.floor(t)))hold=650}
+    isoDraw(t);
+    if(t<n+1)isoRaf=requestAnimationFrame(step);else{isoRaf=0;isoDraw(n+1)}
+  };
+  isoRaf=requestAnimationFrame(step);
+}
+const isoBox=$('#isoBox');
+$('#tasks').addEventListener('click',e=>{const b=e.target.closest('button');if(b){task=+b.dataset.t;cancelAnimationFrame(isoRaf);isoRaf=0;isoT=0;renderIso();isoPlay()}});
+$('#isoPlay').addEventListener('click',()=>{isoDraw(0);isoPlay()});
+/* 第一次滚到这里时自动播放 */
+new IntersectionObserver((es,o)=>{if(es[0].isIntersecting){o.disconnect();isoPlay()}},{threshold:.45}).observe(isoBox);
 
 /* ==================== §02 界面 / §07 文档 ==================== */
 // 文档目录与 atomcode.atomgit.com/docs 侧栏一致
@@ -1787,7 +1883,6 @@ function applyLang(){
   renderTheme();
   palIn.placeholder=zh?'输入命令或元素符号，例如 undo、Ud、npm…':'Type a command or symbol — undo, Ud, npm…';
   pIn.setAttribute('aria-label',zh?'试着向 AtomCode 提问':'Try asking AtomCode');
-  knob.setAttribute('aria-label',zh?'拖动分割线对比':'Drag to compare');
   $('#rxPrev').setAttribute('aria-label',zh?'上一步':'Previous step');$('#rxNext').setAttribute('aria-label',zh?'下一步':'Next step');
   $$('[data-doc]').forEach(a=>a.href=docUrl(a.dataset.doc));
   menuBtn.setAttribute('aria-label',zh?'菜单':'Menu');
