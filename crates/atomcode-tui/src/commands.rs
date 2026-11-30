@@ -986,6 +986,15 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     })
                     .into_owned(),
                 ),
+                // The job was kept, not dropped: the host could not signal it
+                // safely, so it is still on the list and can still be looked
+                // at. Its own sentence, in this screen's language.
+                Err(HostError::BackgroundJobKept { job_id }) => Outcome::Refused(
+                    t_verbatim(Msg::WorkKept {
+                        job_id: &crate::text::for_buffer(&job_id),
+                    })
+                    .into_owned(),
+                ),
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
@@ -1376,6 +1385,9 @@ pub(crate) fn refusal(error: HostError) -> String {
         })
         .into_owned(),
         HostError::Failed { message } => message,
+        HostError::BackgroundJobKept { job_id } => {
+            t_verbatim(Msg::WorkKept { job_id: &job_id }).into_owned()
+        }
         other => format!("{other:?}"),
     }
 }
@@ -8740,6 +8752,28 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// A job the host could not safely signal is **kept**, not dropped.
+    ///
+    /// The screen says so in its own language. The host's English sentence
+    /// would otherwise land here verbatim — and a person reading a Chinese
+    /// screen would be told about it in English.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_was_kept() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::BackgroundJobKept {
+                job_id: "bg-4".into(),
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-4", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkKept { job_id: "bg-4" }));
     }
 
     /// `/work` and `/bg` are different things, so the menu must not offer one

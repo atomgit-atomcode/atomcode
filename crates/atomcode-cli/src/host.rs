@@ -3425,11 +3425,12 @@ impl HostControl for RuntimeControl {
                         job_id,
                         signalled: true,
                     }),
-                    Some(DropOutcome::Unreachable) => Err(HostError::Failed {
-                        message: format!(
-                            "Could not safely signal {job_id}. The task was kept because descendants may still be running."
-                        ),
-                    }),
+                    // **The fact, not a sentence.** The host could not signal
+                    // the tree safely, so the job stays in the table. A
+                    // `Failed` with an English message in it would reach a
+                    // Chinese screen as English; the fact itself is what a
+                    // front end needs to say this in its own language.
+                    Some(DropOutcome::Unreachable) => Err(HostError::BackgroundJobKept { job_id }),
                     None => Err(HostError::NotFound),
                 }
             }

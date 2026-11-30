@@ -720,6 +720,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDropped { job_id } => format!("{job_id} dropped — its process tree was told to stop").into(),
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — no signal could be delivered to it").into(),
         Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
+        Msg::WorkKept { job_id } => format!(
+            "{job_id} was kept — the host could not safely signal it, so it is still on the list"
+        )
+        .into(),
 
         // Content only, no instruction: the sentence that used to follow was a
         // decision made on the conversation's behalf, spoken in the person's own

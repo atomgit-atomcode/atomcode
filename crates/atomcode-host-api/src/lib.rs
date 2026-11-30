@@ -1751,6 +1751,17 @@ pub enum HostError {
     /// Nothing by that id here: the addressed session is no longer live, or
     /// the one asked for does not exist.
     NotFound,
+    /// A background job was **kept**, not thrown away: the host could not
+    /// safely signal it, so the entry stays in the table — its command and
+    /// its output can still be looked at.
+    ///
+    /// **Its own variant, not a `Failed` with a sentence in it.** The
+    /// message of a `Failed` is written for a person reading English; a front
+    /// end that shows its own language has no way to say this one in it
+    /// unless the fact itself is in the contract.
+    BackgroundJobKept {
+        job_id: String,
+    },
 }
 
 /// Why there is no model to talk to.
@@ -2734,6 +2745,9 @@ mod tests {
             },
             HostError::Stale { current: 42 },
             HostError::NotFound,
+            HostError::BackgroundJobKept {
+                job_id: "bg-7".into(),
+            },
         ];
         for e in &all {
             match e {
@@ -2748,7 +2762,8 @@ mod tests {
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
                 | HostError::Stale { .. }
-                | HostError::NotFound => {}
+                | HostError::NotFound
+                | HostError::BackgroundJobKept { .. } => {}
             }
         }
         all
