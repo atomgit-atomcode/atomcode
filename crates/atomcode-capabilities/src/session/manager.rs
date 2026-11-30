@@ -1647,6 +1647,9 @@ impl SessionManager {
         let Ok(dir) = self.path_for(id, "tool-images") else {
             return;
         };
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             return;
         };
@@ -2197,11 +2200,6 @@ impl SessionManager {
         notes: &mut Vec<String>,
     ) -> SessionResult<(LoadedSession, Option<Message>)> {
         let id = lease.id();
-        // A session written before format 16 keeps its tool pictures in the log
-        // itself. This is the moment the lease is held and the session is about
-        // to be read, so the bytes move beside it once. Best-effort: the log is
-        // readable either way, and a failed rewrite only leaves it as it was.
-        let _ = self.migrate_inline_tool_images(lease);
         let (mut loaded, events) = self.load_event_session_with_events(id)?;
         let inherited = self.read_event_header(id)?.inherited;
         let own_events = &events[inherited.min(events.len())..];
@@ -3936,10 +3934,20 @@ impl SessionManager {
             // An event session's content is its log, committed fact by fact as it
             // happens: what is mutated here is only what sits beside it. Taking
             // conversation back is a `Rewound` fact, never a rewritten snapshot.
-            let (current_snapshot, original_snapshot_bytes) = if events {
-                (self.project_snapshot(lease.id())?, Vec::new())
+            let (current_snapshot, original_snapshot_bytes, event_version) = if events {
+                let (header, facts) = self.read_event_log_bounded(lease.id(), MAX_JSONL_BYTES)?;
+                let header = header.ok_or_else(|| SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}: missing header", lease.id()),
+                })?;
+                (
+                    super::events::snapshot_of(&facts),
+                    Vec::new(),
+                    Some(header.version),
+                )
             } else {
-                self.read_snapshot_artifact(lease.id())?
+                let (snapshot, bytes) = self.read_snapshot_artifact(lease.id())?;
+                (snapshot, bytes, None)
             };
             let (mut meta, original_meta_bytes) = self.read_meta_artifact(lease.id())?;
             if meta.owner != StorageOwner::Native {
@@ -3961,10 +3969,14 @@ impl SessionManager {
             let original_meta = meta.clone();
             let original_presentation = presentation.clone();
             let result = mutate(&current_snapshot, &mut meta, &mut presentation)?;
-            if events {
+            if let Some(version) = event_version {
+                // Current event kinds can require v15 even in a log whose
+                // original header is older. Only v16 headers enable sidecars.
                 meta.format_version = meta
                     .format_version
-                    .max(atomcode_kernel::session::SESSION_FORMAT_VERSION);
+                    .max(original_meta.format_version)
+                    .max(version)
+                    .max(super::events::INLINE_TOOL_IMAGE_VERSION);
             }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {

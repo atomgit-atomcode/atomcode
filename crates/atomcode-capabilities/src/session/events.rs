@@ -36,6 +36,7 @@ use super::manager::{
 use super::transcript::TurnRecord;
 
 const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
+pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = 15;
 
 fn first_prompt_in_prefix(
     path: &Path,
@@ -236,7 +237,7 @@ impl SessionManager {
                 }
             }
             super::manager::atomic_write(&self.events_path(id)?, &header_line)?;
-            self.write_index_unlocked(meta)
+            self.write_index_unlocked(meta, header.version)
         })
     }
 
@@ -274,12 +275,13 @@ impl SessionManager {
             if logged.event.is_transient() {
                 continue;
             }
-            // A tool result's pictures go beside the log, not into it; the line
-            // records how many there were.
-            let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
-                self.write_tool_images(lease, seq, images.to_vec())
-            };
-            buffer.extend_from_slice(&record_line_with_images(logged, &mut keep)?);
+            buffer.extend_from_slice(&record_line_with_images(logged, |images| {
+                if self.read_event_header(id)?.version <= INLINE_TOOL_IMAGE_VERSION {
+                    return Ok(false);
+                }
+                self.write_tool_images(lease, logged.seq, images.to_vec())?;
+                Ok(true)
+            })?);
         }
         if buffer.is_empty() {
             return Ok(());
@@ -382,11 +384,15 @@ impl SessionManager {
             .max(floor)
             .saturating_add(1);
         let event = build(next)?;
-        // A tool result's pictures go beside the log, not into it.
-        let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
-            self.write_tool_images(lease, seq, images.to_vec())
-        };
-        let buffer = record_line_with_images(&event, &mut keep)?;
+        let buffer = record_line_with_images(&event, |images| {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| io_at(&path, error))?;
+            if read_event_header_from(&mut file, &path)?.version <= INLINE_TOOL_IMAGE_VERSION {
+                return Ok(false);
+            }
+            self.write_tool_images(lease, event.seq, images.to_vec())?;
+            Ok(true)
+        })?;
         let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
             .unwrap_or(usize::MAX);
         let next_len = current.saturating_add(buffer.len());
@@ -931,30 +937,7 @@ impl SessionManager {
     /// The header an event session was created with.
     pub fn read_event_header(&self, id: &str) -> SessionResult<SessionHeader> {
         let path = self.events_path(id)?;
-        let file = open_read_file(&path)?;
-        let mut reader = BufReader::new(file.take(MAX_JSONL_LINE_BYTES as u64 + 1));
-        let mut bytes = Vec::new();
-        reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| io_at(&path, error))?;
-        if bytes.len() > MAX_JSONL_LINE_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session event header",
-                limit: MAX_JSONL_LINE_BYTES,
-                actual: bytes.len(),
-            });
-        }
-        let missing = || SessionStoreError::Corrupt {
-            kind: "session events",
-            message: format!("{id}: no header"),
-        };
-        if bytes.last() != Some(&b'\n') {
-            return Err(missing());
-        }
-        let record: Line = super::manager::deserialize(&bytes, "session event header")?;
-        let header = record.header.ok_or_else(missing)?;
-        validate_header_version(&header)?;
-        Ok(header)
+        read_event_header_from(open_read_file(&path)?, &path)
     }
 
     /// Every stored fact of an event session, in file order.
@@ -1242,20 +1225,32 @@ impl SessionManager {
             match (line.seq, line.event) {
                 (Some(seq), Some(event)) => {
                     let mut event = event_of(event, &path, index, header.as_ref())?;
-                    // The pictures a tool result carried live beside the log.
-                    // Put them back, so the fact a reader sees is the fact the
-                    // model saw — the model IS shown a tool's pictures, so this
-                    // is not a display-only attachment.
-                    if line.image_count.is_some_and(|count| count > 0) {
-                        if let Some(saved) = self.read_tool_images(id, seq)? {
-                            if let atomcode_kernel::session::SessionEvent::ToolResultLogged {
-                                images,
-                                ..
-                            } = &mut event
-                            {
-                                *images = saved.images;
-                            }
+                    if let Some(count) = line.image_count {
+                        let invalid = |message: &str| SessionStoreError::Corrupt {
+                            kind: "tool images",
+                            message: format!(
+                                "{}:{} (seq {seq}): {message}",
+                                path.display(),
+                                index + 1
+                            ),
+                        };
+                        let images = match &mut event {
+                            // The first v16 writer also moved inline user pictures
+                            // during resume. Recover those records as written.
+                            SessionEvent::ToolResultLogged { images, .. }
+                            | SessionEvent::UserMessage { images, .. } => images,
+                            _ => return Err(invalid("unexpected image reference")),
+                        };
+                        if count == 0 || !images.is_empty() {
+                            return Err(invalid("invalid image reference"));
                         }
+                        let saved = self
+                            .read_tool_images(id, seq)?
+                            .ok_or_else(|| invalid("missing sidecar"))?;
+                        if saved.count != count || saved.images.len() != count {
+                            return Err(invalid("sidecar image count does not match the log"));
+                        }
+                        *images = saved.images;
                     }
                     events.push(LoggedEvent {
                         seq,
@@ -1274,127 +1269,9 @@ impl SessionManager {
         Ok((header, events))
     }
 
-    /// Move the tool pictures an older log still keeps inline into the sidecar.
-    ///
-    /// A session written before format 16 has a tool result's pictures in the
-    /// line itself. Opening it is the one moment this store holds the lease, so
-    /// it rewrites the file once, atomically: every fact keeps its place, its
-    /// bytes move beside the log, and the line records how many there were
-    /// ([`SessionManager::write_tool_images`]).
-    ///
-    /// Best-effort by design: the log is already readable, so a session that
-    /// cannot be rewritten still opens — only with its pictures where they were.
-    /// Returns whether the file was rewritten.
-    pub(crate) fn migrate_inline_tool_images(&self, lease: &SessionLease) -> SessionResult<bool> {
-        self.validate_active_lease(lease)?;
-        let id = lease.id();
-        // A log this store wrote already keeps its pictures beside it; only a
-        // file from before format 16 has any inline. Checking the header is one
-        // line, not a full read.
-        let header = self.read_event_header(id)?;
-        if header.version >= SESSION_FORMAT_VERSION {
-            return Ok(false);
-        }
-        let path = self.events_path(id)?;
-        let bytes = read_regular_file_bounded(&path, "session events", MAX_JSONL_BYTES)?;
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut changed = false;
-        for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            if !line.ends_with(b"\n") {
-                // A torn tail is not a record and not this function's to cut:
-                // the appender handles it. Leave the file alone.
-                return Ok(false);
-            }
-            if line.iter().all(u8::is_ascii_whitespace) {
-                out.extend_from_slice(line);
-                continue;
-            }
-            let mut value: serde_json::Value =
-                serde_json::from_slice(line).map_err(|error| SessionStoreError::Corrupt {
-                    kind: "session events",
-                    message: format!("{}:{}: {error}", path.display(), index + 1),
-                })?;
-            if index == 0 {
-                if let Some(header) = value.get_mut("header") {
-                    header["version"] = serde_json::json!(SESSION_FORMAT_VERSION);
-                }
-                out.extend_from_slice(&serde_json::to_vec(&value).map_err(|error| {
-                    SessionStoreError::Corrupt {
-                        kind: "session events",
-                        message: error.to_string(),
-                    }
-                })?);
-                out.push(b'\n');
-                continue;
-            }
-            let has_pictures = value
-                .get("event")
-                .and_then(|event| event.get("images"))
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|images| !images.is_empty());
-            if !has_pictures {
-                out.extend_from_slice(line);
-                continue;
-            }
-            let Some(seq) = value.get("seq").and_then(serde_json::Value::as_u64) else {
-                out.extend_from_slice(line);
-                continue;
-            };
-            let pictures = value
-                .get("event")
-                .and_then(|event| event.get("images"))
-                .cloned()
-                .map(|images| {
-                    super::manager::deserialize(
-                        &serde_json::to_vec(&images).unwrap_or_default(),
-                        "tool images",
-                    )
-                })
-                .transpose()?
-                .unwrap_or_default();
-            self.write_tool_images(lease, seq, pictures)?;
-            if let Some(event) = value.get_mut("event") {
-                let count = event
-                    .get("images")
-                    .and_then(serde_json::Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                event["images"] = serde_json::json!([]);
-                value["image_count"] = serde_json::json!(count);
-            }
-            out.extend_from_slice(&serde_json::to_vec(&value).map_err(|error| {
-                SessionStoreError::Corrupt {
-                    kind: "session events",
-                    message: error.to_string(),
-                }
-            })?);
-            out.push(b'\n');
-            changed = true;
-        }
-        if !changed {
-            return Ok(false);
-        }
-        if out.len() > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session events",
-                limit: MAX_JSONL_BYTES,
-                actual: out.len(),
-            });
-        }
-        self.with_meta_lock(id, || super::manager::atomic_write(&path, &out))?;
-        // The index is the catalog's view of the format; a migrated file is 16.
-        // Reported through `write_meta`'s own rules, and a failure here does not
-        // undo the rewrite above — the header is what a reader checks.
-        if let Ok(mut meta) = self.read_meta(id) {
-            meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
-            let _ = self.write_meta(&meta);
-        }
-        Ok(true)
-    }
-
-    fn write_index_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
+    fn write_index_unlocked(&self, meta: &SessionMeta, version: u32) -> SessionResult<()> {
         let mut meta = meta.clone();
-        meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
+        meta.format_version = version;
         let meta = &meta;
         super::manager::validate_meta(meta)?;
         let bytes = super::manager::serialize_pretty_bounded(
@@ -1418,6 +1295,7 @@ impl SessionManager {
         let source_header = self.read_event_header(source_id)?;
         let events = self.load_events(source_id)?;
         let mut header = source_header;
+        header.version = SESSION_FORMAT_VERSION;
         header.id = destination.id().to_string();
         header.parent = Some(source_id.to_string());
         header.inherited = events.len();
@@ -1645,8 +1523,8 @@ impl SessionManager {
         // `mark` is a BYTE offset, not a sequence number, so the boundary is
         // the last sequence the log still holds: the pictures of facts at or
         // after that one are the ones that went.
-        if let Ok(Some(last)) = Self::last_recorded_seq(&mut file, &path) {
-            self.drop_tool_images_after(lease.id(), last.saturating_add(1));
+        if let Ok(last) = Self::last_recorded_seq(&mut file, &path) {
+            self.drop_tool_images_after(lease.id(), last.map_or(0, |seq| seq.saturating_add(1)));
         }
         drop(file);
         #[cfg(feature = "tools")]
@@ -1828,6 +1706,9 @@ impl SessionManager {
             }
         }
         let mut header = SessionHeader::new(id);
+        // Conversion changes the container of an existing session. Its tool
+        // pictures stay inline, as they did in the snapshot.
+        header.version = INLINE_TOOL_IMAGE_VERSION;
         header.created_at = u64::try_from(meta.created_at).unwrap_or(0);
         header.cwd = Some(meta.working_dir.clone());
         header.parent = meta.fork_info.as_ref().map(|fork| fork.parent_id.clone());
@@ -1835,11 +1716,7 @@ impl SessionManager {
 
         let mut log = header_line(&header)?;
         for logged in &events {
-            // A tool result's pictures go beside the log, not into it.
-            let mut keep = |seq: u64, images: &[atomcode_kernel::message::ImageContent]| {
-                self.write_tool_images(lease, seq, images.to_vec())
-            };
-            log.extend_from_slice(&record_line_with_images(logged, &mut keep)?);
+            log.extend_from_slice(&record_line(logged)?);
         }
         if log.len() > MAX_JSONL_BYTES {
             return Err(SessionStoreError::TooLarge {
@@ -1862,7 +1739,7 @@ impl SessionManager {
                 )?;
                 super::manager::atomic_write(&self.path_for(id, to)?, &bytes)?;
             }
-            self.write_index_unlocked(&meta)
+            self.write_index_unlocked(&meta, header.version)
         })?;
         self.move_snapshot_files_aside(id)
     }
@@ -2022,6 +1899,32 @@ const SIDECARS: [(&str, &str); 4] = [
     ("rewind.txn.json", "rewind.txn"),
     ("todos.json", "todos"),
 ];
+
+fn read_event_header_from(file: impl Read, path: &Path) -> SessionResult<SessionHeader> {
+    let mut reader = BufReader::new(file.take(MAX_JSONL_LINE_BYTES as u64 + 1));
+    let mut bytes = Vec::new();
+    reader
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| io_at(path, error))?;
+    if bytes.len() > MAX_JSONL_LINE_BYTES {
+        return Err(SessionStoreError::TooLarge {
+            kind: "session event header",
+            limit: MAX_JSONL_LINE_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    let missing = || SessionStoreError::Corrupt {
+        kind: "session events",
+        message: format!("{}: no header", path.display()),
+    };
+    if bytes.last() != Some(&b'\n') {
+        return Err(missing());
+    }
+    let record: Line = super::manager::deserialize(&bytes, "session event header")?;
+    let header = record.header.ok_or_else(missing)?;
+    validate_header_version(&header)?;
+    Ok(header)
+}
 
 fn validate_header_version(header: &SessionHeader) -> SessionResult<()> {
     if header.version > SESSION_FORMAT_VERSION {
@@ -2617,73 +2520,61 @@ fn event_of(
     })
 }
 
-/// One record line of the log, newline included.
-///
-/// The pictures stay IN the line here: this is the plain form, for a writer
-/// that has nowhere else to put them. The store's own writes use
-/// [`record_line_with_images`], which moves them beside the log.
+/// One inline record, including its terminating newline.
 fn record_line(logged: &LoggedEvent) -> SessionResult<Vec<u8>> {
-    let mut line = serde_json::to_vec(&serde_json::json!({
-        "seq": logged.seq,
-        "at": logged.at,
-        "event": logged.event,
-    }))
-    .map_err(|error| SessionStoreError::Corrupt {
-        kind: "session event",
-        message: error.to_string(),
-    })?;
-    if line.len() + 1 > MAX_JSONL_LINE_BYTES {
-        return Err(SessionStoreError::TooLarge {
-            kind: "session event",
-            limit: MAX_JSONL_LINE_BYTES,
-            actual: line.len() + 1,
-        });
-    }
-    line.push(b'\n');
-    Ok(line)
+    serialize_record_line(logged, &logged.event, None)
 }
 
-/// [`record_line`], for a writer that keeps the pictures BESIDE the log.
-///
-/// A tool result's PICTURES do not go in the line: they are kept beside the log
-/// (see [`SessionManager::write_tool_images`]) and the line records only how
-/// many there were. The bytes are enormous — a screenshot is hundreds of
-/// kilobytes of base64 — and the log is read whole, copied into memory, and
-/// copied again by every front end that keeps the facts.
-///
-/// `keep` is called for the pictures a fact carries, so the caller can write
-/// them to the sidecar; the line itself records the count.
+/// Separate a tool result's pictures when its log supports the sidecar format.
+/// Resolve that policy only for the events that can actually have a sidecar.
 fn record_line_with_images(
     logged: &LoggedEvent,
-    keep: &mut dyn FnMut(u64, &[atomcode_kernel::message::ImageContent]) -> SessionResult<()>,
+    keep: impl FnOnce(&[atomcode_kernel::message::ImageContent]) -> SessionResult<bool>,
 ) -> SessionResult<Vec<u8>> {
-    let mut event = logged.event.clone();
-    let mut image_count = None;
-    if let atomcode_kernel::session::SessionEvent::ToolResultLogged { images, .. } = &mut event {
-        if !images.is_empty() {
-            image_count = Some(images.len());
-            keep(logged.seq, images)?;
-            // The bytes leave the line; the count stays, so a reader knows
-            // pictures existed before it has fetched them.
-            *images = Vec::new();
+    if let SessionEvent::ToolResultLogged {
+        turn,
+        round,
+        call_id,
+        content,
+        is_error,
+        images,
+    } = &logged.event
+    {
+        if !images.is_empty() && keep(images)? {
+            let event = SessionEvent::ToolResultLogged {
+                turn: *turn,
+                round: *round,
+                call_id: call_id.clone(),
+                content: content.clone(),
+                is_error: *is_error,
+                images: Vec::new(),
+            };
+            return serialize_record_line(logged, &event, Some(images.len()));
         }
     }
-    // `image_count` is written only when there were pictures: an ordinary fact
-    // must not pay for a field it does not use, on every line of every log.
-    let mut line = if let Some(count) = image_count {
-        serde_json::to_vec(&serde_json::json!({
-            "seq": logged.seq,
-            "at": logged.at,
-            "event": event,
-            "image_count": count,
-        }))
-    } else {
-        serde_json::to_vec(&serde_json::json!({
-            "seq": logged.seq,
-            "at": logged.at,
-            "event": event,
-        }))
+    record_line(logged)
+}
+
+fn serialize_record_line(
+    logged: &LoggedEvent,
+    event: &SessionEvent,
+    image_count: Option<usize>,
+) -> SessionResult<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        at: u64,
+        event: &'a SessionEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_count: Option<usize>,
+        seq: SeqNo,
     }
+
+    let mut line = serde_json::to_vec(&Record {
+        at: logged.at,
+        event,
+        image_count,
+        seq: logged.seq,
+    })
     .map_err(|error| SessionStoreError::Corrupt {
         kind: "session event",
         message: error.to_string(),
@@ -3481,9 +3372,7 @@ mod tests {
         let forked_raw = std::fs::read_to_string(manager.events_path(fork.id()).unwrap()).unwrap();
         let mut cut = 0;
         for line in forked_raw.split_inclusive('\n') {
-            // Keys serialize alphabetically, so `seq` is the last field and ends
-            // the record: it is followed by `}` and not by a comma.
-            if line.contains("\"seq\":4}") {
+            if serde_json::from_str::<Line>(line).unwrap().seq == Some(4) {
                 break;
             }
             cut += line.len();
@@ -3499,66 +3388,191 @@ mod tests {
         manager.delete(&lease).unwrap();
     }
 
-    /// A log written before format 16 keeps its tool pictures inline. Opening
-    /// it moves them beside the log once, without changing what a reader sees.
-    #[test]
-    fn opening_an_older_log_moves_its_inline_pictures_beside_it() {
-        let (_dir, manager) = store();
-        let lease = created(&manager, "old-shots");
-        let images = vec![atomcode_kernel::message::ImageContent {
+    fn stored_picture() -> atomcode_kernel::message::ImageContent {
+        atomcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
             data: "c2NyZWVuc2hvdA==".into(),
-        }];
-        let mut header = SessionHeader::new("old-shots");
-        header.version = SESSION_FORMAT_VERSION - 1;
-        let mut raw = header_line(&header).unwrap();
-        let record = |value: serde_json::Value| {
-            let mut line = serde_json::to_vec(&value).unwrap();
-            line.push(b'\n');
-            line
-        };
-        raw.extend_from_slice(&record(serde_json::json!({
-            "seq": 1,
-            "at": 10,
-            "event": SessionEvent::TurnStart { turn: 1 },
-        })));
-        raw.extend_from_slice(&record(serde_json::json!({
-            "seq": 2,
-            "at": 11,
-            "event": SessionEvent::ToolResultLogged {
+        }
+    }
+
+    fn pictured_tool_result(seq: SeqNo) -> LoggedEvent {
+        logged(
+            seq,
+            13,
+            SessionEvent::ToolResultLogged {
                 turn: 1,
                 round: 1,
                 call_id: "shot".into(),
                 content: "a picture".into(),
                 is_error: false,
-                images: images.clone(),
+                images: vec![stored_picture()],
             },
-        })));
-        let path = manager.events_path("old-shots").unwrap();
-        std::fs::write(&path, &raw).unwrap();
+        )
+    }
 
-        assert!(manager.migrate_inline_tool_images(&lease).unwrap());
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            !after.contains("c2NyZWVuc2hvdA=="),
-            "the bytes left the log: {after}"
-        );
-        assert!(
-            after.contains("\"version\":16"),
-            "the file says 16: {after}"
-        );
-        let events = manager.load_events("old-shots").unwrap();
-        let pictures = events
-            .iter()
-            .find_map(|fact| match &fact.event {
-                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
-                _ => None,
-            })
+    #[test]
+    fn opening_and_appending_to_a_v15_log_keep_pictures_inline() {
+        let (_dir, manager) = store();
+        let id = "old-shots";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.version = 15;
+        manager
+            .create_event_session(&lease, &header, &meta(id))
             .unwrap();
-        assert_eq!(pictures, images, "a reader still sees the pictures");
-        // Already 16: nothing left to move.
-        assert!(!manager.migrate_inline_tool_images(&lease).unwrap());
-        manager.delete(&lease).unwrap();
+        let user = logged(
+            2,
+            11,
+            SessionEvent::UserMessage {
+                turn: 1,
+                text: "look".into(),
+                images: vec![stored_picture()],
+            },
+        );
+        let first_tool = pictured_tool_result(3);
+        let mut raw = header_line(&header).unwrap();
+        raw.extend(record_line(&logged(1, 10, SessionEvent::TurnStart { turn: 1 })).unwrap());
+        raw.extend(record_line(&user).unwrap());
+        raw.extend(record_line(&first_tool).unwrap());
+        raw.extend(
+            record_line(&logged(
+                4,
+                14,
+                SessionEvent::TurnEnd {
+                    turn: 1,
+                    stop: StopReason::Stopped,
+                    error: None,
+                },
+            ))
+            .unwrap(),
+        );
+        let complete = raw.len();
+        raw.extend_from_slice(b"{\"seq\":");
+        let path = manager.events_path(id).unwrap();
+        fs::write(&path, &raw).unwrap();
+
+        manager.open_for_resume(&lease).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            raw,
+            "resume does not rewrite the log"
+        );
+
+        let appended = pictured_tool_result(5);
+        manager
+            .append_events(&lease, std::slice::from_ref(&appended))
+            .unwrap();
+        manager
+            .append_event_allocating(&lease, 5, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
+            .unwrap();
+        let updated = fs::read(&path).unwrap();
+        assert!(updated.starts_with(&raw[..complete]));
+        assert!(!String::from_utf8(updated).unwrap().contains("image_count"));
+        assert_eq!(manager.read_event_header(id).unwrap().version, 15);
+        assert_eq!(manager.read_meta(id).unwrap().format_version, 15);
+        assert!(!manager.path_for(id, "tool-images").unwrap().exists());
+        let events = manager.load_events(id).unwrap();
+        assert_eq!(events[1], user);
+        assert_eq!(events[2], first_tool);
+        assert_eq!(events[4], appended);
+        assert_eq!(events[5], pictured_tool_result(6));
+
+        let snapshot = manager.project_snapshot(id).unwrap();
+        manager
+            .commit_native_runtime_mutation(&lease, &snapshot, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(manager.read_meta(id).unwrap().format_version, 15);
+
+        let (_, fork) = manager.fork_native_session(id, "new-shots", 20).unwrap();
+        assert_eq!(manager.read_event_header(fork.id()).unwrap().version, 16);
+        assert_eq!(manager.load_events(fork.id()).unwrap(), events);
+        assert_eq!(
+            manager
+                .read_tool_images(fork.id(), 3)
+                .unwrap()
+                .unwrap()
+                .images,
+            vec![stored_picture()],
+        );
+    }
+
+    #[test]
+    fn the_reader_restores_sidecars_written_by_the_first_v16_writer() {
+        let (_dir, manager) = store();
+        let id = "already-written";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.version = 15;
+        manager
+            .create_event_session(&lease, &header, &meta(id))
+            .unwrap();
+        let user = logged(
+            2,
+            11,
+            SessionEvent::UserMessage {
+                turn: 1,
+                text: "look".into(),
+                images: vec![stored_picture()],
+            },
+        );
+        let mut raw = header_line(&header).unwrap();
+        let tool = pictured_tool_result(1);
+        for fact in [&tool, &user] {
+            let mut event = serde_json::to_value(&fact.event).unwrap();
+            event["images"] = serde_json::json!([]);
+            raw.extend(
+                serde_json::to_vec(&serde_json::json!({
+                    "seq": fact.seq, "at": fact.at, "event": event, "image_count": 1,
+                }))
+                .unwrap(),
+            );
+            raw.push(b'\n');
+            manager
+                .write_tool_images(&lease, fact.seq, vec![stored_picture()])
+                .unwrap();
+        }
+        let path = manager.events_path(id).unwrap();
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(manager.load_events(id).unwrap(), vec![tool, user]);
+    }
+
+    #[test]
+    fn a_committed_tool_image_requires_a_matching_sidecar() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "broken-shots");
+        manager
+            .append_event_allocating(&lease, 0, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            manager.load_events(lease.id()).unwrap(),
+            vec![pictured_tool_result(1)]
+        );
+
+        let assert_corrupt = || {
+            assert!(matches!(
+                manager.load_events(lease.id()),
+                Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    ..
+                })
+            ));
+        };
+        manager
+            .write_tool_images(&lease, 1, vec![stored_picture(), stored_picture()])
+            .unwrap();
+        assert_corrupt();
+        let file = manager
+            .path_for(lease.id(), "tool-images")
+            .unwrap()
+            .join("1.image");
+        let forged_count = super::super::presentation::ToolImages {
+            count: 1,
+            images: vec![stored_picture(), stored_picture()],
+        };
+        fs::write(file, serde_json::to_vec(&forged_count).unwrap()).unwrap();
+        assert_corrupt();
+        manager.write_tool_images(&lease, 1, Vec::new()).unwrap();
+        assert_corrupt();
     }
 
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`
@@ -4452,6 +4466,8 @@ mod tests {
         ));
         assert!(events.iter().all(|e| e.at >= 1500), "{events:?}");
         let header = manager.read_event_header("s1").unwrap();
+        assert_eq!(header.version, 15);
+        assert_eq!(manager.read_meta("s1").unwrap().format_version, 15);
         assert_eq!(
             header.context.as_deref(),
             Some("You are AtomCode\n\n=== CONTEXT")
