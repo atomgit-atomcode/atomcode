@@ -69,20 +69,13 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         std::process::exit(EXIT_USER_DECLINED as i32);
     }
 
-    // Before killing processes: a login agent would start a killed WebUI
-    // server again, and its copy of the binary would outlive the uninstall.
-    let webui_service = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(crate::webui_service::remove_if_installed())
-    });
-    if let Some(message) = webui_service {
-        println!("{message}");
-    }
-
     if tty_mode {
         if !confirm_and_kill_running_processes()? {
             eprintln!("aborted: running processes were not terminated.");
             std::process::exit(EXIT_USER_DECLINED as i32);
         }
+    } else {
+        remove_webui_service();
     }
 
     let ctx = build_context(&plan)?;
@@ -122,12 +115,26 @@ fn decision_mode(args: &Args, tty: bool) -> DecisionMode {
     DecisionMode::Tty
 }
 
+/// Remove the resident WebUI service, if any. Runs once the uninstall is
+/// confirmed and before processes are killed: a login agent would start a
+/// killed WebUI server again, and its copy of the binary would outlive the
+/// uninstall.
+fn remove_webui_service() {
+    let removed = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::webui_service::remove_if_installed())
+    });
+    if let Some(message) = removed {
+        println!("{message}");
+    }
+}
+
 fn confirm_and_kill_running_processes() -> anyhow::Result<bool> {
     use super::actions::{kill_process, list_atomcode_processes};
     use std::io::{BufRead, Write};
 
     let procs = list_atomcode_processes();
     if procs.is_empty() {
+        remove_webui_service();
         return Ok(true);
     }
 
@@ -142,7 +149,9 @@ fn confirm_and_kill_running_processes() -> anyhow::Result<bool> {
     if !line.trim().eq_ignore_ascii_case("y") {
         return Ok(false);
     }
-    for p in procs {
+    remove_webui_service();
+    // The service's server is gone by now; killing its old pid would fail.
+    for p in list_atomcode_processes() {
         if let Err(e) = kill_process(p.pid) {
             #[cfg(windows)]
             {

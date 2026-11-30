@@ -1,6 +1,6 @@
 # WebUI 常驻服务 —— 方案设计
 
-> 状态：P1 已实现（与设计的差异见 §10）。日期：2026-11-30。基线：`release/v5.2.10` @ `84e98c30f`。
+> 状态：P1 已实现（与设计的差异见 §10）。日期：2026-11-30。基线：`release/v5.3.0` @ `ea1a043b6`。
 
 ## 0. 问题与结论
 
@@ -84,7 +84,7 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
 
 | 平台 | 机制 | 要点 |
 |---|---|---|
-| macOS | `~/Library/LaunchAgents/com.atomcode.webui.plist`，`RunAtLoad` + `KeepAlive{SuccessfulExit=false}` | `launchctl bootstrap gui/<uid>`；日志到产品目录 |
+| macOS | `~/Library/LaunchAgents/com.atomcode.webui.plist`，`RunAtLoad` + `KeepAlive{Crashed=true}` | `launchctl bootstrap gui/<uid>`；日志到产品目录 |
 | Linux | `~/.config/systemd/user/atomcode-webui.service`，`Restart=on-failure` | `systemctl --user enable --now`；无 user bus（容器/SSH 无 linger）时明确报错，提示前台运行 |
 | Windows | 任务计划程序，`/SC ONLOGON`，**用户级、不需要管理员** | 必须**无控制台窗口**启动（否则又是一个能被关掉的窗口）：Windows 子系统入口或 `CREATE_NO_WINDOW` 的小启动器，实现时二选一并实测 |
 
@@ -176,8 +176,8 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
   构建要约 14 秒，会让刚启动的服务被误判为不存在。改为：`GET /project` 不带 token 必须 401、
   带文件里的 token 必须 2xx。版本号只在 `--service-status` 里另取一次 `/health`。
 - **登录项**：新 trait `atomcode_schedule::login_agent::LoginAgent`（不并进 `OsScheduler`）。
-  macOS 是 LaunchAgent `com.atomcode.webui`（`RunAtLoad`、`KeepAlive{SuccessfulExit=false}`），
-  Linux 是 `systemd --user` 的 `atomcode-webui.service`（`Restart=on-failure`，重装时
+  macOS 是 LaunchAgent `com.atomcode.webui`（`RunAtLoad`、`KeepAlive{Crashed=true}`），
+  Linux 是 `systemd --user` 的 `atomcode-webui.service`（`Restart=on-abnormal`，重装时
   `restart`）。**Windows 改用 HKCU `Run` 键而不是任务计划程序**：`schtasks /SC ONLOGON`
   通常需要管理员。`Run` 项启动 `atomcode webui --resident-launch`，它以
   `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 拉起 daemon 后退出。代价：登录时启动器会
@@ -189,6 +189,17 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
   `atomcode webui`），直接报错退出。
 - **`atomcode uninstall`**：在杀进程之前先卸载常驻服务，否则 launchd/systemd 会把被杀的
   服务再拉起来。
+- **审查后的修正**：
+  - 只在崩溃（信号）后重启，出错退出（典型是端口被占，exit 1）不重启，免得每 30 秒拉起一次、
+    无限写日志和上报。
+  - 登录项工作目录设为用户主目录（launchd 默认是 `/`，`Run` 键启动时是 `System32`）。行为上的
+    变化：常驻服务不再像前台 `atomcode webui` 那样以「运行命令时所在的目录」为项目，项目在页面里切换。
+  - 常驻服务不提供中继和手机扫码；找到常驻服务时提示另开一个前台的
+    `atomcode webui --port 13458`。
+  - 安装中途失败会撤销已注册的登录项和已复制的文件；卸载时登录项注销失败也照样停服务、删文件，
+    最后再报错；停不下来（没有 token 文件或不响应）时按可执行文件路径结束服务进程。
+  - `atomcode uninstall` 在用户确认之后、杀进程之前才卸载常驻服务；回答 N 不再有副作用。
+  - 阻塞的系统命令和文件复制放进 `spawn_blocking`。
 - 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
 - 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
   （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证

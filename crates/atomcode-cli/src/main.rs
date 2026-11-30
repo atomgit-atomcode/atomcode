@@ -2188,6 +2188,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 if loopback {
                     if let Some(resident) = webui_service::discover(resident_port).await {
                         eprintln!("{}", resident.open(!no_open));
+                        if !local && atomcode_config::endpoints::relay_enabled() {
+                            eprintln!("{}", webui_service::RESIDENT_NO_RELAY_HINT);
+                        }
                         return Ok(0);
                     }
                 }

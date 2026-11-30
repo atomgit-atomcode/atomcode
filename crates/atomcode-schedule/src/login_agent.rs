@@ -5,7 +5,9 @@
 //! exit), a login agent is one resident process. Everything is user-level:
 //! a LaunchAgent on macOS, a `systemd --user` unit on Linux, and the HKCU
 //! `Run` key on Windows (a logon task through `schtasks` usually needs an
-//! elevated prompt). Only launchd and systemd restart a crashed agent.
+//! elevated prompt). Only launchd and systemd restart the agent, and only
+//! after it crashed: an agent that exits with an error (its port is taken)
+//! would otherwise be restarted forever.
 
 #[cfg(any(test, target_os = "macos"))]
 use crate::os::get_uid;
@@ -25,6 +27,9 @@ pub struct AgentSpec {
     /// the installer passes what the agent's tools need. Ignored on Windows,
     /// where a `Run` entry inherits the user's environment.
     pub env: Vec<(String, String)>,
+    /// Working directory of the agent. Ignored on Windows: the program
+    /// written to the `Run` key chooses its own.
+    pub working_dir: PathBuf,
     /// stdout and stderr of the agent. Ignored on Windows: the program written
     /// to the `Run` key redirects its own output.
     pub log: PathBuf,
@@ -75,9 +80,8 @@ impl LaunchAgent {
             ));
         }
         let log = xml_escape(&spec.log.to_string_lossy());
+        let cwd = xml_escape(&spec.working_dir.to_string_lossy());
         let label = xml_escape(label);
-        // KeepAlive restarts a crash but not a clean exit, so stopping the
-        // server through its API stays stopped until the next login.
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -93,10 +97,12 @@ impl LaunchAgent {
 {env}	</dict>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>WorkingDirectory</key>
+	<string>{cwd}</string>
 	<key>KeepAlive</key>
 	<dict>
-		<key>SuccessfulExit</key>
-		<false/>
+		<key>Crashed</key>
+		<true/>
 	</dict>
 	<key>ThrottleInterval</key>
 	<integer>30</integer>
@@ -222,10 +228,12 @@ impl SystemdUserService {
             env.push_str(&format!("Environment=\"{assignment}\"\n"));
         }
         let log = spec.log.to_string_lossy().replace('%', "%%");
+        // A path, not a command word: taken whole, only specifiers expand.
+        let cwd = spec.working_dir.to_string_lossy().replace('%', "%%");
         format!(
             "[Unit]\nDescription=AtomCode {name}\n\n\
-             [Service]\nExecStart={exec}\n{env}\
-             Restart=on-failure\nRestartSec=30\n\
+             [Service]\nExecStart={exec}\n{env}WorkingDirectory={cwd}\n\
+             Restart=on-abnormal\nRestartSec=30\n\
              StandardOutput=append:{log}\nStandardError=append:{log}\n\n\
              [Install]\nWantedBy=default.target\n"
         )
@@ -437,6 +445,7 @@ mod tests {
             program: PathBuf::from("/opt/a&b/atomcode"),
             args: vec!["daemon".into(), "--port".into(), "13457".into()],
             env: vec![("PATH".into(), "/usr/local/bin:/usr/bin".into())],
+            working_dir: PathBuf::from("/Users/a"),
             log: PathBuf::from("/tmp/webui.log"),
         }
     }
@@ -447,7 +456,12 @@ mod tests {
         assert!(plist.contains("<string>/opt/a&amp;b/atomcode</string>"));
         assert!(plist.contains("<string>daemon</string>\n\t\t<string>--port</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n\t<true/>"));
-        assert!(plist.contains("<key>SuccessfulExit</key>\n\t\t<false/>"));
+        assert!(plist.contains("<key>Crashed</key>\n\t\t<true/>"));
+        assert!(
+            !plist.contains("SuccessfulExit"),
+            "an error exit is not restarted"
+        );
+        assert!(plist.contains("<key>WorkingDirectory</key>\n\t<string>/Users/a</string>"));
         assert!(plist.contains("<key>PATH</key>\n\t\t<string>/usr/local/bin:/usr/bin</string>"));
         assert!(plist.contains("<key>StandardErrorPath</key>\n\t<string>/tmp/webui.log</string>"));
     }
@@ -491,7 +505,11 @@ mod tests {
             "ExecStart=\"/opt/a&b/atomcode\" \"daemon\" \"--port\" \"13457\" \"100%%\"\n"
         ));
         assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin\"\n"));
-        assert!(unit.contains("Restart=on-failure\n"));
+        assert!(
+            unit.contains("Restart=on-abnormal\n"),
+            "an error exit is not restarted"
+        );
+        assert!(unit.contains("WorkingDirectory=/Users/a\n"));
         assert!(unit.contains("WantedBy=default.target\n"));
     }
 
@@ -522,6 +540,7 @@ mod tests {
             program: PathBuf::from(r"C:\Users\A B\atomcode.exe"),
             args: vec!["webui".into(), "--resident-launch".into()],
             env: Vec::new(),
+            working_dir: PathBuf::new(),
             log: PathBuf::new(),
         });
         assert_eq!(

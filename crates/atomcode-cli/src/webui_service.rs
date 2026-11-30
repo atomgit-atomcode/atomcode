@@ -12,7 +12,7 @@
 //!
 //! Design: docs/plans/2026-11-30-webui-resident-service.md
 
-use atomcode_config::distribution::WEBUI_PORT;
+use atomcode_config::distribution::{HOME_ENV, WEBUI_PORT};
 use atomcode_schedule::login_agent::{self, AgentSpec};
 use atomcode_schedule::os::InstallState;
 use std::path::PathBuf;
@@ -24,7 +24,12 @@ const AGENT_NAME: &str = "webui";
 /// bare `PATH`, which would leave the agent's shell without the user's tools.
 /// Proxy variables are left out on purpose: they may carry credentials, and
 /// the agent definition is a world-readable file.
-const PASSED_ENV: &[&str] = &["PATH", "ATOMCODE_HOME", "LANG", "LC_ALL"];
+const PASSED_ENV: &[&str] = &["PATH", HOME_ENV, "LANG", "LC_ALL"];
+
+/// Shown when `atomcode webui` opens the resident server instead of starting
+/// one: the resident server is loopback-only and has no relay.
+pub const RESIDENT_NO_RELAY_HINT: &str =
+    "常驻服务只能本机访问，不提供手机扫码；需要扫码时另开一个前台的：atomcode webui --port 13458";
 
 /// Shown under a foreground `atomcode webui`.
 pub const FOREGROUND_HINT: &str =
@@ -63,6 +68,13 @@ pub fn installed_port() -> Option<u16> {
     serde_json::from_str::<Installed>(&raw).ok().map(|i| i.port)
 }
 
+/// Where the service starts. A login agent otherwise starts in `/` (launchd)
+/// or `C:\Windows\System32` (a `Run` entry), which the server would take as
+/// its project when no default working directory is configured.
+fn working_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(std::env::temp_dir)
+}
+
 /// The arguments the service runs with.
 fn daemon_args(port: u16) -> Vec<String> {
     vec![
@@ -97,6 +109,7 @@ fn agent_spec(program: PathBuf, port: u16) -> AgentSpec {
         program,
         args,
         env,
+        working_dir: working_dir(),
         log: log_path(),
     }
 }
@@ -125,14 +138,16 @@ impl Resident {
     }
 }
 
-fn client() -> Option<reqwest::Client> {
+fn client(timeout: Duration) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         // Loopback only; a configured proxy must not see the token.
         .no_proxy()
-        .timeout(Duration::from_secs(2))
+        .timeout(timeout)
         .build()
         .ok()
 }
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The server on `127.0.0.1:port`, if it is ours and accepts the token in
 /// the daemon token file. A stale file (crashed server, someone else on the
@@ -151,7 +166,7 @@ pub async fn discover(port: u16) -> Option<Resident> {
 /// one with it. `/health` is not used here: its first call hashes the
 /// server's own executable, which takes seconds on a large binary.
 async fn probe(base: &str, token: &str) -> bool {
-    let Some(client) = client() else {
+    let Some(client) = client(PROBE_TIMEOUT) else {
         return false;
     };
     let url = format!("{base}/project");
@@ -167,17 +182,14 @@ async fn probe(base: &str, token: &str) -> bool {
         .is_some_and(|s| s.is_success())
 }
 
-/// The running server's version, for `--service-status`.
+/// The running server's version, for `--service-status`. Bounded: the
+/// first `/health` of a server hashes its executable.
 async fn version(port: u16) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Health {
         version: String,
     }
-    reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .ok()?
+    client(Duration::from_secs(5))?
         .get(format!("http://127.0.0.1:{port}/health"))
         .send()
         .await
@@ -194,7 +206,7 @@ async fn stop(port: u16) -> bool {
     let Some(resident) = discover(port).await else {
         return false;
     };
-    if let Some(client) = client() {
+    if let Some(client) = client(PROBE_TIMEOUT) {
         let _ = client
             .post(format!("http://127.0.0.1:{port}/shutdown"))
             .bearer_auth(&resident.token)
@@ -213,6 +225,33 @@ async fn stop(port: u16) -> bool {
     true
 }
 
+/// Kill processes running the service's copy of the binary, other than this
+/// one. The fallback when a server cannot be asked to stop (no token file, or
+/// it does not answer): on Windows a running copy keeps the file locked.
+fn kill_service_processes() -> usize {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let Ok(target) = std::fs::canonicalize(binary_path()) else {
+        return 0;
+    };
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+    );
+    let me = sysinfo::get_current_pid().ok();
+    sys.processes()
+        .iter()
+        .filter(|(pid, _)| Some(**pid) != me)
+        .filter(|(_, p)| {
+            p.exe()
+                .and_then(|exe| std::fs::canonicalize(exe).ok())
+                .is_some_and(|exe| exe == target)
+        })
+        .filter(|(_, p)| p.kill())
+        .count()
+}
+
 /// Start `program` as the WebUI server, detached, without a console window.
 /// Windows only needs this (the `Run` entry and the installer use it); a
 /// service manager starts it elsewhere.
@@ -226,6 +265,7 @@ pub fn spawn_resident(program: &std::path::Path, port: u16) -> std::io::Result<(
         .open(log_path())?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(daemon_args(port))
+        .current_dir(working_dir())
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -301,12 +341,32 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
         );
     }
 
-    let program = place_binary()?;
-    std::fs::write(config_path(), serde_json::to_string(&Installed { port })?)?;
-    let agent = login_agent::current(AGENT_NAME)?;
-    agent.install(&agent_spec(program.clone(), port))?;
-    if cfg!(windows) {
-        spawn_resident(&program, port)?;
+    // Copying, registering and spawning block (file copy with retries,
+    // launchctl/systemctl/reg); keep them off the async workers.
+    let registered = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        kill_service_processes();
+        let program = place_binary()?;
+        std::fs::write(config_path(), serde_json::to_string(&Installed { port })?)?;
+        let agent = login_agent::current(AGENT_NAME)?;
+        agent.install(&agent_spec(program.clone(), port))?;
+        if cfg!(windows) {
+            spawn_resident(&program, port)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(anyhow::Error::new)
+    .and_then(|r| r);
+    if let Err(error) = registered {
+        // Leave nothing that later reads as an installed service.
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Ok(agent) = login_agent::current(AGENT_NAME) {
+                let _ = agent.uninstall();
+            }
+            let _ = std::fs::remove_dir_all(service_dir());
+        })
+        .await;
+        return Err(error.context("WebUI 常驻服务安装失败，已撤销"));
     }
 
     // The server loads its configuration before it publishes the token.
@@ -335,9 +395,19 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
 pub async fn uninstall() -> anyhow::Result<String> {
     let port = installed_port().unwrap_or(WEBUI_PORT);
     // Unregister first: a service manager would restart a server killed
-    // under it, and on macOS/Linux unregistering also stops it.
-    login_agent::current(AGENT_NAME)?.uninstall()?;
-    stop(port).await;
+    // under it, and on macOS/Linux unregistering also stops it. A failure is
+    // reported at the end; the server and its files are removed regardless.
+    let unregistered = tokio::task::spawn_blocking(|| {
+        login_agent::current(AGENT_NAME).and_then(|agent| agent.uninstall())
+    })
+    .await
+    .map_err(anyhow::Error::new)
+    .and_then(|r| r);
+    if !stop(port).await {
+        tokio::task::spawn_blocking(kill_service_processes)
+            .await
+            .ok();
+    }
     let dir = service_dir();
     let mut attempt = 0;
     loop {
@@ -354,12 +424,17 @@ pub async fn uninstall() -> anyhow::Result<String> {
             }
         }
     }
+    unregistered.map_err(|error| error.context("已停止并删除 WebUI 常驻服务，但注销登录项失败"))?;
     Ok("已卸载 WebUI 常驻服务。".to_string())
 }
 
 /// `atomcode webui --service-status` for the server on `port`.
 pub async fn status(port: u16) -> String {
-    let registered = match login_agent::current(AGENT_NAME).map(|a| a.status()) {
+    let state =
+        tokio::task::spawn_blocking(|| login_agent::current(AGENT_NAME).map(|a| a.status()))
+            .await
+            .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
+    let registered = match state {
         Ok(InstallState::Installed) => "已注册".to_string(),
         Ok(InstallState::Missing) => "未注册".to_string(),
         Ok(InstallState::Unknown(why)) => format!("未知（{why}）"),
@@ -383,9 +458,13 @@ pub async fn status(port: u16) -> String {
 /// For `atomcode uninstall`: remove the service if there is one. Quiet when
 /// there is nothing to remove.
 pub async fn remove_if_installed() -> Option<String> {
-    let registered = login_agent::current(AGENT_NAME)
-        .map(|a| a.status() != InstallState::Missing)
-        .unwrap_or(false);
+    let registered = tokio::task::spawn_blocking(|| {
+        login_agent::current(AGENT_NAME)
+            .map(|a| a.status() != InstallState::Missing)
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false);
     if !registered && !service_dir().exists() {
         return None;
     }
