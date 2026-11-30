@@ -14,7 +14,7 @@
 (() => {
   let saved;
   try { saved = localStorage.getItem('atomcode_theme'); } catch {}
-  const light = saved === 'light' || (saved !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches);
+  const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
   document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
 })();
@@ -1852,8 +1852,7 @@ addEventListener('keydown',e=>{
 
 /* ==================== 主题与语言 ==================== */
 const copyLabel=$('#copyLabel');
-const themeBtn=$('#themeBtn'),systemTheme=matchMedia('(prefers-color-scheme: light)');
-function savedTheme(){try{return localStorage.getItem('atomcode_theme')}catch{return null}}
+const themeBtn=$('#themeBtn');
 function renderTheme(){
   const light=document.documentElement.classList.contains('light');
   themeBtn.textContent=light?'☾':'☀';
@@ -1870,7 +1869,6 @@ themeBtn.onclick=()=>{
   try{localStorage.setItem('atomcode_theme',light?'light':'dark')}catch{}
   applyTheme(light);
 };
-systemTheme.addEventListener('change',e=>{if(!savedTheme())applyTheme(e.matches)});
 function applyLang(){
   const zh=lang==='zh';
   document.documentElement.lang=zh?'zh-CN':'en';
