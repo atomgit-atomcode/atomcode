@@ -3582,14 +3582,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // the canvas shows: a person can be reading another session's history
         // while a turn runs here, and stopping the one they are reading would
         // leave the running turn alone.
+        //
+        // The button is only on screen when there is a session to name (see
+        // `canStop`), so this is the one case that cannot happen — and if it
+        // somehow does, the daemon is told rather than the turn left running.
         const stopId = liveSessionIdRef.current ?? activeIdRef.current ?? sessionId;
         if (!stopId) {
-          // A turn **is** running here (that is what put the button on screen),
-          // so "there is no session to stop" would be wrong. What is missing is
-          // which session it is: the live stream has not said yet. Named, the
-          // daemon stops that one session; unnamed, it stops whichever session
-          // it last served — which may be another window's. So it waits for the
-          // name rather than guessing.
           pushCommandNotice(t('chat.sessionUnknownToStop'));
           return;
         }
@@ -4203,7 +4201,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
-  const canStop = busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery);
+  //
+  // In sync mode the stop has to name a session: the daemon stops **that**
+  // session's turn, and with more than one session live an unnamed stop would
+  // stop whichever the daemon served last — another window's. So while the
+  // session is still unknown, there is no stop button to press: offering one
+  // that cannot say what it would stop is worse than offering none.
+  const stopSessionId = liveSessionIdRef.current ?? activeIdRef.current ?? sessionId;
+  const canStop = (sync
+    ? Boolean(stopSessionId)
+    : true) &&
+    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()

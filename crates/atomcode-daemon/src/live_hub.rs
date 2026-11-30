@@ -565,6 +565,12 @@ impl LiveViewHub {
         next.next_binding_id = state.next_binding_id + 1;
         if let Some(bound) = next.binding.as_mut() {
             bound.identity.id = next.next_binding_id;
+            // The binding now belongs to **this** hub, not to the staging one it
+            // was built in: the staging hub is dropped, and the binding's
+            // `hub_id` is what says which hub owns it — so a binding left
+            // pointing at the staging hub would be unfindable, and a lookup by
+            // it would find no hub at all.
+            bound.identity.hub_id = self.id;
         }
         for event in &mut next.replay {
             event.cursor += state.next_cursor;

@@ -92,6 +92,16 @@ fn hub() -> Arc<LiveViewHub> {
     hubs().current()
 }
 
+/// Whether the daemon is holding more headless runtimes than it should.
+///
+/// Cheap: one length check under the lock, without walking the table. The sweep
+/// itself is expensive, and it must not run on every request — only when the
+/// table can actually have outgrown its limit.
+async fn headless_over_limit() -> bool {
+    let owner = headless().lock().await;
+    owner.len() > HEADLESS_KEEP
+}
+
 /// Let the idle headless runtimes go.
 ///
 /// A daemon that serves many sessions keeps a runtime for each one it started;
@@ -155,15 +165,19 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                 ));
             }
         }
+        // The hub goes with its runtime **while this lock is held**: it holds
+        // the session's snapshot, and a runtime created for that session in the
+        // meantime would otherwise find a hub that is about to be forgotten —
+        // and be left pointing at a hub the registry no longer knows.
+        //
+        // The lock order is headless → registry, and nothing takes them the
+        // other way round.
+        for (_, _, hub) in &taken {
+            hubs().forget_hub(hub);
+        }
         taken
     };
     for (handle, binding, hub) in candidates {
-        // The hub goes with its runtime: it holds the session's snapshot. Done
-        // **before** the shutdown is started, so a runtime that is slow to stop
-        // does not keep the hub — and the session it serves — registered.
-        // A runtime created for that session in the meantime then gets its own
-        // hub instead of finding a half-dead one.
-        hubs().forget_hub(&hub);
         // The stop itself is **not** awaited here: this runs on the request
         // path, and a runtime that will not stop would hold every request
         // behind it for the whole bound. It is stopped in the background, with
@@ -1055,7 +1069,13 @@ pub async fn ensure_headless_runtime(
     //
     // The session this request is about is not a candidate: tearing its runtime
     // down and building it again would lose the session's place for nothing.
-    evict_idle_runtimes(target.as_deref()).await;
+    //
+    // The sweep itself is **not** on this path: it walks the whole table, and
+    // every request would pay for it. It runs when a runtime is added — the
+    // moment the table can have outgrown its limit.
+    if headless_over_limit().await {
+        evict_idle_runtimes(target.as_deref()).await;
+    }
 
     let mut owner = headless().lock().await;
 
@@ -1182,7 +1202,19 @@ pub async fn ensure_headless_runtime(
         .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
     // This session's own hub — not the current one. A runtime publishes its
     // events to the hub that speaks for its session.
-    let session_hub = hub_for(&session_id);
+    //
+    // The hub must be **this session's**: `hub_for` hands out a hub already
+    // bound to somebody else when the name is an alias, and binding over that
+    // would silently take another session's live view away from it. The
+    // registry says which hub speaks for this session, and that is the one
+    // this runtime publishes through.
+    let session_hub = hubs()
+        .existing(&session_id)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session_id)
+        })
+        .unwrap_or_else(|| hub_for(&session_id));
     let binding = bind_after_mcp_ready(
         handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
         || {

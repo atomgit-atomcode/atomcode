@@ -258,11 +258,35 @@ const MAX_WORKERS: usize = 1024;
 fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut system = System::new();
-    // Only the name and the command line are asked for. The default refresh
-    // also reads each process's CPU, memory and disk usage — thousands of
-    // samples this code never looks at, on every launch.
+    // First pass: the **names** only. That is what every process has, and it
+    // is what the match is on.
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .without_cmd()
+            .without_cpu()
+            .without_memory()
+            .without_disk_usage(),
+    );
+    let name = current_exe_name()?;
+    // Second pass: the command lines, and only for the few processes whose
+    // name is ours. Reading every command line on the machine is the expensive
+    // part, and only our own processes can change the answer.
+    let ours: Vec<sysinfo::Pid> = system
+        .processes()
+        .values()
+        .filter(|process| {
+            let process_name = process.name().to_string_lossy();
+            strip_exe_suffix(&process_name).eq_ignore_ascii_case(&name)
+        })
+        .map(|process| process.pid())
+        .collect();
+    if ours.is_empty() {
+        return None;
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&ours),
         true,
         ProcessRefreshKind::new()
             .with_cmd(sysinfo::UpdateKind::Always)
@@ -270,7 +294,6 @@ fn running_instances() -> Option<usize> {
             .without_memory()
             .without_disk_usage(),
     );
-    let name = current_exe_name()?;
     let count = system
         .processes()
         .values()
@@ -324,8 +347,17 @@ fn current_exe_name() -> Option<String> {
 }
 
 /// The executable name without the platform's suffix.
+/// The executable name without the platform's suffix.
+///
+/// Case-insensitive, like the comparison it feeds: the suffix on Windows is
+/// written in either case, and `AtomCode.EXE` must lose it too.
 fn strip_exe_suffix(name: &str) -> &str {
-    name.strip_suffix(".exe").unwrap_or(name)
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
 }
 
 /// Whether this invocation makes the process a **server** rather than a client.

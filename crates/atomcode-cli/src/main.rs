@@ -5411,21 +5411,26 @@ mod tests {
         let command = super::Cli::command();
         let listed = atomcode::worker_threads::options_with_separate_value();
         let mut missing: Vec<String> = Vec::new();
+        let mut seen = 0usize;
         for argument in command.get_arguments() {
-            // An option that takes no value is never mistaken for the
-            // subcommand.
-            let takes_value = argument
-                .get_num_args()
-                .map(|range| range.max_values() > 0)
-                .unwrap_or(false);
-            if !takes_value {
+            // Whether it takes a value is asked of the **action**: an argument
+            // that takes one is a `Set`, a flag is `SetTrue`/`Count`/`Help`.
+            // Asking `get_num_args()` instead would answer `None` for every
+            // derive-generated argument — the guard would then find nothing to
+            // check and pass without looking at anything.
+            if !argument.get_action().takes_values() {
                 continue;
             }
+            seen += 1;
             // **Every** option that takes a value needs an entry: clap accepts
             // both `--opt value` and `--opt=value`, and only the separated form
             // can be mistaken for the subcommand. So an option missing from the
             // table is a gap — not a proxy to be excused.
-            let long = argument.get_long().map(|long| long.to_string());
+            //
+            // The table spells options the way a person types them (`--resume`,
+            // `-p`); clap names them without the dashes. Both sides are put in
+            // the same shape before they are compared.
+            let long = argument.get_long().map(|long| format!("--{long}"));
             let short = argument.get_short().map(|short| format!("-{short}"));
             let named = long
                 .as_ref()
@@ -5437,6 +5442,10 @@ mod tests {
                 missing.push(long.unwrap_or_else(|| short.unwrap_or_default()));
             }
         }
+        assert!(
+            seen > 0,
+            "the guard must look at the options that take values, not at none of them"
+        );
         assert!(
             missing.is_empty(),
             "these options take a value but are not in the table: {missing:?}"

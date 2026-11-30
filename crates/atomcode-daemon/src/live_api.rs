@@ -2439,8 +2439,26 @@ fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<St
     if body.is_empty() {
         return Ok(None);
     }
-    let value: serde_json::Value = serde_json::from_slice(body)
+    let text = std::str::from_utf8(body)
         .map_err(|error| format!("the request body could not be read: {error}"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(error) => {
+            // A body that does not even start like JSON is an **older client**
+            // sending something else — it named no session, and the historical
+            // meaning of that is "the daemon's current one". A body that *does*
+            // start like JSON but does not parse is a malformed request, and
+            // saying so beats acting on a session nobody named.
+            if !trimmed.starts_with('{') {
+                return Ok(None);
+            }
+            return Err(format!("the request body could not be read: {error}"));
+        }
+    };
     // The body has to be an **object**: an array or a bare string cannot name
     // a session, and treating it as "no session named" would act on the
     // daemon's current session — another window's.

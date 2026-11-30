@@ -107,9 +107,12 @@ impl HubRegistry {
         // holding this one (and deciding outside the lock would let the hub
         // move in between: a runtime would then take over a hub that already
         // speaks for another session).
-        let reusable = state
-            .hubs
-            .get(session)
+        //
+        // The entry is read **once**: what the reuse decision needs and what is
+        // handed out are the same hub.
+        let existing = state.hubs.get(session).cloned();
+        let reusable = existing
+            .as_ref()
             .map(|hub| {
                 match state.speaks_for.get(&hub.hub_id()) {
                     // The hub speaks for this session.
@@ -120,12 +123,7 @@ impl HubRegistry {
             })
             .unwrap_or(false);
         let hub = if reusable {
-            // The entry is there — it was just read under this same lock.
-            state
-                .hubs
-                .get(session)
-                .cloned()
-                .expect("the entry was just read from this map")
+            existing.expect("the entry was just read from this map")
         } else {
             // This session's own hub. The alias it replaces is gone from under
             // that name; the hub it pointed at is still reachable under the
@@ -214,7 +212,15 @@ impl HubRegistry {
         if speaks.is_some_and(|speaks| speaks != session) {
             return None;
         }
-        hub.binding().ok().map(|binding| binding.working_dir)
+        // The binding read **after** the lock is released can already name
+        // another session — the hub moved in between. So the session the
+        // binding now names is checked too: this name's directory is only this
+        // name's while the hub still speaks for it.
+        let binding = hub.binding().ok()?;
+        if binding.session_id != session {
+            return None;
+        }
+        Some(binding.working_dir)
     }
 
     /// The hub a binding belongs to.
@@ -254,9 +260,6 @@ impl HubRegistry {
         let mut state = self.lock();
         state.current = Some(session.to_string());
     }
-
-    /// The hub holding a pending request with this id.
-    ///
 
     /// The hub holding a pending approval with this token.
     ///

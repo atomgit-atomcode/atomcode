@@ -6993,6 +6993,58 @@ mod tests {
         (app, all, surface)
     }
 
+    /// The commands over a session whose log is exactly `events`, on a screen
+    /// with **no clipboard** — the case where the refusal has to be about the
+    /// clipboard rather than about the content.
+    fn with_events_without_clipboard(
+        events: Vec<SessionEvent>,
+        host: Arc<Recording>,
+    ) -> (App, Arc<Commands>) {
+        let app = bare();
+        let client = Arc::new(crate::plugin::AgentClient::default());
+        let (commands, _agent) = tokio::sync::mpsc::unbounded_channel();
+        client.connect(commands, host);
+        client.follow("lead");
+        for (seq, event) in events.into_iter().enumerate() {
+            client.keep(&atomcode_kernel::session::Committed {
+                session: "lead".into(),
+                seq: seq as u64 + 1,
+                at: 0,
+                event,
+            });
+        }
+        let ctx = app.context();
+        let _ = ctx.provide::<crate::plugin::AgentClientSvc>(client);
+        // No `SurfaceSvc`: this screen has no clipboard at all.
+        let all = Arc::new(Commands::new());
+        let _ = all.add(Arc::new(TakeAwayCommands));
+        (app, all)
+    }
+
+    /// A screen with no clipboard says **that**, not "there is nothing to copy".
+    ///
+    /// The clipboard is the more fundamental refusal: without one there is
+    /// nothing to copy *into*, whatever the conversation holds. Answering
+    /// "there is nothing to copy yet" would point the person at the wrong thing
+    /// — their own conversation instead of their terminal.
+    #[tokio::test]
+    async fn a_screen_without_a_clipboard_says_so_first() {
+        let (app, all) = with_events_without_clipboard(
+            vec![said_in_round(1, "```rust\nfn main() {}\n```")],
+            Arc::new(Recording::default()),
+        );
+        let outcome = all.dispatch("/copy code", &app.context()).await;
+        match outcome {
+            Outcome::Refused(reason) => {
+                assert!(
+                    reason.contains("剪贴板") || reason.contains("clipboard"),
+                    "the refusal is about the clipboard: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn copy_code_keeps_yaml_source_without_its_surface_or_header() {
         let source = "services:\n  api:\n    image: server:latest\n\n    environment:\n      - WORKER_CONCURRENCY=2";
