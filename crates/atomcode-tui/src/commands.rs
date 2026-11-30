@@ -4702,6 +4702,10 @@ mod tests {
     /// `/work drop` cleans the id before it reaches the screen, and so does
     /// the fallback that says the same thing for any other caller — the two
     /// paths must not disagree about what a job id may contain.
+    ///
+    /// **The whole id, not just a part of it.** Cleaning strips the escape
+    /// sequence; it must not strip the id along with it — a job the person
+    /// cannot name is a job they cannot look up again.
     #[test]
     fn a_kept_job_is_said_with_its_id_cleaned() {
         let said = refusal(HostError::BackgroundJobKept {
@@ -4711,7 +4715,10 @@ mod tests {
             !said.contains('\u{1b}'),
             "the escape sequence does not reach the screen: {said:?}"
         );
-        assert!(said.contains("bg-"), "but the id is still there: {said}");
+        assert!(
+            said.contains("bg-4"),
+            "and the id is still whole — the escape was stripped, not the id: {said}"
+        );
     }
 
     /// `/help` speaks the classic layout: a header line, then every command on
