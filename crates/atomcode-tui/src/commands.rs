@@ -4697,11 +4697,11 @@ mod tests {
         assert!(!said.contains("Stale") && !said.contains("94956"), "{said}");
     }
 
-    /// A kept job's id goes through the same fence on **every** path.
+    /// A kept job's id goes through the same fence as every other id.
     ///
-    /// `/work drop` cleans the id before it reaches the screen, and so does
-    /// the fallback that says the same thing for any other caller — the two
-    /// paths must not disagree about what a job id may contain.
+    /// **One place, not two.** The sentence that says a job was kept is
+    /// `refusal`'s, and `/work drop` falls through to it — so there is one
+    /// fence to agree on, and no second copy of it that can drift.
     ///
     /// **The whole id, not just a part of it.** Cleaning strips the escape
     /// sequence; it must not strip the id along with it — a job the person
