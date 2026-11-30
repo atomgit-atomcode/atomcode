@@ -38,6 +38,9 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    // 导航即失效：即使回到之前成功过的目录（resolvedFor === 新 browsePath），
+    // 也要等本次请求成功响应后才可插入，否则可能选中随后失败的路径。
+    setResolvedFor(null);
     listDir(browsePath)
       .then((result) => {
         // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
