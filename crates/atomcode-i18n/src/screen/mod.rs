@@ -50,9 +50,81 @@ pub fn t_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
     crate::runtime::substitute_placeholders(raw)
 }
 
+/// Translate a screen message **without** substituting runtime placeholders.
+///
+/// For a message that carries text the machine did not write — a command, a
+/// path, an id — the braces in that text are the text's own. `{user_dir}` in
+/// a command is part of the command, and swapping it for this machine's real
+/// directory would rewrite what the person typed.
+///
+/// [`t`] is for the build's own sentences, where the placeholders are ours to
+/// fill. This is for the ones that quote someone else's.
+pub fn t_verbatim(msg: Msg<'_>) -> Cow<'static, str> {
+    t_verbatim_with(current_locale(), msg)
+}
+
+/// [`t_verbatim`] against an explicit locale.
+pub fn t_verbatim_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
+    match locale {
+        Locale::En => en::en(msg),
+        Locale::ZhCn => zh_cn::zh_cn(msg),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `t_verbatim` keeps the braces the text brought with it.
+    ///
+    /// The build's own sentences have `{brand}` and `{user_dir}` in them, and
+    /// `t` fills those in. A message that quotes a command does not: `{user_dir}`
+    /// in a command is part of the command, and swapping it for this machine's
+    /// real directory would rewrite what the person wrote.
+    #[test]
+    fn a_verbatim_translation_keeps_the_braces_it_was_given() {
+        let said = t_verbatim(Msg::WorkRow {
+            job_id: "bg-7",
+            command: "echo {user_dir} > {project_dir}/out.txt",
+            state: "running",
+        });
+        assert!(
+            said.contains("{user_dir}") && said.contains("{project_dir}"),
+            "the braces are the command's own: {said}"
+        );
+        // And the ordinary path does fill them in — otherwise "verbatim"
+        // would mean nothing.
+        let _g = test_lock();
+        set_locale(Locale::En);
+        // **Put the directories back the way they were.** They are
+        // process-wide, and the lock restores the locale only — a later test
+        // in the same process would otherwise see this one's paths. They are
+        // restored to what they were, not to "" — "" is itself a value (the
+        // host that never said), and overwriting a real value with it would
+        // change what an unrelated test sees.
+        //
+        // **Restored even when the assertion fails.** A guard restores on the
+        // way out of the scope, so a red assertion here does not leave the
+        // directories pointing at this test's paths for the next one.
+        let (was_user, was_project) = crate::runtime::dirs();
+        struct Restore(String, String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::runtime::set_dirs(&self.0, &self.1);
+            }
+        }
+        let _restore = Restore(was_user, was_project);
+        crate::runtime::set_dirs("/tmp/user", "/tmp/project");
+        let filled = t(Msg::WorkRow {
+            job_id: "bg-7",
+            command: "echo {user_dir} > {project_dir}/out.txt",
+            state: "running",
+        });
+        assert!(
+            !filled.contains("{user_dir}") && filled.contains("/tmp/user"),
+            "the build's own placeholders are filled: {filled}"
+        );
+    }
 
     /// `/keys` 的两列表格（经典界面同款式）：两种语言各自成立，英文表里不许
     /// 混入中文。翻 locale 的测试必须持 `test_lock` —— `set_locale` 是进程

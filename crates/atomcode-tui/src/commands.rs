@@ -8,7 +8,7 @@
 //! agent is in the host's App, and what a person may change about it is what
 //! host control offers (`docs/adr/0022` §7).
 
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -784,7 +784,9 @@ async fn background_command(
             match control.call(command).await {
                 Ok(_) if first == "tell" => {
                     let title = session.title.unwrap_or(session.session);
-                    Outcome::Said(t(Msg::BgTold { title: &title }).into_owned())
+                    // The title is text the person wrote, so its braces are
+                    // theirs — the same fence `/work` puts its ids through.
+                    Outcome::Said(t_verbatim(Msg::BgTold { title: &title }).into_owned())
                 }
                 Ok(_) => Outcome::Said(t(Msg::BgDropped { slot }).into_owned()),
                 Err(error) => Outcome::Refused(refusal(error)),
@@ -813,6 +815,228 @@ async fn background_command(
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
+    }
+}
+
+/// `/work`: the shell commands still running — bare (the list), `see <job>`,
+/// `drop <job>`.
+///
+/// **Not `/bg`.** A background *session* is a conversation out of view; a
+/// background *job* is a command still going. They are different things, so
+/// they get different names and different commands: `/bg list` and
+/// `/work` must never be mistaken for one another.
+///
+/// The host owns the table — which jobs exist, what each wrote — so every
+/// question here goes through the host contract.
+async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &str) -> Outcome {
+    let mut words = args.splitn(2, char::is_whitespace);
+    let first = words.next().unwrap_or("").trim();
+    let rest = words.next().unwrap_or("").trim();
+    match first {
+        // The list takes no argument. `/work list bg-7` is a mistake, and
+        // silently ignoring the extra word would show the whole table as if
+        // that were what was asked for — the same reason `see` and `drop`
+        // insist on one word.
+        "" | "list" | "ls" if rest.is_empty() => match work_list(control).await {
+            Ok(jobs) if jobs.is_empty() => Outcome::Said(t(Msg::WorkEmpty).into_owned()),
+            Ok(jobs) => {
+                let mut said = String::new();
+                for job in jobs {
+                    // The id goes through the same fence as the command: it is
+                    // foreign text like any other, and a row that escapes
+                    // its way onto the screen — or carries a newline into the
+                    // middle of a row — is a row the person cannot copy an id
+                    // out of.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
+                    said.push_str(
+                        &t_verbatim(Msg::WorkRow {
+                            job_id: &job_id,
+                            // A list row is one row per job; a command written
+                            // across lines would otherwise break that shape.
+                            // The escapes go first: `one_line` turns a control
+                            // character into a space, which would leave the
+                            // rest of the sequence (`[32m`) on the screen as
+                            // text.
+                            command: &crate::text::one_line(&crate::text::for_buffer(&job.command)),
+                            state: &work_state_words(&job),
+                        })
+                        .into_owned(),
+                    );
+                    said.push('\n');
+                }
+                // The trailing newline is not a blank row.
+                said.pop();
+                Outcome::Said(said)
+            }
+            Err(why) => Outcome::Refused(why),
+        },
+        // `see` is the word a person types to read one; `show` is the other
+        // word for the same gesture, and both land on it.
+        "see" | "show" => {
+            // `rest` was trimmed when it was taken; trimming it again is a
+            // no-op that only makes the reader wonder what it was for.
+            let job_id = rest;
+            // **One word, or it is not an id.** An id is `bg-7` — one word.
+            // A parameter with a space in it is a mistyped command, and
+            // sending it on would answer "there is no background job 'bg-7
+            // please'" instead of saying what was wrong with the input.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::BackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDetail { job }) => {
+                    let state = work_state_words(&job);
+                    // The command as it was given, cleaned the way foreign text
+                    // is cleaned: terminal escapes eaten, stray control
+                    // characters dropped, the line structure kept — the detail
+                    // is where the whole command belongs, so unlike the list
+                    // row it is not squeezed onto one line.
+                    let command = crate::text::for_buffer(&job.command);
+                    // The id goes through the same fence as the command: it is
+                    // foreign text like any other, and the list row already
+                    // refuses to let it escape onto the screen.
+                    //
+                    // **And onto one line, like the list row's id.** The id
+                    // shares the first line with the state and the time, so
+                    // a newline in it would break that row — the command is
+                    // the part that keeps its line structure here, and it is
+                    // the part that gets its own line below.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
+                    let mut said = match crate::content::clock_of_with_date(job.started_at) {
+                        Some(started) => t_verbatim(Msg::WorkDetail {
+                            job_id: &job_id,
+                            command: &command,
+                            state: &state,
+                            started: &started,
+                        })
+                        .into_owned(),
+                        // No clock reading to show: leave the "started" half
+                        // out entirely rather than print a bare dash after a
+                        // word that promises a time.
+                        None => t_verbatim(Msg::WorkDetailUntimed {
+                            job_id: &job_id,
+                            command: &command,
+                            state: &state,
+                        })
+                        .into_owned(),
+                    };
+                    // The same fence the command went through: a job's
+                    // output is foreign text like any other, and the
+                    // screen's last line of defence is here rather than
+                    // in whoever produced it.
+                    //
+                    // **The emptiness is judged after the cleaning.** A tail
+                    // that was nothing but escapes cleans to nothing, and
+                    // adding a blank line for it would leave the detail with
+                    // a gap where its output should be.
+                    let tail = crate::text::for_buffer(&job.output_tail);
+                    if !tail.is_empty() {
+                        said.push_str("\n\n");
+                        said.push_str(&tail);
+                    }
+                    Outcome::Said(said)
+                }
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
+                // The list is a snapshot: the model's `bash_poll` or another
+                // `/work drop` may have taken this one since. Say that the
+                // job is gone — the session has nothing to do with it.
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t_verbatim(Msg::WorkNoSuchJob {
+                        job_id: &crate::text::for_buffer(job_id),
+                    })
+                    .into_owned(),
+                ),
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        "drop" => {
+            // Already trimmed when it was taken.
+            let job_id = rest;
+            // One word, or it is not an id — the same rule as `see`.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::DropBackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDropped { job_id, signalled }) => {
+                    // The same fence the list row and the detail put it
+                    // through: an id is foreign text like any other, and it
+                    // shares its row with the rest of the sentence.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job_id));
+                    Outcome::Said(if signalled {
+                        t_verbatim(Msg::WorkDropped { job_id: &job_id }).into_owned()
+                    } else {
+                        t_verbatim(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
+                    })
+                }
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t_verbatim(Msg::WorkNoSuchJob {
+                        job_id: &crate::text::for_buffer(job_id),
+                    })
+                    .into_owned(),
+                ),
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        _ => Outcome::Refused(t(Msg::WorkUsage).into_owned()),
+    }
+}
+
+/// The background jobs, as the host holds them now.
+async fn work_list(
+    control: &Arc<dyn atomcode_host_api::HostControl>,
+) -> Result<Vec<atomcode_host_api::BackgroundJob>, String> {
+    match control.call(HostCommand::BackgroundJobs).await {
+        Ok(HostReply::BackgroundJobs { jobs }) => Ok(jobs),
+        Ok(other) => Err(t(Msg::HostSaidSomethingElse {
+            reply: &format!("{other:?}"),
+        })
+        .into_owned()),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+/// How a job stands, in the words the screen shows.
+///
+/// A shell that has exited while something it started still holds the output
+/// is **not** done: that child may well be the one holding the port. Saying
+/// only "exited (0)" would read as "nothing is running any more", which is the
+/// exact blind spot `/work` exists to close.
+fn work_state_words(job: &atomcode_host_api::BackgroundJob) -> String {
+    use atomcode_host_api::BackgroundJobState as S;
+    let state = match &job.state {
+        S::Running => t(Msg::WorkStateRunning).into_owned(),
+        S::Exited { code } => t(Msg::WorkStateExited { code: *code }).into_owned(),
+        S::Killed => t(Msg::WorkStateKilled).into_owned(),
+        // The state enum is `#[non_exhaustive]`: a new state may be added
+        // without breaking this file. Say what is known rather than
+        // pretending to know the state.
+        _ => t(Msg::WorkStateUnknown).into_owned(),
+    };
+    if job.left_running {
+        format!("{state} {}", t(Msg::WorkLeftRunning))
+    } else {
+        state
     }
 }
 
@@ -980,6 +1204,10 @@ fn session_catalogue() -> Vec<Command> {
         // the short name people type.
         Command::said_taking("background", t(Msg::CmdTakesBg), t(Msg::CmdAboutBg))
             .with_aliases(&["bg"]),
+        // The shell commands still running — NOT the sessions above. `/bg` is a
+        // conversation out of view; `/work` is a command still going, and the
+        // two are different enough that one name would hide the other.
+        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork)),
         // A review runs in a session of its own by default — the reviewer is a
         // whole runtime, and a review takes minutes the person's conversation is
         // not a place to wait them out in. Same road as `/background`, with the
@@ -1738,6 +1966,14 @@ impl CommandSet for SessionCommands {
                     return Outcome::Refused(t(Msg::NoHost).into_owned());
                 };
                 background_command(&control, &root, args.trim()).await
+            }
+            // The shell commands still running — NOT the sessions above. `/bg`
+            // is a conversation out of view; `/work` is a command still going.
+            "work" => {
+                let Some(control) = control else {
+                    return Outcome::Refused(t(Msg::NoHost).into_owned());
+                };
+                work_command(&control, args.trim()).await
             }
             // A review of the current changes, in a session of its own: the
             // reviewer works while this conversation keeps going, and its answer
@@ -8076,6 +8312,424 @@ mod tests {
         let _ = c.add(Arc::new(TakeAwayCommands));
         let _ = c.add(Arc::new(HelpCommands { all: c.clone() }));
         c
+    }
+
+    /// `/work` lists the shell jobs still running, one row each.
+    ///
+    /// The host owns the table, so the screen asks and draws what it is
+    /// given — it never keeps a list of its own.
+    #[tokio::test]
+    async fn work_lists_the_jobs_the_host_holds() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-1".into(),
+                        command: "cargo build".into(),
+                        state: atomcode_host_api::BackgroundJobState::Running,
+                        started_at: 0,
+                        left_running: false,
+                        // The list is an index: it carries no output.
+                        output_tail: String::new(),
+                    },
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-2".into(),
+                        command: "npm run dev".into(),
+                        state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                        started_at: 0,
+                        left_running: false,
+                        output_tail: String::new(),
+                    },
+                ],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-1"), "{said}");
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::BackgroundJobs)
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    /// A command written across lines still takes exactly one row: the list is
+    /// one row per job.
+    #[tokio::test]
+    async fn work_keeps_a_multi_line_command_on_one_row() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-4".into(),
+                    command: "cargo build\n  && cargo test".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said.lines().count(), 1, "one row per job: {said}");
+        assert!(said.contains("cargo build && cargo test"), "{said}");
+    }
+
+    /// A command that carries terminal escapes shows the command, not the
+    /// escapes — the same fence the rest of the screen puts in front of
+    /// foreign text.
+    #[tokio::test]
+    async fn work_does_not_show_the_escapes_inside_a_command() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-5".into(),
+                    command: "\x1b[32mcargo build\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The detail keeps the command whole — the escapes go, the line
+    /// structure stays, because the detail is where the whole command belongs.
+    #[tokio::test]
+    async fn work_see_keeps_the_command_whole_but_not_its_escapes() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-6".into(),
+                    command: "\x1b[32mcargo build\n&& cargo test\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: String::new(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-6", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            said.contains("&& cargo test"),
+            "the command is whole: {said}"
+        );
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+    }
+
+    /// The output goes through the same fence as the command: a job's output
+    /// is foreign text like any other, and the screen's last line of defence
+    /// is here rather than in whoever produced it.
+    #[tokio::test]
+    async fn work_see_does_not_show_the_escapes_inside_the_output() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-7".into(),
+                    command: "cargo build".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: "\x1b[32mCompiling\x1b[0m".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-7", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("Compiling"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The three states, each in its own words — and the leftover child
+    /// spelled out, since that is the fact the whole view exists for.
+    #[test]
+    fn a_job_says_which_state_it_is_in() {
+        let job = |state, left_running: bool| atomcode_host_api::BackgroundJob {
+            job_id: "bg-1".into(),
+            command: "cargo build".into(),
+            state,
+            started_at: 0,
+            left_running,
+            output_tail: String::new(),
+        };
+        use atomcode_host_api::BackgroundJobState as S;
+        assert_eq!(
+            work_state_words(&job(S::Running, false)),
+            t(Msg::WorkStateRunning)
+        );
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 3 }, false)),
+            t(Msg::WorkStateExited { code: 3 })
+        );
+        assert_eq!(
+            work_state_words(&job(S::Killed, false)),
+            t(Msg::WorkStateKilled)
+        );
+        // The leftover child says so on top of the state, not instead of it.
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 0 }, true)),
+            format!(
+                "{} {}",
+                t(Msg::WorkStateExited { code: 0 }),
+                t(Msg::WorkLeftRunning)
+            )
+        );
+    }
+
+    /// No job at all is said as such — not an empty list that reads like a
+    /// screen that failed to answer.
+    #[tokio::test]
+    async fn work_says_when_nothing_is_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs { jobs: vec![] }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkEmpty));
+    }
+
+    /// `/work drop bg-2` throws that job away — the tree stopped and the
+    /// entry gone, which is what the host reports back.
+    #[tokio::test]
+    async fn work_drop_names_the_job_it_dropped() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-2".into(),
+                signalled: true,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::DropBackgroundJob { job_id }) if job_id == "bg-2"
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    /// A job that had already finished has nothing to stop — and the screen
+    /// says *that*, not that it stopped a tree which was already gone.
+    #[tokio::test]
+    async fn work_drop_says_when_there_was_nothing_to_stop() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-3".into(),
+                signalled: false,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-3", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkDroppedAlreadyFinished { job_id: "bg-3" }));
+    }
+
+    /// `/work see bg-2` reads one job — with what it wrote, which is the
+    /// reason a person asks about one job instead of the list.
+    #[tokio::test]
+    async fn work_see_shows_the_output_of_one_job() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(said.contains("listening on 3000"), "{said}");
+        assert!(said.contains("started ") || said.contains(" 起"), "{said}");
+    }
+
+    /// A job with no readable start time says nothing about when it started —
+    /// no "started -" after a word that promised a time.
+    #[tokio::test]
+    async fn work_see_omits_the_start_time_when_it_is_unknown() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(!said.contains("started"), "no promise of a time: {said}");
+        assert!(!said.contains(" 起"), "no promise of a time: {said}");
+    }
+
+    /// A shell that exited while what it started still holds the output is
+    /// not drawn as merely "exited": that leftover child is exactly what may
+    /// still hold the port, and `/work` exists to make it visible.
+    #[tokio::test]
+    async fn work_says_when_a_job_left_its_child_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-3".into(),
+                    command: "npm run dev &".into(),
+                    state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                    started_at: 0,
+                    left_running: true,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-3"), "{said}");
+        assert!(
+            said.contains(t(Msg::WorkLeftRunning).as_ref()),
+            "the leftover child is the point: {said}"
+        );
+    }
+
+    /// A job the list showed a moment ago can be gone — the model's
+    /// `bash_poll` collects it. Say that, and name the id, rather than
+    /// borrowing the "the session has been changed" sentence.
+    #[tokio::test]
+    async fn work_see_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// Same for a drop of a job that is no longer there: "no such job", not a
+    /// failure to stop something that was never running.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// `/work` and `/bg` are different things, so the menu must not offer one
+    /// under the other's name.
+    #[test]
+    fn work_is_not_an_alias_of_bg() {
+        let all = builtin_for_test();
+        let commands = all.all();
+        let work = commands.iter().find(|c| c.name == "work").expect("/work");
+        let bg = commands
+            .iter()
+            .find(|c| c.name == "background")
+            .expect("/bg");
+        assert!(
+            !work.aliases.iter().any(|a| *a == "bg"),
+            "/work must not answer to /bg"
+        );
+        assert!(
+            !bg.aliases.iter().any(|a| *a == "work"),
+            "/bg must not answer to /work"
+        );
     }
 
     #[test]

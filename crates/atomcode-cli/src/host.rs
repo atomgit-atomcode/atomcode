@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::session::{CatalogEntry, CatalogScan, SessionManager};
+use atomcode_capabilities::tools::bash::{
+    drop_job, job_detail, list_jobs, DropOutcome, JobInfo, JobState,
+};
 use atomcode_harness::feed::Feed;
 use atomcode_host_api::{
-    HostCommand, HostConnection, HostControl, HostError, HostEvent, HostReply, StoredSession,
+    BackgroundJob, BackgroundJobState, HostCommand, HostConnection, HostControl, HostError,
+    HostEvent, HostReply, StoredSession,
 };
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError, CommandId};
 use tokio::sync::mpsc;
@@ -3374,6 +3378,60 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(readiness_for(reason))
             }
+            // The shell jobs the host holds, as the process table holds them.
+            //
+            // **Not the sessions above.** A background *session* is a
+            // conversation out of view (`/bg`); a background *job* is a
+            // command the agent started (`/work`). The table behind these is
+            // the host's own — one process, one set of jobs — so it is not
+            // filtered by session: a job a background session started is in
+            // it too, and that is the truth rather than a guess about who
+            // started what.
+            //
+            // The whole table, not only the running part: a job that has
+            // ended and that nobody collected is still here, and each one
+            // says which state it is in.
+            //
+            // The detail decodes a job's output tail, and the drop signals a
+            // process tree — neither belongs on the runtime that is drawing the
+            // screen. `session_disk` is the same `spawn_blocking` seam the disk
+            // reads use.
+            HostCommand::BackgroundJobs => {
+                let jobs = session_disk(|| Ok(list_jobs())).await?;
+                Ok(HostReply::BackgroundJobs {
+                    // The list is an index: it carries no output. That is the
+                    // contract, so it is made here rather than left to the
+                    // store happening to leave the field empty.
+                    jobs: jobs
+                        .into_iter()
+                        .map(|job| BackgroundJob {
+                            output_tail: String::new(),
+                            ..background_job(job)
+                        })
+                        .collect(),
+                })
+            }
+            HostCommand::BackgroundJob { job_id } => {
+                match session_disk(move || Ok(job_detail(&job_id))).await? {
+                    Some(job) => Ok(HostReply::BackgroundJobDetail {
+                        job: background_job(job),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
+            HostCommand::DropBackgroundJob { job_id } => {
+                let id = job_id.clone();
+                // `None` is the store saying it had no such job: that is a
+                // "not found", not a failure to stop something that was not
+                // there.
+                match session_disk(move || Ok(drop_job(&id))).await? {
+                    Some(outcome) => Ok(HostReply::BackgroundJobDropped {
+                        job_id,
+                        signalled: signalled_by(outcome),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3384,6 +3442,53 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// Whether a drop signalled a running tree.
+///
+/// The contract's `signalled` answers "did the drop send a signal to a tree
+/// that was still running" — not "was a process killed". The tree comes down
+/// on its own schedule, so the host cannot say what became of it.
+///
+/// The two cases that decide it:
+///
+/// * **A child still running behind a shell that exited.** The reader is
+///   still alive — it is waiting for that child's output — and it is
+///   listening on the kill channel the whole time, so the drop's signal
+///   reaches it, and the world's kill takes the whole process group (or the
+///   Windows job object) with it. A tree was still running and it was
+///   signalled: `signalled` is true.
+/// * **A holder that escaped the tree entirely** — one that left the process
+///   group behind. It may still be running, but the reader is gone and its
+///   channel with it, so the host has no way left to reach it. No signal went
+///   anywhere, and saying so is the truth.
+///
+/// A function rather than an inline comparison: the direction of that
+/// comparison *is* the contract, and a comparison nobody can call is a
+/// comparison nobody can check.
+fn signalled_by(outcome: DropOutcome) -> bool {
+    outcome == DropOutcome::Dropped
+}
+
+/// The host's own job, in the contract's shape.
+///
+/// A translation, not a copy: the table behind it is the host's, and this
+/// says the same facts in the words the front end draws. The state keeps its
+/// meaning — `Exited { code }` is the shell's own code, `Killed` is "stopped",
+/// and nothing here invents a third way a job can end.
+fn background_job(job: JobInfo) -> BackgroundJob {
+    BackgroundJob {
+        job_id: job.job_id,
+        command: job.command,
+        state: match job.state {
+            JobState::Running => BackgroundJobState::Running,
+            JobState::Exited(code) => BackgroundJobState::Exited { code },
+            JobState::Killed => BackgroundJobState::Killed,
+        },
+        started_at: job.started_at_ms,
+        left_running: job.left_running,
+        output_tail: job.output_tail,
     }
 }
 
@@ -3833,6 +3938,74 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The three states the table can be in, each said in the contract's own
+    /// words.
+    ///
+    /// This is a translation, and a translation can be written backwards: put
+    /// `Exited` and `Killed` the wrong way round and every screen shows the
+    /// opposite of what happened, with nothing red anywhere.
+    #[test]
+    fn a_jobs_state_is_said_in_the_contracts_words() {
+        let job = |state| JobInfo {
+            job_id: "bg-7".into(),
+            command: "cargo build".into(),
+            state,
+            started_at_ms: 1_758_000_000_000,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        assert_eq!(
+            background_job(job(JobState::Running)).state,
+            BackgroundJobState::Running
+        );
+        assert_eq!(
+            background_job(job(JobState::Exited(3))).state,
+            BackgroundJobState::Exited { code: 3 }
+        );
+        assert_eq!(
+            background_job(job(JobState::Killed)).state,
+            BackgroundJobState::Killed
+        );
+    }
+
+    /// The rest of the job crosses over as it is.
+    #[test]
+    fn a_job_keeps_its_facts_across_the_translation() {
+        let job = JobInfo {
+            job_id: "bg-9".into(),
+            command: "npm run dev".into(),
+            state: JobState::Running,
+            started_at_ms: 1_758_000_000_000,
+            left_running: true,
+            output_tail: "listening on 3000".into(),
+        };
+        let said = background_job(job);
+        assert_eq!(said.job_id, "bg-9");
+        assert_eq!(said.command, "npm run dev");
+        assert_eq!(said.started_at, 1_758_000_000_000);
+        assert!(said.left_running, "the leftover child still holds the pipe");
+        assert_eq!(said.output_tail, "listening on 3000");
+    }
+
+    /// A drop that signalled a running tree says so; a drop that reached a
+    /// reader that was already winding down does not.
+    ///
+    /// The contract's `signalled` answers "did the drop send a signal to a
+    /// tree that was still running", so the direction of the comparison is
+    /// the contract itself: writing it the other way round would show every
+    /// signalled job as "nothing was running to signal".
+    #[test]
+    fn a_drop_says_whether_there_was_anything_left_to_stop() {
+        assert!(
+            signalled_by(DropOutcome::Dropped),
+            "something was still running, so a signal went out"
+        );
+        assert!(
+            !signalled_by(DropOutcome::AlreadyFinished),
+            "the reader was already winding down, so no signal went out"
+        );
+    }
 
     #[test]
     fn find_switchable_entry_tells_missing_from_empty() {

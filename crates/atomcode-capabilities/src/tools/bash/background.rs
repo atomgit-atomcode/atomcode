@@ -73,6 +73,192 @@ pub(crate) enum Status {
     Killed,
 }
 
+/// How a background job stands right now, in the words a person reads.
+///
+/// The public shape of [`Status`], which stays crate-private: the table's
+/// own vocabulary is not the one a front end shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    /// Still going.
+    Running,
+    /// The command ended on its own; the code is the shell's own.
+    ///
+    /// **Or `128 + signal`** when an external signal ended it (the shell
+    /// convention), so a signaled job is distinguishable from one that called
+    /// `exit(0)`.
+    Exited(i32),
+    /// Stopped — through `bash_kill`.
+    ///
+    /// **Not through a drop.** A drop takes the job out of the table, so a
+    /// dropped job is never seen in a list — there is no entry left to carry
+    /// this state.
+    Killed,
+}
+
+impl From<Status> for JobState {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Running => JobState::Running,
+            Status::Exited(code) => JobState::Exited(code),
+            Status::Killed => JobState::Killed,
+        }
+    }
+}
+
+/// One background job, as the store holds it right now.
+///
+/// The store is the authority: a job that was collected is gone from it, and
+/// a job nobody has collected yet is in it whatever the model did with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobInfo {
+    pub job_id: String,
+    /// The command as it was given, unchanged.
+    pub command: String,
+    pub state: JobState,
+    /// When it started, in unix milliseconds.
+    pub started_at_ms: u64,
+    /// The shell exited but something it started still holds its output open.
+    pub left_running: bool,
+    /// The tail of what it wrote, decoded with its world's code page and
+    /// stripped of terminal escapes. **Empty in a list row** — the list is an
+    /// index, and [`job_detail`] is what decodes output.
+    pub output_tail: String,
+}
+
+/// What dropping a job did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// A signal went out, and the job left the store.
+    ///
+    /// **Not "the tree came down".** The signal was delivered to a reader
+    /// that was still alive; what became of the tree is the world's business
+    /// and it happens on the tree's own schedule.
+    Dropped,
+    /// No signal went anywhere: the reader was already winding down, so
+    /// there was nothing the host could still stop.
+    ///
+    /// **Not "nothing was running."** A holder that escaped the tree may still
+    /// be running — but the reader is gone and its channel with it, so the
+    /// host has no way left to reach it. What is true is that no signal was
+    /// sent.
+    AlreadyFinished,
+}
+
+/// How much of a job's output a reader who asked about one job gets.
+const DETAIL_TAIL_CHARS: usize = 4000;
+
+/// The last `tail_chars` characters of `text`, on a character boundary.
+fn tail_of(text: &str, tail_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= tail_chars {
+        return text.to_owned();
+    }
+    text.chars().skip(count - tail_chars).collect()
+}
+
+/// The raw bytes worth decoding first for a `chars`-long tail: at most
+/// `4 * chars + a little margin`, because UTF-8 spends at most 4 bytes per
+/// character.
+///
+/// **A starting point, not the answer.** Terminal escapes are removed *after*
+/// decoding, so a window full of them decodes to fewer characters than its
+/// length suggests — and the answer would then be shorter than the tail it
+/// promises. [`tail_text`] widens the window and tries again when that
+/// happens, so the answer really is the last `chars` characters whenever the
+/// retained output holds them.
+fn tail_window_bytes(chars: usize) -> usize {
+    chars.saturating_mul(4).saturating_add(64)
+}
+
+/// A window of a job's output.
+#[derive(Clone)]
+struct OutputWindow {
+    bytes: Vec<u8>,
+}
+
+/// Decode a window, without letting a cut leave its mark on the answer.
+///
+/// The window may start in the middle of a character — cut by the window
+/// itself, or by the retention that keeps only the last bytes of a long
+/// output — and a lossy decode says so with a replacement character at the
+/// front.
+///
+/// **The bytes are not inspected: this layer does not know the code page.**
+/// A world decodes in its own encoding (UTF-8, GBK, a OEM code page), and
+/// the byte rules differ; reading them here would be reading UTF-8 into a
+/// world that never promised UTF-8. So the only thing done here is the
+/// conservative one: the replacement characters at the head are dropped.
+///
+/// They are the head, and only the head: what follows is the job's own
+/// output, and a replacement character the job really wrote stays where it
+/// was.
+fn decode_window(world: &dyn Shell, window: &[u8]) -> String {
+    let text = super::sanitize_terminal_output(&world.decode(window));
+    text.trim_start_matches('\u{FFFD}').to_owned()
+}
+
+/// The last `chars` characters of a job's output, decoded with its world's
+/// code page and stripped of terminal escapes.
+///
+/// The window starts at [`tail_window_bytes`] and widens when the decoded
+/// text comes out short — which happens when the window held escape sequences
+/// rather than text. What is missing then was escape sequence, not words, so
+/// widening is what puts the words back.
+///
+/// The bytes are copied a window at a time rather than all at once, so the
+/// store's lock is held briefly even when the answer needs several rounds.
+fn tail_text(world: &dyn Shell, first: &OutputWindow, job_id: &str, chars: usize) -> String {
+    let mut window = (*first).clone();
+    loop {
+        let text = decode_window(world, &window.bytes);
+        let tail = tail_of(&text, chars);
+        if tail.chars().count() >= chars {
+            return tail;
+        }
+        // Wider: ask the store again for a bigger window. **The job may be
+        // gone by now** — a poll collected it — and then there is nothing more
+        // to take, so the answer is what this window already holds.
+        let Some(wider) = wider_window(job_id, window.bytes.len().saturating_mul(4)) else {
+            return tail;
+        };
+        if wider.bytes.len() <= window.bytes.len() {
+            // The window cannot grow: there is no more output to take, so
+            // this is the whole tail the job produced.
+            return tail;
+        }
+        window = wider;
+    }
+}
+
+/// The window `keep` bytes wide, from the job's retained output.
+fn wider_window(job_id: &str, keep: usize) -> Option<OutputWindow> {
+    let guard = store().lock().unwrap();
+    let job = guard.get(job_id)?;
+    let output = job.shared.output.lock().unwrap();
+    let raw = &output.tail;
+    let start = raw.len().saturating_sub(keep);
+    Some(OutputWindow {
+        bytes: raw[start..].to_vec(),
+    })
+}
+
+/// Wall-clock now, in unix milliseconds — what a person reads as "when".
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The order the ids are given out in: `bg-7` came before `bg-10`, and the
+/// table's own order has to say so (`HashMap` has none).
+fn job_order(job_id: &str) -> u64 {
+    job_id
+        .strip_prefix("bg-")
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(u64::MAX)
+}
+
 /// Accumulated RAW output bytes as a bounded tail plus the ABSOLUTE count ever appended, so
 /// a poll cursor keyed on the absolute offset survives front-drops. Decoding + terminal
 /// sanitizing is deferred to `poll` (reusing the foreground pipeline), and raw bytes mean a
@@ -122,6 +308,15 @@ struct Shared {
     /// The shell has exited but something it started still holds its output open. The
     /// job stays in the store — and `bash_kill` can still reach the tree — until it is gone.
     left_running: std::sync::atomic::AtomicBool,
+    /// The reader is winding down: it has stopped taking kills and will not
+    /// take any more.
+    ///
+    /// Set under the store lock, together with the drain of the kill queue —
+    /// so a drop either reaches a reader that will still take its kill, or
+    /// sees this and knows not to send one. Without it there is a window
+    /// between the reader's last look at the queue and its end, and a kill
+    /// sent into it is dropped with the reader.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -141,6 +336,10 @@ struct Job {
     /// The world the job was started in — `poll` decodes with *its* code page,
     /// not this machine's.
     world: Arc<dyn Shell>,
+    /// When it was started, in unix milliseconds — what a person reads as
+    /// "since". The [`Shared`] timestamp is a monotonic instant, which is the
+    /// right clock for measuring and the wrong one for showing.
+    started_at_ms: u64,
 }
 
 static STORE: OnceLock<Mutex<HashMap<String, Job>>> = OnceLock::new();
@@ -305,6 +504,7 @@ pub(crate) async fn start(
         git_auth_failure: std::sync::atomic::AtomicBool::new(false),
         known_failed_exit: std::sync::atomic::AtomicBool::new(false),
         left_running: std::sync::atomic::AtomicBool::new(false),
+        closing: std::sync::atomic::AtomicBool::new(false),
     });
     let (kill_tx, kill_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
@@ -326,6 +526,7 @@ pub(crate) async fn start(
             delivered: 0,
             kill: kill_tx,
             world: Arc::clone(world),
+            started_at_ms: unix_millis(),
         },
     );
     Ok(id)
@@ -338,7 +539,9 @@ pub(crate) async fn start(
 pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
     let mut guard = store().lock().unwrap();
     let job = guard.get_mut(job_id).ok_or_else(|| {
-        format!("bash_poll: no background job '{job_id}' (already finished-and-collected, or never started)")
+        format!(
+            "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
+        )
     })?;
     let (raw, new_delivered, truncated) = job.shared.output.lock().unwrap().since(job.delivered);
     job.delivered = new_delivered;
@@ -386,7 +589,9 @@ async fn wait_for_poll(
     let (shared, delivered) = {
         let guard = store().lock().unwrap();
         let job = guard.get(job_id).ok_or_else(|| {
-            format!("bash_poll: no background job '{job_id}' (already finished-and-collected, or never started)")
+            format!(
+                "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
+            )
         })?;
         (Arc::clone(&job.shared), job.delivered)
     };
@@ -488,13 +693,22 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
     let Some(job) = guard.get(job_id) else {
         return Err(format!("bash_kill: no background job '{job_id}'"));
     };
-    // The reader holds the receiving end for as long as anything of the job is alive, so a
-    // send that fails means there was nothing left to stop.
-    if job.kill.send(()).is_err() {
+    // The reader holds the receiving end for as long as it is alive, and it
+    // marks itself `closing` under this same lock at the moment it stops
+    // taking kills. So a send that succeeds means the reader will still take
+    // it; a reader that is already closing would leave the message in a queue
+    // nobody drains — so it is not sent at all, and the model is told the
+    // truth: nothing was signalled.
+    let closing = job.shared.closing.load(Ordering::Acquire);
+    if closing || job.kill.send(()).is_err() {
         let status = job.shared.status.lock().unwrap().clone();
+        // **Not "had already finished."** The reader may still be winding down
+        // while the shell is still running (`status: running`) — saying it had
+        // finished would contradict the very status printed beside it. What
+        // is true is that no signal could be delivered.
         return Ok(format!(
-            "Background job {job_id} (`{}`) had already finished ({}); nothing was running to \
-             stop. Poll it once more to collect its output.",
+            "Background job {job_id} (`{}`) could not be signalled ({}); nothing was signalled \
+             to it. Poll it once more to collect its output.",
             job.command,
             status_line(&status).trim_start_matches("status: ")
         ));
@@ -504,6 +718,139 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
          output.",
         job.command
     ))
+}
+
+/// The jobs in the store right now, oldest id first.
+///
+/// **The store is the authority.** A job that `bash_poll` collected is gone
+/// from it — the model took its output and there is nothing left to show. A
+/// job nobody collected is in it whatever the model did with it, including a
+/// job it was told to stop and never polled again.
+///
+/// The store is process-wide and knows no owner: a job started by a
+/// background *session* is in it too, next to the foreground's. That is the
+/// table's own truth, not a guess about who started what.
+///
+/// **No output.** The list is an index: [`job_detail`] is the only thing that
+/// decodes a job's output, so listing N jobs never touches their tails.
+pub fn list_jobs() -> Vec<JobInfo> {
+    // The store lock is the one every start/poll/kill waits on, so it is held
+    // for exactly what the answer needs and nothing else — no output is read
+    // here at all.
+    let mut jobs: Vec<JobInfo> = {
+        let guard = store().lock().unwrap();
+        guard
+            .iter()
+            .map(|(job_id, job)| JobInfo {
+                job_id: job_id.clone(),
+                command: job.command.clone(),
+                state: job.shared.status.lock().unwrap().clone().into(),
+                started_at_ms: job.started_at_ms,
+                left_running: job.shared.left_running(),
+                output_tail: String::new(),
+            })
+            .collect()
+    };
+    // The table is a hash map, which has no order of its own; the ids are
+    // handed out in sequence, so the sequence is the order.
+    jobs.sort_by_key(|job| job_order(&job.job_id));
+    jobs
+}
+
+/// One job, with its output.
+pub fn job_detail(job_id: &str) -> Option<JobInfo> {
+    // **One lock, one answer.** The metadata and the first output window are
+    // taken together: a poll can collect the job between two locks, and then
+    // the second read would find nothing while the first had already found
+    // the job — "there is a job, and it has no output", which is neither
+    // true nor useful. A later, wider window is a separate read, and there
+    // the job being gone is simply the end of the answer.
+    let (command, state, started_at_ms, left_running, world, first) = {
+        let guard = store().lock().unwrap();
+        let job = guard.get(job_id)?;
+        // Bind before the block ends: the tuple holds temporaries (the status
+        // and output guards), and as a tail expression they would outlive
+        // `guard`.
+        let taken = (
+            job.command.clone(),
+            job.shared.status.lock().unwrap().clone().into(),
+            job.started_at_ms,
+            job.shared.left_running(),
+            Arc::clone(&job.world),
+            {
+                let output = job.shared.output.lock().unwrap();
+                let raw = &output.tail;
+                let start = raw
+                    .len()
+                    .saturating_sub(tail_window_bytes(DETAIL_TAIL_CHARS));
+                OutputWindow {
+                    bytes: raw[start..].to_vec(),
+                }
+            },
+        );
+        taken
+    };
+    Some(JobInfo {
+        job_id: job_id.to_owned(),
+        command,
+        state,
+        started_at_ms,
+        left_running,
+        output_tail: tail_text(world.as_ref(), &first, job_id, DETAIL_TAIL_CHARS),
+    })
+}
+
+/// Throw a job away: signal the tree it started, and leave the store.
+///
+/// **Both halves, always.** A job that was only forgotten would keep its
+/// process running with nobody able to reach it; a job that was only stopped
+/// would stay in the list as a corpse until somebody polled it. So the signal
+/// goes first, and the entry goes with it.
+///
+/// The signal is a *signal*: the reader asks the process to stop, and the tree
+/// comes down on its own schedule. That is the same promise `bash_kill`
+/// makes, and the same one the local reaper keeps — the platform's job
+/// object / process group takes the rest of the tree with it.
+///
+/// **Not "both halves, or neither".** The entry leaves the store even when
+/// no signal went out — a job whose reader was already winding down has
+/// nothing left to reach, and the host cannot hold its entry hostage to a
+/// signal it is not going to send. What that drop reports is
+/// [`DropOutcome::AlreadyFinished`].
+///
+/// `None` means the store had no such job — there was nothing to drop.
+pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
+    let mut guard = store().lock().unwrap();
+    let job = guard.get(job_id)?;
+    // **The kill's own answer, and nothing else.**
+    //
+    // The reader holds the receiving end for as long as it is alive, so a
+    // send that succeeds means the reader was still there to take it — and it
+    // takes it, either in its main wait or in the drain it does afterwards,
+    // where a queued kill is picked up before the reader ends. A send that
+    // fails means the reader is gone: there was nothing left to stop, and
+    // nothing that could have stopped it.
+    //
+    // The reader marks itself `closing` under this same lock, at the moment
+    // it stops taking kills. So the two cannot cross: either the drop's
+    // message is in a queue the reader will still take, or the reader is
+    // already closing and the send goes nowhere.
+    //
+    // Reading `finished` to decide this would be a race: the reader sets it
+    // at the very end, so a drop could read `false` (something may still be
+    // running) and then send into a channel the reader has already closed —
+    // the kill is lost, the entry is gone, and the tree keeps running with
+    // nobody able to reach it.
+    let closing = job.shared.closing.load(Ordering::Acquire);
+    let stopped = !closing && job.kill.send(()).is_ok();
+    // The entry goes either way: a job that had already finished has nothing
+    // left running, and its output leaves with it.
+    guard.remove(job_id);
+    Some(if stopped {
+        DropOutcome::Dropped
+    } else {
+        DropOutcome::AlreadyFinished
+    })
 }
 
 /// Drain the process's output into `shared` until its pipes close. Arrival order across
@@ -621,6 +968,57 @@ async fn reader_task(
             }
         }
     }
+    // **A kill that arrived while we were draining was never consumed.**
+    // The drain is a window in which the reader is not looking at the kill
+    // channel: the message sits in the queue, the drain finishes, and the
+    // reader ends — dropping the message with it. Whoever sent it has
+    // already taken the job out of the table, so nothing else will ever look:
+    // the tree it meant to stop keeps running with nobody able to reach it.
+    //
+    // So the queue is drained here, before this reader ends. Every pending
+    // kill is applied — the tree goes down even though the shell already
+    // did. (One `try_recv` would take only the first: two drops of the same
+    // job, or a kill that arrived while the first was being applied, would
+    // leave the second in the queue for the next reader — and there is no
+    // next reader, because this one is the last.)
+    //
+    // **The queue is emptied, not one message taken.** `!killed` in the
+    // condition would stop after the first: a second pending kill would stay
+    // in the queue for a reader that will never come.
+    //
+    // **The store lock is held while this happens.** A drop takes the same
+    // lock to send its kill, so the two cannot cross: either the drop's
+    // message is in this queue and is taken here, or this reader has marked
+    // itself closing and the drop sees that and does not send. Without the
+    // lock there is a window between this reader's last look at the queue
+    // and its end, and a kill sent into it dies with the reader.
+    let mut pending_kill = false;
+    {
+        let guard = store().lock().unwrap();
+        guard
+            .get(&job_id)
+            .map(|job| job.shared.closing.store(true, Ordering::Release));
+        // The queue is emptied here, under the lock, so a drop cannot send
+        // into it in the middle. **The kill itself happens outside the
+        // lock** — holding a std mutex across an await would make this
+        // future un-`Send`, and the reader is spawned.
+        while kill_rx.try_recv().is_ok() {
+            pending_kill = true;
+        }
+    }
+    // A kill that arrived during the drain is applied to the **tree**, but it
+    // does not make the job "killed": the shell already exited on its own,
+    // and its exit code is a fact about how it ended. Turning `Exited(3)` into
+    // `Killed` would throw that fact away and tell the model the command was
+    // stopped when it was not — it failed.
+    //
+    // **It is still a kill that was asked for**, so the log says so: the
+    // `kill_requested` field is about the tree, not about the shell's state.
+    let mut tree_killed = killed;
+    if pending_kill && !killed {
+        tree_killed = true;
+        process.kill().await;
+    }
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);
     shared.finished.store(true, Ordering::Release);
@@ -631,7 +1029,7 @@ async fn reader_task(
         job_id = job_id.as_str(),
         job_elapsed_ms = (finished_at - shared.started_at).as_millis() as u64,
         post_exit_ms = (finished_at - exited_at).as_millis() as u64,
-        kill_requested = killed,
+        kill_requested = tree_killed,
         "background_job_finished"
     );
     // `process` drops here. A shell that was killed takes its tree with it through the
@@ -2330,3 +2728,418 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod output_experiment;
+
+/// The store's public face: the list, one job's detail, and the drop.
+///
+/// **Its own module, and not the one above.** That one is skipped on
+/// Windows (`not(target_os = "windows")`), so a test of the store's public
+/// API would never run on the machine most likely to have a background job
+/// running at all. These need no real shell — a scripted world stands in for
+/// a process — so they run everywhere.
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    /// A process that keeps running until it is told to stop.
+    struct Scripted {
+        chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Chunk>>,
+        /// The process itself is gone: `wait` returns, but the pipes it left
+        /// may still be open — which is the window the reader drains in.
+        exited: tokio_util::sync::CancellationToken,
+        /// Everything is closed: the pipes end too.
+        finish: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait]
+    impl Process for Scripted {
+        async fn next_chunk(&self) -> Option<Chunk> {
+            let mut chunks = self.chunks.lock().await;
+            tokio::select! {
+                _ = self.finish.cancelled() => None,
+                chunk = chunks.recv() => chunk,
+            }
+        }
+
+        async fn wait(&self) -> Result<Exit, String> {
+            tokio::select! {
+                _ = self.exited.cancelled() => {}
+                _ = self.finish.cancelled() => {}
+            }
+            Ok(Exit {
+                code: Some(0),
+                signal: None,
+            })
+        }
+
+        async fn kill(&self) {
+            self.exited.cancel();
+            self.finish.cancel();
+        }
+    }
+
+    struct ScriptedWorld(Arc<Scripted>);
+
+    #[async_trait]
+    impl Shell for ScriptedWorld {
+        fn describe(&self) -> String {
+            "scripted job".into()
+        }
+        async fn spawn(
+            &self,
+            _: &str,
+            _: &SpawnOptions,
+        ) -> Result<Arc<dyn Process>, crate::world::SpawnError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            working_dir: std::path::PathBuf::from("."),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            progress: atomcode_kernel::tool::ProgressSink::noop(),
+            requester: None,
+        }
+    }
+
+    /// A job that stays running, with a handle on its process.
+    async fn running_job(
+        command: &str,
+    ) -> (
+        String,
+        Arc<Scripted>,
+        tokio::sync::mpsc::UnboundedSender<Chunk>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let process = Arc::new(Scripted {
+            chunks: tokio::sync::Mutex::new(rx),
+            exited: tokio_util::sync::CancellationToken::new(),
+            finish: tokio_util::sync::CancellationToken::new(),
+        });
+        let world: Arc<dyn Shell> = Arc::new(ScriptedWorld(process.clone()));
+        let id = start(&world, command, &ctx()).await.unwrap();
+        (id, process, tx)
+    }
+
+    /// A started job is on the list, with what it is doing and what it was
+    /// told to run.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_started_job_is_listed_with_its_command_and_state() {
+        let (id, _process, _tx) = running_job("cargo build").await;
+        let job = list_jobs()
+            .into_iter()
+            .find(|job| job.job_id == id)
+            .expect("the job is on the list");
+        assert_eq!(job.command, "cargo build");
+        assert_eq!(job.state, JobState::Running);
+        assert!(job.started_at_ms > 0, "a job says when it started");
+    }
+
+    /// The list is in the order the ids were handed out — the table behind it
+    /// is a hash map, which has no order of its own.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_list_is_ordered_by_the_ids_the_jobs_were_given() {
+        let (first, _p, _t) = running_job("one").await;
+        let (second, _p, _t) = running_job("two").await;
+        let ids: Vec<String> = list_jobs().into_iter().map(|job| job.job_id).collect();
+        let at = |id: &str| {
+            ids.iter()
+                .position(|seen| seen == id)
+                .expect("the job is on the list")
+        };
+        assert!(at(&first) < at(&second), "the older id comes first");
+    }
+
+    /// A drop stops the tree and takes the job out of the list — both halves,
+    /// because a job that was only forgotten would keep its process running
+    /// with nobody able to reach it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_stops_its_process_and_takes_it_out_of_the_list() {
+        let (id, process, _tx) = running_job("npm run dev").await;
+        assert_eq!(drop_job(&id).unwrap(), DropOutcome::Dropped);
+        assert!(
+            !list_jobs().iter().any(|job| job.job_id == id),
+            "a dropped job is not on the list any more"
+        );
+        tokio::time::timeout(Duration::from_secs(5), process.finish.cancelled())
+            .await
+            .expect("the reader stops the process it was told to stop");
+    }
+
+    /// A job that was never there is said so, not silently accepted.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_that_is_not_there_says_so() {
+        assert!(drop_job("bg-never-started").is_none());
+    }
+
+    /// The window between the shell exiting and the reader finishing its
+    /// drain. Inside it, the job is not finished yet, so a drop must still go
+    /// out: a child of the job may still be running and holding the port
+    /// while the table says nothing about it.
+    ///
+    /// **The window is entered for real.** The process is gone but the pipes
+    /// it left are open, so the reader waits out its drain and then reports
+    /// that something is still running behind the shell — that is the state
+    /// the drop has to survive. The test waits for that report rather than
+    /// assuming it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_in_the_exit_window_still_stops_the_tree() {
+        let (id, process, _tx) = running_job("server &").await;
+        // The process is gone; the pipes it left are not.
+        process.exited.cancel();
+        // Let the reader reach its drain timeout and then move past it, so it
+        // reports the leftover. The order matters: the reader has to be
+        // waiting on the grace period before the clock moves, or the grace
+        // period starts after the clock has already gone past it.
+        for _ in 0..1_000 {
+            let (finished, left_running) = {
+                let guard = store().lock().unwrap();
+                let job = guard.get(&id).expect("the job is on the list");
+                (
+                    job.shared.finished.load(Ordering::Acquire),
+                    job.shared.left_running(),
+                )
+            };
+            if left_running {
+                assert!(!finished, "the reader has not finished: the window is open");
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(POST_EXIT_DRAIN_GRACE).await;
+        }
+        let left_running = store()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .expect("the job is on the list")
+            .shared
+            .left_running();
+        assert!(
+            left_running,
+            "the reader reported the leftover: the window is the one under test"
+        );
+        // The tree is still ours to stop, so the drop must still go out.
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::Dropped),
+            "the child is still running, so the tree is still ours to stop"
+        );
+        // And it really was stopped: the reader's kill reached the tree.
+        //
+        // **By polling, not by a timeout.** This test runs on a paused clock
+        // and has already moved that clock forward past the drain grace, so
+        // any wall-clock deadline here would already have expired. And the
+        // reader is on its own task: the kill is *queued* when `drop_job`
+        // returns, so the test has to let the reader pick it up before it can
+        // ask whether the tree was stopped.
+        for _ in 0..1_000 {
+            if process.finish.is_cancelled() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            process.finish.is_cancelled(),
+            "the kill reached the process it was told to stop"
+        );
+    }
+
+    /// A job the reader has finished with has nothing left running: nothing
+    /// to stop, and the entry leaves with its output.
+    ///
+    /// **The reader is the one that closes it.** The flag is set by the
+    /// reader at the end of its life, so the test lets the reader get there
+    /// rather than setting the flag by hand — a hand-set flag would go green
+    /// even if the reader stopped setting it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_finished_job_says_there_was_nothing_to_stop() {
+        let (id, process, _tx) = running_job("quick").await;
+        // Let the reader finish: the process is gone, and the reader winds
+        // down on its own.
+        process.finish.cancel();
+        for _ in 0..1_000 {
+            let (finished, closing) = {
+                let guard = store().lock().unwrap();
+                let job = guard.get(&id).expect("the job is on the list");
+                (
+                    job.shared.finished.load(Ordering::Acquire),
+                    job.shared.closing.load(Ordering::Acquire),
+                )
+            };
+            if finished && closing {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .closing
+                .load(Ordering::Acquire),
+            "the reader closed the job itself"
+        );
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::AlreadyFinished),
+            "there was nothing left to stop"
+        );
+    }
+
+    /// A job that left a child running still has something to stop.
+    ///
+    /// The shell is gone but the child it started still holds the pipe, so the
+    /// reader is still alive and still listening for the kill — the tree is
+    /// still ours to stop, and a drop must say so.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_that_left_a_child_running_still_stops_the_tree() {
+        let (id, process, _tx) = running_job("server &").await;
+        // The shell is gone; the pipes it left are not.
+        process.exited.cancel();
+        for _ in 0..1_000 {
+            let left_running = store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .left_running();
+            if left_running {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(POST_EXIT_DRAIN_GRACE).await;
+        }
+        assert!(
+            store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .left_running(),
+            "the reader reported the leftover"
+        );
+        // The reader is alive, so the kill reaches it: something was still
+        // running, and something was stopped.
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::Dropped),
+            "the child is still running, so the tree is still ours to stop"
+        );
+    }
+
+    /// The detail is the tail of what the job wrote, and the tail is
+    /// **characters**, not bytes: a window that held escape sequences decodes
+    /// to fewer characters than its length suggests, and the window widens
+    /// until there are enough of them.
+    ///
+    /// The fixture is escape-dense on purpose — that is the case the widening
+    /// exists for. **The escapes come after the words**: the window is taken
+    /// from the end, so a window full of escapes is what it sees first, and
+    /// only widening brings the words back into it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_detail_gives_the_last_characters_even_through_escapes() {
+        let (id, _process, tx) = running_job("noisy").await;
+        // Words first, then a long run of escape sequences: they decode to
+        // nothing, so the window that holds them decodes to far fewer
+        // characters than the tail asked for.
+        let words = "写".repeat(DETAIL_TAIL_CHARS + 100);
+        let mut noise = String::new();
+        for _ in 0..20_000 {
+            noise.push_str("\x1b[31m");
+        }
+        tx.send(Chunk::Stdout(format!("{words}{noise}").into_bytes()))
+            .unwrap();
+        wait_for_output(&id).await;
+        let detail = job_detail(&id).expect("the job is there");
+        assert_eq!(
+            detail.output_tail.chars().count(),
+            DETAIL_TAIL_CHARS,
+            "the tail is the last {DETAIL_TAIL_CHARS} characters"
+        );
+        assert!(
+            detail.output_tail.chars().all(|c| c == '写'),
+            "and they are the job's own words, not escape sequences: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
+        );
+    }
+
+    /// Wait until the reader has taken the output the test sent.
+    ///
+    /// **Not a single `yield_now`, and not the function under test.** The
+    /// reader runs on its own task, so how far the test has yielded when the
+    /// chunk lands is the scheduler's business — and asking `job_detail`
+    /// whether the output is there would be asking the very function this
+    /// file is testing. This waits for the *buffer* to hold the bytes, which
+    /// is the fact the reader produces.
+    async fn wait_for_output(id: &str) {
+        for _ in 0..1_000 {
+            let taken = {
+                let guard = store().lock().unwrap();
+                guard
+                    .get(id)
+                    .map(|job| job.shared.output.lock().unwrap().total)
+                    .unwrap_or(0)
+            };
+            if taken > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the reader never took the output");
+    }
+
+    /// The list is an index and carries no output; the detail is where a
+    /// job's tail is decoded — which is the reason a person asks about one job
+    /// rather than the list.
+    ///
+    /// **The fixture is not ASCII.** A tail taken on a byte boundary would cut
+    /// a multi-byte character in half, so the count that matters is the
+    /// character count, not the byte count — and only a fixture that is wider
+    /// than one byte per character can tell the two apart.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_list_carries_no_output_and_the_detail_does() {
+        let (id, _process, tx) = running_job("tail -f log").await;
+        // Three bytes per character: a byte-count assertion would pass on a
+        // tail that had been cut mid-character.
+        let long = "写".repeat(DETAIL_TAIL_CHARS + 4000);
+        tx.send(Chunk::Stdout(long.as_bytes().to_vec())).unwrap();
+        wait_for_output(&id).await;
+        let listed = list_jobs()
+            .into_iter()
+            .find(|job| job.job_id == id)
+            .expect("the job is on the list");
+        let detail = job_detail(&id).expect("the job is there");
+        assert!(
+            listed.output_tail.is_empty(),
+            "the list does not decode output"
+        );
+        assert_eq!(
+            detail.output_tail.chars().count(),
+            DETAIL_TAIL_CHARS,
+            "the detail gives the last {DETAIL_TAIL_CHARS} characters"
+        );
+        assert!(
+            detail.output_tail.chars().all(|c| c == '写'),
+            "and it is whole characters, not halves: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
+        );
+        assert!(
+            !detail.output_tail.starts_with('\u{FFFD}'),
+            "and no fragment of a cut character leads it: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
+        );
+        // The tail is the *end* of what the job wrote — not just any
+        // `DETAIL_TAIL_CHARS` characters. The fixture wrote more than that,
+        // so the answer must be the last ones.
+        assert_eq!(
+            detail.output_tail,
+            "写".repeat(DETAIL_TAIL_CHARS),
+            "and it is the tail of what landed"
+        );
+    }
+}

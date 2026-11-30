@@ -149,7 +149,8 @@ unsafe fn detach_child_from_controlling_tty() {
 /// `detach_child_from_controlling_tty`) without widening their visibility.
 pub(crate) mod background;
 pub use background::{
-    observe_completion, BackgroundCompletion, BashKillTool, BashPollTool, BashStartTool,
+    drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
+    BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
 
 /// `bash`, run in whichever execution world it was handed.

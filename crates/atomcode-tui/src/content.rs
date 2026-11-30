@@ -3472,6 +3472,59 @@ pub fn clock_of(at_ms: u64) -> Option<String> {
         .map(|t| t.format("%H:%M").to_string())
 }
 
+/// A stamp as the local wall clock reads it, with the date when the date is
+/// what tells two moments apart.
+///
+/// `clock_of` answers "what time", and a `HH:MM` is enough for a turn that
+/// ended minutes ago. It is not enough for a job that started yesterday: read
+/// as a bare `HH:MM`, yesterday's afternoon reads as today's afternoon, and
+/// the person cannot tell a job that has been running for a day from one that
+/// started an hour ago.
+///
+/// So the date joins the time whenever the two are not the same day — the
+/// same shape the session list already uses for its own timestamps.
+pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
+    // **A clock that cannot be read is not the epoch.** Falling back to 0 would
+    // compare the stamp against 1970 and call every job "another day" — the
+    // date would then be wrong for everything, and wrong silently. Without a
+    // "now" there is no day to compare against, so there is no date to add.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_millis() as u64)?;
+    clock_of_with_date_against(at_ms, now)
+}
+
+/// [`clock_of_with_date`] against an explicit "now".
+///
+/// The day a stamp belongs to is decided by comparison, so the comparison
+/// needs a moment to compare against. Taking it as an argument is what makes
+/// both branches testable: a test can say "this stamp is on the same day as
+/// this moment" without the answer changing when the test happens to run —
+/// which is what a stamp taken at 23:59:59.999 and compared a millisecond
+/// later would otherwise do.
+pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
+    use chrono::TimeZone;
+    // **Both moments have to be real.** A zero means "no time recorded" — for
+    // the stamp that is the host never said; for the comparison it is a clock
+    // that could not be read, and comparing against 1970 would call every
+    // stamp "another day".
+    if at_ms == 0 || now_ms == 0 {
+        return None;
+    }
+    let stamp = chrono::Local
+        .timestamp_millis_opt(i64::try_from(at_ms).ok()?)
+        .single()?;
+    let now = chrono::Local
+        .timestamp_millis_opt(i64::try_from(now_ms).ok()?)
+        .single()?;
+    if stamp.date_naive() == now.date_naive() {
+        Some(stamp.format("%H:%M").to_string())
+    } else {
+        Some(stamp.format("%m-%d %H:%M").to_string())
+    }
+}
+
 /// What one turn cost, as its own facts recorded it.
 ///
 /// Folded by whoever owns those facts and handed here as a value: the block
@@ -3943,6 +3996,76 @@ impl Content for TurnEndBlock {
 
 #[cfg(test)]
 mod tests {
+    /// A stamp from another day says which day: a bare `HH:MM` would read
+    /// yesterday's afternoon as today's.
+    ///
+    /// **The comparison moment is given, not taken.** A stamp read from the
+    /// clock and compared against a second reading of the clock would fall
+    /// across local midnight now and then, and the test would go red for a
+    /// reason that has nothing to do with what it checks.
+    #[test]
+    fn a_stamp_from_another_day_carries_the_date() {
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let yesterday = noon - chrono::Duration::days(1);
+        let at = yesterday.timestamp_millis() as u64;
+        let now = noon.timestamp_millis() as u64;
+        let said = super::clock_of_with_date_against(at, now).expect("a real stamp reads");
+        assert!(
+            said.contains(&yesterday.format("%m-%d").to_string()),
+            "the date is what tells two moments apart: {said}"
+        );
+        assert!(
+            said.ends_with(&yesterday.format("%H:%M").to_string()),
+            "{said}"
+        );
+    }
+
+    /// Today's stamp keeps the bare time — the date would be noise.
+    #[test]
+    fn a_stamp_from_today_is_just_the_time() {
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let at = noon.timestamp_millis() as u64;
+        assert_eq!(
+            super::clock_of_with_date_against(at, at),
+            super::clock_of(at),
+            "same day, same reading"
+        );
+    }
+
+    /// A stamp that carried no time reads as no time, in both helpers.
+    #[test]
+    fn a_stamp_with_no_time_reads_as_no_time() {
+        assert_eq!(super::clock_of_with_date(0), None);
+        assert_eq!(super::clock_of(0), None);
+    }
+
+    /// A clock that could not be read is not the epoch.
+    ///
+    /// `now == 0` means "no now" — comparing a stamp against 1970 would call
+    /// every job "another day", and the date would be wrong for all of them,
+    /// silently.
+    #[test]
+    fn a_comparison_against_no_clock_reads_as_no_date() {
+        let stamp = 1_758_000_000_000;
+        assert_eq!(
+            super::clock_of_with_date_against(stamp, 0),
+            None,
+            "no clock to compare against means no date to add"
+        );
+    }
+
     #[test]
     fn flatten_matches_whitespace_join_for_empty_and_unicode_input() {
         let pieces = [

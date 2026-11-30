@@ -10,7 +10,7 @@
 
 use crate::bg::{BgView, Group, Panel};
 use crate::frame::{Line, Span, Style};
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use crate::module::{Height, View};
 use crate::modules::chrome::{box_edge, caret_spans, pad_to, panel_edge};
 use crate::moment::{Moment, Viewport};
@@ -283,7 +283,7 @@ fn input_line(view: &BgView, panel: &Panel, w: usize, caps: crate::caps::Caps) -
         let left = w.saturating_sub(spans.iter().map(Span::width).sum());
         spans.push(Span::styled(
             width::take_width(
-                &format!("{} ", t(Msg::BgReplyTo { title: &title })),
+                &format!("{} ", t_verbatim(Msg::BgReplyTo { title: &title })),
                 left.saturating_sub(8),
             ),
             theme::fg(Role::Warning),

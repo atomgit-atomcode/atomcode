@@ -102,6 +102,40 @@ pub fn contribute_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
     let _ = ctx.effect(move || prompts.remove(&id));
 }
 
+/// What the person is told about the background jobs the shell row creates.
+///
+/// **Shared by both rows that mount the trio** — the local `tool-bash` and the
+/// world-routed `tool-bash-world`. They create the same job table either way
+/// (the store is process-wide), so a tree that swaps one row for the other
+/// must not lose what the person can do with the jobs that row leaves behind:
+/// a description that vanished with a row is a description the model no
+/// longer has.
+pub(super) const BACKGROUND_JOBS_ADVICE: &str =
+    "BACKGROUND JOBS — the shell commands meant to keep running go through \
+     `bash_start`, and the person can see them without asking you: the TUI's `/work` lists the \
+     jobs it still holds, `/work see <job>` reads one of them, and `/work drop <job>` stops it and \
+     forgets it. The drop stops the process tree it can reach — one that broke out of that tree \
+     may keep running. Other frontends have no `/work` yet, so do not tell the person to type it \
+     there. The list is the host's, so a job another session started is in it too. Say the job id \
+     when you report on one — the person reads it there.";
+
+/// The same advice for a tree that has no `bash_start`.
+///
+/// **It does not name the tool.** A config can narrow the catalog down so
+/// that the tool is gone, and telling the model to use a tool that is not
+/// there is worse than saying nothing: it will try, fail, and report the
+/// failure as the tool's fault. What is left is still true — the person can
+/// see and stop the jobs the shell left behind.
+pub(super) const BACKGROUND_JOBS_ADVICE_WITHOUT_START: &str =
+    "BACKGROUND JOBS — a shell command meant to keep running is one the shell \
+     leaves running on purpose, and the person can see those jobs without asking \
+     you: the TUI's `/work` lists the jobs it still holds, `/work see <job>` reads \
+     one of them, and `/work drop <job>` stops it and forgets it. The drop stops \
+     the process tree it can reach — one that broke out of that tree may keep \
+     running. Other frontends have no `/work` yet, so do not tell the person to \
+     type it there. The list is the host's, so a job another session started is in \
+     it too. Say the job id when you report on one — the person reads it there.";
+
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {
     /// Whether `read_file` may hand an image back as a picture. A model-capability
@@ -214,7 +248,9 @@ impl Plugin for BashToolPlugin {
         &["product-dirs", "tools"]
     }
     fn uses(&self) -> &'static [&'static str] {
-        &["output-artifacts"]
+        // `operations` is where this row tells `describe_self` that the
+        // person has a way to see and stop the background jobs it creates.
+        &["output-artifacts", "operations"]
     }
     fn description(&self) -> &'static str {
         "shell execution"
@@ -268,7 +304,63 @@ impl Plugin for BashToolPlugin {
              finishes. Preserve the original build/test exit status; output-filtering or \
              status-printing wrappers can hide failures.",
         );
+        // The person has a way to see and stop these jobs without asking you:
+        // `/work` lists what the host still holds, `/work see <job>` reads
+        // one, and `/work drop <job>` stops it and forgets it. Said here
+        // because this row is the one that creates the jobs — a model that
+        // does not know can leave a dev server running with no way for the
+        // person to reach it.
+        //
+        // **Its own topic id, and its own row's id.** `describe_self` keys
+        // these by id and takes one away with the row that wrote it, so two
+        // rows under one id tie their lifetimes together: whichever leaves
+        // first takes the other's words with it (`docs/adr/0019`). The row id
+        // is the id — as it is everywhere else in this file.
+        //
+        // **Both rows say this when both are mounted.** They are twins that
+        // claim the same tool names, so the catalog refuses the second one in
+        // an ordinary tree — but a tree that narrows the catalog can mount
+        // both, and then both register, under their own topics. That is why
+        // the topics differ and the text does not: each row says the same
+        // thing about the same shared table, and each takes its own words
+        // away when it goes.
+        //
+        // **The advice names the tools this tree actually has.** A config
+        // that narrows the catalog can leave `bash_start` out, and telling the
+        // model to use a tool that is not there is worse than saying nothing:
+        // it will try, fail, and report the failure as the tool's.
+        crate::plugins::self_knowledge::describes(
+            ctx,
+            "tool-bash",
+            52,
+            &background_jobs_advice(ctx),
+        );
         Ok(())
+    }
+}
+
+/// The background-jobs advice, with the tools this tree actually has.
+///
+/// `bash_start` is what starts a job that keeps running, so the advice that
+/// says "a job is a `bash_start` job" is only true when the tree has it.
+pub(super) fn background_jobs_advice(ctx: &Context) -> String {
+    let has_start = ctx
+        .service::<ToolsSvc>()
+        .is_some_and(|tools| tools.get("bash_start").is_some());
+    background_jobs_advice_for(has_start)
+}
+
+/// The advice for a tree that has `bash_start`, or one that does not.
+///
+/// **The two texts differ in one thing: the tool they name.** The variant
+/// without `bash_start` does not mention it, because a model told to use a
+/// tool that is not there will try, fail, and report the failure as the
+/// tool's fault.
+fn background_jobs_advice_for(has_start: bool) -> String {
+    if has_start {
+        BACKGROUND_JOBS_ADVICE.to_owned()
+    } else {
+        BACKGROUND_JOBS_ADVICE_WITHOUT_START.to_owned()
     }
 }
 
@@ -362,4 +454,35 @@ pub(super) fn shell_execution_observer(
         }
     }
     Arc::new(Observer(ctx.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The advice names the tool the tree has.
+    ///
+    /// A model told to use a tool that is not there will try, fail, and
+    /// report the failure as the tool's — so the variant without
+    /// `bash_start` must not mention it at all.
+    #[test]
+    fn the_advice_names_the_tool_the_tree_actually_has() {
+        let with = background_jobs_advice_for(true);
+        assert!(
+            with.contains("bash_start"),
+            "a tree with the tool names it: {with}"
+        );
+
+        let without = background_jobs_advice_for(false);
+        assert!(
+            !without.contains("bash_start"),
+            "a tree without it must not name it: {without}"
+        );
+        // The rest is the same advice — the person can still see and stop the
+        // jobs either way.
+        assert!(
+            without.contains("/work"),
+            "and it still says how the person sees them: {without}"
+        );
+    }
 }
