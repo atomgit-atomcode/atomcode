@@ -8775,6 +8775,12 @@ mod tests {
     /// The screen says so in its own language. The host's English sentence
     /// would otherwise land here verbatim — and a person reading a Chinese
     /// screen would be told about it in English.
+    ///
+    /// **The id carries a placeholder-shaped text on purpose.** `t` and
+    /// `t_verbatim` differ on exactly this: `t` fills the build's own
+    /// placeholders, `t_verbatim` leaves them. The screen renders this
+    /// sentence verbatim, so an id that came back filled in would mean the
+    /// screen had rewritten what the job was called.
     #[tokio::test]
     async fn work_drop_says_when_the_job_was_kept() {
         let host = Arc::new(Recording::default());
@@ -8782,14 +8788,26 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(Err(HostError::BackgroundJobKept {
-                job_id: "bg-4".into(),
+                job_id: "bg-{user_dir}".into(),
             }));
         let (app, _client, all) = following(&host);
         let said = match all.dispatch("/work drop bg-4", &app.context()).await {
             Outcome::Refused(said) => said,
             other => panic!("{other:?}"),
         };
-        assert_eq!(said, t(Msg::WorkKept { job_id: "bg-4" }));
+        // **`t_verbatim`, not `t`.** The screen renders this sentence
+        // verbatim, so the assertion reads it the same way — and the
+        // placeholder-shaped id makes the difference visible.
+        assert_eq!(
+            said,
+            t_verbatim(Msg::WorkKept {
+                job_id: "bg-{user_dir}"
+            })
+        );
+        assert!(
+            said.contains("{user_dir}"),
+            "the id's own braces are not replaced: {said}"
+        );
     }
 
     /// `/work` and `/bg` are different things, so the menu must not offer one
