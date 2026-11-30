@@ -20,8 +20,6 @@ use atomcode_schedule::os::InstallState;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const AGENT_NAME: &str = "webui";
-
 /// Environment the service starts with, besides [`HOME_ENV`] (always set to
 /// the product directory the installer used). A login agent on macOS/Linux
 /// gets a bare `PATH`, which would leave the agent's shell without the user's
@@ -73,6 +71,24 @@ pub fn home_of(binary: &Path) -> Option<PathBuf> {
     (bin.file_name()? == "bin" && service.file_name()? == "service")
         .then(|| service.parent().map(Path::to_path_buf))
         .flatten()
+}
+
+/// The login item of this product directory: `webui-<hash of the directory>`.
+/// The lock, the binary and the token all live in the product directory, so
+/// the login item is named after it too; installs for two directories never
+/// touch each other's. (Two on the same port: the second one's port check
+/// refuses.)
+fn agent_name() -> String {
+    use sha2::{Digest, Sha256};
+    let user = user_dir();
+    let user = std::fs::canonicalize(&user).unwrap_or(user);
+    let digest = Sha256::digest(user.to_string_lossy().as_bytes());
+    let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("webui-{short}")
+}
+
+fn agent() -> anyhow::Result<Box<dyn login_agent::LoginAgent + Send + Sync>> {
+    login_agent::current(&agent_name())
 }
 
 fn lock_path() -> PathBuf {
@@ -482,17 +498,24 @@ fn running_the_copy(current: &Path) -> bool {
 
 /// What a reinstall replaced, to put back if the new service does not come up.
 struct Previous {
-    port: u16,
+    /// The port in `webui.json`, if there was one.
+    port: Option<u16>,
     /// Whether the previous binary was moved to [`backup_path`]. Not when
     /// the installer runs from the copy itself: then it is unchanged.
     binary_kept: bool,
+    /// The login item as it was registered ([`LoginAgent::saved`]). Put back
+    /// verbatim: an older binary may need arguments this version no longer
+    /// writes.
+    ///
+    /// [`LoginAgent::saved`]: login_agent::LoginAgent::saved
+    login_item: Option<String>,
 }
 
 /// Register the service on `port` and start it. Blocking.
 fn register(port: u16) -> anyhow::Result<()> {
     let program = place_binary()?;
     write_installed(port)?;
-    login_agent::current(AGENT_NAME)?.install(&agent_spec(program.clone(), port))?;
+    agent()?.install(&agent_spec(program.clone(), port))?;
     if cfg!(windows) {
         spawn_resident(&program, port, &user_dir())?;
     }
@@ -518,7 +541,7 @@ async fn roll_back(port: u16, previous: Option<Previous>) -> String {
     stop(port).await;
     let restored = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u16>> {
         end_service_processes()?;
-        let agent = login_agent::current(AGENT_NAME)?;
+        let agent = agent()?;
         let Some(previous) = previous else {
             agent.uninstall()?;
             match std::fs::remove_dir_all(service_dir()) {
@@ -531,18 +554,29 @@ async fn roll_back(port: u16, previous: Option<Previous>) -> String {
         if previous.binary_kept {
             std::fs::rename(backup_path(), binary_path())?;
         }
-        write_installed(previous.port)?;
-        agent.install(&agent_spec(binary_path(), previous.port))?;
-        if cfg!(windows) {
-            spawn_resident(&binary_path(), previous.port, &user_dir())?;
+        match previous.port {
+            Some(port) => write_installed(port)?,
+            None => match std::fs::remove_file(config_path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            },
         }
-        Ok(Some(previous.port))
+        match &previous.login_item {
+            Some(item) => agent.restore(item)?,
+            None => agent.uninstall()?,
+        }
+        if let (true, Some(port), Some(_)) = (cfg!(windows), previous.port, &previous.login_item) {
+            // A `Run` entry only runs at the next logon; start it now.
+            spawn_resident(&binary_path(), port, &user_dir())?;
+        }
+        Ok(previous.login_item.as_ref().and(previous.port))
     })
     .await
     .map_err(anyhow::Error::new)
     .and_then(|r| r);
     match restored {
-        Ok(None) => "已撤销本次安装。".to_string(),
+        Ok(None) => "已撤销本次安装，恢复到安装前的状态。".to_string(),
         Ok(Some(old)) if ready(old).await.is_some() => {
             format!("已恢复原来端口 {old} 上的常驻服务。")
         }
@@ -564,6 +598,12 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     }
     let _lock = lock_operation()?;
     let previous_port = installed_port();
+    // Taken before anything changes, so a failure can put it back as it was.
+    let login_item = tokio::task::spawn_blocking(|| agent()?.saved())
+        .await
+        .map_err(anyhow::Error::new)
+        .and_then(|r| r)
+        .map_err(|error| error.context("读取现有的登录项失败，未做任何改动"))?;
     // Check the port before touching the running service: a reinstall that
     // cannot bind would otherwise have stopped the old one for nothing.
     let target_is_resident = discover(port).await.is_some();
@@ -582,19 +622,22 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
         stop(port).await;
     }
     let had_binary = binary_path().is_file();
+    let existed = previous_port.is_some() || login_item.is_some();
+    let saved_item = login_item.clone();
     let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Previous>> {
         end_service_processes()?;
-        let Some(old) = previous_port else {
+        if !existed {
             return Ok(None);
-        };
+        }
         let current = std::env::current_exe()?;
         let binary_kept = had_binary && !running_the_copy(&current);
         if binary_kept {
             std::fs::rename(binary_path(), backup_path())?;
         }
         Ok(Some(Previous {
-            port: old,
+            port: previous_port,
             binary_kept,
+            login_item: saved_item,
         }))
     })
     .await
@@ -604,15 +647,15 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
         Ok(previous) => previous,
         Err(error) => {
             // The binary was not moved; bring the old service back up as it was.
-            let note = match previous_port {
-                Some(old) => {
-                    let unchanged = Previous {
-                        port: old,
-                        binary_kept: false,
-                    };
-                    roll_back(old, Some(unchanged)).await
-                }
-                None => String::new(),
+            let note = if existed {
+                let unchanged = Previous {
+                    port: previous_port,
+                    binary_kept: false,
+                    login_item,
+                };
+                roll_back(previous_port.unwrap_or(port), Some(unchanged)).await
+            } else {
+                String::new()
             };
             return Err(error.context(format!("WebUI 常驻服务安装失败。{note}")));
         }
@@ -654,12 +697,10 @@ pub async fn uninstall() -> anyhow::Result<String> {
     // Unregister first: a service manager would restart a server killed
     // under it, and on macOS/Linux unregistering also stops it. A failure is
     // reported at the end; the server and its files are removed regardless.
-    let unregistered = tokio::task::spawn_blocking(|| {
-        login_agent::current(AGENT_NAME).and_then(|agent| agent.uninstall())
-    })
-    .await
-    .map_err(anyhow::Error::new)
-    .and_then(|r| r);
+    let unregistered = tokio::task::spawn_blocking(|| agent().and_then(|agent| agent.uninstall()))
+        .await
+        .map_err(anyhow::Error::new)
+        .and_then(|r| r);
     stop(port).await;
     let dir = service_dir();
     tokio::task::spawn_blocking(end_service_processes)
@@ -698,10 +739,9 @@ pub async fn uninstall() -> anyhow::Result<String> {
 
 /// `atomcode webui --service-status` for the server on `port`.
 pub async fn status(port: u16) -> String {
-    let state =
-        tokio::task::spawn_blocking(|| login_agent::current(AGENT_NAME).map(|a| a.status()))
-            .await
-            .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
+    let state = tokio::task::spawn_blocking(|| agent().map(|a| a.status()))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
     let registered = match state {
         Ok(InstallState::Installed) => "已注册".to_string(),
         Ok(InstallState::Missing) => "未注册".to_string(),
@@ -723,23 +763,20 @@ pub async fn status(port: u16) -> String {
     )
 }
 
-/// For `atomcode uninstall`: remove the service if there is one. Quiet when
-/// there is nothing to remove.
-pub async fn remove_if_installed() -> Option<String> {
-    let registered = tokio::task::spawn_blocking(|| {
-        login_agent::current(AGENT_NAME)
-            .map(|a| a.status() != InstallState::Missing)
-            .unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false);
+/// For `atomcode uninstall`: remove the service if there is one. `Ok(None)`
+/// when there is nothing to remove. An error means the service may still be
+/// registered or running; the caller must not go on deleting the binary and
+/// data under it.
+pub async fn remove_if_installed() -> anyhow::Result<Option<String>> {
+    let registered =
+        tokio::task::spawn_blocking(|| agent().map(|a| a.status() != InstallState::Missing))
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|r| r)?;
     if !registered && !service_dir().exists() {
-        return None;
+        return Ok(None);
     }
-    Some(match uninstall().await {
-        Ok(message) => message,
-        Err(error) => format!("WebUI 常驻服务未能完全卸载：{error:#}"),
-    })
+    uninstall().await.map(Some)
 }
 
 #[cfg(test)]
@@ -839,6 +876,16 @@ mod tests {
         let spec = agent_spec(PathBuf::from("/x/atomcode"), 13457);
         let user = user_dir().to_string_lossy().into_owned();
         assert!(spec.env.contains(&(HOME_ENV.to_string(), user)));
+    }
+
+    #[test]
+    fn the_login_item_is_named_after_the_product_directory() {
+        let name = agent_name();
+        assert!(
+            name.starts_with("webui-") && name.len() == "webui-".len() + 8,
+            "{name}"
+        );
+        assert_eq!(name, agent_name(), "stable for the same directory");
     }
 
     #[test]

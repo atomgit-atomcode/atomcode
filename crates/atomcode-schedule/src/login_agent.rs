@@ -38,6 +38,15 @@ pub struct AgentSpec {
 pub trait LoginAgent {
     /// Register the agent and (re)start it, so a reinstall runs the new spec.
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()>;
+    /// The registration exactly as the OS holds it (the plist, the unit
+    /// file, the `Run` value), or `None` when not registered. A failed
+    /// reinstall puts this back with [`Self::restore`] instead of rebuilding
+    /// it from the current version's spec, which an older binary may not
+    /// understand.
+    fn saved(&self) -> anyhow::Result<Option<String>>;
+    /// Register exactly `saved`, as returned by [`Self::saved`], and
+    /// (re)start it.
+    fn restore(&self, saved: &str) -> anyhow::Result<()>;
     /// Stop the agent and remove its registration. Not registered is success.
     fn uninstall(&self) -> anyhow::Result<()>;
     fn status(&self) -> InstallState;
@@ -120,9 +129,21 @@ impl LaunchAgent {
 #[cfg(any(test, target_os = "macos"))]
 impl LoginAgent for LaunchAgent {
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
+        self.restore(&Self::render_plist(&self.label(), spec))
+    }
+
+    fn saved(&self) -> anyhow::Result<Option<String>> {
+        match std::fs::read_to_string(self.plist_path()) {
+            Ok(plist) => Ok(Some(plist)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn restore(&self, saved: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.plist_path();
-        std::fs::write(&path, Self::render_plist(&self.label(), spec))?;
+        std::fs::write(&path, saved)?;
         let target = format!("gui/{}/{}", get_uid(), self.label());
         // Unloading stops a running copy; not loaded is fine.
         let _ = self
@@ -249,8 +270,20 @@ impl SystemdUserService {
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 impl LoginAgent for SystemdUserService {
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
+        self.restore(&Self::render_unit(&self.name, spec))
+    }
+
+    fn saved(&self) -> anyhow::Result<Option<String>> {
+        match std::fs::read_to_string(self.unit_path()) {
+            Ok(unit) => Ok(Some(unit)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn restore(&self, saved: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.root)?;
-        std::fs::write(self.unit_path(), Self::render_unit(&self.name, spec))?;
+        std::fs::write(self.unit_path(), saved)?;
         let unit = self.unit_name();
         self.systemctl(&["daemon-reload"])?;
         self.systemctl(&["enable", &unit])?;
@@ -302,6 +335,17 @@ impl RunKey {
         format!("AtomCode-{}", self.name)
     }
 
+    /// The data of `name` in `reg query` output, a line such as
+    /// `    AtomCode-webui    REG_SZ    "C:\…\atomcode.exe" webui`. The type
+    /// token is not translated, so this does not depend on the system language.
+    fn value_from_query(stdout: &str, name: &str) -> Option<String> {
+        stdout.lines().find_map(|line| {
+            let rest = line.trim_start().strip_prefix(name)?;
+            let (_, data) = rest.split_once("REG_SZ")?;
+            Some(data.trim().to_string())
+        })
+    }
+
     /// Windows reads at most this many characters of a `Run` value.
     const MAX_COMMAND_LINE: usize = 260;
 
@@ -327,7 +371,30 @@ impl LoginAgent for RunKey {
     /// Registers the entry only. Starting it now is the installer's job: the
     /// key is read at logon and there is no service manager to ask.
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
-        let command = Self::command_line(spec);
+        self.restore(&Self::command_line(spec))
+    }
+
+    fn saved(&self) -> anyhow::Result<Option<String>> {
+        let args = [
+            "query".to_string(),
+            Self::KEY.to_string(),
+            "/v".to_string(),
+            self.value_name(),
+        ];
+        let output = self.runner.run("reg", &args)?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        if !output.status.success() {
+            anyhow::bail!("reg: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        Self::value_from_query(&String::from_utf8_lossy(&output.stdout), &self.value_name())
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("reg query 的输出里没有 {}", self.value_name()))
+    }
+
+    fn restore(&self, command: &str) -> anyhow::Result<()> {
+        let command = command.to_string();
         let length = command.chars().count();
         if length > Self::MAX_COMMAND_LINE {
             anyhow::bail!(
@@ -564,6 +631,34 @@ mod tests {
         assert_eq!(
             line,
             r#""C:\Users\A B\atomcode.exe" webui --resident-launch "a b""#
+        );
+    }
+
+    #[test]
+    fn a_saved_run_value_reads_back_from_reg_query() {
+        let stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    \
+                      AtomCode-webui-1a2b    REG_SZ    \"C:\\A B\\atomcode.exe\" webui --resident-home \"C:\\h\"\r\n\r\n";
+        assert_eq!(
+            RunKey::value_from_query(stdout, "AtomCode-webui-1a2b").as_deref(),
+            Some(r#""C:\A B\atomcode.exe" webui --resident-home "C:\h""#)
+        );
+        assert_eq!(RunKey::value_from_query(stdout, "AtomCode-other"), None);
+    }
+
+    #[test]
+    fn a_saved_launch_agent_is_restored_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(Recorder::default());
+        let agent = LaunchAgent {
+            root: dir.path().to_path_buf(),
+            name: "webui".into(),
+            runner,
+        };
+        assert_eq!(agent.saved().unwrap(), None);
+        agent.restore("<plist>old version</plist>").unwrap();
+        assert_eq!(
+            agent.saved().unwrap().as_deref(),
+            Some("<plist>old version</plist>")
         );
     }
 

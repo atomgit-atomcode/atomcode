@@ -224,6 +224,17 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
   - **首装回滚如实报告**：注销登录项或删目录失败不再被吞掉，而是报「撤销时出错」并提示手动清理。
   - **`Run` 值长度**：Windows 只读 `Run` 值的前 260 个字符。去掉 `--resident-home`，参数只在含空格
     时加引号；命令仍超过 260 字符就拒绝安装，不写进注册表。
+- **第四轮审查的修正**：
+  - **登录项按产品目录命名**：原来登录项名固定为 `webui`（每个系统用户一个），锁和文件却随
+    `ATOMCODE_HOME` 变，两个配置目录能各拿各的锁去改同一个登录项，用 B 卸载会注销 A 的服务。
+    现在登录项名是 `webui-<产品目录规范路径 SHA-256 前 8 位>`（`com.atomcode.webui-…` /
+    `atomcode-webui-….service` / `AtomCode-webui-…`），锁、归属、登录项是同一个标识。两个目录都装在
+    同一端口时，后装的被端口预检拒绝。
+  - **`atomcode uninstall` 遇服务卸载失败即停**：`remove_if_installed` 返回错误，入口打印后以
+    部分失败退出码结束，不再继续删程序和数据，也不进入通用的杀进程流程。
+  - **回滚还原原登录项**：`LoginAgent` 新增 `saved()` / `restore()`，取回并原样写回 plist、unit 或
+    `Run` 值。重装在改动任何东西之前先存一份（读不到就不装），失败时原样恢复，而不是用新版本的
+    参数重建（旧副本可能还依赖 `--resident-home` 这类已移除的参数）。
 - 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
 - 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
   （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证

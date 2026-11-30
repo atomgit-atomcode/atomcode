@@ -118,13 +118,22 @@ fn decision_mode(args: &Args, tty: bool) -> DecisionMode {
 /// Remove the resident WebUI service, if any. Runs once the uninstall is
 /// confirmed and before processes are killed: a login agent would start a
 /// killed WebUI server again, and its copy of the binary would outlive the
-/// uninstall.
+/// uninstall. When that fails nothing else is removed: the service may still
+/// be registered or running from under the files.
 fn remove_webui_service() {
     let removed = tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(crate::webui_service::remove_if_installed())
     });
-    if let Some(message) = removed {
-        println!("{message}");
+    match removed {
+        Ok(Some(message)) => println!("{message}"),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!(
+                "atomcode uninstall: WebUI 常驻服务卸载失败，未做其他清理：{error:#}
+                 处理后重试，或先运行 atomcode webui --uninstall-service。"
+            );
+            std::process::exit(EXIT_PARTIAL_FAIL as i32);
+        }
     }
 }
 
