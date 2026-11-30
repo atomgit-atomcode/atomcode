@@ -4,45 +4,12 @@ import { ModalOverlay } from './ModalOverlay';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { listDir, getProjects, changeDir, deleteProject, updateProject, mkdir, ProjectInfo } from '../api';
 import { useT } from '../settings';
+import { parseBreadcrumb, joinPath } from '../lib/parseBreadcrumb';
 
 interface CwdPickerProps {
   current: string;
   onPick: (path: string, sessionId?: string) => void;
   onClose: () => void;
-}
-
-function parseBreadcrumb(path: string): { label: string; fullPath: string }[] {
-  // Normalize: replace home dir with ~
-  const crumbs: { label: string; fullPath: string }[] = [];
-  const parts = path.replace(/\/+$/, '').split('/');
-
-  // If path starts with ~, first crumb is ~
-  if (path.startsWith('~')) {
-    crumbs.push({ label: '~', fullPath: '~' });
-    for (let i = 1; i < parts.length; i++) {
-      if (parts[i]) {
-        const soFar = parts.slice(0, i + 1).join('/');
-        crumbs.push({ label: parts[i], fullPath: soFar });
-      }
-    }
-    return crumbs;
-  }
-
-  // Absolute path
-  if (path.startsWith('/')) {
-    crumbs.push({ label: '/', fullPath: '/' });
-    for (let i = 1; i < parts.length; i++) {
-      if (parts[i]) {
-        const soFar = '/' + parts.slice(1, i + 1).join('/');
-        crumbs.push({ label: parts[i], fullPath: soFar });
-      }
-    }
-    return crumbs;
-  }
-
-  // Fallback
-  crumbs.push({ label: path, fullPath: path });
-  return crumbs;
 }
 
 export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
@@ -88,7 +55,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   }
 
   function handleSubdirClick(dirName: string) {
-    const newPath = browsePath.replace(/\/+$/, '') + '/' + dirName;
+    const newPath = joinPath(browsePath, dirName);
     setBrowsePath(newPath);
     setInputPath(newPath);
   }

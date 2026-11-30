@@ -7,6 +7,7 @@ import { ModalOverlay } from './ModalOverlay';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { listDir } from '../api';
 import { useT } from '../settings';
+import { parseBreadcrumb, joinPath } from '../lib/parseBreadcrumb';
 
 interface FilePickerProps {
   /** Initial directory to browse (typically the current cwd). */
@@ -14,19 +15,6 @@ interface FilePickerProps {
   /** Called with the selected file's absolute path. */
   onPick: (path: string) => void;
   onClose: () => void;
-}
-
-function parseBreadcrumb(path: string): { label: string; fullPath: string }[] {
-  const clean = path.replace(/\/+$/, '');
-  if (!clean || clean === '/') return [{ label: '/', fullPath: '/' }];
-  const parts = clean.split('/').filter(Boolean);
-  const crumbs: { label: string; fullPath: string }[] = [{ label: '/', fullPath: '/' }];
-  let acc = '';
-  for (const p of parts) {
-    acc += '/' + p;
-    crumbs.push({ label: p, fullPath: acc });
-  }
-  return crumbs;
 }
 
 export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
@@ -58,11 +46,17 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   }, [browsePath]);
 
   function enterDir(name: string) {
-    setBrowsePath(resolvedPath.current.replace(/\/+$/, '') + '/' + name);
+    setBrowsePath(joinPath(resolvedPath.current, name));
   }
 
   function pickFile(name: string) {
-    onPick(resolvedPath.current.replace(/\/+$/, '') + '/' + name);
+    onPick(joinPath(resolvedPath.current, name));
+    onClose();
+  }
+
+  // 选择当前目录：交给调用方一个目录引用（尾随 `/` 与 @ 语法的目录形态一致）。
+  function pickCurrentDir() {
+    onPick(resolvedPath.current.replace(/\/+$/, '') + '/');
     onClose();
   }
 
@@ -120,6 +114,9 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
         <div class="modal-footer">
           <button class="btn" onClick={onClose}>
             {t('common.cancel')}
+          </button>
+          <button class="btn btn-primary" onClick={pickCurrentDir}>
+            {t('filepicker.pickDir')}
           </button>
         </div>
       </div>

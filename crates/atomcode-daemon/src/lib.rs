@@ -2122,10 +2122,19 @@ struct ProjectStateResponse {
 /// GET /project - Get current project state
 async fn get_project_state(State(state): State<AppState>) -> impl IntoResponse {
     let state = state.project.read().await;
+    // Paths cross into the webui, so they must be display-form (forward
+    // slashes) — the webui breadcrumb/concat logic assumes `/`.
     Json(ProjectStateResponse {
-        working_dir: state.working_dir.clone(),
-        previous_dir: state.previous_dir.clone(),
-        recent_dirs: state.recent_dirs.clone(),
+        working_dir: atomcode_capabilities::pathnorm::to_display(&state.working_dir).into(),
+        previous_dir: state
+            .previous_dir
+            .as_ref()
+            .map(|p| atomcode_capabilities::pathnorm::to_display(p).into()),
+        recent_dirs: state
+            .recent_dirs
+            .iter()
+            .map(|p| atomcode_capabilities::pathnorm::to_display(p).into())
+            .collect(),
         name: state.name.clone(),
         project_hash: hash_path(&state.working_dir),
     })
@@ -7872,11 +7881,26 @@ async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
 
 /// 展开 `~`，返回路径（不校验存在性）。复用与 /cd 一致的展开规则。
 pub fn normalize_dir_arg(arg: &str) -> PathBuf {
+    // webui may hand back any separator style (its own display form, a copied
+    // Windows path, or a stale `/C:\…` concatenation artifact). Normalize
+    // backslashes first so the `~` split and `read_dir` below see one form.
+    let arg = arg.replace('\\', "/");
     if let Some(rest) = arg.strip_prefix('~') {
         if let Some(home) = atomcode_config::util::real_home_dir() {
             return home.join(rest.trim_start_matches('/'));
         }
     }
+    // A `/C:/…`-shaped artifact (POSIX root prepended to a drive path) is not a
+    // valid path anywhere; treat the leading slash as spurious.
+    let arg = if arg.len() > 2
+        && arg.starts_with('/')
+        && arg.as_bytes()[1].is_ascii_alphabetic()
+        && arg.as_bytes()[2] == b':'
+    {
+        &arg[1..]
+    } else {
+        &arg[..]
+    };
     PathBuf::from(arg)
 }
 
@@ -7940,7 +7964,14 @@ async fn fs_list(
             "files": list_files(&dir).unwrap_or_default(),
         }))
         .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+        Err(e) => {
+            // A bare OS message ("os error 123") gives the user nothing to
+            // fix. Say what to check, keep the OS text as the detail.
+            let msg = format!(
+                "无法读取目录 / Cannot list this directory (check the drive letter and separators): {e}"
+            );
+            json_error(StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
@@ -8802,6 +8833,22 @@ mod fs_list_tests {
             assert_eq!(normalize_dir_arg("~"), home);
             assert_eq!(normalize_dir_arg("~/x"), home.join("x"));
         }
+    }
+
+    #[test]
+    fn normalizes_backslashes_and_concat_artifacts() {
+        // Windows drive path with backslashes → forward-slash form.
+        assert_eq!(
+            normalize_dir_arg("C:\\Users\\x"),
+            PathBuf::from("C:/Users/x")
+        );
+        // The `/C:\…` artifact the webui used to produce from a backslash path.
+        assert_eq!(
+            normalize_dir_arg("/C:\\Users\\x"),
+            PathBuf::from("C:/Users/x")
+        );
+        // POSIX paths pass through unchanged.
+        assert_eq!(normalize_dir_arg("/home/u"), PathBuf::from("/home/u"));
     }
 
     #[test]
