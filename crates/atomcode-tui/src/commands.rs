@@ -1376,13 +1376,15 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 /// values the build made up (`Busy`'s reason is this build's own wording;
 /// `ProviderUnavailable`'s is a variant name). `t_verbatim` leaves them
 /// alone, so it is right for text that came from outside: a job id, a
-/// command, a title somebody typed. A job id that came back with
-/// `{user_dir}` filled in would be a job the screen had renamed.
+/// session id, a command, a title somebody typed. An id that came back
+/// with `{user_dir}` filled in would be one the screen had renamed.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
         HostError::NotFound => t(Msg::HostNotFound).into_owned(),
-        HostError::SessionInUse { id } => t(Msg::HostSessionInUse { id: &id }).into_owned(),
+        HostError::SessionInUse { id } => {
+            t_verbatim(Msg::HostSessionInUse { id: &id }).into_owned()
+        }
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
