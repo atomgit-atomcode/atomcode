@@ -79,16 +79,38 @@ pub fn home_of(binary: &Path) -> Option<PathBuf> {
 /// directories never touch each other's. (Two on the same port: the second
 /// one's port check refuses.)
 fn agent_name() -> String {
+    agent_name_for(&user_dir())
+}
+
+fn agent_name_for(user: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let user = user_dir();
-    let user = std::fs::canonicalize(&user).unwrap_or(user);
-    let digest = Sha256::digest(user.to_string_lossy().as_bytes());
+    let digest = Sha256::digest(canonical_lenient(user).to_string_lossy().as_bytes());
     let short: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
     format!("webui-{short}")
 }
 
-fn agent() -> anyhow::Result<Box<dyn login_agent::LoginAgent + Send + Sync>> {
-    login_agent::current(&agent_name())
+/// `path` with its deepest existing ancestor canonicalized and the rest
+/// appended as written: the same before and after a first install creates
+/// the directory (plain `canonicalize` fails until it exists).
+fn canonical_lenient(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn agent(name: &str) -> anyhow::Result<Box<dyn login_agent::LoginAgent + Send + Sync>> {
+    login_agent::current(name)
 }
 
 /// The fixed name builds before 7a132bb2c gave the login item.
@@ -103,41 +125,49 @@ fn legacy_agent() -> anyhow::Result<Box<dyn login_agent::LoginAgent + Send + Syn
 /// runs anything else is not ours and is left alone. A failed read is an
 /// error, never "none". Blocking.
 fn legacy_item() -> anyhow::Result<Option<String>> {
-    let saved = legacy_agent()?.saved()?;
-    Ok(saved.filter(|definition| names_binary(definition, &binary_path())))
+    let agent = legacy_agent()?;
+    let Some(saved) = agent.saved()? else {
+        return Ok(None);
+    };
+    let ours = agent
+        .program_of(&saved)
+        .is_some_and(|program| same_file(&program, &binary_path()));
+    Ok(ours.then_some(saved))
 }
 
-/// Whether a login item definition runs `binary`. A plist escapes `&`, a
-/// unit file doubles `%`.
-fn names_binary(definition: &str, binary: &Path) -> bool {
-    let path = binary.to_string_lossy();
-    [
-        path.to_string(),
-        path.replace('&', "&amp;"),
-        path.replace('%', "%%"),
-    ]
-    .iter()
-    .any(|form| definition.contains(form.as_str()))
+/// Whether two paths name the same file. Compared canonically; a path that
+/// no longer exists (an uninstall half done) is compared as written.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => canonical_lenient(a) == canonical_lenient(b),
+    }
 }
 
-fn lock_path() -> PathBuf {
+fn lock_path(name: &str) -> PathBuf {
     // Outside the product directory: `atomcode uninstall` deletes that while
     // it holds the lock, and Windows cannot delete an open file.
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
-        .join(format!("atomcode-{}.lock", agent_name()))
+        .join(format!("atomcode-{name}.lock"))
 }
 
 /// Held for a whole install or uninstall, or by `atomcode uninstall` for its
 /// whole run. They share the binary, its backup, `webui.json` and the login
 /// item, so two at once would undo each other.
-pub struct OperationLock(#[allow(dead_code)] std::fs::File);
-
-pub fn lock_operation() -> anyhow::Result<OperationLock> {
-    lock_operation_at(&lock_path())
+/// It also fixes the login item's name for the operation, decided once
+/// before the lock is taken.
+pub struct OperationLock {
+    _file: std::fs::File,
+    name: String,
 }
 
-fn lock_operation_at(path: &Path) -> anyhow::Result<OperationLock> {
+pub fn lock_operation() -> anyhow::Result<OperationLock> {
+    let name = agent_name();
+    lock_operation_at(&lock_path(&name), name)
+}
+
+fn lock_operation_at(path: &Path, name: String) -> anyhow::Result<OperationLock> {
     use fs2::FileExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -150,7 +180,7 @@ fn lock_operation_at(path: &Path) -> anyhow::Result<OperationLock> {
     file.try_lock_exclusive().map_err(|_| {
         anyhow::anyhow!("另一个 WebUI 常驻服务的安装或卸载正在进行，请等它结束后再试。")
     })?;
-    Ok(OperationLock(file))
+    Ok(OperationLock { _file: file, name })
 }
 
 fn backup_path() -> PathBuf {
@@ -549,14 +579,14 @@ struct Previous {
 
 /// Register the service on `port` and start it, replacing the fixed-name
 /// login item of an earlier build when there is one. Blocking.
-fn register(port: u16, replaces_legacy: bool) -> anyhow::Result<()> {
+fn register(port: u16, replaces_legacy: bool, name: &str) -> anyhow::Result<()> {
     let program = place_binary()?;
     write_installed(port)?;
     if replaces_legacy {
         // Both would start at login, and the old one by its old arguments.
         legacy_agent()?.uninstall()?;
     }
-    agent()?.install(&agent_spec(program.clone(), port))?;
+    agent(name)?.install(&agent_spec(program.clone(), port))?;
     if cfg!(windows) {
         spawn_resident(&program, port, &user_dir())?;
     }
@@ -578,11 +608,11 @@ async fn ready(port: u16) -> Option<Resident> {
 /// Undo a failed install: the new registration and binary go; the previous
 /// service, if there was one, is registered and started again. Says what
 /// state was left.
-async fn roll_back(port: u16, previous: Option<Previous>) -> String {
+async fn roll_back(port: u16, previous: Option<Previous>, name: String) -> String {
     stop(port).await;
     let restored = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u16>> {
         end_service_processes()?;
-        let agent = agent()?;
+        let agent = agent(&name)?;
         let Some(previous) = previous else {
             agent.uninstall()?;
             match std::fs::remove_dir_all(service_dir()) {
@@ -641,17 +671,20 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     if port == 0 {
         anyhow::bail!("常驻服务需要固定端口，不能用 --port 0。");
     }
-    let _lock = lock_operation()?;
+    let lock = lock_operation()?;
+    let name = lock.name.clone();
     let previous_port = installed_port();
     // Taken before anything changes, so a failure can put it back as it was.
-    let (login_item, legacy_item) =
-        tokio::task::spawn_blocking(|| -> anyhow::Result<(Option<String>, Option<String>)> {
-            Ok((agent()?.saved()?, legacy_item()?))
-        })
-        .await
-        .map_err(anyhow::Error::new)
-        .and_then(|r| r)
-        .map_err(|error| error.context("读取现有的登录项失败，未做任何改动"))?;
+    let snapshot_name = name.clone();
+    let (login_item, legacy_item) = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(Option<String>, Option<String>)> {
+            Ok((agent(&snapshot_name)?.saved()?, legacy_item()?))
+        },
+    )
+    .await
+    .map_err(anyhow::Error::new)
+    .and_then(|r| r)
+    .map_err(|error| error.context("读取现有的登录项失败，未做任何改动"))?;
     // Check the port before touching the running service: a reinstall that
     // cannot bind would otherwise have stopped the old one for nothing.
     let target_is_resident = discover(port).await.is_some();
@@ -705,7 +738,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
                     login_item,
                     legacy_item,
                 };
-                roll_back(previous_port.unwrap_or(port), Some(unchanged)).await
+                roll_back(previous_port.unwrap_or(port), Some(unchanged), name).await
             } else {
                 String::new()
             };
@@ -713,10 +746,12 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
         }
     };
 
-    let registered = tokio::task::spawn_blocking(move || register(port, replaces_legacy))
-        .await
-        .map_err(anyhow::Error::new)
-        .and_then(|r| r);
+    let register_name = name.clone();
+    let registered =
+        tokio::task::spawn_blocking(move || register(port, replaces_legacy, &register_name))
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|r| r);
     let outcome = match registered {
         Ok(()) => ready(port).await.ok_or_else(|| {
             anyhow::anyhow!(
@@ -736,7 +771,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
             ))
         }
         Err(error) => {
-            let note = roll_back(port, previous).await;
+            let note = roll_back(port, previous, name).await;
             Err(error.context(format!("WebUI 常驻服务安装失败。{note}")))
         }
     }
@@ -749,19 +784,26 @@ pub async fn uninstall() -> anyhow::Result<String> {
 }
 
 /// Uninstall while the caller holds the operation lock.
-async fn uninstall_held(_lock: &OperationLock) -> anyhow::Result<String> {
+async fn uninstall_held(lock: &OperationLock) -> anyhow::Result<String> {
     let port = installed_port().unwrap_or(WEBUI_PORT);
+    // Whether the fixed-name item of an earlier build is ours is settled
+    // before anything changes: if it cannot be read, it may still point at
+    // the binary, so nothing is removed.
+    let legacy = tokio::task::spawn_blocking(legacy_item)
+        .await
+        .map_err(anyhow::Error::new)
+        .and_then(|r| r)
+        .map_err(|error| error.context("读取早期版本的登录项失败，未做任何改动"))?;
     // Unregister first: a service manager would restart a server killed
     // under it, and on macOS/Linux unregistering also stops it. A failure is
     // reported at the end; the server and its files are removed regardless.
-    let unregistered = tokio::task::spawn_blocking(|| {
-        // The fixed-name item of an earlier build too, when it runs this
-        // binary: it would otherwise point at a deleted program.
-        let current = agent().and_then(|agent| agent.uninstall());
-        let legacy = legacy_item().and_then(|item| match item {
-            Some(_) => legacy_agent()?.uninstall(),
+    let name = lock.name.clone();
+    let unregistered = tokio::task::spawn_blocking(move || {
+        let current = agent(&name).and_then(|agent| agent.uninstall());
+        let legacy = match legacy {
+            Some(_) => legacy_agent().and_then(|agent| agent.uninstall()),
             None => Ok(()),
-        });
+        };
         current.and(legacy)
     })
     .await
@@ -805,7 +847,7 @@ async fn uninstall_held(_lock: &OperationLock) -> anyhow::Result<String> {
 
 /// `atomcode webui --service-status` for the server on `port`.
 pub async fn status(port: u16) -> String {
-    let state = tokio::task::spawn_blocking(|| agent().map(|a| a.status()))
+    let state = tokio::task::spawn_blocking(|| agent(&agent_name()).map(|a| a.status()))
         .await
         .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
     let registered = match state {
@@ -843,8 +885,9 @@ pub async fn status(port: u16) -> String {
 /// registered or running; the caller must not go on deleting the binary and
 /// data under it.
 pub async fn remove_if_installed(lock: &OperationLock) -> anyhow::Result<Option<String>> {
-    let registered = tokio::task::spawn_blocking(|| -> anyhow::Result<bool> {
-        Ok(agent()?.status() != InstallState::Missing || legacy_item()?.is_some())
+    let name = lock.name.clone();
+    let registered = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        Ok(agent(&name)?.status() != InstallState::Missing || legacy_item()?.is_some())
     })
     .await
     .map_err(anyhow::Error::new)
@@ -955,21 +998,42 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_login_item_is_ours_only_when_it_runs_this_binary() {
-        let binary = Path::new("/Users/a b/.x/service/bin/atomcode");
-        let plist = "<string>/Users/a b/.x/service/bin/atomcode</string>";
-        assert!(names_binary(plist, binary));
-        let other = "<string>/Users/a b/.y/service/bin/atomcode</string>";
-        assert!(!names_binary(other, binary), "another product directory's");
-        let odd = Path::new("/u/a&b/100%/atomcode");
-        assert!(names_binary(
-            "<string>/u/a&amp;b/100%/atomcode</string>",
-            odd
+    fn paths_compare_as_the_same_file_through_links_and_once_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("atomcode"), b"").unwrap();
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(same_file(&link.join("atomcode"), &real.join("atomcode")));
+        }
+        assert!(!same_file(
+            &real.join("atomcode"),
+            &dir.path().join("other")
         ));
-        assert!(names_binary(
-            "ExecStart=\"/u/a&b/100%%/atomcode\" \"daemon\"",
-            odd
-        ));
+        // Gone from disk: compared as written.
+        assert!(same_file(&real.join("gone"), &real.join("gone")));
+    }
+
+    #[test]
+    fn the_identity_does_not_change_when_the_directory_is_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let base = if cfg!(unix) {
+            let link = dir.path().join("link");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            link
+        } else {
+            real
+        };
+        let user = base.join("not-yet").join(".product");
+        let before = agent_name_for(&user);
+        std::fs::create_dir_all(&user).unwrap();
+        assert_eq!(before, agent_name_for(&user));
     }
 
     #[test]
@@ -996,13 +1060,13 @@ mod tests {
     fn a_second_install_or_uninstall_waits_its_turn() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("service.lock");
-        let held = lock_operation_at(&path).expect("first operation takes the lock");
-        let second = lock_operation_at(&path)
+        let held = lock_operation_at(&path, "webui-test".into()).expect("first takes the lock");
+        let second = lock_operation_at(&path, "webui-test".into())
             .err()
             .expect("second one is refused");
         assert!(second.to_string().contains("正在进行"), "{second}");
         drop(held);
-        lock_operation_at(&path).expect("free again once the first is done");
+        lock_operation_at(&path, "webui-test".into()).expect("free again once the first is done");
     }
 
     #[test]

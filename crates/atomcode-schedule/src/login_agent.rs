@@ -49,6 +49,10 @@ pub trait LoginAgent {
     /// Register exactly `saved`, as returned by [`Self::saved`], and
     /// (re)start it.
     fn restore(&self, saved: &str) -> anyhow::Result<()>;
+    /// The program a registration (as returned by [`Self::saved`]) starts,
+    /// read from its executable field with this platform's escaping undone.
+    /// `None` when it cannot be read.
+    fn program_of(&self, saved: &str) -> Option<PathBuf>;
     /// Stop the agent and remove its registration. Not registered is success.
     fn uninstall(&self) -> anyhow::Result<()>;
     fn status(&self) -> InstallState;
@@ -129,7 +133,33 @@ impl LaunchAgent {
 }
 
 #[cfg(any(test, target_os = "macos"))]
+impl LaunchAgent {
+    /// `Program`, else the first `ProgramArguments` string, XML-unescaped.
+    fn program_in(plist: &str) -> Option<PathBuf> {
+        fn string_after(plist: &str, key: &str) -> Option<String> {
+            let rest = &plist[plist.find(key)? + key.len()..];
+            let start = rest.find("<string>")? + "<string>".len();
+            let end = start + rest[start..].find("</string>")?;
+            Some(rest[start..end].to_string())
+        }
+        let raw = string_after(plist, "<key>Program</key>")
+            .or_else(|| string_after(plist, "<key>ProgramArguments</key>"))?;
+        let path = raw
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        Some(PathBuf::from(path))
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
 impl LoginAgent for LaunchAgent {
+    fn program_of(&self, saved: &str) -> Option<PathBuf> {
+        Self::program_in(saved)
+    }
+
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
         self.restore(&Self::render_plist(&self.label(), spec))
     }
@@ -270,7 +300,50 @@ impl SystemdUserService {
 }
 
 #[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+impl SystemdUserService {
+    /// The first word of `ExecStart=`, with what [`Self::quoted`] (and
+    /// systemd) escapes undone: `\\`, `\"`, `%%`, `$$`.
+    fn program_in(unit: &str) -> Option<PathBuf> {
+        let exec = unit
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("ExecStart="))?;
+        // Prefixes that change how the command runs, not what it is.
+        let exec = exec.trim_start_matches(['-', '@', ':', '+', '!']);
+        let mut word = String::new();
+        let mut chars = exec.chars();
+        match chars.next()? {
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => word.push(chars.next()?),
+                    c => word.push(c),
+                }
+            },
+            first => {
+                let mut c = Some(first);
+                while let Some(ch) = c {
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    if ch == '\\' {
+                        word.push(chars.next()?);
+                    } else {
+                        word.push(ch);
+                    }
+                    c = chars.next();
+                }
+            }
+        }
+        Some(PathBuf::from(word.replace("%%", "%").replace("$$", "$")))
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 impl LoginAgent for SystemdUserService {
+    fn program_of(&self, saved: &str) -> Option<PathBuf> {
+        Self::program_in(saved)
+    }
+
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
         self.restore(&Self::render_unit(&self.name, spec))
     }
@@ -419,7 +492,25 @@ impl RunKey {
 }
 
 #[cfg(any(test, target_os = "windows"))]
+impl RunKey {
+    /// The first word of a `Run` command line: up to the closing quote when
+    /// quoted, else up to the first space.
+    fn program_in(command: &str) -> Option<PathBuf> {
+        let command = command.trim_start();
+        let program = match command.strip_prefix('"') {
+            Some(rest) => &rest[..rest.find('"')?],
+            None => command.split_whitespace().next()?,
+        };
+        (!program.is_empty()).then(|| PathBuf::from(program))
+    }
+}
+
+#[cfg(any(test, target_os = "windows"))]
 impl LoginAgent for RunKey {
+    fn program_of(&self, saved: &str) -> Option<PathBuf> {
+        Self::program_in(saved)
+    }
+
     /// Registers the entry only. Starting it now is the installer's job: the
     /// key is read at logon and there is no service manager to ask.
     fn install(&self, spec: &AgentSpec) -> anyhow::Result<()> {
@@ -632,6 +723,45 @@ mod tests {
             line,
             r#""C:\Users\A B\atomcode.exe" webui --resident-launch "a b""#
         );
+    }
+
+    #[test]
+    fn the_program_is_read_from_each_platforms_executable_field() {
+        // What this version writes reads back as the program it was given.
+        let odd = PathBuf::from("/u/a&b <c>/100% $HOME/\"q\"/atomcode");
+        let mut s = spec();
+        s.program = odd.clone();
+        let plist = LaunchAgent::render_plist("com.atomcode.webui", &s);
+        assert_eq!(LaunchAgent::program_in(&plist), Some(odd.clone()));
+        let unit = SystemdUserService::render_unit("webui", &s);
+        assert_eq!(SystemdUserService::program_in(&unit), Some(odd));
+        // An earlier unit with `$` in the path (written as `$$`).
+        let earlier = "[Service]\nExecStart=\"/srv/$x/.c/service/bin/atomcode\" \"daemon\"\n";
+        let unit_earlier = earlier.replace("/$x/", "/$$x/");
+        assert_eq!(
+            SystemdUserService::program_in(&unit_earlier),
+            Some(PathBuf::from("/srv/$x/.c/service/bin/atomcode"))
+        );
+        assert_eq!(
+            SystemdUserService::program_in("[Service]\nExecStart=-/usr/bin/x --flag\n"),
+            Some(PathBuf::from("/usr/bin/x"))
+        );
+        // A plist that names `Program` uses it over the arguments.
+        assert_eq!(
+            LaunchAgent::program_in(
+                "<key>Program</key><string>/a</string><key>ProgramArguments</key><array><string>/b</string></array>"
+            ),
+            Some(PathBuf::from("/a"))
+        );
+        assert_eq!(
+            RunKey::program_in(r#""C:\A B\atomcode.exe" webui --resident-home "C:\h""#),
+            Some(PathBuf::from(r"C:\A B\atomcode.exe"))
+        );
+        assert_eq!(
+            RunKey::program_in(r"C:\x\atomcode.exe webui"),
+            Some(PathBuf::from(r"C:\x\atomcode.exe"))
+        );
+        assert_eq!(RunKey::program_in(""), None);
     }
 
     #[test]

@@ -245,6 +245,15 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
   - **整机卸载全程持锁**：锁文件移到用户缓存目录 `atomcode-<登录项名>.lock`（产品目录会在持锁时被删，
     Windows 删不掉打开着的文件），`atomcode uninstall` 一开始就取锁并持有到结束，没有装服务时也一样；
     取不到锁直接退出，不做任何清理。
+- **第六轮审查的修正**：
+  - **标识只定一次**：配置目录还不存在时，原来按原始路径算哈希，创建后改按规范路径，首装过程中锁和
+    登录项的名字会变。现在规范化时取最深的已存在祖先再拼上其余部分（目录建出来前后结果相同），并在取锁
+    时算一次、由锁携带，整个安装 / 卸载 / 回滚都用这一个名字。
+  - **旧登录项按程序字段判归属**：不再全文子串匹配。`LoginAgent::program_of` 读各平台的可执行字段
+    （plist 的 `Program` 或第一个 `ProgramArguments`，去 XML 转义；unit 的 `ExecStart=` 第一个词，去
+    `\\ \" %% $$`；`Run` 值的第一个词），再按规范路径比较（程序已删时按字面比较）。
+  - **卸载先读归属**：`--uninstall-service` 在注销、停服、删文件之前先确定早期登录项是否属于本配置；
+    读取失败直接报错，不做任何改动。
 - 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
 - 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
   （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证
