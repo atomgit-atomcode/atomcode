@@ -1022,7 +1022,7 @@ function normalizeRate(value, devices, active) {
     if(announce) showToast(t(light?'toast.theme.light':'toast.theme.dark'));
   }
   let saved='dark';
-  try{saved=localStorage.getItem('atomcode_theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch(e){}
+  try{saved=localStorage.getItem('atomcode_theme')||'dark'}catch(e){}  // 默认深色
   apply(saved,false);
   btn.addEventListener('click',()=>{apply(html.classList.contains('light')?'dark':'light',true);});
 })();
