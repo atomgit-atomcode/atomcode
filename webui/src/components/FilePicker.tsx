@@ -115,7 +115,7 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
           <button class="btn" onClick={onClose}>
             {t('common.cancel')}
           </button>
-          <button class="btn btn-primary" onClick={pickCurrentDir}>
+          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={loading || error !== null} aria-busy={loading}>
             {t('filepicker.pickDir')}
           </button>
         </div>
