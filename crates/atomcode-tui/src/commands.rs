@@ -986,15 +986,10 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     })
                     .into_owned(),
                 ),
-                // The job was kept, not dropped: the host could not signal it
-                // safely, so it is still on the list and can still be looked
-                // at. Its own sentence, in this screen's language.
-                Err(HostError::BackgroundJobKept { job_id }) => Outcome::Refused(
-                    t_verbatim(Msg::WorkKept {
-                        job_id: &crate::text::for_buffer(&job_id),
-                    })
-                    .into_owned(),
-                ),
+                // A job the host could not safely signal is **kept**: it is
+                // still on the list and can still be looked at. That has its
+                // own sentence, and `refusal` is where it lives — one place
+                // for it, so the two callers cannot drift apart.
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
