@@ -168,9 +168,15 @@ pub fn plan_for(
             // Split the cores among the instances, rounding UP so the total
             // still covers the machine: with 24 cores and 8 instances each gets
             // 3, and 8 × 3 = 24 — the whole machine, no more.
-            let per_instance = cores.div_ceil(instances).max(MIN_WORKERS);
+            //
+            // The floor is `MIN_WORKERS`, but never **above** the machine: one
+            // core cannot be shared by two workers, and asking for two would
+            // only add contention. So on a single-core machine the share is one
+            // worker — less than the floor, because the floor is a preference
+            // and the core count is a fact.
+            let per_instance = cores.div_ceil(instances).max(MIN_WORKERS).min(cores);
             WorkerPlan {
-                workers: per_instance.min(cores),
+                workers: per_instance,
                 reason: Reason::SharedAmongInstances { instances, cores },
             }
         }
@@ -346,11 +352,12 @@ fn is_server_invocation() -> bool {
 /// session named "daemon", and `atomcode -p webui` prompts with the text
 /// "webui". The options that take a separate value are listed here.
 fn server_subcommand_in(args: Vec<String>) -> bool {
-    let mut args = args.into_iter().peekable();
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
-            // Everything after `--` is positional, and the first of them is
-            // the subcommand.
+            // Everything after `--` is positional — but the subcommand is the
+            // first **argument**, and `--` itself is one. So there is nothing
+            // here to match: the invocation named no subcommand.
             break;
         }
         if !arg.starts_with('-') {

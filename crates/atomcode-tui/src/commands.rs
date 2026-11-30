@@ -456,6 +456,13 @@ impl CommandSet for TakeAwayCommands {
             // and a reply with no block answered "no code block" to a plain
             // `/copy`).
             "copy" => {
+                // Whether there is a clipboard at all is asked **first**: it is
+                // the more fundamental refusal, and a terminal without one
+                // (no `SurfaceSvc` mounted) would otherwise answer "there is
+                // nothing to copy yet" — pointing the person at the wrong thing.
+                let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
+                    return Outcome::Refused(t(Msg::NoClipboard).into_owned());
+                };
                 // The text is read under the client's lock (so the copy is of
                 // one consistent conversation), but the clipboard write is not:
                 // it is terminal I/O, and holding the lock across it would
@@ -465,9 +472,6 @@ impl CommandSet for TakeAwayCommands {
                 match copied {
                     CopyOutcome::Refused(reason) => Outcome::Refused(reason),
                     CopyOutcome::Ready { text, said } => {
-                        let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
-                            return Outcome::Refused(t(Msg::NoClipboard).into_owned());
-                        };
                         Outcome::Said(surface.copy(&text).words(said))
                     }
                 }

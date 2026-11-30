@@ -479,6 +479,21 @@ pub async fn respond_confirmed(
     }
 }
 
+/// Answer a question, in the session that asked it.
+///
+/// `session` is the session the caller is answering for. It is not optional:
+/// the pending request's id is counted per runtime, so two sessions can hold
+/// the same number, and looking the id up across every hub would answer
+/// whichever came first — the wrong session's question.
+pub async fn respond_confirmed_in(
+    session: &str,
+    id: atomcode_kernel::event::RequestId,
+    value: serde_json::Value,
+) -> Result<(), HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.respond_confirmed(id, value).await
+}
+
 pub async fn resolve_policy_intervention(
     intervention_id: u64,
     action: atomcode_kernel::event::PolicyRecoveryAction,
@@ -582,14 +597,17 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
         // `Unbound`/`StaleBinding` mean the hub no longer holds this runtime:
         // nothing left to clear.
         let released_session = headless_session(&old);
-        if let Ok(hub) = hub_of(&old.binding) {
-            let _ = hub.unbind_retired(&old.binding);
-        }
+        // Unbind through **this runtime's own hub**: the binding's session id is
+        // the one it was bound under, and the runtime may have moved since —
+        // looking that name up would find a different hub and leave this one
+        // bound.
+        let _ = old.hub.unbind_retired(&old.binding);
         // The runtime is gone, so its hub goes with it: a hub holds the
         // session's snapshot, its pending requests and its event stream, and a
         // daemon that serves many sessions would otherwise keep every one of
         // them resident.
-        hubs().forget(&released_session);
+        hubs().forget_hub(&old.hub);
+        let _ = released_session;
         old
         // The headless lock is released here: a wedged runtime's shutdown must
         // not hold every `GET /live` / `/live/message` behind it.
@@ -1394,4 +1412,33 @@ pub async fn respond_approval_confirmed(
     hub()
         .respond_approval_confirmed(id, token, call_id, value, persist)
         .await
+}
+
+/// Answer an approval, in the session that raised it.
+///
+/// `session` is the session the caller is answering for. It is not optional:
+/// the pending request's id is counted per runtime, so two sessions can hold the
+/// same number, and looking the id up across every hub would answer whichever
+/// came first — the wrong session's approval.
+pub async fn respond_approval_confirmed_in(
+    session: &str,
+    id: u64,
+    token: &str,
+    call_id: &str,
+    value: serde_json::Value,
+    persist: bool,
+) -> Result<(), crate::live_hub::HubError> {
+    let hub = hubs()
+        .existing(session)
+        .ok_or(crate::live_hub::HubError::Unbound)?;
+    hub.respond_approval_confirmed(id, token, call_id, value, persist)
+        .await
+}
+
+/// The pending approval of the session, as the runtime raised it.
+pub fn pending_approval_of(
+    session: &str,
+) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
+    use atomcode_capabilities::tools::APPROVAL_KIND;
+    hubs().existing(session)?.pending_of_kind(APPROVAL_KIND)
 }

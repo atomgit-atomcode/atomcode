@@ -3577,7 +3577,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // Named, so the daemon stops **this** session's turn: with more than one
         // session live, stopping "the current one" would cancel another
         // window's work.
-        await postLiveStop(activeIdRef.current ?? sessionId);
+        //
+        // The session is the one the **live stream** belongs to, not the one
+        // the canvas shows: a person can be reading another session's history
+        // while a turn runs here, and stopping the one they are reading would
+        // leave the running turn alone.
+        const stopId = liveSessionIdRef.current ?? activeIdRef.current ?? sessionId;
+        if (!stopId) {
+          pushCommandNotice(t('chat.noSessionToStop'));
+          return;
+        }
+        await postLiveStop(stopId);
       }
     } catch (error) {
       setQueued([]);
@@ -4461,7 +4471,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       key={`live:${livePending.approval_id}`}
       req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, project_rule: livePending.project_rule }}
       onDone={() => setLivePending((cur) => resolvePendingAfterDecision(cur, livePending.call_id, livePending.approval_id))}
-      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id); return result.accepted; }}
+      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current); return result.accepted; }}
     />
   );
 

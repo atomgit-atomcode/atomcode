@@ -1555,11 +1555,18 @@ export async function postLivePermission(
   toolName?: string,
   callId?: string,
   approvalId?: string,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/permission', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ decision, tool_name: toolName, call_id: callId, approval_id: approvalId }),
+    body: JSON.stringify({
+      decision,
+      tool_name: toolName,
+      call_id: callId,
+      approval_id: approvalId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   return readJson(resp);
 }
@@ -1612,11 +1619,12 @@ export type UserInputAnswer =
 
 export async function postLiveUserInput(
   body: UserInputAnswer,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
+    body: JSON.stringify(sessionId ? { ...body, session_id: sessionId } : body),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {
@@ -1672,7 +1680,7 @@ export function postUserInputAnswer(
     }
     return postChatUserInput(req.session_id, body);
   }
-  return postLiveUserInput(body);
+  return postLiveUserInput(body, req.session_id);
 }
 
 // User-driven workspace pane. These calls never invoke an agent.

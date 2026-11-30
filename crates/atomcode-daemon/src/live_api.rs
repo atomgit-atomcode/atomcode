@@ -2897,6 +2897,13 @@ pub(crate) struct LivePermissionReq {
     pub _tool_name: Option<String>,
     #[serde(default)]
     pub call_id: Option<String>,
+    /// Which session's approval this answers.
+    ///
+    /// Needed because a pending request's id is counted **per runtime**: two
+    /// sessions can hold the same number, so looking the id up across every hub
+    /// would answer whichever came first — another session's approval.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Carry out "always allow this MCP tool" through `handle` — the runtime the
@@ -2952,10 +2959,19 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
     use atomcode_capabilities::tools::{
         parse_permission_decision, PermissionDecision, APPROVAL_KIND,
     };
+    // The session whose approval this answers. A pending request's id is
+    // counted per runtime, so two sessions can hold the same number: looking it
+    // up across every hub would answer whichever came first — another
+    // session's approval.
+    let session = parse_session_id(req.session_id.clone());
+    let pending = match session.as_deref() {
+        Some(session) => crate::native_live::pending_approval_of(session),
+        None => crate::native_live::pending_of_kind(APPROVAL_KIND),
+    };
     // Answer the approval the runtime is actually waiting on — nothing pending,
     // nothing to answer and nothing to grant. A stale tab replaying an answer
     // must not leave a lasting "always allow" behind.
-    let Some((id, payload)) = crate::native_live::pending_of_kind(APPROVAL_KIND) else {
+    let Some((id, payload)) = pending else {
         return Json(serde_json::json!({ "accepted": false }));
     };
     if req.decision == "allow_project"
@@ -2987,15 +3003,27 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
     let (Some(token), Some(call_id)) = (req.approval_id.as_deref(), req.call_id.as_deref()) else {
         return Json(serde_json::json!({"accepted": false}));
     };
-    let ok = crate::native_live::respond_approval_confirmed(
-        id,
-        token,
-        call_id,
-        value,
-        req.decision == "allow_persist",
-    )
-    .await
-    .is_ok();
+    let ok = match session.as_deref() {
+        Some(session) => crate::native_live::respond_approval_confirmed_in(
+            session,
+            id,
+            token,
+            call_id,
+            value,
+            req.decision == "allow_persist",
+        )
+        .await
+        .is_ok(),
+        None => crate::native_live::respond_approval_confirmed(
+            id,
+            token,
+            call_id,
+            value,
+            req.decision == "allow_persist",
+        )
+        .await
+        .is_ok(),
+    };
     Json(serde_json::json!({ "accepted": ok }))
 }
 
@@ -3006,7 +3034,13 @@ pub(crate) struct UserInputAnswerReq {
     pub declined: bool,
     #[serde(default)]
     pub selected: Vec<String>,
+    /// Which session's question this answers.
+    ///
+    /// A pending request's id is counted **per runtime**, so two sessions can
+    /// hold the same number; without this, the answer would go to whichever
+    /// session held that number first.
     #[serde(default)]
+    pub session_id: Option<String>,
     pub text: Option<String>,
     /// Present for a multi-question batch: one response object per question. When set,
     /// the daemon responds `{ "responses": [...] }`; otherwise the flat single shape.
@@ -3039,8 +3073,13 @@ pub(crate) async fn live_user_input(
 ) -> impl IntoResponse {
     // Batch answer (webui stepper) → `{ "responses": [...] }`; single → the flat shape.
     let request_id = req.request_id;
+    let session = parse_session_id(req.session_id.clone());
     let value = req.into_response_value();
-    match crate::native_live::respond_confirmed(request_id, value).await {
+    let answered = match session.as_deref() {
+        Some(session) => crate::native_live::respond_confirmed_in(session, request_id, value).await,
+        None => crate::native_live::respond_confirmed(request_id, value).await,
+    };
+    match answered {
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,

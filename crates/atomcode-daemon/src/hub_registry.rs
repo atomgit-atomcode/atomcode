@@ -168,6 +168,13 @@ impl HubRegistry {
     }
 
     /// The hub for `session`, if that session is known.
+    /// The hub for `session`, if this session is known.
+    ///
+    /// An **alias** counts: a hub that moved leaves its old name behind, and
+    /// the late events of that session — and a `/resume` naming it — must still
+    /// find the hub that owns them. So this is "the hub that knows about this
+    /// name", not "the hub that speaks for this session"; the latter is what
+    /// [`Self::working_dir_of`] needs.
     pub fn existing(&self, session: &str) -> Option<Arc<LiveViewHub>> {
         self.lock().hubs.get(session).cloned()
     }
@@ -177,9 +184,17 @@ impl HubRegistry {
     /// A request that names a session is about **that** session, so it must be
     /// served from that session's directory — not from the daemon's current
     /// one, which may be another project's.
+    ///
+    /// Strict about aliases: a hub that moved to another session speaks for
+    /// *that* session now, so its directory is not this name's. Loading a
+    /// session from another project's directory gives it the wrong project.
     pub fn working_dir_of(&self, session: &str) -> Option<std::path::PathBuf> {
-        let hub = self.existing(session)?;
-        hub.binding().ok().map(|binding| binding.working_dir)
+        let state = self.lock();
+        let hub = state.hubs.get(session)?.clone();
+        match state.speaks_for.get(&hub.hub_id()) {
+            Some(speaks) if speaks != session => None,
+            _ => hub.binding().ok().map(|binding| binding.working_dir),
+        }
     }
 
     /// The hub a binding belongs to.
@@ -457,6 +472,70 @@ mod tests {
             registry.current_session().as_deref(),
             Some("b"),
             "the daemon is still serving this runtime, under its new name"
+        );
+    }
+
+    /// An alias still finds the hub that owns the old session.
+    ///
+    /// A hub that moved leaves its old name behind, so the late events of that
+    /// session — and a `/resume` naming it — must still find the hub that owns
+    /// them. Strictness belongs to the directory lookup, not here: a hub that
+    /// speaks for another session is still the hub that *knows* this name.
+    ///
+    /// What must not happen is a **new** runtime for the old session taking
+    /// that hub over: `hub_for` gives the old session its own.
+    #[test]
+    fn an_alias_still_finds_the_hub_that_knows_it() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let (control, _commands) = control();
+        let binding = bind(&registry, "a", control);
+        hub.replace_snapshot(
+            &binding,
+            "b".into(),
+            std::path::PathBuf::from("/work"),
+            SessionSnapshot::new(Vec::new()),
+        )
+        .expect("the hub accepts the new session");
+
+        assert!(
+            registry.existing("a").is_some(),
+            "the old name must still reach the hub that owns it"
+        );
+        assert!(
+            !Arc::ptr_eq(&registry.hub_for("a"), &hub),
+            "and a new runtime for the old session gets its own hub"
+        );
+        assert!(
+            registry.working_dir_of("a").is_none(),
+            "but the old name is not a place to load a session from any more"
+        );
+    }
+
+    /// Forgetting a hub frees every name it answered to.
+    #[test]
+    fn forgetting_a_hub_frees_every_name_it_answered_to() {
+        let registry = HubRegistry::new();
+        let hub = registry.hub_for("a");
+        let (control, _commands) = control();
+        let binding = bind(&registry, "a", control);
+        hub.replace_snapshot(
+            &binding,
+            "b".into(),
+            std::path::PathBuf::from("/work"),
+            SessionSnapshot::new(Vec::new()),
+        )
+        .expect("the hub accepts the new session");
+        assert!(registry.existing("b").is_some());
+
+        assert!(registry.forget_hub(&hub));
+        assert!(
+            registry.existing("b").is_none(),
+            "the hub is gone under every name"
+        );
+        assert!(
+            registry.current_session().is_none(),
+            "and the daemon is no longer serving a session that has no hub"
         );
     }
 
