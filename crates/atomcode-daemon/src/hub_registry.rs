@@ -77,6 +77,12 @@ struct RegistryState {
     /// hub — and asking would mean taking the hub's own lock while holding
     /// this one. A hub with no entry here is unbound, and may be adopted.
     speaks_for: HashMap<u64, String>,
+    /// The newest move report applied per hub.
+    ///
+    /// A move is reported after the hub's lock is released, so two moves can
+    /// arrive out of order. The number says which is newer, and an older one is
+    /// ignored — applying it would route the session back to where it came from.
+    move_sequences: HashMap<u64, u64>,
 }
 
 impl HubRegistry {
@@ -151,7 +157,7 @@ impl HubRegistry {
     /// the registry alive: the registry holds the hubs.
     fn new_hub(&self) -> LiveViewHub {
         let state = Arc::downgrade(&self.state);
-        LiveViewHub::with_mover(Arc::new(move |hub_id, previous, session| {
+        LiveViewHub::with_mover(Arc::new(move |hub_id, sequence, previous, session| {
             let Some(state) = state.upgrade() else {
                 return;
             };
@@ -167,7 +173,30 @@ impl HubRegistry {
             else {
                 return;
             };
-            state.hubs.insert(session.to_string(), hub.clone());
+            // A report **older** than the one already applied is ignored: the
+            // move is reported after the hub's lock is released, so two moves can
+            // arrive out of order, and applying the older one would route the
+            // session back to where it came from.
+            let applied = state.move_sequences.get(&hub_id).copied().unwrap_or(0);
+            if sequence < applied {
+                return;
+            }
+            state.move_sequences.insert(hub_id, sequence);
+            // The session the hub moved **from** keeps pointing at it: that entry
+            // is an alias, and a late event carrying the old binding — or a
+            // `/resume` naming it — must still find the hub that owns it.
+            //
+            // The session the hub moved **to** may already have a hub of its
+            // own. It keeps it: this one is the newcomer, and taking the name
+            // would leave that hub unreachable — its snapshot resident for as
+            // long as the daemon runs, with no way to release it.
+            if !state
+                .hubs
+                .get(session)
+                .is_some_and(|other| other.hub_id() == hub_id)
+            {
+                state.hubs.insert(session.to_string(), hub.clone());
+            }
             // What the hub speaks for is now the new session — the registry
             // knows it without asking the hub, which would mean taking the
             // hub's lock while holding this one.

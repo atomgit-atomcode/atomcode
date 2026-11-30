@@ -399,10 +399,17 @@ pub fn join() -> Result<LiveJoin, HubError> {
 /// A session that is not known has no hub, so this answers `Unbound` — the
 /// same answer a client gets for a session nobody started.
 pub fn join_for(session: &str) -> Result<LiveJoin, HubError> {
-    match hubs().existing(session) {
-        Some(hub) => hub.join(),
-        None => Err(HubError::Unbound),
-    }
+    // The hub registered under that name must still be **that** session's: a hub
+    // that moved leaves its old name behind, and joining through it would give
+    // the caller the view of the session it moved to.
+    let hub = hubs()
+        .existing(session)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session)
+        })
+        .ok_or(HubError::Unbound)?;
+    hub.join()
 }
 
 pub fn join_for_provider(expected_session_id: Option<&str>) -> Result<LiveJoin, HubError> {
@@ -536,10 +543,19 @@ pub fn cancel() -> Result<(), HubError> {
 /// and the stop meant for this window's session would land on another's.
 pub async fn cancel_confirmed_for(session: Option<String>) -> Result<(), HubError> {
     match session {
-        Some(session) => match hubs().existing(&session) {
-            Some(hub) => hub.cancel_confirmed().await,
-            None => Err(HubError::Unbound),
-        },
+        Some(session) => {
+            // The hub registered under that name must still be **that** session's:
+            // a hub that moved leaves its old name behind, and cancelling through
+            // it would stop the session it moved to — a different one.
+            let hub = hubs()
+                .existing(&session)
+                .filter(|hub| {
+                    hub.binding()
+                        .is_ok_and(|binding| binding.session_id == session)
+                })
+                .ok_or(HubError::Unbound)?;
+            hub.cancel_confirmed().await
+        }
         None => cancel_confirmed().await,
     }
 }

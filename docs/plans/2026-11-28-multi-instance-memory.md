@@ -191,6 +191,10 @@ cli，用 trait 注入）。
 `HostConnection` 要有一套跨进程实现。这是**架构级**改动，按 AGENTS.md
 「历史兼容面维护」与「Runtime 生命周期不变量」的要求，应单独出 PR。
 
+> **已交付。** daemon 侧按会话寻址的 registry 已做好（见下面「已交付的三片」
+> 的第三片）；`RuntimeControl` 的抽出与 `HostConnection` 的跨进程实现是第四片，
+> 另行开 PR。
+
 ## 先不做的
 
 - **裁剪 TUI 的 `SessionView.events`**：那份数据是屏幕画画的依据
@@ -246,12 +250,12 @@ tokio worker。旧的 26–35 里那 20 个 worker 就是被省掉的部分。
 会带回一个换行），拒绝它反而会坑人。真正该拒的是**另一个数**（`4.5`、`0`、
 `abc`、`+4`）。现在接受首尾空白，拒绝不同的数。
 
-### 第四片：TUI 客户端连 daemon（已交付，见下面的「第四片的实际形状」）
+### 第四片：TUI 客户端连 daemon（已交付，另开 PR）
 
 多窗口连同一个 daemon，两个窗口各跑各的会话；一个会话被两个窗口打开时明确
 拒绝；daemon 挂掉时 TUI 明确报错而不是静默退回本地。
 
-**daemon 侧的地基已经就位**（见下面「第四片的实际形状」）。下面是这一片当时的设想：
+**daemon 侧的地基已经就位**（上面「已交付的三片」里的第三片）。下面是这一片当时的设想：
 
 - `HostConnection` 的三个通道（`commands` / `events` / `control`）换成跨进程的。
 - 词汇不用新造：`AgentCommand` 与 `AgentEvent` 都是 `Serialize + Deserialize`

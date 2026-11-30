@@ -194,6 +194,13 @@ fn approval_claim_requires_the_exact_single_use_token() {
 struct HubState {
     next_binding_id: u64,
     next_cursor: u64,
+    /// How many times this hub has moved to another session.
+    ///
+    /// The move is reported to the registry **after** this hub's lock is
+    /// released, so two moves can arrive out of order. The number says which
+    /// report is newer: the registry ignores an older one, so a late report
+    /// cannot route the session back to where it came from.
+    move_sequence: u64,
     binding: Option<BoundRuntime>,
     snapshot: Option<Arc<SessionSnapshot>>,
     mode: atomcode_coding::RuntimeMode,
@@ -315,7 +322,7 @@ fn next_hub_id() -> u64 {
 /// hub up by the old session name, because by the time the report arrives that
 /// name may already point at a different hub — the report would then move the
 /// wrong hub's mapping, or find nothing and drop the move entirely.
-pub type SessionMoved = Arc<dyn Fn(u64, &str, &str) + Send + Sync>;
+pub type SessionMoved = Arc<dyn Fn(u64, u64, &str, &str) + Send + Sync>;
 
 pub struct LiveViewHub {
     /// This hub's own id, unique across the process.
@@ -385,8 +392,13 @@ impl LiveViewHub {
 
     /// Say that this hub moved from one session to another.
     fn report_moved(&self, previous: &str, session: &str) {
+        let sequence = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.move_sequence += 1;
+            state.move_sequence
+        };
         if let Some(moved) = &self.moved {
-            moved(self.id, previous, session);
+            moved(self.id, sequence, previous, session);
         }
     }
 
@@ -659,6 +671,13 @@ impl LiveViewHub {
         if state.turn_active {
             return Err(HubError::ActiveTurn);
         }
+        // The session this hub spoke for before the bind replaced it. A bind
+        // for another session is a move, and the registry routes by session id —
+        // so it has to be told, exactly like the other paths that change it.
+        let previous_session = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
         state.next_binding_id += 1;
         let identity = LiveBinding {
             hub_id: self.id,
@@ -669,6 +688,7 @@ impl LiveViewHub {
             provider: provider.into(),
             provider_fingerprint: provider_fingerprint.into(),
         };
+        let moved_to = identity.session_id.clone();
         state.binding = Some(BoundRuntime {
             identity: identity.clone(),
             control,
@@ -685,6 +705,16 @@ impl LiveViewHub {
         state.pending_web_steers.clear();
         state.turn_active = false;
         state.last_runtime_sequence = None;
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take a hub's lock, and the hub also calls back
+        // into the registry when it moves sessions — holding both at once is
+        // the classic deadlock.
+        drop(state);
+        if let Some(previous) = previous_session {
+            if previous != moved_to {
+                self.report_moved(&previous, &moved_to);
+            }
+        }
         Ok(identity)
     }
 

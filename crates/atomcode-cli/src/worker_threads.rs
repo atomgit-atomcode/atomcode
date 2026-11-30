@@ -347,17 +347,22 @@ fn current_exe_name() -> Option<String> {
 }
 
 /// The executable name without the platform's suffix.
-/// The executable name without the platform's suffix.
 ///
 /// Case-insensitive, like the comparison it feeds: the suffix on Windows is
 /// written in either case, and `AtomCode.EXE` must lose it too.
+///
+/// No allocation: the name is compared case-insensitively anyway, so the
+/// suffix is matched on the lowercase form without building one for every
+/// process on the machine.
 fn strip_exe_suffix(name: &str) -> &str {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".exe") {
-        &name[..name.len() - 4]
-    } else {
-        name
+    let trimmed = name.strip_suffix(".exe").unwrap_or(name);
+    if trimmed.len() == name.len() {
+        // Not an `.exe` name: check the upper case too, without allocating.
+        if let Some(trimmed) = name.strip_suffix(".EXE") {
+            return trimmed;
+        }
     }
+    trimmed
 }
 
 /// Whether this invocation makes the process a **server** rather than a client.

@@ -7027,18 +7027,23 @@ mod tests {
     /// nothing to copy *into*, whatever the conversation holds. Answering
     /// "there is nothing to copy yet" would point the person at the wrong thing
     /// — their own conversation instead of their terminal.
+    ///
+    /// The conversation is **empty** on purpose: both content refusals ("nothing
+    /// to copy yet", "no code block") would fire before the clipboard one, so
+    /// only the order pins which refusal the person sees.
     #[tokio::test]
     async fn a_screen_without_a_clipboard_says_so_first() {
-        let (app, all) = with_events_without_clipboard(
-            vec![said_in_round(1, "```rust\nfn main() {}\n```")],
-            Arc::new(Recording::default()),
-        );
-        let outcome = all.dispatch("/copy code", &app.context()).await;
+        let (app, all) = with_events_without_clipboard(Vec::new(), Arc::new(Recording::default()));
+        let outcome = all.dispatch("/copy", &app.context()).await;
         match outcome {
             Outcome::Refused(reason) => {
                 assert!(
                     reason.contains("剪贴板") || reason.contains("clipboard"),
-                    "the refusal is about the clipboard: {reason}"
+                    "the refusal is about the clipboard, not about the content: {reason}"
+                );
+                assert!(
+                    !reason.contains("还没有") && !reason.contains("nothing to copy"),
+                    "and not the content refusal that would come first in the wrong order: {reason}"
                 );
             }
             other => panic!("expected a refusal, got {other:?}"),
