@@ -12,8 +12,10 @@
 #[cfg(any(test, target_os = "macos"))]
 use crate::os::get_uid;
 #[cfg(any(test, not(target_os = "windows")))]
+use crate::os::CommandRunner;
+use crate::os::InstallState;
+#[cfg(any(test, not(target_os = "windows")))]
 use crate::os::{query_registration, run_checked};
-use crate::os::{CommandRunner, InstallState};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -321,29 +323,79 @@ impl LoginAgent for SystemdUserService {
 
 // ---- HKCU Run key (Windows) ----
 
+/// The values under the HKCU `Run` key. Read through the registry API, not
+/// `reg query`: its exit code 1 means both "no such value" and "failed", and
+/// a denied read taken for "not registered" would let a reinstall go on
+/// without a backup or an uninstall report success. Behind a trait so the
+/// logic is tested off Windows.
+#[cfg(any(test, target_os = "windows"))]
+pub trait RunValues {
+    /// `Ok(None)` only when the value (or the key) does not exist.
+    fn get(&self, name: &str) -> std::io::Result<Option<String>>;
+    fn set(&self, name: &str, value: &str) -> std::io::Result<()>;
+    /// Deleting a value that does not exist is success.
+    fn delete(&self, name: &str) -> std::io::Result<()>;
+}
+
+#[cfg(target_os = "windows")]
+pub struct RegistryRunValues;
+
+#[cfg(target_os = "windows")]
+impl RegistryRunValues {
+    const PATH: &'static str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+}
+
+#[cfg(target_os = "windows")]
+impl RunValues for RegistryRunValues {
+    fn get(&self, name: &str) -> std::io::Result<Option<String>> {
+        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+        let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(Self::PATH) {
+            Ok(key) => key,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match key.get_value::<String, _>(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
+        use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(Self::PATH)?;
+        key.set_value(name, &value)
+    }
+
+    fn delete(&self, name: &str) -> std::io::Result<()> {
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+            RegKey,
+        };
+        let key = match RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(Self::PATH, KEY_SET_VALUE)
+        {
+            Ok(key) => key,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match key.delete_value(name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+}
+
 #[cfg(any(test, target_os = "windows"))]
 pub struct RunKey {
     pub name: String,
-    pub runner: Arc<dyn CommandRunner + Send + Sync>,
+    pub values: Arc<dyn RunValues + Send + Sync>,
 }
 
 #[cfg(any(test, target_os = "windows"))]
 impl RunKey {
-    const KEY: &'static str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-
     fn value_name(&self) -> String {
         format!("AtomCode-{}", self.name)
-    }
-
-    /// The data of `name` in `reg query` output, a line such as
-    /// `    AtomCode-webui    REG_SZ    "C:\…\atomcode.exe" webui`. The type
-    /// token is not translated, so this does not depend on the system language.
-    fn value_from_query(stdout: &str, name: &str) -> Option<String> {
-        stdout.lines().find_map(|line| {
-            let rest = line.trim_start().strip_prefix(name)?;
-            let (_, data) = rest.split_once("REG_SZ")?;
-            Some(data.trim().to_string())
-        })
     }
 
     /// Windows reads at most this many characters of a `Run` value.
@@ -375,26 +427,10 @@ impl LoginAgent for RunKey {
     }
 
     fn saved(&self) -> anyhow::Result<Option<String>> {
-        let args = [
-            "query".to_string(),
-            Self::KEY.to_string(),
-            "/v".to_string(),
-            self.value_name(),
-        ];
-        let output = self.runner.run("reg", &args)?;
-        if output.status.code() == Some(1) {
-            return Ok(None);
-        }
-        if !output.status.success() {
-            anyhow::bail!("reg: {}", String::from_utf8_lossy(&output.stderr));
-        }
-        Self::value_from_query(&String::from_utf8_lossy(&output.stdout), &self.value_name())
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("reg query 的输出里没有 {}", self.value_name()))
+        Ok(self.values.get(&self.value_name())?)
     }
 
     fn restore(&self, command: &str) -> anyhow::Result<()> {
-        let command = command.to_string();
         let length = command.chars().count();
         if length > Self::MAX_COMMAND_LINE {
             anyhow::bail!(
@@ -402,55 +438,18 @@ impl LoginAgent for RunKey {
                 Self::MAX_COMMAND_LINE
             );
         }
-        crate::os::run_checked(
-            self.runner.as_ref(),
-            "reg",
-            &[
-                "add".into(),
-                Self::KEY.into(),
-                "/v".into(),
-                self.value_name(),
-                "/t".into(),
-                "REG_SZ".into(),
-                "/d".into(),
-                command,
-                "/f".into(),
-            ],
-        )
+        Ok(self.values.set(&self.value_name(), command)?)
     }
 
     fn uninstall(&self) -> anyhow::Result<()> {
-        if self.status() == InstallState::Missing {
-            return Ok(());
-        }
-        crate::os::run_checked(
-            self.runner.as_ref(),
-            "reg",
-            &[
-                "delete".into(),
-                Self::KEY.into(),
-                "/v".into(),
-                self.value_name(),
-                "/f".into(),
-            ],
-        )
+        Ok(self.values.delete(&self.value_name())?)
     }
 
     fn status(&self) -> InstallState {
-        let args = [
-            "query".to_string(),
-            Self::KEY.to_string(),
-            "/v".to_string(),
-            self.value_name(),
-        ];
-        match self.runner.run("reg", &args) {
-            Ok(output) if output.status.success() => InstallState::Installed,
-            // `reg query` exits 1 when the value does not exist.
-            Ok(output) if output.status.code() == Some(1) => InstallState::Missing,
-            Ok(output) => {
-                InstallState::Unknown(format!("reg: {}", String::from_utf8_lossy(&output.stderr)))
-            }
-            Err(error) => InstallState::Unknown(format!("reg: {error}")),
+        match self.values.get(&self.value_name()) {
+            Ok(Some(_)) => InstallState::Installed,
+            Ok(None) => InstallState::Missing,
+            Err(error) => InstallState::Unknown(format!("registry: {error}")),
         }
     }
 }
@@ -459,6 +458,7 @@ impl LoginAgent for RunKey {
 
 /// The login agent named `name` for this platform.
 pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> {
+    #[cfg(not(target_os = "windows"))]
     let runner: Arc<dyn CommandRunner + Send + Sync> = Arc::new(crate::os::RealCommandRunner);
     #[cfg(target_os = "macos")]
     {
@@ -475,7 +475,7 @@ pub fn current(name: &str) -> anyhow::Result<Box<dyn LoginAgent + Send + Sync>> 
     {
         Ok(Box::new(RunKey {
             name: name.to_string(),
-            runner,
+            values: Arc::new(RegistryRunValues),
         }))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -635,17 +635,6 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_run_value_reads_back_from_reg_query() {
-        let stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    \
-                      AtomCode-webui-1a2b    REG_SZ    \"C:\\A B\\atomcode.exe\" webui --resident-home \"C:\\h\"\r\n\r\n";
-        assert_eq!(
-            RunKey::value_from_query(stdout, "AtomCode-webui-1a2b").as_deref(),
-            Some(r#""C:\A B\atomcode.exe" webui --resident-home "C:\h""#)
-        );
-        assert_eq!(RunKey::value_from_query(stdout, "AtomCode-other"), None);
-    }
-
-    #[test]
     fn a_saved_launch_agent_is_restored_verbatim() {
         let dir = tempfile::tempdir().unwrap();
         let runner = Arc::new(Recorder::default());
@@ -662,15 +651,51 @@ mod tests {
         );
     }
 
+    /// Run values in memory; `fail` makes every call fail like a denied read.
+    #[derive(Default)]
+    struct FakeRunValues {
+        values: Mutex<std::collections::HashMap<String, String>>,
+        fail: bool,
+    }
+
+    impl RunValues for FakeRunValues {
+        fn get(&self, name: &str) -> std::io::Result<Option<String>> {
+            if self.fail {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(self.values.lock().unwrap().get(name).cloned())
+        }
+        fn set(&self, name: &str, value: &str) -> std::io::Result<()> {
+            if self.fail {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.values
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), value.to_string());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> std::io::Result<()> {
+            if self.fail {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.values.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    fn run_key(values: Arc<FakeRunValues>) -> RunKey {
+        RunKey {
+            name: "webui-1a2b3c4d".into(),
+            values,
+        }
+    }
+
     #[test]
     fn a_run_key_entry_windows_would_cut_short_is_refused() {
-        let runner = Arc::new(Recorder::default());
-        let agent = RunKey {
-            name: "webui".into(),
-            runner: runner.clone(),
-        };
+        let values = Arc::new(FakeRunValues::default());
         let long = format!(r"C:\{}\atomcode.exe", "d".repeat(260));
-        let error = agent
+        let error = run_key(values.clone())
             .install(&AgentSpec {
                 program: PathBuf::from(long),
                 args: vec!["webui".into()],
@@ -681,29 +706,41 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("260"), "{error}");
         assert!(
-            runner.calls.lock().unwrap().is_empty(),
+            values.values.lock().unwrap().is_empty(),
             "nothing registered"
         );
     }
 
     #[test]
-    fn a_missing_run_key_value_reads_as_not_installed() {
-        let runner = Arc::new(Recorder::default());
-        *runner.exit.lock().unwrap() = 1;
-        let agent = RunKey {
-            name: "webui".into(),
-            runner: runner.clone(),
-        };
+    fn a_run_value_is_saved_restored_and_removed() {
+        let values = Arc::new(FakeRunValues::default());
+        let agent = run_key(values);
+        assert_eq!(agent.status(), InstallState::Missing);
+        assert_eq!(agent.saved().unwrap(), None);
+        agent
+            .restore(r#""C:\old\atomcode.exe" webui --resident-home C:\h"#)
+            .unwrap();
+        assert_eq!(agent.status(), InstallState::Installed);
+        assert_eq!(
+            agent.saved().unwrap().as_deref(),
+            Some(r#""C:\old\atomcode.exe" webui --resident-home C:\h"#)
+        );
+        agent.uninstall().unwrap();
         assert_eq!(agent.status(), InstallState::Missing);
         agent.uninstall().unwrap();
+    }
+
+    #[test]
+    fn a_failed_registry_read_is_never_taken_for_not_registered() {
+        let agent = run_key(Arc::new(FakeRunValues {
+            fail: true,
+            ..Default::default()
+        }));
+        assert!(matches!(agent.status(), InstallState::Unknown(_)));
         assert!(
-            runner
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|(_, a)| a[0] == "query"),
-            "nothing was deleted"
+            agent.saved().is_err(),
+            "no backup is not the same as nothing to back up"
         );
+        assert!(agent.uninstall().is_err(), "not reported as unregistered");
     }
 }

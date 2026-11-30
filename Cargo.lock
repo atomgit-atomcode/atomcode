@@ -686,6 +686,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "wait-timeout",
+ "winreg 0.55.0",
 ]
 
 [[package]]
