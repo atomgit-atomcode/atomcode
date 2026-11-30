@@ -530,7 +530,9 @@ pub(crate) async fn start(
 pub(crate) fn poll(job_id: &str) -> Result<PollResult, String> {
     let mut guard = store().lock().unwrap();
     let job = guard.get_mut(job_id).ok_or_else(|| {
-        format!("bash_poll: no background job '{job_id}' (already finished-and-collected, or never started)")
+        format!(
+            "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
+        )
     })?;
     let (raw, new_delivered, truncated) = job.shared.output.lock().unwrap().since(job.delivered);
     job.delivered = new_delivered;
@@ -578,7 +580,9 @@ async fn wait_for_poll(
     let (shared, delivered) = {
         let guard = store().lock().unwrap();
         let job = guard.get(job_id).ok_or_else(|| {
-            format!("bash_poll: no background job '{job_id}' (already finished-and-collected, or never started)")
+            format!(
+                "bash_poll: no background job '{job_id}' (already finished-and-collected, dropped, or never started)"
+            )
         })?;
         (Arc::clone(&job.shared), job.delivered)
     };

@@ -929,53 +929,6 @@ pub enum Msg<'a> {
     BgSlotsFull {
         most: usize,
     },
-    // ── background JOBS (`/work`: the shell commands the agent started, not
-    // the sessions above) ──
-    CmdAboutWork,
-    CmdTakesWork,
-    /// 用法一行。
-    WorkUsage,
-    /// 一个后台任务都没有。
-    WorkEmpty,
-    /// 列表的一行:任务 id、状态、命令。
-    WorkRow {
-        job_id: &'a str,
-        command: &'a str,
-        state: &'a str,
-    },
-    /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
-    WorkStateRunning,
-    WorkStateExited {
-        code: i32,
-    },
-    WorkStateKilled,
-    /// 外壳已经退出,但它起的进程还占着输出 —— 端口可能还被那个进程占着。
-    WorkLeftRunning,
-    /// 看过一个任务的详情。
-    WorkDetail {
-        job_id: &'a str,
-        command: &'a str,
-        state: &'a str,
-        started: &'a str,
-    },
-    /// 看过一个任务的详情,但不知道它什么时候起的 —— 不硬造一个「- 起」。
-    WorkDetailUntimed {
-        job_id: &'a str,
-        command: &'a str,
-        state: &'a str,
-    },
-    /// 丢掉了一个还在跑的任务。
-    WorkDropped {
-        job_id: &'a str,
-    },
-    /// 丢掉了一个已经结束的任务:没什么可停的。
-    WorkDroppedAlreadyFinished {
-        job_id: &'a str,
-    },
-    /// 没有那个任务。
-    WorkNoSuchJob {
-        job_id: &'a str,
-    },
     BgQuitQuestion {
         count: usize,
     },
@@ -1017,6 +970,56 @@ pub enum Msg<'a> {
     BackgroundResult {
         title: &'a str,
         answer: &'a str,
+    },
+    // ── background JOBS (`/work`: the shell commands the agent started, not
+    // the sessions above) ──
+    CmdAboutWork,
+    CmdTakesWork,
+    /// 用法一行。
+    WorkUsage,
+    /// 一个后台任务都没有。
+    WorkEmpty,
+    /// 列表的一行:任务 id、状态、命令。
+    WorkRow {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+    },
+    /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
+    WorkStateRunning,
+    WorkStateExited {
+        code: i32,
+    },
+    WorkStateKilled,
+    /// 外壳已经退出,但它起的进程还占着输出 —— 端口可能还被那个进程占着。
+    WorkLeftRunning,
+    /// 看过一个任务的详情。
+    WorkDetail {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+        started: &'a str,
+    },
+    /// 看过一个任务的详情,但不知道它什么时候起的 —— 不硬造一个「- 起」。
+    WorkDetailUntimed {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+    },
+    /// 丢掉了一个任务:drop 往一棵还在跑的进程树发了信号。
+    ///
+    /// **包括那种外壳已退出、只剩子进程的** —— 它的 state 是 Exited，但它
+    /// 起的进程还占着输出,所以 drop 照样发信号,走的就是这一条。
+    WorkDropped {
+        job_id: &'a str,
+    },
+    /// 丢掉了一个任务:没有一棵还在跑的树,所以没有发信号。
+    WorkDroppedAlreadyFinished {
+        job_id: &'a str,
+    },
+    /// 没有那个任务。
+    WorkNoSuchJob {
+        job_id: &'a str,
     },
     /// 停下那行的账前头那两个字:让钟点有个落处(`停下 09:37`)。没有它,`✻ 09:37`
     /// 是一个光秃秃的时刻 —— 干净收尾那行是「词 钟点 · 数字」,这边也得是同一个语序。

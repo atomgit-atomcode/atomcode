@@ -70,6 +70,18 @@ pub fn set_dirs(user_dir: &str, project_dir: &str) {
     }
 }
 
+/// The directories as they are now, so a caller that changed them can put
+/// them back.
+///
+/// Restoring is not the same as clearing: `""` is itself a value — the host
+/// that never said — and overwriting a real directory with it would change
+/// what the next reader sees.
+pub fn dirs() -> (String, String) {
+    let user = USER_DIR.read().map(|g| g.clone()).unwrap_or_default();
+    let project = PROJECT_DIR.read().map(|g| g.clone()).unwrap_or_default();
+    (user, project)
+}
+
 /// Unset (a host that never said) reads as a description rather than a raw
 /// `{user_dir}` token — visible, and wrong in an obvious way.
 fn settled(slot: &RwLock<String>, unset: &str) -> String {

@@ -2537,6 +2537,29 @@ mod tests {
         assert_eq!(serde_json::from_str::<SourceFile>(&wire).unwrap(), detailed);
     }
 
+    /// A peer that does not know the newer fields still decodes.
+    ///
+    /// `left_running` and `output_tail` were added after the first shape went
+    /// over the wire, so an older peer sends neither. A decoder that demands
+    /// them turns that into a hard error — and the front end that has to
+    /// answer for a job it cannot read says nothing at all about it.
+    #[test]
+    fn a_background_job_from_an_older_peer_still_decodes() {
+        let old = r#"{
+            "job_id": "bg-7",
+            "command": "cargo build",
+            "state": "running",
+            "started_at": 1758000000000
+        }"#;
+        let job: BackgroundJob = serde_json::from_str(old).unwrap();
+        assert_eq!(job.job_id, "bg-7");
+        assert_eq!(job.command, "cargo build");
+        assert_eq!(job.state, BackgroundJobState::Running);
+        assert_eq!(job.started_at, 1_758_000_000_000);
+        assert!(!job.left_running, "an old peer said nothing about it");
+        assert!(job.output_tail.is_empty(), "nor about the output");
+    }
+
     #[test]
     fn old_autonomy_payloads_keep_unknown_usage_and_final_summary_optional() {
         let old = serde_json::json!({"kind":"goal", "recovering":false, "what":"finish", "round":1, "elapsed_secs":30});

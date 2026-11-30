@@ -96,6 +96,13 @@ mod tests {
         // would mean nothing.
         let _g = test_lock();
         set_locale(Locale::En);
+        // **Put the directories back the way they were.** They are
+        // process-wide, and the lock restores the locale only — a later test
+        // in the same process would otherwise see this one's paths. They are
+        // restored to what they were, not to "" — "" is itself a value (the
+        // host that never said), and overwriting a real value with it would
+        // change what an unrelated test sees.
+        let (was_user, was_project) = crate::runtime::dirs();
         crate::runtime::set_dirs("/tmp/user", "/tmp/project");
         let filled = t(Msg::WorkRow {
             job_id: "bg-7",
@@ -106,11 +113,7 @@ mod tests {
             !filled.contains("{user_dir}") && filled.contains("/tmp/user"),
             "the build's own placeholders are filled: {filled}"
         );
-        // **Put the directories back.** They are process-wide, and the lock
-        // restores the locale only — a later test in the same process would
-        // otherwise see this one's paths and fail for a reason that has
-        // nothing to do with what it checks.
-        crate::runtime::set_dirs("", "");
+        crate::runtime::set_dirs(&was_user, &was_project);
     }
 
     /// `/keys` 的两列表格（经典界面同款式）：两种语言各自成立，英文表里不许

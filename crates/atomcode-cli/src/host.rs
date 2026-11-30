@@ -3436,25 +3436,24 @@ impl HostControl for RuntimeControl {
     }
 }
 
-/// Whether a drop had something left to stop.
+/// Whether a drop signalled a running tree.
 ///
-/// The contract's `stopped` answers "was there still something running that
-/// the drop had to signal" — not "was a process killed". A job whose reader
-/// had already finished had nothing left running, and saying so is different
-/// from claiming a tree came down.
+/// The contract's `signalled` answers "did the drop send a signal to a tree
+/// that was still running" — not "was a process killed". The tree comes down
+/// on its own schedule, so the host cannot say what became of it.
 ///
-/// **"Something the host could still stop."** The two cases that decide it:
+/// The two cases that decide it:
 ///
 /// * **A child still running behind a shell that exited.** The reader is
 ///   still alive — it is waiting for that child's output — and it is
 ///   listening on the kill channel the whole time, so the drop's signal
 ///   reaches it, and the world's kill takes the whole process group (or the
-///   Windows job object) with it. There was something to stop, and it was
-///   stopped: `stopped` is true.
+///   Windows job object) with it. A tree was still running and it was
+///   signalled: `signalled` is true.
 /// * **A holder that escaped the tree entirely** — one that left the process
 ///   group behind. It may still be running, but the reader is gone and its
-///   channel with it, so the host has no way left to reach it. "Nothing to
-///   stop" is the truth about what the host could do.
+///   channel with it, so the host has no way left to reach it. No signal went
+///   anywhere, and saying so is the truth.
 ///
 /// A function rather than an inline comparison: the direction of that
 /// comparison *is* the contract, and a comparison nobody can call is a

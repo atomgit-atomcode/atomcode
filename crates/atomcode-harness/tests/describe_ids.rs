@@ -58,7 +58,7 @@ disabled = false
 
 [[patch]]
 id = "tools"
-config = {{ exclude = ["bash", "bash_start", "bash_poll", "bash_kill", "pwsh", "pwsh_start"] }}
+config = {{ exclude = ["tool-bash:*", "tool-bash-world:*"] }}
 
 [[patch]]
 id = "llm"
