@@ -24,22 +24,33 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState('');
   const [mkdirError, setMkdirError] = useState<string | null>(null);
+  const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Load directory listing when browsePath changes
   useEffect(() => {
+    let cancelled = false;
     setDirLoading(true);
     setDirError(null);
     listDir(browsePath)
       .then((result) => {
+        // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
+        if (cancelled) return;
+        setWindowsHost(result.os === 'windows');
         setBrowsePath(result.path); // server may normalize the path
         setDirs(result.dirs);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setDirError(e instanceof Error ? e.message : String(e));
         setDirs([]);
       })
-      .finally(() => setDirLoading(false));
+      .finally(() => {
+        if (!cancelled) setDirLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [browsePath]);
 
   // Load recent projects once
@@ -55,7 +66,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   }
 
   function handleSubdirClick(dirName: string) {
-    const newPath = joinPath(browsePath, dirName);
+    const newPath = joinPath(browsePath, dirName, windowsHost);
     setBrowsePath(newPath);
     setInputPath(newPath);
   }
@@ -119,7 +130,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
     }
   }
 
-  const crumbs = parseBreadcrumb(browsePath);
+  const crumbs = parseBreadcrumb(browsePath, windowsHost);
 
   return (
     <ModalOverlay>

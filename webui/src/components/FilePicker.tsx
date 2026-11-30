@@ -57,24 +57,33 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   }, [browsePath]);
 
   function enterDir(name: string) {
+    if (!currentResolved) return;
     setBrowsePath(joinPath(resolvedPath.current, name, windowsHost));
   }
 
   function pickFile(name: string) {
+    if (!currentResolved) return;
     onPick(joinPath(resolvedPath.current, name, windowsHost));
     onClose();
   }
 
   // 选择当前目录：交给调用方一个目录引用（尾随 `/` 与 @ 语法的目录形态一致）。
   function pickCurrentDir() {
+    if (!currentResolved) return;
     onPick(resolvedPath.current.replace(/\/+$/, '') + '/');
     onClose();
   }
 
-  // 面包屑在加载中/出错时禁点：点击目标必须指向已成功加载的目录，
-  // 否则迟到的旧响应会把 resolvedPath 拉回上一个目录。
-  const browserReady = !loading && error === null;
+  // 面包屑导航本身是安全的（点击只是换 browsePath，不读 resolvedPath），
+  // 失败时保持可点，用户才能点父目录从不可读目录中恢复。只有「插入路径」类
+  // 操作（enterDir/pickFile/pickCurrentDir）要求当前目录已成功加载。
   const crumbs = parseBreadcrumb(browsePath, windowsHost);
+  // resolvedPath 与 browsePath 是否一致：一致才允许读取/插入路径类操作。
+  // 用 state 而非 ref 比较，保证加载结果落定后重新渲染并解禁按钮。
+  const [currentResolved, setCurrentResolved] = useState(false);
+  useEffect(() => {
+    setCurrentResolved(resolvedPath.current === browsePath.replace(/\/+$/, ''));
+  }, [browsePath, loading, error]);
 
   return (
     <ModalOverlay>
@@ -91,9 +100,8 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
               {crumbs.map((crumb, i) => (
                 <span key={i}>
                   <span
-                    onClick={() => browserReady && setBrowsePath(crumb.fullPath)}
-                    class={'dir-crumb' + (i === crumbs.length - 1 ? ' current' : '') + (browserReady ? '' : ' disabled')}
-                    style={browserReady ? undefined : 'pointer-events:none;opacity:0.5;'}
+                    onClick={() => setBrowsePath(crumb.fullPath)}
+                    class={'dir-crumb' + (i === crumbs.length - 1 ? ' current' : '')}
                   >
                     {crumb.label}
                   </span>
@@ -130,7 +138,7 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
           <button class="btn" onClick={onClose}>
             {t('common.cancel')}
           </button>
-          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={loading || error !== null} aria-busy={loading}>
+          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={!currentResolved} aria-busy={loading}>
             {t('filepicker.pickDir')}
           </button>
         </div>
