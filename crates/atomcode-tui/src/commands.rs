@@ -1385,9 +1385,10 @@ pub(crate) fn refusal(error: HostError) -> String {
         })
         .into_owned(),
         HostError::Failed { message } => message,
-        HostError::BackgroundJobKept { job_id } => {
-            t_verbatim(Msg::WorkKept { job_id: &job_id }).into_owned()
-        }
+        HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
+            job_id: &crate::text::for_buffer(&job_id),
+        })
+        .into_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -4696,6 +4697,23 @@ mod tests {
         let said = refusal(HostError::Stale { current: 94956 });
         assert_eq!(said, t(Msg::HostStale));
         assert!(!said.contains("Stale") && !said.contains("94956"), "{said}");
+    }
+
+    /// A kept job's id goes through the same fence on **every** path.
+    ///
+    /// `/work drop` cleans the id before it reaches the screen, and so does
+    /// the fallback that says the same thing for any other caller — the two
+    /// paths must not disagree about what a job id may contain.
+    #[test]
+    fn a_kept_job_is_said_with_its_id_cleaned() {
+        let said = refusal(HostError::BackgroundJobKept {
+            job_id: "bg-\u{1b}[31m4".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(said.contains("bg-"), "but the id is still there: {said}");
     }
 
     /// `/help` speaks the classic layout: a header line, then every command on
