@@ -19,11 +19,12 @@
 //! - **The claim does not outlive its socket.** The stream task also watches
 //!   `Sender::closed`, so a window that vanished releases its session as soon
 //!   as the connection drops — not only when the next event happens to flow.
-//! - **A window's two streams hold one claim between them.** A window opens an
-//!   event stream *and* a notice stream; if each held its own claim, the
-//!   second would displace the first, and the first's late release would then
-//!   leave the session unclaimed — the window could not send a command, and
-//!   another window could take a session that was still on screen.
+//! - **A window's streams hold the session together.** A window opens an event
+//!   stream *and* a notice stream, so each stream claims its own role and all of
+//!   them keep the session. A reconnect replaces the stream of the same role —
+//!   that one is told it has been superseded — and leaves the other alone: if
+//!   the second stream displaced the first, the first would stop forwarding
+//!   while its window was still watching.
 //! - **A command holds the session while it runs.** The check that the caller
 //!   owns the session and the dispatch itself happen under one claim: without
 //!   that, a window whose stream died between the two would have its command
@@ -33,17 +34,31 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Which of a window's long-lived streams is claiming the session.
+///
+/// A window opens two: the one carrying the runtime's events and the one
+/// carrying notices. They must both live — so they claim *by role*, and a
+/// reconnect replaces only the stream of the same role. Without the role, the
+/// second stream would displace the first and the first would stop forwarding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Stream {
+    Events,
+    Notices,
+}
+
 /// One holder of a session.
 struct Holder {
-    /// Set when a newer stream of the same window took over: the old stream
-    /// must stop forwarding, or it would keep pushing this session's events to
-    /// a window that has moved on.
+    /// Set when a newer stream of the same window and role took over: the old
+    /// stream must stop forwarding, or it would keep pushing this session's
+    /// events to a window that has moved on.
     superseded: Arc<AtomicBool>,
 }
 
 /// The session one window is driving.
 pub(crate) struct Claim {
     session: String,
+    /// The stream this claim is for, or `None` for a short borrow.
+    stream: Option<Stream>,
     /// This holder's own flag. Two claims of the same window share the session
     /// but not this flag: only a *stream* claim supersedes older ones.
     holder: Arc<Holder>,
@@ -65,10 +80,27 @@ impl Drop for Claim {
         let Some(held) = claims.get_mut(&self.session) else {
             return;
         };
-        // This holder is gone. The session is released when the last one is.
-        held.holders
-            .retain(|holder| !Arc::ptr_eq(holder, &self.holder));
-        if held.holders.is_empty() {
+        // This holder is gone. The session stays claimed while anything else —
+        // the window's other stream, or a command that borrowed it — still
+        // holds it.
+        match self.stream {
+            Some(stream) => {
+                // Only remove the entry if it is still *our* holder: a
+                // reconnect may have replaced it, and the live stream's claim
+                // must not be dropped by the dead one.
+                if held
+                    .streams
+                    .get(&stream)
+                    .is_some_and(|holder| Arc::ptr_eq(holder, &self.holder))
+                {
+                    held.streams.remove(&stream);
+                }
+            }
+            None => held
+                .borrows
+                .retain(|holder| !Arc::ptr_eq(holder, &self.holder)),
+        }
+        if held.streams.is_empty() && held.borrows.is_empty() {
             claims.remove(&self.session);
         }
     }
@@ -76,8 +108,10 @@ impl Drop for Claim {
 
 struct Held {
     client: String,
-    /// Everyone holding this session for this window.
-    holders: Vec<Arc<Holder>>,
+    /// One holder per stream role of this window.
+    streams: HashMap<Stream, Arc<Holder>>,
+    /// Short holds taken by commands that are running.
+    borrows: Vec<Arc<Holder>>,
 }
 
 fn claimed() -> &'static Mutex<HashMap<String, Held>> {
@@ -85,52 +119,52 @@ fn claimed() -> &'static Mutex<HashMap<String, Held>> {
     CLAIMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Take this session for `client`, or `None` when another window has it.
+/// Take this session for `client`'s `stream`, or `None` when another window has
+/// it.
 ///
 /// The same `client` may claim it again at any time: that is what a reconnect
-/// looks like from here. A second claim by the same window **joins** the one
-/// already held rather than replacing it — the session is released when the
-/// last of that window's holders lets go.
+/// looks like from here. A reconnect replaces the holder **of the same role**
+/// and tells it that it has been superseded: without that, a window whose first
+/// stream is still open (a half-dead connection, a reconnect that did not close
+/// the old one) would keep pushing this session's events to a screen that has
+/// moved on.
 ///
-/// The older streams of the same window are told they have been superseded:
-/// without that, a window whose first stream is still open (a half-dead
-/// connection, a reconnect that did not close the old one) would keep pushing
-/// this session's events to a screen that has moved on.
-pub(crate) fn claim(session: &str, client: &str) -> Option<Claim> {
+/// The window's stream of the *other* role is left alone. It is still being
+/// watched: displacing it would stop its forwarding while nothing had gone
+/// wrong, and its later release would then leave a session that was still on
+/// screen available to another window.
+pub(crate) fn claim(session: &str, client: &str, stream: Stream) -> Option<Claim> {
     let mut claims = claimed().lock().unwrap_or_else(|e| e.into_inner());
-    match claims.get_mut(session) {
-        Some(held) if held.client != client => return None,
-        Some(held) => {
-            // The older streams of this window are done.
-            for holder in &held.holders {
-                holder.superseded.store(true, Ordering::SeqCst);
-            }
-            let holder = Arc::new(Holder {
-                superseded: Arc::new(AtomicBool::new(false)),
-            });
-            held.holders.push(holder.clone());
-            Some(Claim {
-                session: session.to_string(),
-                holder,
-            })
-        }
-        None => {
-            let holder = Arc::new(Holder {
-                superseded: Arc::new(AtomicBool::new(false)),
-            });
-            claims.insert(
-                session.to_string(),
-                Held {
-                    client: client.to_string(),
-                    holders: vec![holder.clone()],
-                },
-            );
-            Some(Claim {
-                session: session.to_string(),
-                holder,
-            })
-        }
+    if !claims.contains_key(session) {
+        claims.insert(
+            session.to_string(),
+            Held {
+                client: client.to_string(),
+                streams: HashMap::new(),
+                borrows: Vec::new(),
+            },
+        );
     }
+    let held = claims.get_mut(session).expect("just inserted");
+    if held.client != client {
+        return None;
+    }
+    let replaced = held.streams.insert(
+        stream,
+        Arc::new(Holder {
+            superseded: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    if let Some(replaced) = replaced {
+        // The old stream of this role is done.
+        replaced.superseded.store(true, Ordering::SeqCst);
+    }
+    let holder = Arc::clone(held.streams.get(&stream).expect("just inserted"));
+    Some(Claim {
+        session: session.to_string(),
+        stream: Some(stream),
+        holder,
+    })
 }
 
 /// Hold this session for `client` while something runs, or `None` when the
@@ -152,9 +186,10 @@ pub(crate) fn borrow(session: &str, client: &str) -> Option<Claim> {
     let holder = Arc::new(Holder {
         superseded: Arc::new(AtomicBool::new(false)),
     });
-    held.holders.push(holder.clone());
+    held.borrows.push(Arc::clone(&holder));
     Some(Claim {
         session: session.to_string(),
+        stream: None,
         holder,
     })
 }
@@ -170,46 +205,58 @@ mod tests {
 
     #[test]
     fn one_session_belongs_to_one_window() {
-        let first = claim("session-a", "window-1").expect("the first window takes it");
+        let first =
+            claim("session-a", "window-1", Stream::Events).expect("the first window takes it");
         assert!(
-            claim("session-a", "window-2").is_none(),
+            claim("session-a", "window-2", Stream::Events).is_none(),
             "a second window on the same session is refused"
         );
         // A different session is a different window's business.
-        let other = claim("session-b", "window-2").expect("another session stays free");
+        let other =
+            claim("session-b", "window-2", Stream::Events).expect("another session stays free");
         assert!(borrow("session-a", "window-1").is_some());
         assert!(borrow("session-a", "window-2").is_none());
         drop(first);
         assert!(
-            claim("session-a", "window-2").is_some(),
+            claim("session-a", "window-2", Stream::Events).is_some(),
             "the session frees up when its window goes away"
         );
         drop(other);
     }
 
-    /// A window opens two streams; the session belongs to it until the last
-    /// one closes.
+    /// A window opens two streams; both keep the session, and neither may stop
+    /// the other.
     ///
-    /// With one claim per stream, the second stream displaced the first, and
-    /// the first's late release left the session unclaimed: the window could
-    /// not send a command, and another window could take a session that was
-    /// still on its screen.
+    /// The two roles are what makes this true. Claiming by window alone had the
+    /// notice stream mark the event stream superseded, so the event stream
+    /// stopped forwarding while its window was still watching — and the shape
+    /// of the table, not the order of two requests, decided that.
     #[test]
-    fn a_windows_two_streams_hold_one_claim_between_them() {
-        let events = claim("session-d", "window-1").expect("the event stream claims it");
-        let notices = claim("session-d", "window-1").expect("the notice stream joins it");
+    fn a_windows_two_streams_each_hold_the_session() {
+        let events =
+            claim("session-d", "window-1", Stream::Events).expect("the event stream claims it");
+        let notices =
+            claim("session-d", "window-1", Stream::Notices).expect("the notice stream joins it");
+        assert!(
+            !is_superseded(&events.holder),
+            "the other role must not stop the event stream"
+        );
+        assert!(
+            !is_superseded(&notices.holder),
+            "nor the event stream stop the notice stream"
+        );
         drop(events);
         assert!(
             borrow("session-d", "window-1").is_some(),
             "the session is still this window's while its other stream lives"
         );
         assert!(
-            claim("session-d", "window-2").is_none(),
+            claim("session-d", "window-2", Stream::Events).is_none(),
             "and no other window may take it meanwhile"
         );
         drop(notices);
         assert!(
-            claim("session-d", "window-2").is_some(),
+            claim("session-d", "window-2", Stream::Events).is_some(),
             "the session frees up when the last of the window's streams lets go"
         );
     }
@@ -221,8 +268,9 @@ mod tests {
     /// session that was still on the old screen.
     #[test]
     fn a_reconnect_supersedes_the_old_stream() {
-        let first = claim("session-e", "window-1").expect("first claim");
-        let again = claim("session-e", "window-1").expect("a reconnect is not refused");
+        let first = claim("session-e", "window-1", Stream::Events).expect("first claim");
+        let again =
+            claim("session-e", "window-1", Stream::Events).expect("a reconnect is not refused");
         assert!(
             is_superseded(&first.holder),
             "the old stream is told that it has been replaced"
@@ -238,7 +286,7 @@ mod tests {
         );
         drop(again);
         assert!(
-            claim("session-e", "window-2").is_some(),
+            claim("session-e", "window-2", Stream::Events).is_some(),
             "the session frees up when the window is gone"
         );
     }
@@ -249,17 +297,17 @@ mod tests {
     /// changing hands: the borrow keeps it held.
     #[test]
     fn a_borrow_keeps_the_session_while_the_command_runs() {
-        let stream = claim("session-f", "window-1").expect("the stream claims it");
+        let stream = claim("session-f", "window-1", Stream::Events).expect("the stream claims it");
         let held = borrow("session-f", "window-1").expect("the window may drive it");
         // The window's stream died while the command was in flight.
         drop(stream);
         assert!(
-            claim("session-f", "window-2").is_none(),
+            claim("session-f", "window-2", Stream::Events).is_none(),
             "another window must not take the session while the command runs"
         );
         drop(held);
         assert!(
-            claim("session-f", "window-2").is_some(),
+            claim("session-f", "window-2", Stream::Events).is_some(),
             "and it may once the command is done"
         );
     }

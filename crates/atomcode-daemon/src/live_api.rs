@@ -1964,7 +1964,9 @@ pub(crate) async fn host_events_stream(
         return host_client_missing();
     };
     let session_key = join.binding.session_id.clone();
-    let Some(attach) = crate::host_attach::claim(&session_key, &client) else {
+    let Some(attach) =
+        crate::host_attach::claim(&session_key, &client, crate::host_attach::Stream::Events)
+    else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -2322,7 +2324,11 @@ pub(crate) async fn host_notices_stream(
     // Same claim as the event stream, keyed by the same window: a window opens
     // both streams, and either may arrive first. A *different* window is refused
     // here too, so it cannot eavesdrop on someone else's session.
-    let Some(_attach) = crate::host_attach::claim(&join.binding.session_id, &client) else {
+    let Some(attach) = crate::host_attach::claim(
+        &join.binding.session_id,
+        &client,
+        crate::host_attach::Stream::Notices,
+    ) else {
         return (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -2338,10 +2344,25 @@ pub(crate) async fn host_notices_stream(
     let mut notices = control.subscribe();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        while let Some(notice) = notices.recv().await {
-            let line = serde_json::to_string(&notice).unwrap_or_default();
-            if tx.send(line).is_err() {
-                break;
+        // Held for as long as this stream lives, not as long as the handler
+        // does: the handler returns the moment the response is built, so a
+        // claim dropped there would free the session while its window was still
+        // receiving notices from it.
+        let _attach = attach;
+        loop {
+            tokio::select! {
+                notice = notices.recv() => match notice {
+                    Some(notice) => {
+                        let line = serde_json::to_string(&notice).unwrap_or_default();
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                // The window went away. Release the session now rather than at
+                // the next notice — an idle session may not get one for a while.
+                _ = tx.closed() => break,
             }
         }
     });
