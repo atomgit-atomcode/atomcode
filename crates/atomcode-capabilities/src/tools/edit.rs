@@ -505,7 +505,9 @@ pub struct EditLineCounts {
 /// The lines of a diff as `similar` splits them: at `\r\n`, `\n` or a lone
 /// `\r`. A diff line always carries its ` `/`+`/`-` prefix, so the empty
 /// pieces this leaves between `\r` and `\n` are never lines of the diff.
-fn diff_lines(text: &str) -> impl Iterator<Item = &str> {
+/// Every reader of an `edit_file` diff splits with this, so a screen draws the
+/// rows the count was taken from.
+pub fn diff_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split(['\r', '\n']).filter(|line| !line.is_empty())
 }
 

@@ -32,11 +32,13 @@ struct Entry {
 }
 
 /// What a diff render produced: the rows, how many lines it added and removed,
-/// and whether more was cut for length.
+/// and whether the change was cut before it reached this screen (`partial`),
+/// so those counts cover only what was kept.
 pub struct Rendered {
     pub lines: Vec<Line>,
     pub added: usize,
     pub removed: usize,
+    pub partial: bool,
 }
 
 /// Render an `edit_file` result — the unified diff inside `output`, coloured and
@@ -60,7 +62,15 @@ pub fn render_edit_with_wrap(
     {
         return None;
     }
-    Some(render(&entries, w, indent, wrap))
+    let mut rendered = render(&entries, w, indent, wrap);
+    // The count the webui shows beside the same edit, taken from the whole
+    // diff rather than the rows that fit under `max`.
+    if let Some(counts) = atomcode_capabilities::tools::edit::edit_line_counts(output) {
+        rendered.added = counts.additions;
+        rendered.removed = counts.deletions;
+        rendered.partial = counts.partial;
+    }
+    Some(rendered)
 }
 
 /// Render a `write_file` result — every line of `content` as an addition.
@@ -101,6 +111,7 @@ fn render(entries: &[Entry], w: u16, indent: &str, wrap: bool) -> Rendered {
         lines,
         added,
         removed,
+        partial: false,
     }
 }
 
@@ -213,9 +224,34 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
     // `@@ -0,0 +0,0 @@` header sets both counters to 0, and overloading that as
     // "still in the preamble" would drop the hunk's own body.
     let mut seen_hunk = false;
-    for line in diff.lines() {
+    // After the runtime's spill marker, the tail starts mid-line: its first
+    // piece is the end of a row whose sign was cut away.
+    let mut mid_line = false;
+    // How many lines the spill took is not said, so the rows after it carry no
+    // number until the next hunk header says where they are.
+    let mut numbered = true;
+    for line in atomcode_capabilities::tools::edit::diff_lines(diff) {
         if out.len() >= max {
             break;
+        }
+        if line.starts_with(
+            atomcode_capabilities::tools::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX,
+        ) {
+            if !out.is_empty() {
+                out.push(Entry {
+                    kind: Kind::Separator,
+                    old_lineno: None,
+                    new_lineno: None,
+                    text: String::new(),
+                });
+            }
+            mid_line = true;
+            numbered = false;
+            continue;
+        }
+        if mid_line {
+            mid_line = false;
+            continue;
         }
         if let Some(rest) = line.strip_prefix("@@") {
             if let Some((o, n)) = parse_hunk_header(rest) {
@@ -232,6 +268,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
                 old_ln = o;
                 new_ln = n;
                 seen_hunk = true;
+                numbered = true;
             }
             continue;
         }
@@ -251,7 +288,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
                 out.push(Entry {
                     kind: Kind::Add,
                     old_lineno: None,
-                    new_lineno: Some(new_ln),
+                    new_lineno: numbered.then_some(new_ln),
                     text: line[1..].to_string(),
                 });
                 new_ln += 1;
@@ -259,7 +296,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
             Some(b'-') => {
                 out.push(Entry {
                     kind: Kind::Del,
-                    old_lineno: Some(old_ln),
+                    old_lineno: numbered.then_some(old_ln),
                     new_lineno: None,
                     text: line[1..].to_string(),
                 });
@@ -268,8 +305,8 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
             Some(b' ') => {
                 out.push(Entry {
                     kind: Kind::Context,
-                    old_lineno: Some(old_ln),
-                    new_lineno: Some(new_ln),
+                    old_lineno: numbered.then_some(old_ln),
+                    new_lineno: numbered.then_some(new_ln),
                     text: line[1..].to_string(),
                 });
                 old_ln += 1;
@@ -433,6 +470,42 @@ mod tests {
             "a ⋮ gap: {rows:?}"
         );
         assert_eq!(r.added, 2);
+    }
+
+    /// A file whose lines end in a lone `\r`: the diff splits there, so the
+    /// rows and the count do too.
+    #[test]
+    fn a_lone_carriage_return_ends_a_row() {
+        let output = "Edited mac.txt (1 replacement)\n@@ -1,3 +1,3 @@\n-a\r-b\r-c\r+x\r+y\r+z";
+        let r = render_edit(output, 80, "", 200).unwrap();
+        assert_eq!((r.added, r.removed, r.partial), (3, 3, false));
+        assert_eq!(r.lines.len(), 6, "{:?}", texts(&r));
+    }
+
+    /// The runtime kept head and tail of a result of long lines around one
+    /// marker; the tail starts mid-line. The gap reads as a gap, the cut line
+    /// is not drawn as a change, and the count says it is partial.
+    #[test]
+    fn a_spilled_result_shows_a_gap_and_a_partial_count() {
+        let output = format!(
+            "Edited big.rs (1 replacement)\n@@ -1,4 +1,4 @@\n-one\n+uno\n-two\n\n\n{} — 9 bytes total.]\n\n-of three\n+tres\n-four\n+cuatro",
+            atomcode_capabilities::tools::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX
+        );
+        let r = render_edit(&output, 80, "", 200).unwrap();
+        let rows = texts(&r);
+        assert!(
+            rows.iter().any(|l| l.contains('\u{22ee}')),
+            "a ⋮ gap: {rows:?}"
+        );
+        assert!(!rows.iter().any(|l| l.contains("of three")), "{rows:?}");
+        assert!(
+            !rows.iter().any(|l| l.contains("output truncated")),
+            "{rows:?}"
+        );
+        assert_eq!((r.added, r.removed, r.partial), (3, 3, true));
+        // Where the tail sits in the file is not known, so it has no number.
+        let tres = rows.iter().find(|l| l.contains("tres")).unwrap();
+        assert!(!tres.chars().any(|c| c.is_ascii_digit()), "{rows:?}");
     }
 
     #[test]

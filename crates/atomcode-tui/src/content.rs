@@ -1785,8 +1785,10 @@ impl ToolCallBlock {
     }
 
     /// ` (+N -M)` — the change's shape, appended after the file on the naming
-    /// line: `+N` green, `-M` red, the parens dim.
-    fn diff_count_spans(&self, added: usize, removed: usize) -> Vec<Span> {
+    /// line: `+N` green, `-M` red, the parens dim. ` (+N -M…)` when the diff was
+    /// cut on its way here and the counts cover only what was kept.
+    fn diff_count_spans(&self, added: usize, removed: usize, partial: bool) -> Vec<Span> {
+        let close = if partial { "…)" } else { ")" };
         vec![
             Span::styled(" (".to_string(), muted()),
             Span::styled(
@@ -1798,7 +1800,7 @@ impl ToolCallBlock {
                 format!("-{removed}"),
                 Style::new().fg(Color::role(Role::DiffRemove)),
             ),
-            Span::styled(")".to_string(), muted()),
+            Span::styled(close.to_string(), muted()),
         ]
     }
 
@@ -2392,7 +2394,7 @@ impl Content for ToolCallBlock {
         if let Some(diff) = self.diff_view(w, ctx.caps.wrap_diff) {
             if let Some(mut last) = out.pop() {
                 last.spans
-                    .extend(self.diff_count_spans(diff.added, diff.removed));
+                    .extend(self.diff_count_spans(diff.added, diff.removed, diff.partial));
                 out.push(last.truncate(w as usize));
             }
             out.extend(diff.lines);
@@ -5818,6 +5820,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A diff cut on its way here says so in its count, the way the webui's
+    /// row does: `(+N -M…)`.
+    #[test]
+    fn a_cut_edit_diff_says_its_count_is_partial() {
+        let block = ToolCallBlock {
+            call_id: "c".into(),
+            name: "edit_file".into(),
+            args: r#"{"file_path":"a.rs"}"#.into(),
+            outcome: Outcome::Ok(
+                "Edited a.rs (1 replacement)\n@@ -1,2 +1,2 @@\n-old\n+new\n… (40 more diff lines)"
+                    .into(),
+            ),
+            dir: None,
+            progress: None,
+        };
+        let lines = block.lines(&crate::block::RenderCtx::bare(80));
+        let naming = lines
+            .iter()
+            .find(|l| l.plain().contains("EditFile"))
+            .expect("the naming line");
+        assert!(naming.plain().contains("(+1 -1…)"), "{}", naming.plain());
     }
 
     #[test]
