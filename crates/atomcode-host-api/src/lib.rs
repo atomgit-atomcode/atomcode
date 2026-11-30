@@ -366,15 +366,9 @@ pub enum HostCommand {
     BackgroundJobs,
     /// One background job, with more of its output than the list gives.
     BackgroundJob { job_id: String },
-    /// Throw a background job away: signal the tree it started and leave the
-    /// table.
-    ///
-    /// **Both halves happen.** A job that was only forgotten would keep its
-    /// process running with nobody able to reach it; a job that was only
-    /// signalled would stay in the list as a corpse until somebody polled it.
-    ///
-    /// The signal is a *signal*: the tree comes down on its own schedule, and
-    /// the reply says whether a signal went out — not what became of the tree.
+    /// Signal the original process tree and remove the job only after the
+    /// signal is accepted. If the host cannot safely signal it, the job stays
+    /// available so its command and output can still be inspected.
     DropBackgroundJob { job_id: String },
     /// Bring `target`, a background session, to where `session` is now.
     ///
@@ -787,18 +781,9 @@ pub enum HostReply {
     /// A background job was thrown away.
     BackgroundJobDropped {
         job_id: String,
-        /// Whether the drop **signalled** a running tree.
-        ///
-        /// **Not "a process was killed", and not "there was something left to
-        /// stop".** It answers one thing: did the drop send a signal to a
-        /// tree that was still running? The tree comes down on its own
-        /// schedule — the kill is a signal, not a kill — so the host cannot
-        /// say what became of it.
-        ///
-        /// `false` is therefore not a failure: it is the answer "there was
-        /// nothing running to signal", which is what a job whose reader had
-        /// already finished gets. A host that cannot tell must not claim a
-        /// signal it did not send.
+        /// Whether the host signalled the original tree. This acknowledges
+        /// signal delivery, while descendants may still be winding down.
+        /// Older hosts can return false after discarding the record.
         signalled: bool,
     },
     /// 一个后台会话挂着的那个问询，完整到能画。
@@ -1638,9 +1623,8 @@ pub struct BackgroundJob {
     pub started_at: u64,
     /// The shell exited but something it started still holds its output open.
     ///
-    /// That leftover is still killable, and it is why a drop of such a job
-    /// reports `signalled: true` — the drop signalled a running tree. A job with
-    /// this false and a finished reader had nothing running at all.
+    /// This describes the output reader. Descendants that redirected their
+    /// output can continue running after the reader has reached EOF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_running: bool,
     /// The tail of what it wrote — enough to tell two jobs apart, not the whole

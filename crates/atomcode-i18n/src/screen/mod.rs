@@ -83,7 +83,7 @@ mod tests {
     /// real directory would rewrite what the person wrote.
     #[test]
     fn a_verbatim_translation_keeps_the_braces_it_was_given() {
-        let said = t_verbatim(Msg::WorkRow {
+        let said = t_verbatim(Msg::WorkDetailUntimed {
             job_id: "bg-7",
             command: "echo {user_dir} > {project_dir}/out.txt",
             state: "running",
@@ -115,7 +115,7 @@ mod tests {
         }
         let _restore = Restore(was_user, was_project);
         crate::runtime::set_dirs("/tmp/user", "/tmp/project");
-        let filled = t(Msg::WorkRow {
+        let filled = t(Msg::WorkDetailUntimed {
             job_id: "bg-7",
             command: "echo {user_dir} > {project_dir}/out.txt",
             state: "running",

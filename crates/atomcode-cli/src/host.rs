@@ -3420,14 +3420,15 @@ impl HostControl for RuntimeControl {
                 }
             }
             HostCommand::DropBackgroundJob { job_id } => {
-                let id = job_id.clone();
-                // `None` is the store saying it had no such job: that is a
-                // "not found", not a failure to stop something that was not
-                // there.
-                match session_disk(move || Ok(drop_job(&id))).await? {
-                    Some(outcome) => Ok(HostReply::BackgroundJobDropped {
+                match drop_job(&job_id).await {
+                    Some(DropOutcome::Dropped) => Ok(HostReply::BackgroundJobDropped {
                         job_id,
-                        signalled: signalled_by(outcome),
+                        signalled: true,
+                    }),
+                    Some(DropOutcome::Unreachable) => Err(HostError::Failed {
+                        message: format!(
+                            "Could not safely signal {job_id}. The task was kept because descendants may still be running."
+                        ),
                     }),
                     None => Err(HostError::NotFound),
                 }
@@ -3443,32 +3444,6 @@ impl HostControl for RuntimeControl {
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
     }
-}
-
-/// Whether a drop signalled a running tree.
-///
-/// The contract's `signalled` answers "did the drop send a signal to a tree
-/// that was still running" — not "was a process killed". The tree comes down
-/// on its own schedule, so the host cannot say what became of it.
-///
-/// The two cases that decide it:
-///
-/// * **A child still running behind a shell that exited.** The reader is
-///   still alive — it is waiting for that child's output — and it is
-///   listening on the kill channel the whole time, so the drop's signal
-///   reaches it, and the world's kill takes the whole process group (or the
-///   Windows job object) with it. A tree was still running and it was
-///   signalled: `signalled` is true.
-/// * **A holder that escaped the tree entirely** — one that left the process
-///   group behind. It may still be running, but the reader is gone and its
-///   channel with it, so the host has no way left to reach it. No signal went
-///   anywhere, and saying so is the truth.
-///
-/// A function rather than an inline comparison: the direction of that
-/// comparison *is* the contract, and a comparison nobody can call is a
-/// comparison nobody can check.
-fn signalled_by(outcome: DropOutcome) -> bool {
-    outcome == DropOutcome::Dropped
 }
 
 /// The host's own job, in the contract's shape.
@@ -3986,25 +3961,6 @@ mod tests {
         assert_eq!(said.started_at, 1_758_000_000_000);
         assert!(said.left_running, "the leftover child still holds the pipe");
         assert_eq!(said.output_tail, "listening on 3000");
-    }
-
-    /// A drop that signalled a running tree says so; a drop that reached a
-    /// reader that was already winding down does not.
-    ///
-    /// The contract's `signalled` answers "did the drop send a signal to a
-    /// tree that was still running", so the direction of the comparison is
-    /// the contract itself: writing it the other way round would show every
-    /// signalled job as "nothing was running to signal".
-    #[test]
-    fn a_drop_says_whether_there_was_anything_left_to_stop() {
-        assert!(
-            signalled_by(DropOutcome::Dropped),
-            "something was still running, so a signal went out"
-        );
-        assert!(
-            !signalled_by(DropOutcome::AlreadyFinished),
-            "the reader was already winding down, so no signal went out"
-        );
     }
 
     #[test]

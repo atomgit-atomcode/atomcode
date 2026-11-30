@@ -980,11 +980,6 @@ pub enum Msg<'a> {
     /// 一个后台任务都没有。
     WorkEmpty,
     /// 列表的一行:任务 id、状态、命令。
-    WorkRow {
-        job_id: &'a str,
-        command: &'a str,
-        state: &'a str,
-    },
     /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
     WorkStateRunning,
     WorkStateExited {

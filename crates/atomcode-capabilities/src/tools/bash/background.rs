@@ -125,23 +125,31 @@ pub struct JobInfo {
     pub output_tail: String,
 }
 
-/// What dropping a job did.
+/// Whether the reader could signal the original process tree and remove the job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOutcome {
-    /// A signal went out, and the job left the store.
-    ///
-    /// **Not "the tree came down".** The signal was delivered to a reader
-    /// that was still alive; what became of the tree is the world's business
-    /// and it happens on the tree's own schedule.
     Dropped,
-    /// No signal went anywhere: the reader was already winding down, so
-    /// there was nothing the host could still stop.
-    ///
-    /// **Not "nothing was running."** A holder that escaped the tree may still
-    /// be running — but the reader is gone and its channel with it, so the
-    /// host has no way left to reach it. What is true is that no signal was
-    /// sent.
-    AlreadyFinished,
+    /// No safe target was available. The drop leaves the entry in the store.
+    Unreachable,
+}
+
+enum StopRequest {
+    Kill,
+    Drop(tokio::sync::oneshot::Sender<DropOutcome>),
+}
+
+impl StopRequest {
+    fn complete(self, job_id: &str, signalled: bool) {
+        if let Self::Drop(reply) = self {
+            let outcome = if signalled {
+                store().lock().unwrap().remove(job_id);
+                DropOutcome::Dropped
+            } else {
+                DropOutcome::Unreachable
+            };
+            let _ = reply.send(outcome);
+        }
+    }
 }
 
 /// How much of a job's output a reader who asked about one job gets.
@@ -332,7 +340,7 @@ struct Job {
     shared: Arc<Shared>,
     /// Absolute byte offset already returned by a previous `poll`.
     delivered: usize,
-    kill: tokio::sync::mpsc::UnboundedSender<()>,
+    kill: tokio::sync::mpsc::UnboundedSender<StopRequest>,
     /// The world the job was started in — `poll` decodes with *its* code page,
     /// not this machine's.
     world: Arc<dyn Shell>,
@@ -683,39 +691,23 @@ impl Drop for PollWaitTiming<'_> {
     }
 }
 
-/// Signal the job's reader to kill the whole process tree — including what the shell left
-/// running after it exited. The status flips to `Killed`; the entry is reaped by the next
-/// `poll` (which also delivers any final output). Returns what to tell the model: a job
-/// that had already finished with nothing left running is said to have finished, not to
-/// have been stopped.
+/// Ask the job's reader to signal its process tree. The next poll reports
+/// the shell's outcome and collects any remaining output.
 pub(crate) fn kill(job_id: &str) -> Result<String, String> {
     let guard = store().lock().unwrap();
     let Some(job) = guard.get(job_id) else {
         return Err(format!("bash_kill: no background job '{job_id}'"));
     };
-    // The reader holds the receiving end for as long as it is alive, and it
-    // marks itself `closing` under this same lock at the moment it stops
-    // taking kills. So a send that succeeds means the reader will still take
-    // it; a reader that is already closing would leave the message in a queue
-    // nobody drains — so it is not sent at all, and the model is told the
-    // truth: nothing was signalled.
-    let closing = job.shared.closing.load(Ordering::Acquire);
-    if closing || job.kill.send(()).is_err() {
+    if job.shared.closing.load(Ordering::Acquire) || job.kill.send(StopRequest::Kill).is_err() {
         let status = job.shared.status.lock().unwrap().clone();
-        // **Not "had already finished."** The reader may still be winding down
-        // while the shell is still running (`status: running`) — saying it had
-        // finished would contradict the very status printed beside it. What
-        // is true is that no signal could be delivered.
         return Ok(format!(
-            "Background job {job_id} (`{}`) could not be signalled ({}); nothing was signalled \
-             to it. Poll it once more to collect its output.",
+            "Background job {job_id} (`{}`) could not be signalled ({}). Poll it to collect its output.",
             job.command,
             status_line(&status).trim_start_matches("status: ")
         ));
     }
     Ok(format!(
-        "Signalled background job {job_id} (`{}`) to stop. Poll it once more to collect final \
-         output.",
+        "Requested a stop for background job {job_id} (`{}`). Poll it to check its status and collect output.",
         job.command
     ))
 }
@@ -800,57 +792,21 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
     })
 }
 
-/// Throw a job away: signal the tree it started, and leave the store.
-///
-/// **Both halves, always.** A job that was only forgotten would keep its
-/// process running with nobody able to reach it; a job that was only stopped
-/// would stay in the list as a corpse until somebody polled it. So the signal
-/// goes first, and the entry goes with it.
-///
-/// The signal is a *signal*: the reader asks the process to stop, and the tree
-/// comes down on its own schedule. That is the same promise `bash_kill`
-/// makes, and the same one the local reaper keeps — the platform's job
-/// object / process group takes the rest of the tree with it.
-///
-/// **Not "both halves, or neither".** The entry leaves the store even when
-/// no signal went out — a job whose reader was already winding down has
-/// nothing left to reach, and the host cannot hold its entry hostage to a
-/// signal it is not going to send. What that drop reports is
-/// [`DropOutcome::AlreadyFinished`].
-///
-/// `None` means the store had no such job — there was nothing to drop.
-pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
-    let mut guard = store().lock().unwrap();
-    let job = guard.get(job_id)?;
-    // **The kill's own answer, and nothing else.**
-    //
-    // The reader holds the receiving end for as long as it is alive, so a
-    // send that succeeds means the reader was still there to take it — and it
-    // takes it, either in its main wait or in the drain it does afterwards,
-    // where a queued kill is picked up before the reader ends. A send that
-    // fails means the reader is gone: there was nothing left to stop, and
-    // nothing that could have stopped it.
-    //
-    // The reader marks itself `closing` under this same lock, at the moment
-    // it stops taking kills. So the two cannot cross: either the drop's
-    // message is in a queue the reader will still take, or the reader is
-    // already closing and the send goes nowhere.
-    //
-    // Reading `finished` to decide this would be a race: the reader sets it
-    // at the very end, so a drop could read `false` (something may still be
-    // running) and then send into a channel the reader has already closed —
-    // the kill is lost, the entry is gone, and the tree keeps running with
-    // nobody able to reach it.
-    let closing = job.shared.closing.load(Ordering::Acquire);
-    let stopped = !closing && job.kill.send(()).is_ok();
-    // The entry goes either way: a job that had already finished has nothing
-    // left running, and its output leaves with it.
-    guard.remove(job_id);
-    Some(if stopped {
-        DropOutcome::Dropped
-    } else {
-        DropOutcome::AlreadyFinished
-    })
+/// Signal the original process tree and remove its entry after the reader
+/// confirms delivery. A refused stop leaves the original command and output
+/// available, since the shell may have left descendants running without pipes.
+pub async fn drop_job(job_id: &str) -> Option<DropOutcome> {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    {
+        let guard = store().lock().unwrap();
+        let job = guard.get(job_id)?;
+        if job.shared.closing.load(Ordering::Acquire)
+            || job.kill.send(StopRequest::Drop(reply)).is_err()
+        {
+            return Some(DropOutcome::Unreachable);
+        }
+    }
+    Some(result.await.unwrap_or(DropOutcome::Unreachable))
 }
 
 /// Drain the process's output into `shared` until its pipes close. Arrival order across
@@ -906,7 +862,7 @@ fn set_status(shared: &Shared, killed: bool, code: i32) {
 async fn reader_task(
     process: Arc<dyn Process>,
     shared: Arc<Shared>,
-    mut kill_rx: UnboundedReceiver<()>,
+    mut kill_rx: UnboundedReceiver<StopRequest>,
     world: Arc<dyn Shell>,
     job_id: String,
 ) {
@@ -915,11 +871,13 @@ async fn reader_task(
     let code = loop {
         tokio::select! {
             biased;
-            _ = kill_rx.recv(), if !killed => {
-                killed = true;
-                process.kill().await;
+            Some(request) = kill_rx.recv() => {
+                if !killed {
+                    killed = process.signal_background(false).await;
+                }
+                request.complete(&job_id, killed);
             }
-            exit = process.wait() => {
+            exit = process.wait_for_background_exit() => {
                 shared.known_failed_exit.store(
                     exit.as_ref().ok().and_then(|exit| exit.code).is_some_and(|code| code != 0),
                     Ordering::Release,
@@ -937,6 +895,7 @@ async fn reader_task(
         kill_requested = killed,
         "background_job_exited"
     );
+    let mut tree_signalled = killed;
     // A normal fast exit closes its pipes, so the pump completes at once and no time is
     // spent here.
     if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
@@ -953,72 +912,40 @@ async fn reader_task(
             // instead would close the pipe under the server and kill it at its next write.
             shared.left_running.store(true, Ordering::Release);
             set_status(&shared, false, code);
-            tokio::select! {
-                _ = &mut pump => {}
-                Some(()) = kill_rx.recv() => {
-                    killed = true;
-                    process.kill().await;
-                    if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
-                        .await
-                        .is_err()
-                    {
-                        pump.abort();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut pump => break,
+                    Some(request) = kill_rx.recv() => {
+                        tree_signalled = process.signal_background(true).await;
+                        request.complete(&job_id, tree_signalled);
+                        if tree_signalled {
+                            if tokio::time::timeout(POST_EXIT_DRAIN_GRACE, &mut pump)
+                                .await
+                                .is_err()
+                            {
+                                pump.abort();
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
     }
-    // **A kill that arrived while we were draining was never consumed.**
-    // The drain is a window in which the reader is not looking at the kill
-    // channel: the message sits in the queue, the drain finishes, and the
-    // reader ends — dropping the message with it. Whoever sent it has
-    // already taken the job out of the table, so nothing else will ever look:
-    // the tree it meant to stop keeps running with nobody able to reach it.
-    //
-    // So the queue is drained here, before this reader ends. Every pending
-    // kill is applied — the tree goes down even though the shell already
-    // did. (One `try_recv` would take only the first: two drops of the same
-    // job, or a kill that arrived while the first was being applied, would
-    // leave the second in the queue for the next reader — and there is no
-    // next reader, because this one is the last.)
-    //
-    // **The queue is emptied, not one message taken.** `!killed` in the
-    // condition would stop after the first: a second pending kill would stay
-    // in the queue for a reader that will never come.
-    //
-    // **The store lock is held while this happens.** A drop takes the same
-    // lock to send its kill, so the two cannot cross: either the drop's
-    // message is in this queue and is taken here, or this reader has marked
-    // itself closing and the drop sees that and does not send. Without the
-    // lock there is a window between this reader's last look at the queue
-    // and its end, and a kill sent into it dies with the reader.
-    let mut pending_kill = false;
+    // Close admission under the same lock used by senders. Once output has
+    // ended, a queued request may acknowledge an earlier successful signal,
+    // but must never attempt a new signal during finalization.
     {
-        let guard = store().lock().unwrap();
-        guard
-            .get(&job_id)
-            .map(|job| job.shared.closing.store(true, Ordering::Release));
-        // The queue is emptied here, under the lock, so a drop cannot send
-        // into it in the middle. **The kill itself happens outside the
-        // lock** — holding a std mutex across an await would make this
-        // future un-`Send`, and the reader is spawned.
-        while kill_rx.try_recv().is_ok() {
-            pending_kill = true;
-        }
+        let _guard = store().lock().unwrap();
+        shared.closing.store(true, Ordering::Release);
     }
-    // A kill that arrived during the drain is applied to the **tree**, but it
-    // does not make the job "killed": the shell already exited on its own,
-    // and its exit code is a fact about how it ended. Turning `Exited(3)` into
-    // `Killed` would throw that fact away and tell the model the command was
-    // stopped when it was not — it failed.
-    //
-    // **It is still a kill that was asked for**, so the log says so: the
-    // `kill_requested` field is about the tree, not about the shell's state.
-    let mut tree_killed = killed;
-    if pending_kill && !killed {
-        tree_killed = true;
-        process.kill().await;
+    while let Ok(request) = kill_rx.try_recv() {
+        request.complete(&job_id, tree_signalled);
     }
+    // Local Unix waits without reaping while it might still signal the group.
+    // Reap the leader now that no more requests can reach it.
+    let _ = process.wait().await;
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);
     shared.finished.store(true, Ordering::Release);
@@ -1029,7 +956,7 @@ async fn reader_task(
         job_id = job_id.as_str(),
         job_elapsed_ms = (finished_at - shared.started_at).as_millis() as u64,
         post_exit_ms = (finished_at - exited_at).as_millis() as u64,
-        kill_requested = tree_killed,
+        kill_requested = tree_signalled,
         "background_job_finished"
     );
     // `process` drops here. A shell that was killed takes its tree with it through the
@@ -2080,6 +2007,11 @@ mod tests {
                 signal: None,
             })
         }
+        async fn signal_background(&self, _shell_exited: bool) -> bool {
+            self.kill().await;
+            true
+        }
+
         async fn kill(&self) {
             self.exit.cancel();
             self.close_output.cancel();
@@ -2634,9 +2566,9 @@ mod tests {
         let r = poll(&id).unwrap();
         assert!(r.left_running);
         let message = kill(&id).unwrap();
-        assert!(message.contains("Signalled"), "{message}");
+        assert!(message.contains("Requested a stop"), "{message}");
         let (_out, status) = drain(&id).await;
-        assert_eq!(status, Status::Killed);
+        assert_eq!(status, Status::Exited(0));
         let pid: i32 = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()
@@ -2661,7 +2593,7 @@ mod tests {
         let id = start(&local(), "echo hi", &ctx(d.path())).await.unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;
         let message = kill(&id).unwrap();
-        assert!(message.contains("already finished"), "{message}");
+        assert!(message.contains("could not be signalled"), "{message}");
         assert!(message.contains("exited (code 0)"), "{message}");
         let r = poll(&id).unwrap();
         assert!(r.text.contains("hi"));
@@ -2771,6 +2703,11 @@ mod store_tests {
             })
         }
 
+        async fn signal_background(&self, _shell_exited: bool) -> bool {
+            self.kill().await;
+            true
+        }
+
         async fn kill(&self) {
             self.exited.cancel();
             self.finish.cancel();
@@ -2856,7 +2793,7 @@ mod store_tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_stops_its_process_and_takes_it_out_of_the_list() {
         let (id, process, _tx) = running_job("npm run dev").await;
-        assert_eq!(drop_job(&id).unwrap(), DropOutcome::Dropped);
+        assert_eq!(drop_job(&id).await.unwrap(), DropOutcome::Dropped);
         assert!(
             !list_jobs().iter().any(|job| job.job_id == id),
             "a dropped job is not on the list any more"
@@ -2869,7 +2806,7 @@ mod store_tests {
     /// A job that was never there is said so, not silently accepted.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_job_that_is_not_there_says_so() {
-        assert!(drop_job("bg-never-started").is_none());
+        assert!(drop_job("bg-never-started").await.is_none());
     }
 
     /// The window between the shell exiting and the reader finishing its
@@ -2920,7 +2857,7 @@ mod store_tests {
         );
         // The tree is still ours to stop, so the drop must still go out.
         assert_eq!(
-            drop_job(&id),
+            drop_job(&id).await,
             Some(DropOutcome::Dropped),
             "the child is still running, so the tree is still ours to stop"
         );
@@ -2944,15 +2881,15 @@ mod store_tests {
         );
     }
 
-    /// A job the reader has finished with has nothing left running: nothing
-    /// to stop, and the entry leaves with its output.
+    /// Once the reader releases its process handle, a drop must retain
+    /// the record and report that it cannot safely signal the tree.
     ///
     /// **The reader is the one that closes it.** The flag is set by the
     /// reader at the end of its life, so the test lets the reader get there
     /// rather than setting the flag by hand — a hand-set flag would go green
     /// even if the reader stopped setting it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn dropping_a_finished_job_says_there_was_nothing_to_stop() {
+    async fn dropping_a_finished_job_without_a_safe_handle_keeps_the_record() {
         let (id, process, _tx) = running_job("quick").await;
         // Let the reader finish: the process is gone, and the reader winds
         // down on its own.
@@ -2983,10 +2920,11 @@ mod store_tests {
             "the reader closed the job itself"
         );
         assert_eq!(
-            drop_job(&id),
-            Some(DropOutcome::AlreadyFinished),
-            "there was nothing left to stop"
+            drop_job(&id).await,
+            Some(DropOutcome::Unreachable),
+            "the original process handle was released"
         );
+        assert_eq!(job_detail(&id).unwrap().command, "quick");
     }
 
     /// A job that left a child running still has something to stop.
@@ -3026,7 +2964,7 @@ mod store_tests {
         // The reader is alive, so the kill reaches it: something was still
         // running, and something was stopped.
         assert_eq!(
-            drop_job(&id),
+            drop_job(&id).await,
             Some(DropOutcome::Dropped),
             "the child is still running, so the tree is still ours to stop"
         );

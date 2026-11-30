@@ -112,29 +112,18 @@ pub fn contribute_prompt(ctx: &Context, id: &str, rank: i32, text: &str) {
 /// longer has.
 pub(super) const BACKGROUND_JOBS_ADVICE: &str =
     "BACKGROUND JOBS — the shell commands meant to keep running go through \
-     `bash_start`, and the person can see them without asking you: the TUI's `/work` lists the \
-     jobs it still holds, `/work see <job>` reads one of them, and `/work drop <job>` stops it and \
-     forgets it. The drop stops the process tree it can reach — one that broke out of that tree \
-     may keep running. Other frontends have no `/work` yet, so do not tell the person to type it \
-     there. The list is the host's, so a job another session started is in it too. Say the job id \
-     when you report on one — the person reads it there.";
+     `bash_start`. The TUI's `/work` lists the jobs the host still holds, and `/work see <job>` \
+     reads one. `/work drop <job>` removes the task when the host can safely signal its process \
+     tree. Otherwise the task stays available for inspection. Other frontends have no `/work` \
+     yet. Jobs from other sessions on the same host are also listed. Say the job id when you \
+     report on one so the person can find it.";
 
-/// The same advice for a tree that has no `bash_start`.
-///
-/// **It does not name the tool.** A config can narrow the catalog down so
-/// that the tool is gone, and telling the model to use a tool that is not
-/// there is worse than saying nothing: it will try, fail, and report the
-/// failure as the tool's fault. What is left is still true — the person can
-/// see and stop the jobs the shell left behind.
 pub(super) const BACKGROUND_JOBS_ADVICE_WITHOUT_START: &str =
-    "BACKGROUND JOBS — a shell command meant to keep running is one the shell \
-     leaves running on purpose, and the person can see those jobs without asking \
-     you: the TUI's `/work` lists the jobs it still holds, `/work see <job>` reads \
-     one of them, and `/work drop <job>` stops it and forgets it. The drop stops \
-     the process tree it can reach — one that broke out of that tree may keep \
-     running. Other frontends have no `/work` yet, so do not tell the person to \
-     type it there. The list is the host's, so a job another session started is in \
-     it too. Say the job id when you report on one — the person reads it there.";
+    "BACKGROUND JOBS — the TUI's `/work` lists the jobs the host still holds, and `/work see <job>` \
+     reads one. `/work drop <job>` removes the task when the host can safely signal its process \
+     tree. Otherwise the task stays available for inspection. Other frontends have no `/work` \
+     yet. Jobs from other sessions on the same host are also listed. Say the job id when you \
+     report on one so the person can find it.";
 
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {
@@ -306,7 +295,7 @@ impl Plugin for BashToolPlugin {
         );
         // The person has a way to see and stop these jobs without asking you:
         // `/work` lists what the host still holds, `/work see <job>` reads
-        // one, and `/work drop <job>` stops it and forgets it. Said here
+        // one, and `/work drop <job>` signals it before removing the record. Said here
         // because this row is the one that creates the jobs — a model that
         // does not know can leave a dev server running with no way for the
         // person to reach it.

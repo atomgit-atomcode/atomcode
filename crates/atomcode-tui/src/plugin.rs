@@ -3883,6 +3883,10 @@ impl UserInterface for Tui {
                     self.host.secret_paste(&text);
                     stale = true;
                 }
+                Wake::Input(Input::Paste(text)) if self.host.sheet_open() => {
+                    quit = self.act(Action::Paste(text), &client);
+                    stale = true;
+                }
                 // A paste while a question is up is the question's, like every
                 // key: words for its typing row when one is lit, and nothing
                 // otherwise — the composer is off screen, so falling through
@@ -9126,6 +9130,16 @@ impl Tui {
             action
         };
         let mut m = self.host.moment.write().expect("moment poisoned");
+        if let (Action::Paste(text), Some(sheet)) = (&action, m.sheet.as_mut()) {
+            if let crate::sheet::Page::List(list) = &mut sheet.page {
+                let filter = crate::text::one_line(&crate::text::for_buffer(text));
+                if !filter.is_empty() {
+                    list.query.push_str(&filter);
+                    list.cursor = 0;
+                }
+            }
+            return false;
+        }
         // Resolve EOF before editing bookkeeping, so deletion follows exactly the
         // same selection, history and attachment handling as the Delete key.
         let action = if action == Action::EndOfInput {
@@ -18431,6 +18445,47 @@ mod paste_habit_tests {
             };
             assert_eq!(typed(&host), "复制来的一句", "{gesture}");
         }
+    }
+
+    #[test]
+    fn pasting_in_the_work_panel_does_not_edit_the_running_turns_draft() {
+        use crate::sheet::{Doc, DocTab, List, Page, Row, Sheet};
+
+        let (host, tui) = screen();
+        host.modules
+            .add_view(Arc::new(crate::module::Mounted::<
+                crate::modules::sheet::SheetView,
+            >::new()))
+            .unwrap();
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "my next message".into();
+            moment.caret = moment.input.len();
+            moment.turn_open = true;
+        }
+        assert!(host.open_sheet(Sheet::list(List::new(
+            "work",
+            "",
+            vec![Row::new("/work see bg-52", "bg-52")],
+        ))));
+        tui.act(Action::Paste("bg-52\n".into()), &tui.client);
+        tui.surface.copy("local filter");
+        tui.run_menu_item("paste", &tui.client);
+        {
+            let moment = host.moment.read().unwrap();
+            let Some(Page::List(list)) = moment.sheet.as_ref().map(|sheet| &sheet.page) else {
+                panic!("expected the work list");
+            };
+            assert_eq!(list.query, "bg-52local filter");
+            assert_eq!(moment.input, "my next message");
+        }
+        assert!(host.open_sheet(Sheet::doc(Doc::new(
+            "work",
+            Vec::new(),
+            vec![DocTab::plain("output".into())],
+        ))));
+        tui.act(Action::Paste("ignored in the reader".into()), &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, "my next message");
     }
 
     #[test]

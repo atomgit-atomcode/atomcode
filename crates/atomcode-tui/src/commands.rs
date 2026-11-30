@@ -838,35 +838,21 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
         // that were what was asked for — the same reason `see` and `drop`
         // insist on one word.
         "" | "list" | "ls" if rest.is_empty() => match work_list(control).await {
-            Ok(jobs) if jobs.is_empty() => Outcome::Said(t(Msg::WorkEmpty).into_owned()),
             Ok(jobs) => {
-                let mut said = String::new();
-                for job in jobs {
-                    // The id goes through the same fence as the command: it is
-                    // foreign text like any other, and a row that escapes
-                    // its way onto the screen — or carries a newline into the
-                    // middle of a row — is a row the person cannot copy an id
-                    // out of.
-                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
-                    said.push_str(
-                        &t_verbatim(Msg::WorkRow {
-                            job_id: &job_id,
-                            // A list row is one row per job; a command written
-                            // across lines would otherwise break that shape.
-                            // The escapes go first: `one_line` turns a control
-                            // character into a space, which would leave the
-                            // rest of the sequence (`[32m`) on the screen as
-                            // text.
-                            command: &crate::text::one_line(&crate::text::for_buffer(&job.command)),
-                            state: &work_state_words(&job),
-                        })
-                        .into_owned(),
-                    );
-                    said.push('\n');
-                }
-                // The trailing newline is not a blank row.
-                said.pop();
-                Outcome::Said(said)
+                let rows = jobs
+                    .into_iter()
+                    .map(|job| {
+                        let label = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
+                        let command = crate::text::for_buffer(&job.command);
+                        let summary = crate::text::one_line(&command);
+                        let state = work_state_words(&job);
+                        crate::sheet::Row::new(format!("/work see {}", job.job_id), label)
+                            .about(format!("{state} · {summary}"))
+                    })
+                    .collect();
+                let list = crate::sheet::List::new("work", t(Msg::CmdAboutWork), rows)
+                    .empty(t(Msg::WorkEmpty));
+                Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(list)))
             }
             Err(why) => Outcome::Refused(why),
         },
@@ -939,7 +925,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         said.push_str("\n\n");
                         said.push_str(&tail);
                     }
-                    Outcome::Said(said)
+                    let doc = crate::sheet::Doc::new(
+                        "work",
+                        Vec::new(),
+                        vec![crate::sheet::DocTab::plain(said)],
+                    );
+                    Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::doc(doc)))
                 }
                 Ok(other) => Outcome::Refused(
                     t(Msg::HostSaidSomethingElse {
@@ -8314,6 +8305,28 @@ mod tests {
         c
     }
 
+    fn work_sheet_text(outcome: Outcome) -> String {
+        let Outcome::Do(Action::OpenSheet(sheet)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        match sheet.page {
+            crate::sheet::Page::List(list) if list.rows.is_empty() => list.empty,
+            crate::sheet::Page::List(list) => list
+                .rows
+                .iter()
+                .map(|row| format!("{} · {}", row.label, row.about))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            crate::sheet::Page::Doc(doc) => doc
+                .lines(200)
+                .iter()
+                .map(crate::frame::Line::plain)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// `/work` lists the shell jobs still running, one row each.
     ///
     /// The host owns the table, so the screen asks and draws what it is
@@ -8346,10 +8359,7 @@ mod tests {
                 ],
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert!(said.contains("bg-1"), "{said}");
         assert!(said.contains("cargo build"), "{said}");
         assert!(said.contains("bg-2"), "{said}");
@@ -8361,6 +8371,51 @@ mod tests {
             "asked: {:?}",
             host.asked.lock().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn work_panel_search_stays_local_and_enter_opens_the_matching_job() {
+        use crate::sheet::{self, Step};
+        use crate::surface::{Key, KeyPress};
+
+        let host = Arc::new(Recording::default());
+        let job = atomcode_host_api::BackgroundJob {
+            job_id: "bg-52".into(),
+            command: "npm run dev".into(),
+            state: atomcode_host_api::BackgroundJobState::Running,
+            started_at: 0,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        host.replies.lock().unwrap().extend([
+            Ok(HostReply::BackgroundJobs {
+                jobs: vec![job.clone()],
+            }),
+            Ok(HostReply::BackgroundJobDetail { job }),
+        ]);
+        let (app, _client, all) = following(&host);
+        let Outcome::Do(Action::OpenSheet(mut panel)) = all.dispatch("/work", &app.context()).await
+        else {
+            panic!("expected a job list panel");
+        };
+        for ch in "npm".chars() {
+            assert_eq!(
+                sheet::key(&mut panel, KeyPress::plain(Key::Char(ch)), 8),
+                Step::Stay
+            );
+        }
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        let Step::Chose(command) = sheet::key(&mut panel, KeyPress::plain(Key::Enter), 8) else {
+            panic!("expected a job detail command");
+        };
+        assert_eq!(command, "/work see bg-52");
+        assert!(
+            work_sheet_text(all.dispatch(&command, &app.context()).await).contains("npm run dev")
+        );
+        assert!(matches!(
+            host.asked.lock().unwrap().as_slice(),
+            [HostCommand::BackgroundJobs, HostCommand::BackgroundJob { job_id }] if job_id == "bg-52"
+        ));
     }
 
     /// A command written across lines still takes exactly one row: the list is
@@ -8382,10 +8437,7 @@ mod tests {
                 }],
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert_eq!(said.lines().count(), 1, "one row per job: {said}");
         assert!(said.contains("cargo build && cargo test"), "{said}");
     }
@@ -8410,10 +8462,7 @@ mod tests {
                 }],
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert!(said.contains("cargo build"), "{said}");
         assert!(
             !said.contains('\x1b'),
@@ -8441,10 +8490,7 @@ mod tests {
                 },
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work see bg-6", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work see bg-6", &app.context()).await);
         assert!(said.contains("cargo build"), "{said}");
         assert!(
             said.contains("&& cargo test"),
@@ -8476,10 +8522,7 @@ mod tests {
                 },
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work see bg-7", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work see bg-7", &app.context()).await);
         assert!(said.contains("Compiling"), "{said}");
         assert!(
             !said.contains('\x1b'),
@@ -8534,10 +8577,7 @@ mod tests {
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobs { jobs: vec![] }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert_eq!(said, t(Msg::WorkEmpty));
     }
 
@@ -8608,10 +8648,7 @@ mod tests {
                 },
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work see bg-2", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work see bg-2", &app.context()).await);
         assert!(said.contains("bg-2"), "{said}");
         assert!(said.contains("listening on 3000"), "{said}");
         assert!(said.contains("started ") || said.contains(" 起"), "{said}");
@@ -8636,10 +8673,7 @@ mod tests {
                 },
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work see bg-2", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work see bg-2", &app.context()).await);
         assert!(said.contains("bg-2"), "{said}");
         assert!(!said.contains("started"), "no promise of a time: {said}");
         assert!(!said.contains(" 起"), "no promise of a time: {said}");
@@ -8665,10 +8699,7 @@ mod tests {
                 }],
             }));
         let (app, _client, all) = following(&host);
-        let said = match all.dispatch("/work", &app.context()).await {
-            Outcome::Said(said) => said,
-            other => panic!("{other:?}"),
-        };
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
         assert!(said.contains("bg-3"), "{said}");
         assert!(
             said.contains(t(Msg::WorkLeftRunning).as_ref()),
