@@ -200,6 +200,20 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
     最后再报错；停不下来（没有 token 文件或不响应）时按可执行文件路径结束服务进程。
   - `atomcode uninstall` 在用户确认之后、杀进程之前才卸载常驻服务；回答 N 不再有副作用。
   - 阻塞的系统命令和文件复制放进 `spawn_blocking`。
+- **第二轮审查的修正**：
+  - **归属**：服务发现原来只验证 daemon token，会把 IDE 或手动起的 daemon 当成常驻服务，安装 /
+    卸载会对它发 `/shutdown`。现在还要求写 token 文件的那个进程（文件里的 `pid`）运行的正是
+    `<product>/service/bin/` 下的服务副本；不是就当作没有常驻服务，绝不去停它。
+  - **停服**：`/shutdown` 后端口先关、进程会因为未结束的事件流（`/live`、`/schedules/events`）
+    继续活着，原实现把「端口关了」当成功。现在等这个已确认归属的进程退出，5 秒没退就结束它，再确认
+    退出；Windows 上这样才能删掉被锁的可执行文件。
+  - **安装是事务**：先检查目标端口（被非常驻程序占着就直接报错，不动旧服务），再停旧服务、把旧
+    二进制挪成 `.prev`；以新服务在端口上应答为提交点。之前任何一步失败：有旧服务就把二进制、端口、
+    登录项恢复并重新启动它，没有就撤销本次安装。
+  - **产品目录**：所有平台都把安装时解析出的产品目录显式写成 `ATOMCODE_HOME`；Windows 的 `Run`
+    项不带环境变量，改为参数 `--resident-home <dir>`，由启动器传给 daemon。
+  - **`--port 0`**：常驻安装直接拒绝（daemon 会绑随机端口、按实际端口写 token 文件，安装器找不到）；
+    前台模式照旧支持。
 - 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
 - 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
   （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证
