@@ -23,7 +23,13 @@ fn launch(version: &str) -> Run {
     // updater renames files, so the built one is never written through.
     let dir = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
     let exe = dir.path().join("atomcode");
-    std::fs::hard_link(built, &exe).unwrap();
+    // A hard link stands in for a copy of it. The updater renames files, so the
+    // built one is never written through. Volumes without hard links (exfat,
+    // some network shares) get a real copy, which the updater treats the same —
+    // it still only ever renames THIS path.
+    if std::fs::hard_link(built, &exe).is_err() {
+        std::fs::copy(built, &exe).unwrap();
+    }
     let home = dir.path().join("home");
     let staged_dir = home.join("staged");
     std::fs::create_dir_all(&staged_dir).unwrap();
