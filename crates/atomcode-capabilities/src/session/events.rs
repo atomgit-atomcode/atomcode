@@ -22,7 +22,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use atomcode_kernel::message::{Message, Role, SessionSnapshot};
+use atomcode_kernel::message::{ImageContent, Message, Role, SessionSnapshot};
 use atomcode_kernel::session::{
     derive_messages_with_meta, InjectionOrigin, LoggedEvent, NoticeKind, RewindScope, SeqNo,
     SessionEvent, SessionHeader, SESSION_FORMAT_VERSION,
@@ -1242,17 +1242,13 @@ impl SessionManager {
             match (line.seq, line.event) {
                 (Some(seq), Some(event)) => {
                     let mut event = event_of(event, &path, index, header.as_ref())?;
-                    // The pictures a tool result carried live beside the log.
-                    // Put them back, so the fact a reader sees is the fact the
-                    // model saw — the model IS shown a tool's pictures, so this
-                    // is not a display-only attachment.
+                    // The pictures a fact carried live beside the log. Put them
+                    // back, so the fact a reader sees is the fact the model saw —
+                    // the model IS shown these pictures, so this is not a
+                    // display-only attachment.
                     if line.image_count.is_some_and(|count| count > 0) {
                         if let Some(saved) = self.read_tool_images(id, seq)? {
-                            if let atomcode_kernel::session::SessionEvent::ToolResultLogged {
-                                images,
-                                ..
-                            } = &mut event
-                            {
+                            if let Some(images) = Self::fact_images_mut(&mut event) {
                                 *images = saved.images;
                             }
                         }
@@ -1272,6 +1268,25 @@ impl SessionManager {
             }
         }
         Ok((header, events))
+    }
+
+    /// The pictures a logged fact carries, if it carries any.
+    ///
+    /// Two facts carry them: the pictures a tool produced (the model is shown
+    /// them) and the ones the person attached to the message they sent.
+    /// Everything else has none.
+    ///
+    /// This has to name **every** carrier. The sidecar does not record which
+    /// fact a picture belongs to, so a carrier missing here is a picture the
+    /// migration moved off the log and never put back: a person's own
+    /// screenshot disappears from a session whose line still counts it in
+    /// `image_count`.
+    fn fact_images_mut(event: &mut SessionEvent) -> Option<&mut Vec<ImageContent>> {
+        match event {
+            SessionEvent::UserMessage { images, .. }
+            | SessionEvent::ToolResultLogged { images, .. } => Some(images),
+            _ => None,
+        }
     }
 
     /// Move the tool pictures an older log still keeps inline into the sidecar.
@@ -3558,6 +3573,63 @@ mod tests {
         assert_eq!(pictures, images, "a reader still sees the pictures");
         // Already 16: nothing left to move.
         assert!(!manager.migrate_inline_tool_images(&lease).unwrap());
+        manager.delete(&lease).unwrap();
+    }
+
+    /// A picture the person sent is theirs, not a tool's: the migration moves
+    /// it off the log like any other, and reading the log puts it back.
+    ///
+    /// Naming only the tool result when reading back would lose a person's
+    /// screenshot for good — the line still counts it in `image_count`, so
+    /// nothing even looks wrong until the session is rendered.
+    #[test]
+    fn opening_an_older_log_keeps_the_pictures_a_person_sent() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "my-shots");
+        let images = vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }];
+        let mut header = SessionHeader::new("my-shots");
+        header.version = SESSION_FORMAT_VERSION - 1;
+        let mut raw = header_line(&header).unwrap();
+        let record = |value: serde_json::Value| {
+            let mut line = serde_json::to_vec(&value).unwrap();
+            line.push(b'\n');
+            line
+        };
+        raw.extend_from_slice(&record(serde_json::json!({
+            "seq": 1,
+            "at": 10,
+            "event": SessionEvent::TurnStart { turn: 1 },
+        })));
+        raw.extend_from_slice(&record(serde_json::json!({
+            "seq": 2,
+            "at": 11,
+            "event": SessionEvent::UserMessage {
+                turn: 1,
+                text: "what is this".into(),
+                images: images.clone(),
+            },
+        })));
+        let path = manager.events_path("my-shots").unwrap();
+        std::fs::write(&path, &raw).unwrap();
+
+        assert!(manager.migrate_inline_tool_images(&lease).unwrap());
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after.contains("c2NyZWVuc2hvdA=="),
+            "the bytes left the log: {after}"
+        );
+        let events = manager.load_events("my-shots").unwrap();
+        let kept = events
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::UserMessage { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(kept, images, "a reader still sees what the person sent");
         manager.delete(&lease).unwrap();
     }
 
