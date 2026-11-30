@@ -2900,16 +2900,19 @@ const OSC52_MAX_RAW_BYTES: usize = 100_000;
 
 /// The terminal half of a copy. Inside tmux an application's OSC 52 is dropped
 /// under the default `set-clipboard external`, so the text is handed to tmux
-/// (`load-buffer -w`, tmux 3.2+) to forward as its own copy; when tmux cannot,
-/// the escape goes out directly, which `set-clipboard on` still accepts.
+/// (`load-buffer -w`, tmux 3.2+) to forward as its own copy, to every client
+/// that can take one; when tmux cannot, the escape goes out directly, which
+/// `set-clipboard on` still accepts.
 fn send_to_terminal(text: &str) -> Result<(), Copied> {
     if text.len() > OSC52_MAX_RAW_BYTES {
         return Err(Copied::TooLarge);
     }
-    if let Some(client) = crate::tmux::clipboard_client() {
-        if clipboard_helper("tmux", &["load-buffer", "-w", "-t", &client, "-"], text) {
-            return Ok(());
-        }
+    let mut forwarded = false;
+    for client in crate::tmux::clipboard_clients() {
+        forwarded |= clipboard_helper("tmux", &["load-buffer", "-w", "-t", &client, "-"], text);
+    }
+    if forwarded {
+        return Ok(());
     }
     send_clipboard(std::io::stdout().lock(), text)
 }
