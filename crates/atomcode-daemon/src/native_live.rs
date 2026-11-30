@@ -112,7 +112,6 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
         atomcode_coding::CodingRuntimeHandle,
         LiveBinding,
         Arc<LiveViewHub>,
-        String,
     )> = {
         let mut owner = headless().lock().await;
         if owner.len() <= HEADLESS_KEEP {
@@ -150,18 +149,16 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
                     owner.insert(hub_id, runtime);
                     continue;
                 }
-                let session = headless_session(&runtime);
                 taken.push((
                     runtime.handle.clone(),
                     runtime.binding.clone(),
                     runtime.hub.clone(),
-                    session,
                 ));
             }
         }
         taken
     };
-    for (handle, binding, hub, session) in candidates {
+    for (handle, binding, hub) in candidates {
         // The hub goes with its runtime: it holds the session's snapshot. Done
         // **before** the shutdown is awaited, so a runtime that is slow to stop
         // does not keep the hub — and the session it serves — registered.
@@ -175,7 +172,6 @@ async fn evict_idle_runtimes(keep: Option<&str>) {
         // bound under, and the runtime may have moved since — looking that name
         // up would find a different hub and leave this one bound.
         let _ = hub.unbind_retired(&binding);
-        let _ = session;
     }
 }
 
@@ -451,34 +447,29 @@ pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
 
 /// Answer a pending request, in the hub that raised it.
 ///
-/// Not the daemon's **current** hub: a pending question belongs to the session
-/// that asked it, and with more than one session live the current one is
-/// whichever was served last. Answering through it would answer nobody.
+/// **The current session's hub**, and only that one. A pending request's id is
+/// counted per runtime, so two sessions can hold the same number: looking the
+/// id up across every hub and taking the first that has it would answer
+/// whichever session was asked first — the wrong one's question, silently.
+///
+/// A caller that knows its session says so: [`respond_confirmed_in`] and
+/// [`respond_approval_confirmed_in`] take the session and go straight there.
 pub fn respond(
     id: atomcode_kernel::event::RequestId,
     value: serde_json::Value,
 ) -> Result<(), HubError> {
-    match hubs().hub_with_pending(id) {
-        Some(hub) => hub.respond(id, value),
-        None => hub().respond(id, value),
-    }
+    hub().respond(id, value)
 }
 
 pub fn respond_pending_kind(kind: &str, value: serde_json::Value) -> Result<u64, HubError> {
-    match hubs().hub_with_pending_kind(kind) {
-        Some(hub) => hub.respond_pending_kind(kind, value),
-        None => hub().respond_pending_kind(kind, value),
-    }
+    hub().respond_pending_kind(kind, value)
 }
 
 pub async fn respond_confirmed(
     id: atomcode_kernel::event::RequestId,
     value: serde_json::Value,
 ) -> Result<(), HubError> {
-    match hubs().hub_with_pending(id) {
-        Some(hub) => hub.respond_confirmed(id, value).await,
-        None => hub().respond_confirmed(id, value).await,
-    }
+    hub().respond_confirmed(id, value).await
 }
 
 /// Answer a question, in the session that asked it.
@@ -507,14 +498,11 @@ pub async fn resolve_policy_intervention(
 
 /// The pending request of `kind` as the runtime raised it (id and payload).
 ///
-/// In the hub that raised it — see [`respond`].
+/// In the current session's hub — see [`respond`].
 pub fn pending_of_kind(
     kind: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
-    match hubs().hub_with_pending_kind(kind) {
-        Some(hub) => hub.pending_of_kind(kind),
-        None => hub().pending_of_kind(kind),
-    }
+    hub().pending_of_kind(kind)
 }
 
 pub fn cancel() -> Result<(), HubError> {
@@ -598,7 +586,6 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
         // clears `turn_active` too, so the next bind succeeds.
         // `Unbound`/`StaleBinding` mean the hub no longer holds this runtime:
         // nothing left to clear.
-        let released_session = headless_session(&old);
         // Unbind through **this runtime's own hub**: the binding's session id is
         // the one it was bound under, and the runtime may have moved since —
         // looking that name up would find a different hub and leave this one
@@ -609,7 +596,6 @@ pub async fn force_release(session: Option<String>) -> Result<bool, String> {
         // daemon that serves many sessions would otherwise keep every one of
         // them resident.
         hubs().forget_hub(&old.hub);
-        let _ = released_session;
         old
         // The headless lock is released here: a wedged runtime's shutdown must
         // not hold every `GET /live` / `/live/message` behind it.

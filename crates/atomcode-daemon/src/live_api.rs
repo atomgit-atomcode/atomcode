@@ -2405,12 +2405,6 @@ fn split_live_inputs(
 /// **refused**, not treated as "no session named": the request meant to stop
 /// one session, and silently stopping the daemon's current one — another
 /// window's — is the opposite of what was asked.
-/// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
-///
-/// The body may name the session to stop. A body that cannot be read is
-/// **refused**, not treated as "no session named": the request meant to stop
-/// one session, and silently stopping the daemon's current one — another
-/// window's — is the opposite of what was asked.
 ///
 /// The body is read as bytes and parsed here rather than through
 /// `Option<Json<…>>`: that extractor turns a malformed body into `None`, which
@@ -2435,25 +2429,40 @@ pub(crate) async fn live_stop(body: axum::body::Bytes) -> impl IntoResponse {
 
 /// The session a request names, read out of its body.
 ///
-/// `Ok(None)` for an empty body (no session named) or a body that names none.
-/// `Err` for a body that cannot be read at all — a malformed one is a
-/// mistake, and answering it as "no session named" would act on the wrong
-/// session.
+/// `Ok(None)` for an empty body (no session named) or a body that does not
+/// mention the field at all.
+///
+/// `Err` for a body that cannot be read, **and for a field that is there but of
+/// the wrong type**: `"session_id": 42` is a mistake, and answering it as "no
+/// session named" would act on the daemon's current session — another window's.
 fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<String>, String> {
     if body.is_empty() {
         return Ok(None);
     }
     let value: serde_json::Value = serde_json::from_slice(body)
         .map_err(|error| format!("the request body could not be read: {error}"))?;
-    let session = value.get(field).and_then(serde_json::Value::as_str);
-    Ok(parse_session_id(session.map(str::to_string)))
+    let Some(named) = value.get(field) else {
+        return Ok(None);
+    };
+    if named.is_null() {
+        return Ok(None);
+    }
+    let session = named
+        .as_str()
+        .ok_or_else(|| format!("`{field}` must be a session id, not {}", kind_of(named)))?;
+    Ok(parse_session_id(Some(session.to_string())))
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct LiveStopReq {
-    /// Which session's turn to stop. Absent means the daemon's current one.
-    #[serde(default)]
-    pub session_id: Option<String>,
+/// What a JSON value is, for a message that says what was wrong with it.
+fn kind_of(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
 }
 
 /// POST /live/release — force-tear-down a wedged/orphaned headless runtime so a
@@ -2485,14 +2494,6 @@ pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
             Json(serde_json::json!({ "released": false, "error": reason })).into_response()
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-pub(crate) struct LiveReleaseReq {
-    /// Which session's runtime to release. Absent means the daemon's current
-    /// one.
-    #[serde(default)]
-    pub session_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

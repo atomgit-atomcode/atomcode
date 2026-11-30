@@ -5398,6 +5398,48 @@ fn install_panic_hook(telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>) 
 
 #[cfg(test)]
 mod tests {
+    /// The option table in `worker_threads` is in step with the real parser.
+    ///
+    /// An option added to the parser and forgotten in the table would let its
+    /// value be read as the subcommand: `atomcode --resume daemon` would be
+    /// taken for the server, and the terminal would keep the whole machine
+    /// instead of its share. The table is a hand-written copy of what clap
+    /// knows, so this is what keeps the copy honest.
+    #[test]
+    fn the_worker_option_table_matches_the_parser() {
+        use clap::{CommandFactory, Parser};
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        let mut missing: Vec<String> = Vec::new();
+        for argument in command.get_arguments() {
+            let takes_value = argument
+                .get_num_args()
+                .map(|range| range.min_values() > 0)
+                .unwrap_or(false);
+            if !takes_value {
+                continue;
+            }
+            let long = argument.get_long().map(|long| long.to_string());
+            let short = argument.get_short().map(|short| format!("-{short}"));
+            // An option whose value can only be attached (`--opt=value`) cannot
+            // be mistaken for the subcommand, so it needs no entry.
+            let attached_only = argument.is_allow_hyphen_values_set();
+            let named = long
+                .as_ref()
+                .is_none_or(|long| listed.contains(&long.as_str()))
+                && short
+                    .as_ref()
+                    .is_none_or(|short| listed.contains(&short.as_str()));
+            if !named && !attached_only {
+                missing.push(long.unwrap_or_else(|| short.unwrap_or_default()));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "these options take a separate value but are not in the table: {missing:?}"
+        );
+    }
+
     #[test]
     fn no_review_is_available_without_disabling_tools_or_interactivity() {
         use clap::Parser;

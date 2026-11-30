@@ -172,7 +172,6 @@ impl HubRegistry {
     }
 
     /// The hub for `session`, if that session is known.
-    /// The hub for `session`, if this session is known.
     ///
     /// An **alias** counts: a hub that moved leaves its old name behind, and
     /// the late events of that session — and a `/resume` naming it — must still
@@ -193,21 +192,62 @@ impl HubRegistry {
     /// *that* session now, so its directory is not this name's. Loading a
     /// session from another project's directory gives it the wrong project.
     pub fn working_dir_of(&self, session: &str) -> Option<std::path::PathBuf> {
-        let state = self.lock();
-        let hub = state.hubs.get(session)?.clone();
-        match state.speaks_for.get(&hub.hub_id()) {
-            Some(speaks) if speaks != session => None,
-            _ => hub.binding().ok().map(|binding| binding.working_dir),
+        // The hub is taken under this lock and the lock **released** before
+        // its binding is read: reading it takes the hub's own lock, and the hub
+        // calls back into this registry when it moves sessions — holding both
+        // at once is the classic deadlock.
+        let (hub, speaks) = {
+            let state = self.lock();
+            let hub = state.hubs.get(session)?.clone();
+            let speaks = state.speaks_for.get(&hub.hub_id()).cloned();
+            (hub, speaks)
+        };
+        if speaks.is_some_and(|speaks| speaks != session) {
+            return None;
         }
+        hub.binding().ok().map(|binding| binding.working_dir)
     }
 
     /// The hub a binding belongs to.
+    ///
+    /// Found by the binding's **id**, not by the session name it carries: that
+    /// id is the one the hub itself checks when it accepts an event (a mismatch
+    /// is a stale event), so the hub that owns a binding is the one whose
+    /// binding has that id. Looking the session name up would find an
+    /// **alias** — a hub that has since moved to another session — and publish
+    /// this runtime's events to it.
     ///
     /// A binding that names a session nobody has a hub for is refused rather
     /// than silently given a fresh hub: the runtime is live and publishing its
     /// events, so dropping them would leave the screen waiting for facts that
     /// were already sent.
     pub fn hub_of_binding(&self, binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
+        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
+        // The hub whose **own binding** is this one: the binding's id and
+        // generation, plus the session it was bound under. This is the hub the
+        // runtime publishes through, and the one whose `publish` would accept
+        // the binding (it checks the id, not the name).
+        if let Some(hub) = candidates.iter().find(|hub| {
+            hub.binding().is_ok_and(|bound| {
+                bound.id == binding.id
+                    && bound.generation == binding.generation
+                    && bound.session_id == binding.session_id
+            })
+        }) {
+            return Ok(hub.clone());
+        }
+        // The hub moved to another session since the binding was taken: the
+        // binding is still its own — the hub keeps accepting late events for
+        // the session it was bound under — but the session name no longer
+        // matches.
+        if let Some(hub) = candidates.iter().find(|hub| {
+            hub.binding()
+                .is_ok_and(|bound| bound.id == binding.id && bound.generation == binding.generation)
+        }) {
+            return Ok(hub.clone());
+        }
+        // Nothing holds this binding — it was never bound, or its hub is gone.
+        // The name is all that is left to go on.
         self.existing(&binding.session_id).ok_or(HubError::Unbound)
     }
 
@@ -219,25 +259,6 @@ impl HubRegistry {
 
     /// The hub holding a pending request with this id.
     ///
-    /// A pending question belongs to the hub that raised it — which is not
-    /// necessarily the daemon's current session: a window on another session
-    /// has questions of its own waiting, and answering them through the current
-    /// hub would answer nobody.
-    pub fn hub_with_pending(
-        &self,
-        id: atomcode_kernel::event::RequestId,
-    ) -> Option<Arc<LiveViewHub>> {
-        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
-        candidates.into_iter().find(|hub| hub.has_pending(id))
-    }
-
-    /// The hub holding a pending request of this kind.
-    pub fn hub_with_pending_kind(&self, kind: &str) -> Option<Arc<LiveViewHub>> {
-        let candidates: Vec<Arc<LiveViewHub>> = self.lock().hubs.values().cloned().collect();
-        candidates
-            .into_iter()
-            .find(|hub| hub.pending_of_kind(kind).is_some())
-    }
 
     /// The hub holding a pending approval with this token.
     ///
@@ -355,6 +376,10 @@ impl HubRegistry {
     }
 
     /// The session ids this registry knows about.
+    ///
+    /// Only the tests read it — the daemon routes by session id, and a listing
+    /// has no caller to answer to.
+    #[cfg(test)]
     pub fn sessions(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.lock().hubs.keys().cloned().collect();
         ids.sort();

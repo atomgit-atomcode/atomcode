@@ -119,17 +119,32 @@ pub fn plan() -> WorkerPlan {
     // explicit count wins outright, and a server keeps every core. So the probe
     // happens only when it can change the answer — this is the startup path,
     // and `--version` and `--help` pay for it too.
-    let instances = if server || explicit.as_deref().and_then(parse_workers).is_some() {
-        None
-    } else {
-        running_instances()
-    };
+    let instances =
+        if server || explicit.as_deref().and_then(parse_workers).is_some() || only_prints_text() {
+            None
+        } else {
+            running_instances()
+        };
     plan_for(
         explicit.as_deref(),
         std::thread::available_parallelism().map(|n| n.get()).ok(),
         instances,
         server,
     )
+}
+
+/// Whether this invocation only prints text and exits.
+///
+/// `--version` and `--help` never build a runtime, so the worker count cannot
+/// matter to them — and the process-table probe they would otherwise pay for
+/// is the most expensive thing this module does.
+fn only_prints_text() -> bool {
+    std::env::args_os().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--version") | Some("-V") | Some("--help") | Some("-h")
+        )
+    })
 }
 
 /// The same decision, from parts that can be supplied — so the rules can be
@@ -243,8 +258,9 @@ const MAX_WORKERS: usize = 1024;
 fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut system = System::new();
-    // The command line is asked for as well: without it `process.cmd()` is
-    // empty for every process, and the server filter below would never fire.
+    // Only the name and the command line are asked for. The default refresh
+    // also reads each process's CPU, memory and disk usage — thousands of
+    // samples this code never looks at, on every launch.
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -256,11 +272,23 @@ fn running_instances() -> Option<usize> {
         .values()
         .filter(|process| {
             let process_name = process.name().to_string_lossy();
-            strip_exe_suffix(&process_name).eq_ignore_ascii_case(&name)
+            counts_as_instance(&process_name, &process_args(process), &name)
         })
-        .filter(|process| !process_is_server(process))
         .count();
     (count > 0).then_some(count)
+}
+
+/// Whether a process counts as one of this product's instances.
+///
+/// Its name has to be ours, and it must not be a **server**: a server keeps every
+/// core and does not divide them, so counting it would cut a terminal's share
+/// for a process that never took one.
+///
+/// Separate from [`process_is_server`] so the rule can be tested without a
+/// process table.
+fn counts_as_instance(process_name: &str, args: &[String], our_name: &str) -> bool {
+    strip_exe_suffix(process_name).eq_ignore_ascii_case(our_name)
+        && !server_subcommand_in(args.to_vec())
 }
 
 /// Whether this process is one of the server subcommands.
@@ -269,13 +297,20 @@ fn running_instances() -> Option<usize> {
 /// own arguments: the question is what **that** process is, and a server
 /// started with different arguments is still a server.
 fn process_is_server(process: &sysinfo::Process) -> bool {
-    let args: Vec<String> = process
+    server_subcommand_in(process_args(process))
+}
+
+/// The arguments of a process, without the executable itself.
+///
+/// The executable is the program path, not an argument; the server subcommand
+/// is the first argument after it.
+fn process_args(process: &sysinfo::Process) -> Vec<String> {
+    process
         .cmd()
         .iter()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    server_subcommand_in(args)
+        .collect()
 }
 
 /// The name of this executable, without its directory or platform suffix.
@@ -376,7 +411,12 @@ fn server_subcommand_in(args: Vec<String>) -> bool {
 ///
 /// A value written as `--opt=value` keeps its value attached and needs no
 /// help here — only the separated form can be mistaken for a subcommand.
-fn options_with_separate_value() -> &'static [&'static str] {
+///
+/// Kept in step with the real parser by the CLI's
+/// `the_worker_option_table_matches_the_parser`: an option added to the parser
+/// and forgotten here would let its value be read as the subcommand —
+/// `atomcode --resume daemon` would be taken for the server.
+pub fn options_with_separate_value() -> &'static [&'static str] {
     &[
         "--follow-up",
         "--follow-up-new-file",
@@ -460,6 +500,13 @@ mod tests {
         // Two cores, one instance: the share is 2, which is the whole machine.
         let plan = terminal(None, Some(2), Some(1));
         assert_eq!(plan.workers, 2);
+        // One core, four instances: the floor would be 2, but there is only one
+        // core to share — two workers on it would only add contention.
+        let plan = terminal(None, Some(1), Some(4));
+        assert_eq!(plan.workers, 1);
+        // One core, one instance: that one instance gets it.
+        let plan = terminal(None, Some(1), Some(1));
+        assert_eq!(plan.workers, 1);
     }
 
     #[test]
@@ -637,20 +684,27 @@ mod tests {
     /// the program path, not an argument.
     #[test]
     fn a_server_process_is_not_counted_as_an_instance() {
-        let server = |args: &[&str]| {
-            let mut argv = vec!["/path/to/atomcode"];
-            argv.extend_from_slice(args);
-            server_subcommand_in(argv[1..].iter().map(|arg| arg.to_string()).collect())
+        // The rule itself, apart from any process table: a process counts when
+        // its name is ours **and** it is not a server.
+        let counts = |name: &str, args: &[&str]| {
+            counts_as_instance(
+                name,
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                "atomcode",
+            )
         };
-        assert!(server(&["daemon"]));
-        assert!(server(&["webui"]));
-        assert!(server(&["acp"]));
-        // The subcommand's own options come **after** it.
-        assert!(server(&["daemon", "--port", "13456"]));
-        // A terminal is a peer, not a server.
-        assert!(!server(&["--continue"]));
-        assert!(!server(&[]));
-        // A session named like a server is not the server.
-        assert!(!server(&["resume", "daemon"]));
+        // A terminal is a peer: it counts.
+        assert!(counts("atomcode", &["--continue"]));
+        assert!(counts("atomcode", &[]));
+        // A server is not: it keeps every core and never took a share.
+        assert!(!counts("atomcode", &["daemon"]));
+        assert!(!counts("atomcode", &["webui"]));
+        assert!(!counts("atomcode", &["acp"]));
+        assert!(!counts("atomcode", &["daemon", "--port", "13456"]));
+        // Another program is not ours, whatever it is doing.
+        assert!(!counts("somebody-else", &[]));
+        // The name is matched without the platform's suffix, and case does not
+        // matter.
+        assert!(counts("AtomCode.exe", &[]));
     }
 }

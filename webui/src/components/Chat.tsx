@@ -3584,7 +3584,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // leave the running turn alone.
         const stopId = liveSessionIdRef.current ?? activeIdRef.current ?? sessionId;
         if (!stopId) {
-          pushCommandNotice(t('chat.noSessionToStop'));
+          // A turn **is** running here (that is what put the button on screen),
+          // so "there is no session to stop" would be wrong. What is missing is
+          // which session it is: the live stream has not said yet. Named, the
+          // daemon stops that one session; unnamed, it stops whichever session
+          // it last served — which may be another window's. So it waits for the
+          // name rather than guessing.
+          pushCommandNotice(t('chat.sessionUnknownToStop'));
           return;
         }
         await postLiveStop(stopId);
