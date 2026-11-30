@@ -1,11 +1,7 @@
-//! The settings panel: the configuration, listed and edited where the composer
-//! was.
+//! Settings displayed below the conversation.
 //!
-//! Pulled up from the bottom, over the composer, the way a question panel is —
-//! and for the same reason. A panel a person is working *in* is a turn of its
-//! own: there is nothing to type beside it, so it asks for the composer's rows
-//! and the composer asks for none. A modal in the middle of the screen would
-//! cover the very conversation being configured.
+//! Each page asks for the rows it draws. Short terminals show a window into
+//! longer pages, with the current tab and scroll position accessible in place.
 //!
 //! What lives here is the *drawing*: the list, the search box, the caret, the
 //! legend. What a setting *is* arrives as data ([`crate::settings::SettingsView`]),
@@ -158,40 +154,17 @@ impl View for Settings {
             .collect()
     }
 
-    /// What the panel needs, at this width.
-    ///
-    /// Counted by laying it out rather than by a formula, for the reason the
-    /// question panel does it that way: how many rows a list takes is a fact
-    /// about the width it is asked at, and one long label wraps to two rows
-    /// where a short one takes one. A box that reports a height it does not then
-    /// draw is how a panel cuts its own end off.
-    ///
-    /// **Counted with the query empty, whatever is typed.** The panel is the
-    /// newest thing on the tail, so the tail's split is measured from the bottom
-    /// up and the panel's *bottom* edge is the fixed one; a height that followed
-    /// the filtered list would move the top edge — and the search box lives
-    /// there, so it would slide down the screen under the person's fingers as
-    /// the list narrowed. One character shortening the list would be the box
-    /// jumping a row. So the height is the one the panel opened with, and a
-    /// shorter list is drawn as a shorter list inside it, with the difference
-    /// left blank.
     fn height(_state: &State, moment: &Moment, width: u16) -> Height {
-        if moment.settings_panel.is_none() || width == 0 {
+        let Some(panel) = moment.settings_panel.as_ref().filter(|_| width > 0) else {
             return Height::Hug(0);
-        }
-        // The same number [`layout`] pads to, from the same function, so the
-        // report and the drawing cannot disagree about how tall the panel is.
-        let editor_height = moment
-            .settings_panel
-            .as_ref()
-            .filter(|panel| panel.keybindings.is_some())
-            .map(|panel| rows_for(&moment.settings, panel, None, None).len())
-            .unwrap_or(0);
-        Height::Hug(
-            anchor(&moment.settings)
-                .max(editor_height)
-                .min(u16::MAX as usize) as u16,
-        )
+        };
+        let rows = rows_for(
+            &moment.settings,
+            panel,
+            moment.usage.as_ref(),
+            moment.status.as_ref(),
+        );
+        Height::Hug(rows.len().min(u16::MAX as usize) as u16)
     }
 }
 
@@ -290,9 +263,7 @@ use chrome::BORDER_COL;
 
 /// The rows this panel makes at this width, cut down to `h`.
 ///
-/// `h` of `usize::MAX` is "how many would it take", which is what `height` asks;
-/// the cut only matters once the tail has been rationed and the panel has less
-/// room than it asked for.
+/// Rendering and pointer geometry both use this window.
 fn layout(
     settings: &SettingsView,
     panel: &Panel,
@@ -304,30 +275,9 @@ fn layout(
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let mut rows = rows_for(settings, panel, usage, status);
-    // A page that is read rather than filtered can be longer than the panel.
-    // Windowed here, with both rules kept: [`fit`] makes room by deleting rules
-    // and blanks, which is right for a list that is a row or two over and wrong
-    // for a page that is twenty over — it eats the panel's own edges first and
-    // then cuts the tail off whatever is left.
+    let rows = rows_for(settings, panel, usage, status);
     if panel.tab != Tab::Config {
         return window(rows, panel.scroll, h);
-    }
-    // A shorter list is a shorter list inside the same box, not a shorter box.
-    //
-    // The height is anchored when the panel opens ([`anchor`]), so the rows a
-    // filter took away are filled in **above the closing rule**: both edges of
-    // the outer frame stay put, the search box stays where the hand left it, and
-    // only the list inside gets shorter. Without this the closing rule would
-    // float up under a two-item result and the panel would look cut off.
-    //
-    // Filled to the *anchor* and not to the rect: the rect may be taller than
-    // the panel ever asks for, and drawing into rows nobody asked for would be a
-    // report about itself the panel then contradicts.
-    let anchor = anchor(settings);
-    if rows.len() < anchor {
-        let at = rows.len() - 1;
-        rows.splice(at..at, std::iter::repeat_n(Row::Blank, anchor - rows.len()));
     }
     config_window(rows, panel.cursor, h)
 }
@@ -381,30 +331,7 @@ fn config_window(mut rows: Vec<Row>, cursor: usize, h: usize) -> Vec<Row> {
     fit(rows, h)
 }
 
-/// The height the panel opened with, in rows — the one it keeps.
-///
-/// Counted by laying out the rows with the query *empty*, so a filter changes
-/// what is inside the panel and never how tall it is. This is the single
-/// definition of the anchor: [`layout`] pads up to it and
-/// [`Settings::height`](crate::module::View::height) reports it, so the two
-/// cannot disagree about how tall the panel is.
-///
-/// **Neither the query nor the width changes it.** The query is held empty for
-/// the reason above; the width is not a parameter because every row this panel
-/// draws is *truncated* to its rect rather than wrapped into it (`width::take_width`
-/// in the drawing functions), so a label too long for one width is cut short,
-/// not given a second row. One row per setting, always — which is also what
-/// makes the anchor a number that can be computed once.
-fn anchor(settings: &SettingsView) -> usize {
-    rows_for(settings, &Panel::new(), None, None).len()
-}
-
-/// The panel's rows as the query leaves them, before any padding or cutting.
-///
-/// Takes no width: which rows are drawn is decided by the query, and how tall
-/// each of them is at a given width is the caller's business — [`anchor`] counts
-/// them for a width it is given. A width parameter here would be accepted and
-/// ignored, which is the shape of a bug waiting for someone to rely on it.
+/// The current page's rows before clipping to the viewport.
 fn rows_for(
     settings: &SettingsView,
     panel: &Panel,
@@ -552,13 +479,8 @@ fn scroll_note(above: usize, below: usize, w: usize, caps: crate::caps::Caps) ->
     )
 }
 
-/// A page too long for the panel, shown from `scroll`, with its edges kept.
-///
-/// The head is the tab row and the rule under it and the foot is the rule that
-/// closes the panel; neither is ever given up, because between them is what
-/// tells a person where the panel ends. What gives way is the body, and when it
-/// does, one row of it goes to saying so — a page that quietly showed two
-/// thirds of itself is a page that lies by omission.
+/// Keep the tabs visible while scrolling the body. Keep the borders and
+/// scroll hint when the viewport has room for them.
 fn window(rows: Vec<Row>, scroll: usize, h: usize) -> Vec<Row> {
     if rows.len() <= h {
         return rows;
@@ -581,30 +503,34 @@ fn window(rows: Vec<Row>, scroll: usize, h: usize) -> Vec<Row> {
     // rule — and it is kept for the reason the head is: it is the row that says
     // how to leave, and a page that gave it up to make room would be hiding the
     // way out at exactly the moment it got long enough to need one.
-    let foot = rows
+    let foot = rows[head..]
         .iter()
         .rev()
         .take_while(|row| matches!(row, Row::Rule | Row::Legend | Row::Blank))
         .count();
-    // Head, foot, and one row for the note that says how much is out of sight.
-    let edges = head + foot + 1;
-    if h <= edges {
-        return rows.into_iter().take(h).collect();
+    let body = &rows[head..rows.len() - foot];
+    let mut top = rows[..head].to_vec();
+    let mut bottom = &rows[rows.len() - foot..];
+    // On a short terminal, keep the tabs and make room for at least one
+    // scrollable body row before spending rows on borders and hints.
+    if h <= head + foot + 1 {
+        top.retain(|row| matches!(row, Row::Header | Row::Pages { .. }));
+        bottom = &[];
     }
-    let body = rows.len() - head - foot;
-    let room = h - edges;
-    // Clamped to the last full window: scrolling past the end would answer a
-    // key with a blank panel, and the key that did it is the one a person holds
-    // down.
-    let at = scroll.min(body.saturating_sub(room));
-    let mut out: Vec<Row> = rows.iter().take(head).cloned().collect();
-    out.extend(rows.iter().skip(head + at).take(room).cloned());
-    out.push(Row::Scroll {
-        above: at,
-        below: body - at - room,
-    });
-    out.extend(rows.iter().skip(rows.len() - foot).cloned());
-    out
+    top.truncate(h);
+    let available = h - top.len() - bottom.len();
+    let show_scroll = available > 1 && body.len() > available;
+    let room = (available - usize::from(show_scroll)).min(body.len());
+    let at = scroll.min(body.len() - room);
+    top.extend_from_slice(&body[at..at + room]);
+    if show_scroll {
+        top.push(Row::Scroll {
+            above: at,
+            below: body.len() - at - room,
+        });
+    }
+    top.extend_from_slice(bottom);
+    top
 }
 
 fn fit(mut rows: Vec<Row>, h: usize) -> Vec<Row> {
@@ -2219,11 +2145,7 @@ fn legend(panel: &Panel) -> Vec<(String, String)> {
 /// up cannot come from two different arrangements of one panel.
 pub struct Geometry {
     rows: Vec<Option<usize>>,
-    /// Which screen row the inner tab row was drawn on, when one was.
-    ///
-    /// Read off the laid-out rows rather than counted from the top: the panel
-    /// pads and windows, so where that row lands is a fact about this layout
-    /// and not a constant.
+    header: Option<usize>,
     pages: Option<usize>,
 }
 
@@ -2234,6 +2156,10 @@ impl Geometry {
     /// host knows and what a click carries.
     pub fn setting_at(&self, row: usize) -> Option<usize> {
         self.rows.get(row).copied().flatten()
+    }
+
+    pub fn header_row(&self) -> Option<usize> {
+        self.header
     }
 
     /// Which screen row carries the inner tabs, when the page has them.
@@ -2247,6 +2173,7 @@ pub fn geometry(moment: &Moment, vp: &Viewport<'_>) -> Geometry {
     let Some(panel) = moment.settings_panel.as_ref() else {
         return Geometry {
             rows: Vec::new(),
+            header: None,
             pages: None,
         };
     };
@@ -2263,6 +2190,7 @@ pub fn geometry(moment: &Moment, vp: &Viewport<'_>) -> Geometry {
         )
     };
     Geometry {
+        header: rows.iter().position(|row| matches!(row, Row::Header)),
         pages: rows.iter().position(|row| matches!(row, Row::Pages { .. })),
         rows: rows
             .iter()
@@ -4000,50 +3928,29 @@ mod tests {
     }
 
     #[test]
-    fn the_panel_keeps_its_height_while_the_list_narrows() {
-        // The complaint this was written for: the panel rides the tail, the tail
-        // is measured from the bottom, so a height that followed the filter
-        // would move the panel's *top* — where the search box is. Typing one
-        // character would slide the box down the screen under the person's
-        // fingers.
-        let m = moment(Some(Panel::new()), two());
-        let base = match <Settings as View>::height(&State, &m, 70) {
-            Height::Hug(n) => n,
-            other => panic!("unexpected {other:?}"),
-        };
-
-        for query in ["主", "单回合", "zzz", "zzzzzz", "a"] {
-            let mut panel = Panel::new();
-            for c in query.chars() {
-                panel.type_into_search(c);
-            }
-            let narrowed = moment(Some(panel.clone()), two());
-            let now = match <Settings as View>::height(&State, &narrowed, 70) {
-                Height::Hug(n) => n,
-                other => panic!("unexpected {other:?}"),
-            };
-            assert_eq!(
-                now,
-                base,
-                "`{query}` narrowed the list to {} rows and the panel changed height",
-                two().matching(&panel.query).len()
-            );
-
-            // And it still draws exactly that many rows — the anchor is not a
-            // report the drawing then contradicts.
-            assert_eq!(
-                drawn(&narrowed, 70, 40).len(),
-                base as usize,
-                "the panel draws the height it reports, for `{query}`"
-            );
-        }
+    fn a_short_read_page_keeps_tabs_and_scrolls_its_body() {
+        let rows = vec![
+            Row::Header,
+            Row::Rule,
+            Row::Blank,
+            Row::Nothing,
+            Row::Search { caret: None },
+            Row::Blank,
+            Row::Legend,
+            Row::Rule,
+        ];
+        assert_eq!(
+            super::window(rows.clone(), 0, 2),
+            vec![Row::Header, Row::Nothing]
+        );
+        assert_eq!(
+            super::window(rows, usize::MAX, 2),
+            vec![Row::Header, Row::Search { caret: None }],
+        );
     }
 
     #[test]
-    fn a_narrowed_list_keeps_the_box_and_both_edges_where_they_were() {
-        // The point of anchoring, asserted on the rows rather than on the count:
-        // the search box and the two rules around the panel do not move. A list
-        // that got shorter is drawn shorter *inside* them.
+    fn filtering_shrinks_the_panel_without_moving_its_search_box() {
         let m = moment(Some(Panel::new()), two());
         let full = drawn(&m, 70, 40);
 
@@ -4051,15 +3958,12 @@ mod tests {
         for c in "zzz".chars() {
             panel.type_into_search(c);
         }
-        let narrowed = drawn(&moment(Some(panel), two()), 70, 40);
-
-        assert_eq!(
-            full.len(),
-            narrowed.len(),
-            "same height, so the frame is where it was:\n{}\n---\n{}",
-            full.join("\n"),
-            narrowed.join("\n")
-        );
+        let filtered = moment(Some(panel), two());
+        let narrowed = drawn(&filtered, 70, 40);
+        let height = |m| <Settings as View>::height(&State, m, 70);
+        assert_eq!(height(&m), Height::Hug(full.len() as u16));
+        assert_eq!(height(&filtered), Height::Hug(narrowed.len() as u16));
+        assert!(narrowed.len() < full.len());
 
         // Located by *content*, not by a hardcoded index: the header rows were
         // added above the box and every index below them moved, which is exactly

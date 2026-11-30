@@ -1,9 +1,4 @@
-//! 插件面板:这台机器能装什么、装了什么、从哪儿装,在输入框的位置上列出来、走
-//! 一走、装上或者拿掉。
-//!
-//! 和 provider 面板、设置面板从同一个地方升起来,是同一件事的三块:人在里面干活
-//! 的面板占住输入框的位置,因为那本身就是一个回合。老前端把这块画成屏幕中央的一个
-//! 模态（`atomcode-tuix/src/modals/plugin_manager.rs`,九个子屏）,这里不是。
+//! 插件面板列出可安装、已安装的插件和安装来源，打开时显示在会话下方。
 //!
 //! 住在这儿的是**画**。插件**是什么**是数据（[`crate::plugins::PluginsView`]）,
 //! 改动从 [`crate::plugins::Plugins`] 出去——这个模块不知道市场是一次 git clone,
@@ -69,11 +64,7 @@ impl View for Plugins {
             .collect()
     }
 
-    /// 这块面板在这个宽度上要多少行。
-    ///
-    /// 按**没过滤**的清单数,不管打了什么,理由同 provider 面板:面板是尾巴上最新的
-    /// 东西,它的下沿是钉住的那条边,而一个跟着过滤走的高度会在人打字时把搜索框
-    /// 顺着屏幕往下拽。
+    /// Size the panel for its current page and filter.
     fn height(_state: &State, moment: &Moment, width: u16) -> Height {
         let Some(panel) = moment.plugins_panel.as_ref() else {
             return Height::Hug(0);
@@ -81,10 +72,8 @@ impl View for Plugins {
         if width == 0 {
             return Height::Hug(0);
         }
-        let mut open = panel.clone();
-        open.query.clear();
         Height::Hug(
-            layout(&moment.plugins, &open, usize::MAX)
+            layout(&moment.plugins, panel, usize::MAX)
                 .len()
                 .min(u16::MAX as usize) as u16,
         )
