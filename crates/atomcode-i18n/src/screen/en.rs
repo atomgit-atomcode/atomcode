@@ -719,7 +719,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
         Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
         Msg::WorkDropped { job_id } => format!("{job_id} dropped — its process tree was told to stop").into(),
-        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — nothing was still running to signal").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — no signal could be delivered to it").into(),
         Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
 
         // Content only, no instruction: the sentence that used to follow was a

@@ -128,8 +128,7 @@ pub struct JobInfo {
 /// What dropping a job did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOutcome {
-    /// A signal went out to a tree that was still running, and the job left
-    /// the store.
+    /// A signal went out, and the job left the store.
     ///
     /// **Not "the tree came down".** The signal was delivered to a reader
     /// that was still alive; what became of the tree is the world's business
@@ -703,9 +702,13 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
     let closing = job.shared.closing.load(Ordering::Acquire);
     if closing || job.kill.send(()).is_err() {
         let status = job.shared.status.lock().unwrap().clone();
+        // **Not "had already finished."** The reader may still be winding down
+        // while the shell is still running (`status: running`) — saying it had
+        // finished would contradict the very status printed beside it. What
+        // is true is that no signal could be delivered.
         return Ok(format!(
-            "Background job {job_id} (`{}`) had already finished ({}); nothing was running to \
-             stop. Poll it once more to collect its output.",
+            "Background job {job_id} (`{}`) could not be signalled ({}); nothing was signalled \
+             to it. Poll it once more to collect its output.",
             job.command,
             status_line(&status).trim_start_matches("status: ")
         ));
@@ -3035,18 +3038,21 @@ mod store_tests {
     /// until there are enough of them.
     ///
     /// The fixture is escape-dense on purpose — that is the case the widening
-    /// exists for, and a fixture of plain text would never reach it.
+    /// exists for. **The escapes come after the words**: the window is taken
+    /// from the end, so a window full of escapes is what it sees first, and
+    /// only widening brings the words back into it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_detail_gives_the_last_characters_even_through_escapes() {
         let (id, _process, tx) = running_job("noisy").await;
-        // Escape-dense output: the text is a fraction of the bytes, so the
-        // first window cannot hold enough characters on its own.
-        let mut noise = String::new();
-        for i in 0..2_000 {
-            noise.push_str(&format!("\x1b[3{i}mx"));
-        }
+        // Words first, then a long run of escape sequences: they decode to
+        // nothing, so the window that holds them decodes to far fewer
+        // characters than the tail asked for.
         let words = "写".repeat(DETAIL_TAIL_CHARS + 100);
-        tx.send(Chunk::Stdout(format!("{noise}{words}").into_bytes()))
+        let mut noise = String::new();
+        for _ in 0..20_000 {
+            noise.push_str("\x1b[31m");
+        }
+        tx.send(Chunk::Stdout(format!("{words}{noise}").into_bytes()))
             .unwrap();
         wait_for_output(&id).await;
         let detail = job_detail(&id).expect("the job is there");

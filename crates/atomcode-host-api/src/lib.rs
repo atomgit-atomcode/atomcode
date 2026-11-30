@@ -366,11 +366,15 @@ pub enum HostCommand {
     BackgroundJobs,
     /// One background job, with more of its output than the list gives.
     BackgroundJob { job_id: String },
-    /// Throw a background job away: stop the tree it started and leave the
+    /// Throw a background job away: signal the tree it started and leave the
     /// table.
     ///
-    /// Both halves, or neither — a job that was only forgotten would keep its
-    /// process running with nobody able to reach it.
+    /// **Both halves happen.** A job that was only forgotten would keep its
+    /// process running with nobody able to reach it; a job that was only
+    /// signalled would stay in the list as a corpse until somebody polled it.
+    ///
+    /// The signal is a *signal*: the tree comes down on its own schedule, and
+    /// the reply says whether a signal went out — not what became of the tree.
     DropBackgroundJob { job_id: String },
     /// Bring `target`, a background session, to where `session` is now.
     ///

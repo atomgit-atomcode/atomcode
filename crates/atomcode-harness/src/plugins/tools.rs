@@ -347,6 +347,16 @@ pub(super) fn background_jobs_advice(ctx: &Context) -> String {
     let has_start = ctx
         .service::<ToolsSvc>()
         .is_some_and(|tools| tools.get("bash_start").is_some());
+    background_jobs_advice_for(has_start)
+}
+
+/// The advice for a tree that has `bash_start`, or one that does not.
+///
+/// **The two texts differ in one thing: the tool they name.** The variant
+/// without `bash_start` does not mention it, because a model told to use a
+/// tool that is not there will try, fail, and report the failure as the
+/// tool's fault.
+fn background_jobs_advice_for(has_start: bool) -> String {
     if has_start {
         BACKGROUND_JOBS_ADVICE.to_owned()
     } else {
@@ -444,4 +454,35 @@ pub(super) fn shell_execution_observer(
         }
     }
     Arc::new(Observer(ctx.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The advice names the tool the tree has.
+    ///
+    /// A model told to use a tool that is not there will try, fail, and
+    /// report the failure as the tool's — so the variant without
+    /// `bash_start` must not mention it at all.
+    #[test]
+    fn the_advice_names_the_tool_the_tree_actually_has() {
+        let with = background_jobs_advice_for(true);
+        assert!(
+            with.contains("bash_start"),
+            "a tree with the tool names it: {with}"
+        );
+
+        let without = background_jobs_advice_for(false);
+        assert!(
+            !without.contains("bash_start"),
+            "a tree without it must not name it: {without}"
+        );
+        // The rest is the same advice — the person can still see and stop the
+        // jobs either way.
+        assert!(
+            without.contains("/work"),
+            "and it still says how the person sees them: {without}"
+        );
+    }
 }

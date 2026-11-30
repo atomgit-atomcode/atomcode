@@ -4051,6 +4051,21 @@ mod tests {
         assert_eq!(super::clock_of(0), None);
     }
 
+    /// A clock that could not be read is not the epoch.
+    ///
+    /// `now == 0` means "no now" — comparing a stamp against 1970 would call
+    /// every job "another day", and the date would be wrong for all of them,
+    /// silently.
+    #[test]
+    fn a_comparison_against_no_clock_reads_as_no_date() {
+        let stamp = 1_758_000_000_000;
+        assert_eq!(
+            super::clock_of_with_date_against(stamp, 0),
+            None,
+            "no clock to compare against means no date to add"
+        );
+    }
+
     #[test]
     fn flatten_matches_whitespace_join_for_empty_and_unicode_input() {
         let pieces = [

@@ -225,6 +225,18 @@ fn names(pattern: &str, owner: &str, name: &str) -> bool {
 /// `*` stands for any run of characters, anywhere in the pattern. Enough for
 /// `mcp__github__*` and `*_file`, and small enough to read — a tool name is an
 /// identifier, not a path, so there is nothing for a `?` or a class to do.
+/// A cheap hash of a sentence, used to pre-filter the duplicate check.
+///
+/// The full comparison still decides — two different sentences can share a
+/// hash — but it only runs for the ones whose hash matched, so the common case
+/// (a sentence nobody has said twice) never compares anything in full.
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn glob_matches(pattern: &str, name: &str) -> bool {
     let mut rest = name;
     let mut parts = pattern.split('*');
@@ -786,16 +798,23 @@ impl Descriptions {
                 Said::Live(describe) => Err(describe.clone()),
             })
             .collect();
-        // A set of what has been said already: the lookup is by hash, so it
-        // does not compare every pair of sentences in full.
-        let mut seen: HashSet<String> = HashSet::new();
-        said.into_iter()
-            .filter_map(|s| match s {
-                Ok(text) => Some(text),
-                Err(describe) => describe(asking),
-            })
-            .filter(|text| seen.insert(text.clone()))
-            .collect()
+        // Dedupe by hash, and compare in full only for the ones whose hash
+        // matched: a duplicate almost surely hashes the same, and a sentence
+        // that survives is kept as it is — nothing is cloned to remember it.
+        let mut kept: Vec<String> = Vec::new();
+        let mut hashes: HashSet<u64> = HashSet::new();
+        for text in said.into_iter().filter_map(|s| match s {
+            Ok(text) => Some(text),
+            Err(describe) => describe(asking),
+        }) {
+            let hash = hash_of(&text);
+            if hashes.contains(&hash) && kept.iter().any(|said| said == &text) {
+                continue;
+            }
+            hashes.insert(hash);
+            kept.push(text);
+        }
+        kept
     }
 
     pub fn ids(&self) -> Vec<String> {

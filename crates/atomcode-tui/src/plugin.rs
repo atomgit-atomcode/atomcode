@@ -8,7 +8,7 @@
 //! the new session (`docs/adr/0022` §6).
 
 use crate::i18n::product::{t as pt, Msg as PMsg};
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use std::collections::{BTreeMap, HashSet};
 
 /// When a press landed, where, and how many in a row — the three facts a
@@ -7615,7 +7615,7 @@ impl Tui {
         if let Some(next) = next {
             let title = crate::text::one_line(&next.content);
             if !title.is_empty() {
-                let text = t(Msg::ComposerContinueTodo { title: &title });
+                let text = t_verbatim(Msg::ComposerContinueTodo { title: &title });
                 return took_suggestion(&self.host.moment, &session, &text);
             }
         }
