@@ -679,7 +679,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 已丢弃 —— 没有信号能送到它那儿").into(),
         Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
         Msg::WorkKept { job_id } => {
-            format!("「{job_id}」被留下了 —— 宿主不敢安全地发信号,它还在表里").into()
+            format!("「{job_id}」被留下了 —— 没法安全地发信号,它还在 /work 的列表里").into()
         }
 
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以

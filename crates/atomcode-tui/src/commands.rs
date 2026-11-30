@@ -1368,6 +1368,16 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
     }
 }
 
+/// A refusal, in the words of this screen.
+///
+/// **Which of `t` and `t_verbatim` a branch uses depends on the value, not
+/// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
+/// and the like — so it is right for a sentence the build wrote and for
+/// values the build made up (`Busy`'s reason is this build's own wording;
+/// `ProviderUnavailable`'s is a variant name). `t_verbatim` leaves them
+/// alone, so it is right for text that came from outside: a job id, a
+/// command, a title somebody typed. A job id that came back with
+/// `{user_dir}` filled in would be a job the screen had renamed.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
