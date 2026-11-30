@@ -526,14 +526,14 @@ pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
         partial: false,
     };
     let mut in_hunk = false;
-    // The runtime's spill keeps head and tail around one marker line, and the
-    // tail starts at a byte offset, not a line: its first piece is the end of
-    // a line whose sign was cut away.
+    // The runtime's spill keeps head and tail around one marker line. When it
+    // says the tail starts mid-line, the first piece after it is the end of a
+    // line whose sign was cut away.
     let mut mid_line = false;
     for line in lines {
-        if line.starts_with(super::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX) {
+        if let Some(cut) = super::output_artifact::spill_tail_starts_mid_line(line) {
             counts.partial = true;
-            mid_line = true;
+            mid_line = cut;
         } else if mid_line {
             mid_line = false;
         } else if line.starts_with("@@") {
@@ -943,6 +943,35 @@ mod tests {
         assert!(cut.partial, "{cut:?}");
         assert!(cut.additions <= 8 && cut.deletions <= 8, "{cut:?}");
         assert!(cut.additions + cut.deletions < 16, "{cut:?}");
+    }
+
+    /// A spill whose tail opens on a whole line keeps that line in the count;
+    /// one cut mid-line drops only the cut piece.
+    #[test]
+    fn line_counts_keep_a_whole_first_tail_line() {
+        let marker = |where_| {
+            format!(
+                "{} — 9 bytes total. {where_}]",
+                super::super::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX
+            )
+        };
+        let at_line = marker(super::super::output_artifact::TAIL_STARTS_AT_LINE);
+        let output =
+            format!("Edited a.rs (1 replacement)\n@@ -1,3 +1,3 @@\n-a\n\n\n{at_line}\n\n+b\n+c");
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!(
+            (counts.additions, counts.deletions, counts.partial),
+            (2, 1, true)
+        );
+
+        let mid = marker(super::super::output_artifact::TAIL_STARTS_MID_LINE);
+        let output =
+            format!("Edited a.rs (1 replacement)\n@@ -1,3 +1,3 @@\n-a\n\n\n{mid}\n\n+of b\n+c");
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!(
+            (counts.additions, counts.deletions, counts.partial),
+            (1, 1, true)
+        );
     }
 
     /// A file whose lines end in a lone `\r`: the diff splits there, so the

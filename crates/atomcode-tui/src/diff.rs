@@ -224,8 +224,8 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
     // `@@ -0,0 +0,0 @@` header sets both counters to 0, and overloading that as
     // "still in the preamble" would drop the hunk's own body.
     let mut seen_hunk = false;
-    // After the runtime's spill marker, the tail starts mid-line: its first
-    // piece is the end of a row whose sign was cut away.
+    // After a spill marker that says the tail starts mid-line, the first piece
+    // is the end of a row whose sign was cut away.
     let mut mid_line = false;
     // How many lines the spill took is not said, so the rows after it carry no
     // number until the next hunk header says where they are.
@@ -234,9 +234,9 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
         if out.len() >= max {
             break;
         }
-        if line.starts_with(
-            atomcode_capabilities::tools::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX,
-        ) {
+        if let Some(cut) =
+            atomcode_capabilities::tools::output_artifact::spill_tail_starts_mid_line(line)
+        {
             if !out.is_empty() {
                 out.push(Entry {
                     kind: Kind::Separator,
@@ -245,7 +245,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
                     text: String::new(),
                 });
             }
-            mid_line = true;
+            mid_line = cut;
             numbered = false;
             continue;
         }
@@ -506,6 +506,23 @@ mod tests {
         // Where the tail sits in the file is not known, so it has no number.
         let tres = rows.iter().find(|l| l.contains("tres")).unwrap();
         assert!(!tres.chars().any(|c| c.is_ascii_digit()), "{rows:?}");
+    }
+
+    /// A spill whose tail opens on a whole hunk header keeps the header, and
+    /// with it the hunk's line numbers.
+    #[test]
+    fn a_spill_that_ends_on_a_line_keeps_the_next_hunk() {
+        use atomcode_capabilities::tools::output_artifact as spill;
+        let output = format!(
+            "Edited big.rs (1 replacement)\n@@ -1,1 +1,1 @@\n-one\n\n\n{} — 9 bytes total. {}]\n\n@@ -40,1 +40,1 @@\n+forty",
+            spill::ARTIFACT_TRUNCATION_MARKER_PREFIX,
+            spill::TAIL_STARTS_AT_LINE
+        );
+        let r = render_edit(&output, 80, "", 200).unwrap();
+        let rows = texts(&r);
+        let forty = rows.iter().find(|l| l.contains("forty")).expect("{rows:?}");
+        assert!(forty.contains("40"), "{rows:?}");
+        assert_eq!((r.added, r.removed, r.partial), (1, 1, true));
     }
 
     #[test]
