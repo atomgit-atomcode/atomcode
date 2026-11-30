@@ -1,6 +1,6 @@
 # WebUI 常驻服务 —— 方案设计
 
-> 状态：设计（未开工）。日期：2026-11-30。基线：`release/v5.3.0` @ `84e98c30f`。
+> 状态：P1 已实现（与设计的差异见 §10）。日期：2026-11-30。基线：`release/v5.2.10` @ `84e98c30f`。
 
 ## 0. 问题与结论
 
@@ -163,3 +163,35 @@ pub struct ServiceSpec { pub program: PathBuf, pub args: Vec<String>, pub log_di
 - Windows 无窗口启动采用独立 GUI 子系统启动器还是 `CREATE_NO_WINDOW` 自拉起，需要实测
   任务计划程序下的表现后定。
 - 二进制副本是否放进现有 updater 的自动升级范围（目前倾向不放，由用户显式重装）。
+
+## 10. P1 实现记录（与上文设计的差异）
+
+- **服务进程就是现有的 `atomcode daemon`**：`daemon --port <P> --idle-timeout 0 --client webui`。
+  它本来就只绑 127.0.0.1、端口被占直接退出不扫描、启动后把 token 写进
+  `daemon-<port>.json`（0600，Windows 写失败即退出）、`/shutdown` 优雅退出时删文件，并且
+  兜底路由提供 WebUI 页面。所以没有新增 `--serve-resident`，daemon 代码只多导出一个读文件
+  函数（`atomcode_daemon::read_daemon_token_file`）。§4 的 `webui-resident.json` 改为复用
+  这份文件。
+- **识别服务不用 `/health`**：`/health` 首次调用会对自身可执行文件算 SHA-256，233 MB 的 debug
+  构建要约 14 秒，会让刚启动的服务被误判为不存在。改为：`GET /project` 不带 token 必须 401、
+  带文件里的 token 必须 2xx。版本号只在 `--service-status` 里另取一次 `/health`。
+- **登录项**：新 trait `atomcode_schedule::login_agent::LoginAgent`（不并进 `OsScheduler`）。
+  macOS 是 LaunchAgent `com.atomcode.webui`（`RunAtLoad`、`KeepAlive{SuccessfulExit=false}`），
+  Linux 是 `systemd --user` 的 `atomcode-webui.service`（`Restart=on-failure`，重装时
+  `restart`）。**Windows 改用 HKCU `Run` 键而不是任务计划程序**：`schtasks /SC ONLOGON`
+  通常需要管理员。`Run` 项启动 `atomcode webui --resident-launch`，它以
+  `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 拉起 daemon 后退出。代价：登录时启动器会
+  闪一下控制台窗口，崩溃后不会自动重启（要等下次登录或重新安装）。
+- **登录项的环境**：只带 `PATH`、`ATOMCODE_HOME`、`LANG`、`LC_ALL`。代理变量不带，因为可能
+  含凭据，而 plist / unit 文件对其他本机用户可读。
+- **端口**：`--port` 可改，装好的端口记在 `<product>/service/webui.json`；之后不带 `--port` 的
+  `atomcode webui` 用这个端口找服务。安装前若端口被非常驻服务占着（典型是前台的
+  `atomcode webui`），直接报错退出。
+- **`atomcode uninstall`**：在杀进程之前先卸载常驻服务，否则 launchd/systemd 会把被杀的
+  服务再拉起来。
+- 未做（留在 P2）：`--rotate`、版本落后提示、TUI `/webui` 复用常驻服务、网站与文档。
+- 验证：login_agent 7 个单测（plist / unit / Run 键渲染与命令序列），webui_service 6 个单测
+  （probe 的四种情况、参数、环境白名单），CLI 参数互斥测试，token 文件读回测试。本机手动验证
+  了「daemon 启动后 0.2 秒内 `atomcode webui` 即识别并退出 0」、token 被篡改时回落前台、
+  `/shutdown` 退出码 0 且删文件、非 loopback 安装被拒。**没有在真机上注册过登录项**
+  （LaunchAgent / systemd / Run 键都只有单测），Windows 也没有实际编译 CLI crate。

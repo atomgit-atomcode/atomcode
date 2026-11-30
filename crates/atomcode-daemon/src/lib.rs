@@ -75,6 +75,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
+pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;

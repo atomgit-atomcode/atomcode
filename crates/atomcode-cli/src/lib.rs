@@ -66,6 +66,7 @@ pub mod uninstall;
 #[doc(hidden)]
 pub mod upgrade_progress;
 pub mod webui_relay;
+pub mod webui_service;
 
 /// ACP (Agent Client Protocol) stdio server — lets atomcode be driven by Zed /
 /// multi-agent orchestrators over stdin/stdout. Wired up by the `atomcode acp`

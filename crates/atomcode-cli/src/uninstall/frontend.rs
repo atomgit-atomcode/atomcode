@@ -69,6 +69,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         std::process::exit(EXIT_USER_DECLINED as i32);
     }
 
+    // Before killing processes: a login agent would start a killed WebUI
+    // server again, and its copy of the binary would outlive the uninstall.
+    let webui_service = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::webui_service::remove_if_installed())
+    });
+    if let Some(message) = webui_service {
+        println!("{message}");
+    }
+
     if tty_mode {
         if !confirm_and_kill_running_processes()? {
             eprintln!("aborted: running processes were not terminated.");
