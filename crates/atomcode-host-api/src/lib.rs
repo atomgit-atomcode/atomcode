@@ -783,20 +783,19 @@ pub enum HostReply {
     /// A background job was thrown away.
     BackgroundJobDropped {
         job_id: String,
-        /// Whether there was something the host could still stop.
+        /// Whether the drop **signalled** a running tree.
         ///
-        /// **Not "a process was killed".** It answers the question the drop
-        /// actually turned on: was there still something running that the
-        /// drop had to signal? A job whose reader had already finished had
-        /// nothing left to reach, and saying so is different from claiming a
-        /// tree came down. The tree comes down on its own schedule — the kill
-        /// is a signal, not a kill.
+        /// **Not "a process was killed", and not "there was something left to
+        /// stop".** It answers one thing: did the drop send a signal to a
+        /// tree that was still running? The tree comes down on its own
+        /// schedule — the kill is a signal, not a kill — so the host cannot
+        /// say what became of it.
         ///
         /// `false` is therefore not a failure: it is the answer "there was
-        /// nothing to stop", which is what a job that had already finished
-        /// gets. A host that cannot tell must not claim a stop it did not
-        /// see.
-        stopped: bool,
+        /// nothing running to signal", which is what a job whose reader had
+        /// already finished gets. A host that cannot tell must not claim a
+        /// signal it did not send.
+        signalled: bool,
     },
     /// 一个后台会话挂着的那个问询，完整到能画。
     BackgroundQuestion {
@@ -1631,7 +1630,7 @@ pub struct BackgroundJob {
     /// The shell exited but something it started still holds its output open.
     ///
     /// That leftover is still killable, and it is why a drop of such a job
-    /// reports `stopped: true` — there was something left to stop. A job with
+    /// reports `signalled: true` — the drop signalled a running tree. A job with
     /// this false and a finished reader had nothing running at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_running: bool,
@@ -2469,14 +2468,14 @@ mod tests {
                 },
                 HostReply::BackgroundJobDropped {
                     job_id: "bg-7".into(),
-                    stopped: true,
+                    signalled: true,
                 },
                 // The other half of the dropped reply: a job that had
-                // already finished. `stopped: false` is a shape of its own,
+                // already finished. `signalled: false` is a shape of its own,
                 // and it is the one the screen reads as "nothing to stop".
                 HostReply::BackgroundJobDropped {
                     job_id: "bg-8".into(),
-                    stopped: false,
+                    signalled: false,
                 },
             ])
             .collect();

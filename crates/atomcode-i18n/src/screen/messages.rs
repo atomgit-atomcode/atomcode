@@ -929,8 +929,8 @@ pub enum Msg<'a> {
     BgSlotsFull {
         most: usize,
     },
-    // ── background JOBS (`/work`: the shell commands still going, not the
-    // sessions above) ──
+    // ── background JOBS (`/work`: the shell commands the agent started, not
+    // the sessions above) ──
     CmdAboutWork,
     CmdTakesWork,
     /// 用法一行。

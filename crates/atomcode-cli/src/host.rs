@@ -3418,7 +3418,7 @@ impl HostControl for RuntimeControl {
                 match session_disk(move || Ok(drop_job(&id))).await? {
                     Some(outcome) => Ok(HostReply::BackgroundJobDropped {
                         job_id,
-                        stopped: stopped_by(outcome),
+                        signalled: signalled_by(outcome),
                     }),
                     None => Err(HostError::NotFound),
                 }
@@ -3459,7 +3459,7 @@ impl HostControl for RuntimeControl {
 /// A function rather than an inline comparison: the direction of that
 /// comparison *is* the contract, and a comparison nobody can call is a
 /// comparison nobody can check.
-fn stopped_by(outcome: DropOutcome) -> bool {
+fn signalled_by(outcome: DropOutcome) -> bool {
     outcome == DropOutcome::Dropped
 }
 
@@ -3989,11 +3989,11 @@ mod tests {
     #[test]
     fn a_drop_says_whether_there_was_anything_left_to_stop() {
         assert!(
-            stopped_by(DropOutcome::Dropped),
+            signalled_by(DropOutcome::Dropped),
             "something was still running, so there was something to stop"
         );
         assert!(
-            !stopped_by(DropOutcome::AlreadyFinished),
+            !signalled_by(DropOutcome::AlreadyFinished),
             "nothing was running, so there was nothing to stop"
         );
     }

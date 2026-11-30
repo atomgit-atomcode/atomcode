@@ -964,7 +964,6 @@ async fn reader_task(
     // itself closing and the drop sees that and does not send. Without the
     // lock there is a window between this reader's last look at the queue
     // and its end, and a kill sent into it dies with the reader.
-    let mut killed = killed;
     let mut pending_kill = false;
     {
         let guard = store().lock().unwrap();

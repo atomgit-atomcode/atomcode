@@ -950,12 +950,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 })
                 .await
             {
-                Ok(HostReply::BackgroundJobDropped { job_id, stopped }) => {
+                Ok(HostReply::BackgroundJobDropped { job_id, signalled }) => {
                     // The same fence the list row and the detail put it
                     // through: an id is foreign text like any other, and it
                     // shares its row with the rest of the sentence.
                     let job_id = crate::text::one_line(&crate::text::for_buffer(&job_id));
-                    Outcome::Said(if stopped {
+                    Outcome::Said(if signalled {
                         t_verbatim(Msg::WorkDropped { job_id: &job_id }).into_owned()
                     } else {
                         t_verbatim(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
@@ -986,7 +986,10 @@ async fn work_list(
 ) -> Result<Vec<atomcode_host_api::BackgroundJob>, String> {
     match control.call(HostCommand::BackgroundJobs).await {
         Ok(HostReply::BackgroundJobs { jobs }) => Ok(jobs),
-        Ok(other) => Err(format!("{other:?}")),
+        Ok(other) => Err(t(Msg::HostSaidSomethingElse {
+            reply: &format!("{other:?}"),
+        })
+        .into_owned()),
         Err(error) => Err(refusal(error)),
     }
 }
@@ -8508,7 +8511,7 @@ mod tests {
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobDropped {
                 job_id: "bg-2".into(),
-                stopped: true,
+                signalled: true,
             }));
         let (app, _client, all) = following(&host);
         let said = match all.dispatch("/work drop bg-2", &app.context()).await {
@@ -8536,7 +8539,7 @@ mod tests {
             .unwrap()
             .push_back(Ok(HostReply::BackgroundJobDropped {
                 job_id: "bg-3".into(),
-                stopped: false,
+                signalled: false,
             }));
         let (app, _client, all) = following(&host);
         let said = match all.dispatch("/work drop bg-3", &app.context()).await {
