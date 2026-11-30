@@ -491,8 +491,9 @@ fn common_prefix_chars(a: &str, b: &str) -> usize {
 const MAX_DIFF_LINES: usize = 60;
 
 /// The `+N -M` an `edit_file` result shows, counted from the diff it carries.
-/// `partial` when the diff was cut at [`MAX_DIFF_LINES`], so the counts cover
-/// only the part that was kept.
+/// `partial` when the diff was cut — at [`MAX_DIFF_LINES`] here, or by the
+/// runtime's byte cap on a result of long lines — so the counts cover only
+/// the part that was kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditLineCounts {
     pub additions: usize,
@@ -501,12 +502,19 @@ pub struct EditLineCounts {
     pub partial: bool,
 }
 
+/// The lines of a diff as `similar` splits them: at `\r\n`, `\n` or a lone
+/// `\r`. A diff line always carries its ` `/`+`/`-` prefix, so the empty
+/// pieces this leaves between `\r` and `\n` are never lines of the diff.
+fn diff_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.is_empty())
+}
+
 /// Count an `edit_file` result the way the TUI does (`atomcode-tui` `diff.rs`):
 /// skip the `Edited …` preamble and the `---`/`+++` headers before the first
 /// `@@`, then count `+`/`-` lines. `None` for any other text, or a diff with
 /// no added or removed line.
 pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
-    let mut lines = output.lines();
+    let mut lines = diff_lines(output);
     if !lines.next()?.starts_with("Edited ") {
         return None;
     }
@@ -516,8 +524,17 @@ pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
         partial: false,
     };
     let mut in_hunk = false;
+    // The runtime's spill keeps head and tail around one marker line, and the
+    // tail starts at a byte offset, not a line: its first piece is the end of
+    // a line whose sign was cut away.
+    let mut mid_line = false;
     for line in lines {
-        if line.starts_with("@@") {
+        if line.starts_with(super::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX) {
+            counts.partial = true;
+            mid_line = true;
+        } else if mid_line {
+            mid_line = false;
+        } else if line.starts_with("@@") {
             in_hunk = true;
         } else if !in_hunk {
             continue;
@@ -551,7 +568,9 @@ fn build_compact_diff(old_file: &str, new_file: &str) -> String {
         .context_radius(3)
         .to_string();
     let full = full.trim_end();
-    let lines: Vec<&str> = full.lines().collect();
+    // Split as `similar` did, so a file of lone-`\r` lines is capped by its
+    // lines, not as one, and [`edit_line_counts`] reads the same lines back.
+    let lines: Vec<&str> = diff_lines(full).collect();
     if lines.len() <= MAX_DIFF_LINES {
         return full.to_string();
     }
@@ -883,6 +902,57 @@ mod tests {
             None
         );
         assert_eq!(edit_line_counts(""), None);
+    }
+
+    /// A diff of long lines can pass 50 KiB inside its 60-line cap; the
+    /// runtime then keeps head and tail around a marker, and the tail starts
+    /// mid-line. What was cut is not counted, and the counts say so.
+    #[tokio::test]
+    async fn line_counts_of_a_spilled_result_are_partial() {
+        let long = "x".repeat(8 * 1024);
+        let old: String = (0..8).map(|i| format!("{i}{long}\n")).collect();
+        let new: String = (0..8).map(|i| format!("{i}{long}y\n")).collect();
+        let mut result = atomcode_kernel::tool::ToolResult {
+            call_id: "c".into(),
+            content: format!(
+                "Edited big.rs (1 replacement)\n{}",
+                build_compact_diff(&old, &new)
+            ),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let whole = edit_line_counts(&result.content).unwrap();
+        assert_eq!(
+            (whole.additions, whole.deletions, whole.partial),
+            (8, 8, false)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::tools::output_artifact::ArtifactStore::new(
+            dir.path().to_path_buf(),
+        ));
+        crate::tools::output_artifact::ArtifactMiddleware::new(store)
+            .spill(&mut result, false)
+            .await;
+        assert!(result
+            .content
+            .contains(crate::tools::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX));
+        let cut = edit_line_counts(&result.content).unwrap();
+        assert!(cut.partial, "{cut:?}");
+        assert!(cut.additions <= 8 && cut.deletions <= 8, "{cut:?}");
+        assert!(cut.additions + cut.deletions < 16, "{cut:?}");
+    }
+
+    /// A file whose lines end in a lone `\r`: the diff splits there, so the
+    /// count must too.
+    #[test]
+    fn line_counts_split_where_the_diff_does() {
+        let output = format!(
+            "Edited mac.txt (1 replacement)\n{}",
+            build_compact_diff("a\rb\rc\r", "x\ry\rz\r")
+        );
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!((counts.additions, counts.deletions), (3, 3), "{output:?}");
     }
 
     #[tokio::test]
