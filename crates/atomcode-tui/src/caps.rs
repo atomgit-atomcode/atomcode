@@ -431,16 +431,7 @@ fn tmux_client_is_ssh(output: &str) -> Option<bool> {
 }
 
 fn tmux_session_ssh_connection() -> Option<String> {
-    let output = std::process::Command::new("tmux")
-        .args(["show-environment", "SSH_CONNECTION"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    crate::tmux::query(&["show-environment", "SSH_CONNECTION"], 1024)
 }
 
 impl Caps {
