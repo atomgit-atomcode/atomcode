@@ -3505,7 +3505,11 @@ pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
 /// later would otherwise do.
 pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
     use chrono::TimeZone;
-    if at_ms == 0 {
+    // **Both moments have to be real.** A zero means "no time recorded" — for
+    // the stamp that is the host never said; for the comparison it is a clock
+    // that could not be read, and comparing against 1970 would call every
+    // stamp "another day".
+    if at_ms == 0 || now_ms == 0 {
         return None;
     }
     let stamp = chrono::Local

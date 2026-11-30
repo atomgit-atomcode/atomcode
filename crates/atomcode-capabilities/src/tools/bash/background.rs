@@ -128,8 +128,12 @@ pub struct JobInfo {
 /// What dropping a job did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOutcome {
-    /// A signal went to a tree that was still running, and the job left the
-    /// store.
+    /// A signal went out to a tree that was still running, and the job left
+    /// the store.
+    ///
+    /// **Not "the tree came down".** The signal was delivered to a reader
+    /// that was still alive; what became of the tree is the world's business
+    /// and it happens on the tree's own schedule.
     Dropped,
     /// No signal went anywhere: the reader was already winding down, so
     /// there was nothing the host could still stop.
@@ -793,17 +797,23 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
     })
 }
 
-/// Throw a job away: stop the tree it started, and leave the store.
+/// Throw a job away: signal the tree it started, and leave the store.
 ///
-/// **Both halves, or neither.** A job that was only forgotten would keep its
+/// **Both halves, always.** A job that was only forgotten would keep its
 /// process running with nobody able to reach it; a job that was only stopped
-/// would stay in the list as a corpse until somebody polled it. So the kill
+/// would stay in the list as a corpse until somebody polled it. So the signal
 /// goes first, and the entry goes with it.
 ///
-/// The kill is a *signal*: the reader asks the process to stop, and the tree
+/// The signal is a *signal*: the reader asks the process to stop, and the tree
 /// comes down on its own schedule. That is the same promise `bash_kill`
 /// makes, and the same one the local reaper keeps — the platform's job
 /// object / process group takes the rest of the tree with it.
+///
+/// **Not "both halves, or neither".** The entry leaves the store even when
+/// no signal went out — a job whose reader was already winding down has
+/// nothing left to reach, and the host cannot hold its entry hostage to a
+/// signal it is not going to send. What that drop reports is
+/// [`DropOutcome::AlreadyFinished`].
 ///
 /// `None` means the store had no such job — there was nothing to drop.
 pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
@@ -998,7 +1008,12 @@ async fn reader_task(
     // and its exit code is a fact about how it ended. Turning `Exited(3)` into
     // `Killed` would throw that fact away and tell the model the command was
     // stopped when it was not — it failed.
+    //
+    // **It is still a kill that was asked for**, so the log says so: the
+    // `kill_requested` field is about the tree, not about the shell's state.
+    let mut tree_killed = killed;
     if pending_kill && !killed {
+        tree_killed = true;
         process.kill().await;
     }
     set_status(&shared, killed, code);
@@ -1011,7 +1026,7 @@ async fn reader_task(
         job_id = job_id.as_str(),
         job_elapsed_ms = (finished_at - shared.started_at).as_millis() as u64,
         post_exit_ms = (finished_at - exited_at).as_millis() as u64,
-        kill_requested = killed,
+        kill_requested = tree_killed,
         "background_job_finished"
     );
     // `process` drops here. A shell that was killed takes its tree with it through the
@@ -3011,6 +3026,39 @@ mod store_tests {
             drop_job(&id),
             Some(DropOutcome::Dropped),
             "the child is still running, so the tree is still ours to stop"
+        );
+    }
+
+    /// The detail is the tail of what the job wrote, and the tail is
+    /// **characters**, not bytes: a window that held escape sequences decodes
+    /// to fewer characters than its length suggests, and the window widens
+    /// until there are enough of them.
+    ///
+    /// The fixture is escape-dense on purpose — that is the case the widening
+    /// exists for, and a fixture of plain text would never reach it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_detail_gives_the_last_characters_even_through_escapes() {
+        let (id, _process, tx) = running_job("noisy").await;
+        // Escape-dense output: the text is a fraction of the bytes, so the
+        // first window cannot hold enough characters on its own.
+        let mut noise = String::new();
+        for i in 0..2_000 {
+            noise.push_str(&format!("\x1b[3{i}mx"));
+        }
+        let words = "写".repeat(DETAIL_TAIL_CHARS + 100);
+        tx.send(Chunk::Stdout(format!("{noise}{words}").into_bytes()))
+            .unwrap();
+        wait_for_output(&id).await;
+        let detail = job_detail(&id).expect("the job is there");
+        assert_eq!(
+            detail.output_tail.chars().count(),
+            DETAIL_TAIL_CHARS,
+            "the tail is the last {DETAIL_TAIL_CHARS} characters"
+        );
+        assert!(
+            detail.output_tail.chars().all(|c| c == '写'),
+            "and they are the job's own words, not escape sequences: {:?}",
+            detail.output_tail.chars().take(3).collect::<String>()
         );
     }
 

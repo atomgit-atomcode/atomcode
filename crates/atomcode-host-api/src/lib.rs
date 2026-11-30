@@ -1598,6 +1598,11 @@ pub struct BackgroundSession {
 }
 
 /// How a background job stands right now.
+///
+/// `#[non_exhaustive]`, like every other state that crosses the process
+/// boundary in this file: a new state is added without breaking the front
+/// ends that already match on this one.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundJobState {

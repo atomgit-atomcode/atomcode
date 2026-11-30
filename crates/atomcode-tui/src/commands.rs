@@ -768,7 +768,9 @@ async fn background_command(
             match control.call(command).await {
                 Ok(_) if first == "tell" => {
                     let title = session.title.unwrap_or(session.session);
-                    Outcome::Said(t(Msg::BgTold { title: &title }).into_owned())
+                    // The title is text the person wrote, so its braces are
+                    // theirs — the same fence `/work` puts its ids through.
+                    Outcome::Said(t_verbatim(Msg::BgTold { title: &title }).into_owned())
                 }
                 Ok(_) => Outcome::Said(t(Msg::BgDropped { slot }).into_owned()),
                 Err(error) => Outcome::Refused(refusal(error)),
@@ -1010,6 +1012,10 @@ fn work_state_words(job: &atomcode_host_api::BackgroundJob) -> String {
         S::Running => t(Msg::WorkStateRunning).into_owned(),
         S::Exited { code } => t(Msg::WorkStateExited { code: *code }).into_owned(),
         S::Killed => t(Msg::WorkStateKilled).into_owned(),
+        // The state enum is `#[non_exhaustive]`: a new state may be added
+        // without breaking this file. Say what is known rather than
+        // pretending to know the state.
+        _ => t(Msg::WorkStateUnknown).into_owned(),
     };
     if job.left_running {
         format!("{state} {}", t(Msg::WorkLeftRunning))

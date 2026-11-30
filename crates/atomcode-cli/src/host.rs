@@ -3399,7 +3399,16 @@ impl HostControl for RuntimeControl {
             HostCommand::BackgroundJobs => {
                 let jobs = session_disk(|| Ok(list_jobs())).await?;
                 Ok(HostReply::BackgroundJobs {
-                    jobs: jobs.into_iter().map(background_job).collect(),
+                    // The list is an index: it carries no output. That is the
+                    // contract, so it is made here rather than left to the
+                    // store happening to leave the field empty.
+                    jobs: jobs
+                        .into_iter()
+                        .map(|job| BackgroundJob {
+                            output_tail: String::new(),
+                            ..background_job(job)
+                        })
+                        .collect(),
                 })
             }
             HostCommand::BackgroundJob { job_id } => {

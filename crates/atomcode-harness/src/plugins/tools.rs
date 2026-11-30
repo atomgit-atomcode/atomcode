@@ -127,13 +127,14 @@ pub(super) const BACKGROUND_JOBS_ADVICE: &str =
 /// failure as the tool's fault. What is left is still true — the person can
 /// see and stop the jobs the shell left behind.
 pub(super) const BACKGROUND_JOBS_ADVICE_WITHOUT_START: &str =
-    "BACKGROUND JOBS — a shell command meant to keep running is started with \
-     `bash_start`, and the person can see those jobs without asking you: the TUI's `/work` lists \
-     the jobs it still holds, `/work see <job>` reads one of them, and `/work drop <job>` stops \
-     it and forgets it. The drop stops the process tree it can reach — one that broke out of that \
-     tree may keep running. Other frontends have no `/work` yet, so do not tell the person to \
-     type it there. The list is the host's, so a job another session started is in it too. Say \
-     the job id when you report on one — the person reads it there.";
+    "BACKGROUND JOBS — a shell command meant to keep running is one the shell \
+     leaves running on purpose, and the person can see those jobs without asking \
+     you: the TUI's `/work` lists the jobs it still holds, `/work see <job>` reads \
+     one of them, and `/work drop <job>` stops it and forgets it. The drop stops \
+     the process tree it can reach — one that broke out of that tree may keep \
+     running. Other frontends have no `/work` yet, so do not tell the person to \
+     type it there. The list is the host's, so a job another session started is in \
+     it too. Say the job id when you report on one — the person reads it there.";
 
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {

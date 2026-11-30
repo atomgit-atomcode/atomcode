@@ -182,11 +182,16 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
     // id that is registered but says nothing would pass the assertions above
     // while the model learns nothing about `/work` — which is the failure this
     // whole file exists to catch.
+    //
+    // **The body, not only the heading.** A sentence that said "BACKGROUND
+    // JOBS" and nothing else would pass a check for the heading while
+    // telling the model nothing about how to use it.
     let said = said(&app);
     assert!(
         said.contains(ADVICE),
         "the row that stayed still says it:\n{said}"
     );
+    assert!(said.contains("/work"), "and it says how to use it:\n{said}");
 }
 
 /// The other direction: the row that stayed is the **world** one.
@@ -217,4 +222,5 @@ async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
         said.contains(ADVICE),
         "the row that stayed still says it:\n{said}"
     );
+    assert!(said.contains("/work"), "and it says how to use it:\n{said}");
 }

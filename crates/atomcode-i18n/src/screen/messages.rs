@@ -991,6 +991,8 @@ pub enum Msg<'a> {
         code: i32,
     },
     WorkStateKilled,
+    /// 一个这版还不认识的状态 —— 宿主说的是新说法，这一版还没跟上。
+    WorkStateUnknown,
     /// 外壳已经退出,但它起的进程还占着输出 —— 端口可能还被那个进程占着。
     WorkLeftRunning,
     /// 看过一个任务的详情。

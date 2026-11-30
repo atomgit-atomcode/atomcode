@@ -714,6 +714,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkStateRunning => "running".into(),
         Msg::WorkStateExited { code } => format!("exited ({code})").into(),
         Msg::WorkStateKilled => "stopped".into(),
+        Msg::WorkStateUnknown => "in a state this build does not know".into(),
         Msg::WorkLeftRunning => "(the shell exited, but what it started is still running)".into(),
         Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
         Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),

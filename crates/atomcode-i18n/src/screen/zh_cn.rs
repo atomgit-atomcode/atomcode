@@ -672,6 +672,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkStateRunning => "在跑".into(),
         Msg::WorkStateExited { code } => format!("已退出({code})").into(),
         Msg::WorkStateKilled => "已停掉".into(),
+        Msg::WorkStateUnknown => "状态是这一版还不认识的".into(),
         Msg::WorkLeftRunning => "(外壳已退出,它起的进程还在跑)".into(),
         Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · {started} 起\n{command}").into(),
         Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
