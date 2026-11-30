@@ -40,10 +40,15 @@ pub const RESIDENT_NO_RELAY_HINT: &str =
 pub const FOREGROUND_HINT: &str =
     "关闭此窗口 WebUI 就会停止；想让它常驻后台、开机登录后自动运行：atomcode webui --install-service";
 
+/// The product directory, made absolute: a relative `ATOMCODE_HOME` is taken
+/// from the current directory. The service starts somewhere else (the home
+/// directory) and other processes run from other directories, so neither the
+/// path written into the service nor the lock name may stay relative.
 fn user_dir() -> PathBuf {
-    atomcode_coding::config::product_dirs_from_env()
+    let user = atomcode_coding::config::product_dirs_from_env()
         .user()
-        .to_path_buf()
+        .to_path_buf();
+    std::path::absolute(&user).unwrap_or(user)
 }
 
 fn service_dir_in(user: &Path) -> PathBuf {
@@ -93,6 +98,10 @@ fn agent_name_for(user: &Path) -> String {
 /// appended as written: the same before and after a first install creates
 /// the directory (plain `canonicalize` fails until it exists).
 fn canonical_lenient(path: &Path) -> PathBuf {
+    // A relative path would canonicalize to an absolute one only once it
+    // exists; anchor it first.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = absolute.as_path();
     let mut missing = Vec::new();
     let mut existing = path;
     loop {
@@ -122,17 +131,27 @@ fn legacy_agent() -> anyhow::Result<Box<dyn login_agent::LoginAgent + Send + Syn
 
 /// The definition of the login item an earlier build registered under the
 /// fixed name, if it runs this product directory's service binary; one that
-/// runs anything else is not ours and is left alone. A failed read is an
-/// error, never "none". Blocking.
+/// runs another program is not ours and is left alone. A failed read, or a
+/// definition whose program cannot be read off it, is an error, never
+/// "none": it may be ours, and every caller stops before changing anything.
+/// Blocking.
 fn legacy_item() -> anyhow::Result<Option<String>> {
-    let agent = legacy_agent()?;
+    legacy_item_in(legacy_agent()?.as_ref(), &binary_path())
+}
+
+fn legacy_item_in(
+    agent: &(dyn login_agent::LoginAgent + Send + Sync),
+    binary: &Path,
+) -> anyhow::Result<Option<String>> {
     let Some(saved) = agent.saved()? else {
         return Ok(None);
     };
-    let ours = agent
-        .program_of(&saved)
-        .is_some_and(|program| same_file(&program, &binary_path()));
-    Ok(ours.then_some(saved))
+    let program = agent.program_of(&saved).ok_or_else(|| {
+        anyhow::anyhow!(
+            "早期版本的登录项（{LEGACY_AGENT_NAME}）读不出它运行的程序，无法判断是否属于本配置"
+        )
+    })?;
+    Ok(same_file(&program, binary).then_some(saved))
 }
 
 /// Whether two paths name the same file. Compared canonically; a path that
@@ -1015,6 +1034,77 @@ mod tests {
         ));
         // Gone from disk: compared as written.
         assert!(same_file(&real.join("gone"), &real.join("gone")));
+    }
+
+    #[test]
+    fn a_relative_product_directory_names_the_same_lock_before_and_after_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let relative = Path::new("profile-not-yet");
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        // As another process would see it, from wherever it runs.
+        assert!(canonical_lenient(relative).is_absolute());
+        assert_eq!(canonical_lenient(relative), canonical_lenient(&absolute));
+        let created = dir.path().join("profile");
+        let before = agent_name_for(&created);
+        std::fs::create_dir(&created).unwrap();
+        assert_eq!(before, agent_name_for(&created));
+    }
+
+    /// A login item holding `saved`, whose program reads as `program`.
+    struct FakeItem {
+        saved: Option<String>,
+        program: Option<PathBuf>,
+    }
+
+    impl login_agent::LoginAgent for FakeItem {
+        fn install(&self, _: &AgentSpec) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn saved(&self) -> anyhow::Result<Option<String>> {
+            Ok(self.saved.clone())
+        }
+        fn restore(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn program_of(&self, _: &str) -> Option<PathBuf> {
+            self.program.clone()
+        }
+        fn uninstall(&self) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn status(&self) -> InstallState {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn an_earlier_login_item_is_absent_ours_another_s_or_undecidable() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("atomcode");
+        std::fs::write(&binary, b"").unwrap();
+        let item = |program: Option<PathBuf>| FakeItem {
+            saved: Some("<plist/>".into()),
+            program,
+        };
+        let none = FakeItem {
+            saved: None,
+            program: None,
+        };
+        assert_eq!(legacy_item_in(&none, &binary).unwrap(), None);
+        assert_eq!(
+            legacy_item_in(&item(Some(binary.clone())), &binary).unwrap(),
+            Some("<plist/>".into())
+        );
+        assert_eq!(
+            legacy_item_in(&item(Some(dir.path().join("other"))), &binary).unwrap(),
+            None,
+            "another configuration's is left alone"
+        );
+        let undecidable = legacy_item_in(&item(None), &binary);
+        assert!(
+            undecidable.is_err(),
+            "cannot tell is not the same as not ours"
+        );
     }
 
     #[test]
