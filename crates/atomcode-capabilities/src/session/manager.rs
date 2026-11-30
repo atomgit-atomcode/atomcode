@@ -1602,10 +1602,14 @@ impl SessionManager {
 
     /// The pictures one committed tool result carried, if any.
     ///
-    /// `None` when this session never had pictures at that sequence — an
-    /// ordinary fact, or a session written before pictures moved to the sidecar
-    /// (its bytes are still in the log itself, and the caller reads them from
-    /// there).
+    /// `None` when nothing is kept beside the log at that sequence. Which logs
+    /// keep pictures here is decided by their header, not by this file being
+    /// there: a v16 log moves a tool result's pictures beside it and records
+    /// `image_count` on the line; a log whose header is 15 or older keeps them
+    /// inline, in the fact itself, and never asks. A line that records a count
+    /// and finds `None` (or a count that does not match) has lost its pictures;
+    /// the reader keeps the fact and says so in its text rather than refusing
+    /// the session (`read_event_log_bounded`).
     pub fn read_tool_images(
         &self,
         id: &str,

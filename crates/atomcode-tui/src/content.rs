@@ -186,6 +186,15 @@ pub trait WelcomeWords: Send + Sync + 'static {
 
     /// One short line for `command`, without the leading slash.
     fn about(&self, command: &str) -> Option<String>;
+
+    /// Whether what `command`'s tip suggests is already done for this person —
+    /// `/login` on a machine that is signed in. Such a tip is left out: the
+    /// block would otherwise greet a signed-in person with "领取免费额度" every
+    /// launch. Only the launcher knows (the screen reads no credentials), so the
+    /// default suggests everything.
+    fn already_done(&self, _command: &str) -> bool {
+        false
+    }
 }
 
 /// What the launcher has to say about *this launch*, the moment the screen opens.
@@ -3282,6 +3291,66 @@ fn with_links(line: &str, style: Style) -> Vec<Span> {
     runs
 }
 
+/// Where the description of a two-column row starts (a byte offset), or `None`
+/// for a line that is not one.
+///
+/// The shape `/help` and `/keys` print: an indented name, a gap of two or more
+/// spaces, then the description — `    Ctrl+R      搜索…`. Only an indented
+/// line counts, and the name itself holds no double space, so prose with a
+/// stray double space is left to the ordinary wrap.
+fn table_column(line: &str) -> Option<usize> {
+    let name = line.len() - line.trim_start_matches(' ').len();
+    if name == 0 || name == line.len() {
+        return None;
+    }
+    #[allow(
+        clippy::string_slice,
+        reason = "`name` is the length of an ASCII-space prefix, so it is a boundary"
+    )]
+    let rest = &line[name..];
+    let gap = rest.find("  ")?;
+    #[allow(
+        clippy::string_slice,
+        reason = "`gap` is where an ASCII space begins, so it is a boundary"
+    )]
+    let after = &rest[gap..];
+    let description = after.len() - after.trim_start_matches(' ').len();
+    (description < after.len()).then_some(name + gap + description)
+}
+
+/// A two-column row ([`table_column`]) wrapped under its own description: the
+/// rows after the first start where the description does, so a long one reads
+/// as one entry instead of spilling back to the left edge. `None` when the line
+/// is not such a row, or the name column leaves too little room to be worth it
+/// — the ordinary wrap is then the better answer.
+fn table_row_wrapped(line: &str, w: u16, style: Style, lead: &str) -> Option<Vec<Line>> {
+    let column = table_column(line)?;
+    #[allow(
+        clippy::string_slice,
+        reason = "`column` comes from `table_column`, which only returns boundaries"
+    )]
+    let (name, description) = (&line[..column], &line[column..]);
+    let hang = width::str_width(lead) + width::str_width(name);
+    let body = (w as usize).checked_sub(hang).filter(|body| *body >= 12)?;
+    let mut out = Vec::new();
+    for (i, piece) in width::wrap(description, body).into_iter().enumerate() {
+        let spans = if i == 0 {
+            vec![
+                Span::styled(lead.to_string(), muted()),
+                Span::styled(name.to_string(), style),
+                Span::styled(piece, style),
+            ]
+        } else {
+            vec![
+                Span::styled(" ".repeat(hang), muted()),
+                Span::styled(piece, style),
+            ]
+        };
+        out.push(Line::from_spans(spans).truncate(w as usize));
+    }
+    Some(out)
+}
+
 impl Content for CommandSaid {
     fn kind(&self) -> &'static str {
         "command"
@@ -3312,6 +3381,8 @@ impl Content for CommandSaid {
             let runs = with_links(line, style);
             if runs.iter().any(|run| run.link.is_some()) && w > 0 {
                 out.extend(crate::markdown::wrap_spans(&runs, w, lead, muted()));
+            } else if let Some(rows) = table_row_wrapped(line, w, style, lead) {
+                out.extend(rows);
             } else {
                 out.extend(wrapped(line, w, style, lead));
             }
@@ -4539,6 +4610,51 @@ mod tests {
             .lines(&wctx(40, false))
             .iter()
             .all(|line| line.spans.iter().all(|span| span.link.is_none())));
+    }
+
+    /// A two-column row (`/help`, `/keys`) too wide for the screen wraps under
+    /// its own description column, not back at the left edge; the name stays on
+    /// the first row with its description beside it.
+    #[test]
+    fn a_wide_table_row_wraps_under_its_description() {
+        let said = CommandSaid {
+            text: "  ── 输入 ──\n    Ctrl+R          搜索这个项目里以前打过的东西；继续打字缩小范围，再按往更老翻，Enter 接受，Esc 还回草稿\n    Up / Down       浏览历史".into(),
+            refused: false,
+        };
+        let rows: Vec<String> = said
+            .lines(&wctx(60, false))
+            .iter()
+            .map(|line| line.plain())
+            .collect();
+        let first = rows
+            .iter()
+            .position(|row| row.contains("Ctrl+R"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let column = width::str_width(&rows[first][..rows[first].find("搜索").unwrap()]);
+        let continued: Vec<&String> = rows[first + 1..]
+            .iter()
+            .take_while(|row| !row.contains("Up / Down"))
+            .collect();
+        assert!(!continued.is_empty(), "the row wrapped: {rows:#?}");
+        for row in &continued {
+            assert_eq!(
+                row.len() - row.trim_start().len(),
+                column,
+                "a continuation starts under the description: {rows:#?}"
+            );
+        }
+        assert!(
+            rows.iter().all(|row| width::str_width(row) <= 60),
+            "{rows:#?}"
+        );
+        let short = rows.iter().find(|row| row.contains("Up / Down")).unwrap();
+        assert!(
+            short.contains("浏览历史"),
+            "a short row stays on one line: {short:?}"
+        );
+        // A sentence is not a table, even with a double space in it.
+        assert_eq!(table_column("没有缩进的  一句话"), None);
+        assert_eq!(table_column("    只有名字"), None);
     }
 
     /// The first-launch keys line sits at the foot of the welcome, under the
