@@ -1382,9 +1382,13 @@ pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
         HostError::NotFound => t(Msg::HostNotFound).into_owned(),
-        HostError::SessionInUse { id } => {
-            t_verbatim(Msg::HostSessionInUse { id: &id }).into_owned()
-        }
+        HostError::SessionInUse { id } => t_verbatim(Msg::HostSessionInUse {
+            // **The same fence the branch below uses.** A session id is
+            // foreign text too: both layers, so it cannot carry a line
+            // break into a row of its own.
+            id: &crate::text::one_line(&crate::text::for_buffer(&id)),
+        })
+        .into_owned(),
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
