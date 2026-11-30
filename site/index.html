@@ -34,7 +34,7 @@
   --ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1);
   --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:8,10,8;
   --on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
-  --error:#ff7a6b;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
+  --error:#ff7a6b;--on-error:#050605;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
   color-scheme:dark;
 }
 :root.light{
@@ -45,7 +45,7 @@
   --ph:#42610f;--ph2:#286340;--ph3:#21617a;
   --s-core:#42610f;--s-graph:#256b46;--s-model:#106969;--s-eco:#215b8d;
   --on-accent:#fff;--on-ink:#fff;--accent-hover:#334d09;
-  --error:#a72b24;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
+  --error:#a72b24;--on-error:#fff;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
   color-scheme:light;
 }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -357,20 +357,18 @@ section{position:relative;padding:150px var(--pad) 0}
 .tl-c.bt{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--error) 22%,transparent) 0 5px,transparent 5px 10px);border:1px dashed color-mix(in srgb,var(--error) 60%,transparent);color:var(--error)}
 .tl-c.dn{background:var(--ph);border:1px solid var(--ph);color:var(--on-accent)}
 /* 关键时刻的标注：贴在对应格子上方 */
-.tl-call{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translate(-50%,4px);padding:4px 9px;border-radius:6px;font:500 11.5px var(--mono);white-space:nowrap;opacity:0;pointer-events:none;transition:.35s var(--ease);z-index:2}
-.tl-call::after{content:"";position:absolute;left:50%;top:100%;margin-left:-4px;border:4px solid transparent;border-top-color:inherit}
+.tl-call{position:absolute;bottom:calc(100% + 8px);left:50%;margin-left:var(--call-shift,0px);transform:translate(-50%,4px);padding:4px 9px;border-radius:6px;font:500 11.5px var(--mono);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .35s var(--ease),transform .35s var(--ease);z-index:2}
+.tl-call::after{content:"";position:absolute;left:clamp(8px,calc(50% - var(--call-shift,0px)),calc(100% - 8px));top:100%;margin-left:-4px;border:4px solid transparent;border-top-color:inherit}
 .tl-c.on .tl-call{opacity:1;transform:translate(-50%,0)}
 .tl-call.dw{bottom:auto;top:calc(100% + 8px);transform:translate(-50%,-4px)}.tl-c.on .tl-call.dw{transform:translate(-50%,0)}
 .tl-call.dw::after{top:auto;bottom:100%;border-top-color:transparent;border-bottom-color:inherit}
 .tl-a .tl-tr{margin-bottom:30px}.tl-a .tl-lab{margin-bottom:34px}
 .tl-call.ok{background:var(--ph);color:var(--on-accent);border-color:var(--ph)}
-.tl-call.bad{background:var(--error);color:#fff;border-color:var(--error)}
-.tl-call.l{left:0;transform:translate(0,4px)}.tl-c.on .tl-call.l{transform:none}.tl-call.l::after{left:12px}
-.tl-call.r{left:auto;right:0;transform:translate(0,4px)}.tl-c.on .tl-call.r{transform:none}.tl-call.r::after{left:auto;right:8px}
+.tl-call.bad{background:var(--error);color:var(--on-error);border-color:var(--error)}
 /* 回溯箭头：从「最后才发现」指回出错的那一步 */
 .tl-bk{position:absolute;bottom:-14px;height:10px;border:1.5px solid var(--error);border-top:0;border-radius:0 0 8px 8px;opacity:0;transition:opacity .4s}
 .tl-bk.on{opacity:1}
-.tl-bk span{position:absolute;left:50%;top:100%;transform:translate(-50%,5px);padding:2px 8px;border-radius:5px;background:var(--error);color:#fff;font:500 11px var(--mono);white-space:nowrap}
+.tl-bk span{position:absolute;left:50%;top:100%;margin-left:var(--call-shift,0px);transform:translate(-50%,5px);padding:2px 8px;border-radius:5px;background:var(--error);color:var(--on-error);font:500 11px var(--mono);white-space:nowrap}
 .tl-b .tl-tr{margin-bottom:34px}
 .tl-lane{align-items:end}.tl-b .tl-lab{margin-bottom:38px}
 .tl-bk::before{content:"";position:absolute;left:-5px;top:-6px;border:4.5px solid transparent;border-bottom-color:var(--error)}
@@ -987,21 +985,23 @@ footer nav a:hover{color:var(--ph)}
   </header>
   <div class="iso-wrap rv">
     <div class="iso-top"><div class="tasks" id="tasks" role="tablist"></div><button class="iso-play" id="isoPlay" type="button">↻ <span data-i="i.play">重播</span></button></div>
-    <div class="tl" id="isoBox">
-      <div class="tl-lane tl-a">
-        <div class="tl-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
-        <div class="tl-tr" id="trA"></div>
+    <div id="isoPanel" role="tabpanel" tabindex="0">
+      <div class="tl" id="isoBox">
+        <div class="tl-lane tl-a">
+          <div class="tl-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
+          <div class="tl-tr" id="trA"></div>
+        </div>
+        <div class="tl-lane tl-b">
+          <div class="tl-lab"><span class="cellm">B</span><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div></div>
+          <div class="tl-tr" id="trB"></div>
+        </div>
+        <div class="tl-ax"><span></span><div><span>t₀</span><span data-i="i.t">时间 →</span></div></div>
+        <div class="tl-ov" aria-hidden="true"><i class="tl-head" id="tlHead"></i></div>
       </div>
-      <div class="tl-lane tl-b">
-        <div class="tl-lab"><span class="cellm">B</span><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div></div>
-        <div class="tl-tr" id="trB"></div>
-      </div>
-      <div class="tl-ax"><span></span><div><span>t₀</span><span data-i="i.t">时间 →</span></div></div>
-      <div class="tl-ov" aria-hidden="true"><i class="tl-head" id="tlHead"></i></div>
+      <div class="tl-sum" id="isoMeta" aria-live="polite"></div>
+      <div class="tl-lg" id="tlLg"></div>
+      <p class="compare-note" data-i="i.note">示意图：每格代表一个操作，同一任务里预设在同一步引入一个错误，用来对比两种节奏发现错误的时机。</p>
     </div>
-    <div class="tl-sum" id="isoMeta" aria-live="polite"></div>
-    <div class="tl-lg" id="tlLg"></div>
-    <p class="compare-note" data-i="i.note">示意图：每格代表一个操作，同一任务里预设在同一步引入一个错误，用来对比两种节奏发现错误的时机。</p>
   </div>
 </section>
 
@@ -1597,7 +1597,7 @@ function rxScroll(){
   const pt=enLit.getPointAtLength(enLen*p);enDot.style.left=pt.x/10+'%';enDot.style.top=pt.y/1.2+'%';
 }
 
-/* ==================== §04 同位素：拖动分割对比 ==================== */
+/* ==================== §05 出错时间线 ==================== */
 /* 任务：[名称, 修改步数 N, 第 e 步引入错误] */
 /* 双语短句：LL(中文, 英文) */
 const LL=(zh,en)=>lang==='zh'?zh:en;
@@ -1617,21 +1617,42 @@ function isoPlan(N,e){
   B.push({k:'fx',g:'↻'},{k:'dn',g:'✓',call:['ok',LL('完成','done')]});
   return {A,B,k};
 }
-const trA=$('#trA'),trB=$('#trB'),tlHead=$('#tlHead');
+const trA=$('#trA'),trB=$('#trB'),tlHead=$('#tlHead'),isoBox=$('#isoBox');
+const tasks=$('#tasks'),isoPanel=$('#isoPanel');
+tasks.innerHTML=PERF.map((_,i)=>`<button type="button" id="isoTask-${i}" role="tab" aria-controls="isoPanel"></button>`).join('');
+const taskTabs=$$('button',tasks);
 let plan=null,isoT=0,isoRaf=0,isoPlayed=false;
-function laneHTML(cells,n){
-  return cells.map((c,i)=>{
-    const side=i<2?' l':i>n-3?' r':'';
-    return `<div class="tl-c ${c.k}${c.bad?' bad-src':''}" data-i="${i}">${esc(c.g)}${c.call?`<span class="tl-call ${c.call[0]}${side}">${esc(c.call[1])}</span>`:''}</div>`;
-  }).join('');
+function laneHTML(cells){
+  return cells.map(c=>`<div class="tl-c ${c.k}${c.bad?' bad-src':''}">${esc(c.g)}${c.call?`<span class="tl-call ${c.call[0]}">${esc(c.call[1])}</span>`:''}</div>`).join('');
 }
+const isoLabels=new ResizeObserver(()=>{
+  const box=isoBox.getBoundingClientRect();
+  for(const label of $$('.tl-call,.tl-bk span',isoBox)){
+    const anchor=label.parentElement.getBoundingClientRect();
+    const center=(anchor.left+anchor.right)/2;
+    const inset=8+label.getBoundingClientRect().width/2;
+    const shift=clamp(center,box.left+inset,box.right-inset)-center;
+    label.style.setProperty('--call-shift',shift+'px');
+  }
+});
 function renderIso(){
-  $('#tasks').innerHTML=PERF.map(([n],i)=>`<button data-t="${i}" role="tab" aria-selected="${i===task}" class="${i===task?'on':''}">${esc(L(n))}</button>`).join('');
+  tasks.setAttribute('aria-label',LL('工作流程示例','Workflow examples'));
+  taskTabs.forEach((tab,i)=>{
+    const selected=i===task;
+    tab.textContent=L(PERF[i][0]);
+    tab.classList.toggle('on',selected);
+    tab.setAttribute('aria-selected',selected);
+    tab.tabIndex=selected?0:-1;
+  });
+  isoPanel.setAttribute('aria-labelledby',taskTabs[task].id);
   const [,N,e]=PERF[task];plan=isoPlan(N,e);
   const n=plan.B.length;isoBox.style.setProperty('--n',n);
-  trA.innerHTML=laneHTML(plan.A,n);trB.innerHTML=laneHTML(plan.B,n);
+  trA.innerHTML=laneHTML(plan.A);trB.innerHTML=laneHTML(plan.B);
   // 回溯箭头：从「最后验证失败」那格指回第 e 步
   const bk=document.createElement('i');bk.className='tl-bk';bk.innerHTML=`<span>${esc(LL(`回溯 ${plan.k} 步排查`,`backtrack ${plan.k} steps`))}</span>`;bk.style.left=`calc(${(e-1)/n*100}% + ${100/n/2}%)`;bk.style.width=`${(N-e+1)/n*100}%`;trB.style.position='relative';trB.appendChild(bk);
+  isoLabels.disconnect();
+  isoLabels.observe(isoBox);
+  $$('.tl-call,.tl-bk span',isoBox).forEach(label=>isoLabels.observe(label));
   const tA=plan.A.length,tB=n,fast=Math.round((1-tA/tB)*100);
   $('#isoMeta').innerHTML=LL(
     `<h3>同样在第 ${e} 步出错：<em>AtomCode 当场发现、修完继续</em>；集中修改要跑完 ${N} 步才发现，<i>再回溯 ${plan.k} 步排查</i>。</h3>`,
@@ -1643,35 +1664,65 @@ function renderIso(){
     </div>`;
   $('#tlLg').innerHTML=[['ed','✓',LL('修改 + 验证通过','edit + check passed')],['bd','',LL('修改（未验证）','edit (unchecked)')],['er','✗',LL('验证失败','check failed')],['bt','?',LL('回溯排查','backtrack')],['fx','↻',LL('修复','fix')]]
     .map(([k,g,t])=>`<span><i class="tl-c on ${k}">${g}</i>${t}</span>`).join('');
-  isoDraw(isoPlayed&&!isoRaf?n+1:isoT);
+  isoDraw(isoT);
 }
-/* 把时间 t 画出来：t 之前的格子亮起，播放头停在 t */
+/* 一步结束时点亮对应格子，并同步更新时间标签。 */
 function isoDraw(t){
   isoT=t;const n=plan.B.length;
-  $$('.tl-c',trA).forEach((c,i)=>c.classList.toggle('on',i<t));
-  $$('.tl-c',trB).forEach((c,i)=>{c.classList.toggle('on',i<t);if(c.classList.contains('bd'))c.classList.toggle('bad',c.classList.contains('bad-src')&&t>PERF[task][1]+1)});
-  const bk=$('.tl-bk',trB);if(bk)bk.classList.toggle('on',t>PERF[task][1]+1);
-  tlHead.style.setProperty('--p',Math.min(1,t/n));tlHead.dataset.t='t'+Math.min(n,Math.floor(t));tlHead.classList.toggle('on',t>0&&t<=n);
+  const completed=Math.min(n,Math.floor(t));
+  const batchCaught=completed>=PERF[task][1]+1;
+  $$('.tl-c',trA).forEach((c,i)=>c.classList.toggle('on',i<completed));
+  $$('.tl-c',trB).forEach((c,i)=>{
+    c.classList.toggle('on',i<completed);
+    if(c.classList.contains('bad-src'))c.classList.toggle('bad',batchCaught);
+  });
+  $('.tl-bk',trB).classList.toggle('on',batchCaught);
+  tlHead.style.setProperty('--p',Math.min(1,t/n));tlHead.dataset.t='t'+completed;tlHead.classList.toggle('on',t>0&&t<=n);
 }
 /* 播放：每格 240ms，遇到「发现错误」的格子停顿一下 */
 function isoPlay(){
   cancelAnimationFrame(isoRaf);isoPlayed=true;
   const [,N,e]=PERF[task],n=plan.B.length;
   if(reduce){isoRaf=0;isoDraw(n+1);return}
-  const holds=new Set([e,N+1]);let t=0,last=0,hold=0;
+  isoDraw(0);
+  const holds=[e,N+1];let t=0,last,holdUntil=0;
   const step=ts=>{
-    if(!last)last=ts;const dt=ts-last;last=ts;
-    if(hold>0)hold-=dt;else{const prev=Math.floor(t);t+=dt/240;if(Math.floor(t)!==prev&&holds.has(Math.floor(t)))hold=650}
+    t+=Math.max(0,ts-Math.max(last??ts,holdUntil))/240;
+    last=ts;
+    if(t>=holds[0]){
+      t=holds.shift();
+      holdUntil=ts+650;
+    }
     isoDraw(t);
     if(t<n+1)isoRaf=requestAnimationFrame(step);else{isoRaf=0;isoDraw(n+1)}
   };
   isoRaf=requestAnimationFrame(step);
 }
-const isoBox=$('#isoBox');
-$('#tasks').addEventListener('click',e=>{const b=e.target.closest('button');if(b){task=+b.dataset.t;cancelAnimationFrame(isoRaf);isoRaf=0;isoT=0;renderIso();isoPlay()}});
-$('#isoPlay').addEventListener('click',()=>{isoDraw(0);isoPlay()});
+function selectIsoTask(index){
+  task=index;
+  isoT=0;
+  renderIso();
+  isoPlay();
+}
+taskTabs.forEach((tab,i)=>{
+  tab.addEventListener('click',()=>selectIsoTask(i));
+  tab.addEventListener('keydown',event=>{
+    const last=taskTabs.length-1;
+    const next={
+      ArrowLeft:i===0?last:i-1,
+      ArrowRight:i===last?0:i+1,
+      Home:0,
+      End:last,
+    }[event.key];
+    if(next===undefined)return;
+    event.preventDefault();
+    selectIsoTask(next);
+    taskTabs[next].focus();
+  });
+});
+$('#isoPlay').addEventListener('click',isoPlay);
 /* 第一次滚到这里时自动播放 */
-new IntersectionObserver((es,o)=>{if(es[0].isIntersecting){o.disconnect();isoPlay()}},{threshold:.45}).observe(isoBox);
+new IntersectionObserver((es,o)=>{if(es[0].isIntersecting){o.disconnect();if(!isoPlayed)isoPlay()}},{threshold:.45}).observe(isoBox);
 
 /* ==================== §02 界面 / §07 文档 ==================== */
 // 文档目录与 atomcode.atomgit.com/docs 侧栏一致
