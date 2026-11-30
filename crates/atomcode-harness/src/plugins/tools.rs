@@ -119,6 +119,22 @@ pub(super) const BACKGROUND_JOBS_ADVICE: &str =
      there. The list is the host's, so a job another session started is in it too. Say the job id \
      when you report on one — the person reads it there.";
 
+/// The same advice for a tree that has no `bash_start`.
+///
+/// **It does not name the tool.** A config can narrow the catalog down so
+/// that the tool is gone, and telling the model to use a tool that is not
+/// there is worse than saying nothing: it will try, fail, and report the
+/// failure as the tool's fault. What is left is still true — the person can
+/// see and stop the jobs the shell left behind.
+pub(super) const BACKGROUND_JOBS_ADVICE_WITHOUT_START: &str =
+    "BACKGROUND JOBS — a shell command meant to keep running is started with \
+     `bash_start`, and the person can see those jobs without asking you: the TUI's `/work` lists \
+     the jobs it still holds, `/work see <job>` reads one of them, and `/work drop <job>` stops \
+     it and forgets it. The drop stops the process tree it can reach — one that broke out of that \
+     tree may keep running. Other frontends have no `/work` yet, so do not tell the person to \
+     type it there. The list is the host's, so a job another session started is in it too. Say \
+     the job id when you report on one — the person reads it there.";
+
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {
     /// Whether `read_file` may hand an image back as a picture. A model-capability
@@ -307,8 +323,33 @@ impl Plugin for BashToolPlugin {
         // the topics differ and the text does not: each row says the same
         // thing about the same shared table, and each takes its own words
         // away when it goes.
-        crate::plugins::self_knowledge::describes(ctx, "tool-bash", 52, BACKGROUND_JOBS_ADVICE);
+        //
+        // **The advice names the tools this tree actually has.** A config
+        // that narrows the catalog can leave `bash_start` out, and telling the
+        // model to use a tool that is not there is worse than saying nothing:
+        // it will try, fail, and report the failure as the tool's.
+        crate::plugins::self_knowledge::describes(
+            ctx,
+            "tool-bash",
+            52,
+            &background_jobs_advice(ctx),
+        );
         Ok(())
+    }
+}
+
+/// The background-jobs advice, with the tools this tree actually has.
+///
+/// `bash_start` is what starts a job that keeps running, so the advice that
+/// says "a job is a `bash_start` job" is only true when the tree has it.
+pub(super) fn background_jobs_advice(ctx: &Context) -> String {
+    let has_start = ctx
+        .service::<ToolsSvc>()
+        .is_some_and(|tools| tools.get("bash_start").is_some());
+    if has_start {
+        BACKGROUND_JOBS_ADVICE.to_owned()
+    } else {
+        BACKGROUND_JOBS_ADVICE_WITHOUT_START.to_owned()
     }
 }
 

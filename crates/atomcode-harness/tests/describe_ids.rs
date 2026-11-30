@@ -75,7 +75,18 @@ config = {{ root = {root} }}
         bundle::base().expect("base"),
         Layer::from_toml(&rows).expect("rows"),
     ])
-    .expect("tree");
+    // **The error explains itself.** The exclusion above is what lets the two
+    // shell rows be mounted at once; if the tree cannot be built, the reader
+    // needs to know which of the two halves failed rather than being handed
+    // a bare "tree".
+    .unwrap_or_else(|error| {
+        panic!(
+            "the test tree could not be built: {error}\n\
+             it mounts both shell rows (`tool-bash` and `tool-bash-world`), so the \
+             tools row excludes the names they claim: \
+             exclude = [\"tool-bash:*\", \"tool-bash-world:*\"]"
+        )
+    });
     // **Both rows must really be in the tree.** The premise of every
     // assertion below is that two rows say this and one of them leaves —
     // and a tree that mounted only one would make those assertions pass

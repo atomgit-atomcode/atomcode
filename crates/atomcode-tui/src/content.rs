@@ -3484,10 +3484,14 @@ pub fn clock_of(at_ms: u64) -> Option<String> {
 /// So the date joins the time whenever the two are not the same day — the
 /// same shape the session list already uses for its own timestamps.
 pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
+    // **A clock that cannot be read is not the epoch.** Falling back to 0 would
+    // compare the stamp against 1970 and call every job "another day" — the
+    // date would then be wrong for everything, and wrong silently. Without a
+    // "now" there is no day to compare against, so there is no date to add.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or(0);
+        .ok()
+        .map(|since| since.as_millis() as u64)?;
     clock_of_with_date_against(at_ms, now)
 }
 

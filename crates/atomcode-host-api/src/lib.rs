@@ -2456,7 +2456,12 @@ mod tests {
                         // `Killed` is the third state — the one `bash_kill`
                         // leaves — so it has to go over the wire like the
                         // other two.
-                        background_job_sample(BackgroundJobState::Killed, false, ""),
+                        background_job_sample_with_id(
+                            "bg-8",
+                            BackgroundJobState::Killed,
+                            false,
+                            "",
+                        ),
                     ],
                 },
                 HostReply::BackgroundJobDetail {
@@ -2671,8 +2676,19 @@ mod tests {
         left_running: bool,
         output_tail: &str,
     ) -> BackgroundJob {
+        background_job_sample_with_id("bg-7", state, left_running, output_tail)
+    }
+
+    /// The same sample, under another id — a list holds more than one job,
+    /// and two of them sharing an id would be a list nobody could read.
+    fn background_job_sample_with_id(
+        job_id: &str,
+        state: BackgroundJobState,
+        left_running: bool,
+        output_tail: &str,
+    ) -> BackgroundJob {
         BackgroundJob {
-            job_id: "bg-7".into(),
+            job_id: job_id.into(),
             command: "cargo build".into(),
             state,
             started_at: 1_758_000_000_000,

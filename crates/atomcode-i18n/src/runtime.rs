@@ -77,8 +77,19 @@ pub fn set_dirs(user_dir: &str, project_dir: &str) {
 /// that never said — and overwriting a real directory with it would change
 /// what the next reader sees.
 pub fn dirs() -> (String, String) {
-    let user = USER_DIR.read().map(|g| g.clone()).unwrap_or_default();
-    let project = PROJECT_DIR.read().map(|g| g.clone()).unwrap_or_default();
+    // A poisoned lock means a writer panicked while holding it — not that the
+    // value inside is invalid. So the value is read out of the poison rather
+    // than downgraded to "": `""` is itself a value (the host that never
+    // said), and handing that back would let a caller overwrite a real
+    // directory with nothing.
+    let user = USER_DIR
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+    let project = PROJECT_DIR
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
     (user, project)
 }
 

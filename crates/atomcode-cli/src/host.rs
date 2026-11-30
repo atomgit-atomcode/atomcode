@@ -3979,21 +3979,22 @@ mod tests {
         assert_eq!(said.output_tail, "listening on 3000");
     }
 
-    /// A drop that stopped something says so; a drop of something that had
-    /// already finished does not.
+    /// A drop that signalled a running tree says so; a drop that reached a
+    /// reader that was already winding down does not.
     ///
-    /// The contract says `stopped` answers "was there anything left to stop",
-    /// so the direction of the comparison is the contract itself: writing it
-    /// the other way round would show every stopped job as "nothing to stop".
+    /// The contract's `signalled` answers "did the drop send a signal to a
+    /// tree that was still running", so the direction of the comparison is
+    /// the contract itself: writing it the other way round would show every
+    /// signalled job as "nothing was running to signal".
     #[test]
     fn a_drop_says_whether_there_was_anything_left_to_stop() {
         assert!(
             signalled_by(DropOutcome::Dropped),
-            "something was still running, so there was something to stop"
+            "something was still running, so a signal went out"
         );
         assert!(
             !signalled_by(DropOutcome::AlreadyFinished),
-            "nothing was running, so there was nothing to stop"
+            "the reader was already winding down, so no signal went out"
         );
     }
 

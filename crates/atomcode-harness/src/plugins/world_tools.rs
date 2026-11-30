@@ -234,22 +234,20 @@ impl Plugin for BashWorldToolPlugin {
         // **Its own topic id, and its own row's id.** `describe_self` keys
         // these by id and takes one away with the row that wrote it, so two
         // rows under one id tie their lifetimes together: whichever leaves
-        // first takes the other's words with it (`docs/adr/0019`). This row and
-        // `tool-bash` are twins — one is mounted, the other disabled — and
-        // each must be able to say this and stop saying it on its own.
+        // first takes the other's words with it (`docs/adr/0019`).
         //
-        // **Both rows say this when both are mounted.** They are twins that
-        // claim the same tool names, so the catalog refuses the second one in
-        // an ordinary tree — but a tree that narrows the catalog can mount
-        // both, and then both register, under their own topics. That is why
-        // the topics differ and the text does not: each row says the same
-        // thing about the same shared table, and each takes its own words
-        // away when it goes.
+        // **Both rows say this when both are mounted.** This row and
+        // `tool-bash` are twins that claim the same tool names, so the
+        // catalog refuses the second one in an ordinary tree — but a tree that
+        // narrows the catalog can mount both, and then both register, under
+        // their own topics. That is why the topics differ and the text does
+        // not: each row says the same thing about the same shared table, and
+        // each takes its own words away when it goes.
         crate::plugins::self_knowledge::describes(
             ctx,
             "tool-bash-world",
             52,
-            super::tools::BACKGROUND_JOBS_ADVICE,
+            &super::tools::background_jobs_advice(ctx),
         );
         Ok(())
     }

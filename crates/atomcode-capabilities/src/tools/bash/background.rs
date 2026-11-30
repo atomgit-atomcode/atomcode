@@ -128,10 +128,16 @@ pub struct JobInfo {
 /// What dropping a job did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOutcome {
-    /// The tree was told to stop, and the job left the store.
+    /// A signal went to a tree that was still running, and the job left the
+    /// store.
     Dropped,
-    /// Nothing was running: the job had already finished, and its output is
-    /// gone with it.
+    /// No signal went anywhere: the reader was already winding down, so
+    /// there was nothing the host could still stop.
+    ///
+    /// **Not "nothing was running."** A holder that escaped the tree may still
+    /// be running — but the reader is gone and its channel with it, so the
+    /// host has no way left to reach it. What is true is that no signal was
+    /// sent.
     AlreadyFinished,
 }
 
@@ -684,9 +690,14 @@ pub(crate) fn kill(job_id: &str) -> Result<String, String> {
     let Some(job) = guard.get(job_id) else {
         return Err(format!("bash_kill: no background job '{job_id}'"));
     };
-    // The reader holds the receiving end for as long as anything of the job is alive, so a
-    // send that fails means there was nothing left to stop.
-    if job.kill.send(()).is_err() {
+    // The reader holds the receiving end for as long as it is alive, and it
+    // marks itself `closing` under this same lock at the moment it stops
+    // taking kills. So a send that succeeds means the reader will still take
+    // it; a reader that is already closing would leave the message in a queue
+    // nobody drains — so it is not sent at all, and the model is told the
+    // truth: nothing was signalled.
+    let closing = job.shared.closing.load(Ordering::Acquire);
+    if closing || job.kill.send(()).is_err() {
         let status = job.shared.status.lock().unwrap().clone();
         return Ok(format!(
             "Background job {job_id} (`{}`) had already finished ({}); nothing was running to \
@@ -982,8 +993,12 @@ async fn reader_task(
             pending_kill = true;
         }
     }
+    // A kill that arrived during the drain is applied to the **tree**, but it
+    // does not make the job "killed": the shell already exited on its own,
+    // and its exit code is a fact about how it ended. Turning `Exited(3)` into
+    // `Killed` would throw that fact away and tell the model the command was
+    // stopped when it was not — it failed.
     if pending_kill && !killed {
-        killed = true;
         process.kill().await;
     }
     set_status(&shared, killed, code);
@@ -2913,17 +2928,42 @@ mod store_tests {
 
     /// A job the reader has finished with has nothing left running: nothing
     /// to stop, and the entry leaves with its output.
+    ///
+    /// **The reader is the one that closes it.** The flag is set by the
+    /// reader at the end of its life, so the test lets the reader get there
+    /// rather than setting the flag by hand — a hand-set flag would go green
+    /// even if the reader stopped setting it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn dropping_a_finished_job_says_there_was_nothing_to_stop() {
-        let (id, _process, _tx) = running_job("quick").await;
-        {
-            let guard = store().lock().unwrap();
-            let job = guard.get(&id).expect("the job is on the list");
-            // The reader is winding down: it has stopped taking kills, so
-            // there is nothing left it could stop.
-            job.shared.closing.store(true, Ordering::Release);
-            job.shared.finished.store(true, Ordering::Release);
+        let (id, process, _tx) = running_job("quick").await;
+        // Let the reader finish: the process is gone, and the reader winds
+        // down on its own.
+        process.finish.cancel();
+        for _ in 0..1_000 {
+            let (finished, closing) = {
+                let guard = store().lock().unwrap();
+                let job = guard.get(&id).expect("the job is on the list");
+                (
+                    job.shared.finished.load(Ordering::Acquire),
+                    job.shared.closing.load(Ordering::Acquire),
+                )
+            };
+            if finished && closing {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
+        assert!(
+            store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .closing
+                .load(Ordering::Acquire),
+            "the reader closed the job itself"
+        );
         assert_eq!(
             drop_job(&id),
             Some(DropOutcome::AlreadyFinished),

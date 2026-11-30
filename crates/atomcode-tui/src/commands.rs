@@ -815,7 +815,11 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
     let first = words.next().unwrap_or("").trim();
     let rest = words.next().unwrap_or("").trim();
     match first {
-        "" | "list" | "ls" => match work_list(control).await {
+        // The list takes no argument. `/work list bg-7` is a mistake, and
+        // silently ignoring the extra word would show the whole table as if
+        // that were what was asked for — the same reason `see` and `drop`
+        // insist on one word.
+        "" | "list" | "ls" if rest.is_empty() => match work_list(control).await {
             Ok(jobs) if jobs.is_empty() => Outcome::Said(t(Msg::WorkEmpty).into_owned()),
             Ok(jobs) => {
                 let mut said = String::new();

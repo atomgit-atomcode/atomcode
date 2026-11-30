@@ -102,7 +102,18 @@ mod tests {
         // restored to what they were, not to "" — "" is itself a value (the
         // host that never said), and overwriting a real value with it would
         // change what an unrelated test sees.
+        //
+        // **Restored even when the assertion fails.** A guard restores on the
+        // way out of the scope, so a red assertion here does not leave the
+        // directories pointing at this test's paths for the next one.
         let (was_user, was_project) = crate::runtime::dirs();
+        struct Restore(String, String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::runtime::set_dirs(&self.0, &self.1);
+            }
+        }
+        let _restore = Restore(was_user, was_project);
         crate::runtime::set_dirs("/tmp/user", "/tmp/project");
         let filled = t(Msg::WorkRow {
             job_id: "bg-7",
@@ -113,7 +124,6 @@ mod tests {
             !filled.contains("{user_dir}") && filled.contains("/tmp/user"),
             "the build's own placeholders are filled: {filled}"
         );
-        crate::runtime::set_dirs(&was_user, &was_project);
     }
 
     /// `/keys` 的两列表格（经典界面同款式）：两种语言各自成立，英文表里不许
