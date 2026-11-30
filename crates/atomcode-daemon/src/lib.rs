@@ -7874,17 +7874,21 @@ async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
 
 /// 展开 `~`，返回路径（不校验存在性）。复用与 /cd 一致的展开规则。
 pub fn normalize_dir_arg(arg: &str) -> PathBuf {
-    // webui may hand back any separator style (its own display form, a copied
-    // Windows path, or a stale `/C:\…` concatenation artifact). Normalize
-    // backslashes first so the `~` split and `read_dir` below see one form.
+    // Only Windows interprets `\` as a separator. On POSIX a backslash is a
+    // legal filename character (`/tmp/a\b`), so leave those untouched.
+    #[cfg(windows)]
     let arg = arg.replace('\\', "/");
+
     if let Some(rest) = arg.strip_prefix('~') {
         if let Some(home) = atomcode_config::util::real_home_dir() {
             return home.join(rest.trim_start_matches('/'));
         }
     }
-    // A `/C:/…`-shaped artifact (POSIX root prepended to a drive path) is not a
-    // valid path anywhere; treat the leading slash as spurious.
+
+    // A `/C:\…`-shaped artifact (POSIX root prepended to a drive path) is not a
+    // valid path anywhere; treat the leading slash as spurious. Windows-only:
+    // `/C:/work` is a legitimate POSIX absolute path.
+    #[cfg(windows)]
     let arg = if arg.len() > 2
         && arg.starts_with('/')
         && arg.as_bytes()[1].is_ascii_alphabetic()
@@ -7892,8 +7896,9 @@ pub fn normalize_dir_arg(arg: &str) -> PathBuf {
     {
         &arg[1..]
     } else {
-        &arg[..]
+        arg
     };
+
     PathBuf::from(arg)
 }
 
@@ -8830,17 +8835,32 @@ mod fs_list_tests {
 
     #[test]
     fn normalizes_backslashes_and_concat_artifacts() {
-        // Windows drive path with backslashes → forward-slash form.
-        assert_eq!(
-            normalize_dir_arg("C:\\Users\\x"),
-            PathBuf::from("C:/Users/x")
-        );
-        // The `/C:\…` artifact the webui used to produce from a backslash path.
-        assert_eq!(
-            normalize_dir_arg("/C:\\Users\\x"),
-            PathBuf::from("C:/Users/x")
-        );
-        // POSIX paths pass through unchanged.
+        // Windows-only shapes: backslash separators and the `/C:\…` artifact
+        // the webui used to produce from a backslash path. On POSIX these are
+        // left untouched — `\` and `/C:` are legal there.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_dir_arg("C:\\Users\\x"),
+                PathBuf::from("C:/Users/x")
+            );
+            assert_eq!(
+                normalize_dir_arg("/C:\\Users\\x"),
+                PathBuf::from("C:/Users/x")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_dir_arg("C:\\Users\\x"),
+                PathBuf::from("C:\\Users\\x")
+            );
+            assert_eq!(
+                normalize_dir_arg("/C:\\Users\\x"),
+                PathBuf::from("/C:\\Users\\x")
+            );
+        }
+        // POSIX paths pass through unchanged on every platform.
         assert_eq!(normalize_dir_arg("/home/u"), PathBuf::from("/home/u"));
     }
 
