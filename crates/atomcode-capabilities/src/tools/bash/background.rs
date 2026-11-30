@@ -299,6 +299,15 @@ struct Shared {
     /// The shell has exited but something it started still holds its output open. The
     /// job stays in the store — and `bash_kill` can still reach the tree — until it is gone.
     left_running: std::sync::atomic::AtomicBool,
+    /// The reader is winding down: it has stopped taking kills and will not
+    /// take any more.
+    ///
+    /// Set under the store lock, together with the drain of the kill queue —
+    /// so a drop either reaches a reader that will still take its kill, or
+    /// sees this and knows not to send one. Without it there is a window
+    /// between the reader's last look at the queue and its end, and a kill
+    /// sent into it is dropped with the reader.
+    closing: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -486,6 +495,7 @@ pub(crate) async fn start(
         git_auth_failure: std::sync::atomic::AtomicBool::new(false),
         known_failed_exit: std::sync::atomic::AtomicBool::new(false),
         left_running: std::sync::atomic::AtomicBool::new(false),
+        closing: std::sync::atomic::AtomicBool::new(false),
     });
     let (kill_tx, kill_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(
@@ -784,22 +794,27 @@ pub fn job_detail(job_id: &str) -> Option<JobInfo> {
 pub fn drop_job(job_id: &str) -> Option<DropOutcome> {
     let mut guard = store().lock().unwrap();
     let job = guard.get(job_id)?;
-    // `finished` is the reader's word that everything is gone: the process and
-    // whatever it started behind it, with the output drained. Until then
-    // something of the job may still be running, and the reader is still able
-    // to kill it.
+    // **The kill's own answer, and nothing else.**
     //
-    // **The kill goes out unless the job is finished.** The window between the
-    // shell exiting and the reader finishing its drain is exactly the window in
-    // which a child may still be running — and `left_running` is only set once
-    // that drain has timed out, so *inside* the window it reads false whether
-    // or not a child is there. Deciding "nothing to stop" from it there would
-    // leave that child running with nobody able to reach it, which is the one
-    // failure this command exists to prevent.
-    let finished = job.shared.finished.load(Ordering::Acquire);
-    // The reader holds the receiving end for as long as anything of the job is
-    // alive, so a send that fails means there was nothing left to stop.
-    let stopped = !finished && job.kill.send(()).is_ok();
+    // The reader holds the receiving end for as long as it is alive, so a
+    // send that succeeds means the reader was still there to take it — and it
+    // takes it, either in its main wait or in the drain it does afterwards,
+    // where a queued kill is picked up before the reader ends. A send that
+    // fails means the reader is gone: there was nothing left to stop, and
+    // nothing that could have stopped it.
+    //
+    // The reader marks itself `closing` under this same lock, at the moment
+    // it stops taking kills. So the two cannot cross: either the drop's
+    // message is in a queue the reader will still take, or the reader is
+    // already closing and the send goes nowhere.
+    //
+    // Reading `finished` to decide this would be a race: the reader sets it
+    // at the very end, so a drop could read `false` (something may still be
+    // running) and then send into a channel the reader has already closed —
+    // the kill is lost, the entry is gone, and the tree keeps running with
+    // nobody able to reach it.
+    let closing = job.shared.closing.load(Ordering::Acquire);
+    let stopped = !closing && job.kill.send(()).is_ok();
     // The entry goes either way: a job that had already finished has nothing
     // left running, and its output leaves with it.
     guard.remove(job_id);
@@ -942,11 +957,31 @@ async fn reader_task(
     // **The queue is emptied, not one message taken.** `!killed` in the
     // condition would stop after the first: a second pending kill would stay
     // in the queue for a reader that will never come.
-    while kill_rx.try_recv().is_ok() {
-        if !killed {
-            killed = true;
-            process.kill().await;
+    //
+    // **The store lock is held while this happens.** A drop takes the same
+    // lock to send its kill, so the two cannot cross: either the drop's
+    // message is in this queue and is taken here, or this reader has marked
+    // itself closing and the drop sees that and does not send. Without the
+    // lock there is a window between this reader's last look at the queue
+    // and its end, and a kill sent into it dies with the reader.
+    let mut killed = killed;
+    let mut pending_kill = false;
+    {
+        let guard = store().lock().unwrap();
+        guard
+            .get(&job_id)
+            .map(|job| job.shared.closing.store(true, Ordering::Release));
+        // The queue is emptied here, under the lock, so a drop cannot send
+        // into it in the middle. **The kill itself happens outside the
+        // lock** — holding a std mutex across an await would make this
+        // future un-`Send`, and the reader is spawned.
+        while kill_rx.try_recv().is_ok() {
+            pending_kill = true;
         }
+    }
+    if pending_kill && !killed {
+        killed = true;
+        process.kill().await;
     }
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);
@@ -2881,12 +2916,58 @@ mod store_tests {
         {
             let guard = store().lock().unwrap();
             let job = guard.get(&id).expect("the job is on the list");
+            // The reader is winding down: it has stopped taking kills, so
+            // there is nothing left it could stop.
+            job.shared.closing.store(true, Ordering::Release);
             job.shared.finished.store(true, Ordering::Release);
         }
         assert_eq!(
             drop_job(&id),
             Some(DropOutcome::AlreadyFinished),
             "there was nothing left to stop"
+        );
+    }
+
+    /// A job that left a child running still has something to stop.
+    ///
+    /// The shell is gone but the child it started still holds the pipe, so the
+    /// reader is still alive and still listening for the kill — the tree is
+    /// still ours to stop, and a drop must say so.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn dropping_a_job_that_left_a_child_running_still_stops_the_tree() {
+        let (id, process, _tx) = running_job("server &").await;
+        // The shell is gone; the pipes it left are not.
+        process.exited.cancel();
+        for _ in 0..1_000 {
+            let left_running = store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .left_running();
+            if left_running {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::advance(POST_EXIT_DRAIN_GRACE).await;
+        }
+        assert!(
+            store()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .expect("the job is on the list")
+                .shared
+                .left_running(),
+            "the reader reported the leftover"
+        );
+        // The reader is alive, so the kill reaches it: something was still
+        // running, and something was stopped.
+        assert_eq!(
+            drop_job(&id),
+            Some(DropOutcome::Dropped),
+            "the child is still running, so the tree is still ours to stop"
         );
     }
 

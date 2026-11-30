@@ -114,9 +114,10 @@ pub(super) const BACKGROUND_JOBS_ADVICE: &str =
     "BACKGROUND JOBS — the shell commands meant to keep running go through \
      `bash_start`, and the person can see them without asking you: the TUI's `/work` lists the \
      jobs it still holds, `/work see <job>` reads one of them, and `/work drop <job>` stops it and \
-     forgets it (the process tree is stopped with it). Other frontends have no `/work` yet, so do \
-     not tell the person to type it there. The list is the host's, so a job another session \
-     started is in it too. Say the job id when you report on one — the person reads it there.";
+     forgets it. The drop stops the process tree it can reach — one that broke out of that tree \
+     may keep running. Other frontends have no `/work` yet, so do not tell the person to type it \
+     there. The list is the host's, so a job another session started is in it too. Say the job id \
+     when you report on one — the person reads it there.";
 
 #[derive(Debug, Deserialize, Default)]
 struct FsRow {

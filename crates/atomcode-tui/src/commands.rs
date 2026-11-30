@@ -919,7 +919,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     }
                     Outcome::Said(said)
                 }
-                Ok(other) => Outcome::Refused(format!("{other:?}")),
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
                 // The list is a snapshot: the model's `bash_poll` or another
                 // `/work drop` may have taken this one since. Say that the
                 // job is gone — the session has nothing to do with it.
@@ -956,7 +961,12 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                         t_verbatim(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
                     })
                 }
-                Ok(other) => Outcome::Refused(format!("{other:?}")),
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
                 Err(HostError::NotFound) => Outcome::Refused(
                     t_verbatim(Msg::WorkNoSuchJob {
                         job_id: &crate::text::for_buffer(job_id),

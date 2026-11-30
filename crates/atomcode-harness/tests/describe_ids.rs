@@ -13,6 +13,9 @@
 //! share an id: a tree that has both, and then loses one, must still be able
 //! to tell the model about `/work`.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use atomcode_harness::seams::{Aspect, OperationsSvc};
 use atomcode_harness::{bundle, plugins};
 use atomcode_plexus::{App, ConfigTree, Layer};
@@ -22,6 +25,20 @@ fn _isolate_atomcode_home() {
     atomcode_kernel::test_support::isolate_home();
 }
 
+/// A directory of this test's own.
+///
+/// **Each criterion gets its own.** The session log is written under the
+/// process-wide home, so two criteria sharing it would share a log — and
+/// what one of them writes is then the other's to read.
+fn scratch(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("describe-ids-{}-{tag}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
 /// Both shell rows, with the tools they claim excluded so that they can be
 /// mounted at the same time — the point of the test is two rows that both
 /// have something to say, which the catalog's duplicate-name rule otherwise
@@ -29,27 +46,34 @@ fn _isolate_atomcode_home() {
 ///
 /// The exclusion is the honest way to get there: the rows really do claim the
 /// same names, and a tree that has both would be one the catalog refuses.
-fn tree() -> ConfigTree {
+fn tree(sessions: &Path) -> ConfigTree {
     // The base bundle already mounts `tool-bash-world` and has `tool-bash`
     // present but disabled; this tree enables the second one as well, which
     // is the arrangement the test needs.
-    let rows = r#"
+    let rows = format!(
+        r#"
 [[patch]]
 id = "tool-bash"
 disabled = false
 
 [[patch]]
 id = "tools"
-config = { exclude = ["bash", "bash_start", "bash_poll", "bash_kill", "pwsh", "pwsh_start"] }
+config = {{ exclude = ["bash", "bash_start", "bash_poll", "bash_kill", "pwsh", "pwsh_start"] }}
 
 [[patch]]
 id = "llm"
 name = "llm-replay"
-config = { script = [{ text = "ok" }] }
-"#;
+config = {{ script = [{{ text = "ok" }}] }}
+
+[[patch]]
+id = "session-persistence-jsonl"
+config = {{ root = {root} }}
+"#,
+        root = bundle::toml_string(&sessions.to_string_lossy()),
+    );
     let tree = ConfigTree::from_layers([
         bundle::base().expect("base"),
-        Layer::from_toml(rows).expect("rows"),
+        Layer::from_toml(&rows).expect("rows"),
     ])
     .expect("tree");
     // **Both rows must really be in the tree.** The premise of every
@@ -70,8 +94,9 @@ config = { script = [{ text = "ok" }] }
     tree
 }
 
-async fn start() -> App {
-    let mut app = App::new(plugins::catalog(), tree());
+async fn start(tag: &str) -> App {
+    let sessions = scratch(tag);
+    let mut app = App::new(plugins::catalog(), tree(&sessions));
     app.start().await.expect("must mount");
     app
 }
@@ -117,7 +142,7 @@ const ADVICE: &str = "BACKGROUND JOBS";
 /// local one.
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it() {
-    let mut app = start().await;
+    let mut app = start("local-stays").await;
     // **Both** rows registered, each under its own topic — that is the
     // premise, and the topic id is what says *which* row said it. Counting
     // the sentence instead would prove less: it could not tell the two rows
@@ -160,7 +185,7 @@ async fn a_description_belongs_to_the_row_that_wrote_it() {
 /// be told about `/work` in a tree that mounts the other twin.
 #[tokio::test]
 async fn a_description_belongs_to_the_row_that_wrote_it_the_other_way_round() {
-    let mut app = start().await;
+    let mut app = start("world-stays").await;
     app.patch(
         &Layer::from_toml("[[patch]]\nid = \"tool-bash\"\ndisabled = true\n").expect("patch"),
     )

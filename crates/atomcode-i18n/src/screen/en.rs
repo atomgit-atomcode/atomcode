@@ -705,7 +705,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgFailedTip { slot, title } => format!("background [{slot}] {title} stopped without finishing · /bg {slot} shows where").into(),
         Msg::BgSlotsFull { most } => format!("{most} sessions are already in the background — drop one first (/bg drop <N>)").into(),
 
-        // ── background jobs (`/work`: shell commands still going) ──
+        // ── background jobs (`/work`: the shell commands the agent started) ──
         Msg::CmdAboutWork => "background jobs: the shell commands the agent started — list them, look at one, or drop it".into(),
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
         Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),
