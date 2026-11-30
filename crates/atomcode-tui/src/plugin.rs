@@ -9603,11 +9603,14 @@ impl Tui {
                 return false;
             }
             Action::AttachImage => {
+                // The clipboard is read with the moment unlocked: a read copies
+                // a picture's pixels out and encodes them, and the background
+                // look and every agent event wait on this lock meanwhile.
+                drop(m);
                 // Ctrl+V is a paste attempt, not evidence of an image. SSH has
                 // no access to the client's clipboard; keep this guidance on
                 // the replaceable tip row instead of appending red errors.
                 if self.surface.remote_clipboard() {
-                    drop(m);
                     return self.paste_clipboard_text(client);
                 }
                 // Read first, mutate second: a clipboard with no image in it
@@ -9620,7 +9623,6 @@ impl Tui {
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
                 let Some(image) = self.surface.clipboard_image() else {
-                    drop(m);
                     if self
                         .surface
                         .clipboard_text()
@@ -9638,7 +9640,6 @@ impl Tui {
                 // has the runtime caption the image (a configured or auto-detected
                 // VL helper) or report on send that it could not.
                 if let Err(reason) = images_reach_the_model(client) {
-                    drop(m);
                     self.say_refused(&reason);
                     return false;
                 }
@@ -9646,10 +9647,14 @@ impl Tui {
                 // picture: the look on the next keystroke has to recognize what
                 // was just taken instead of reading it as a new one.
                 let mark = self.surface.clipboard_image_mark();
+                let mut m = self.host.moment.write().expect("moment poisoned");
                 m.insert_image(image);
                 // The offer is answered.
                 m.clip.taken(mark);
                 m.clipboard_hint = false;
+                drop(m);
+                self.refresh_menu();
+                return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
             // attaches; anything else goes in as text — and which it is is

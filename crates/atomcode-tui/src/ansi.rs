@@ -383,7 +383,9 @@ pub const RESTORE_TITLE: &str = "\x1b[23;0t";
 /// The terminal is the right one to ask: it is the process that has a
 /// clipboard. Shelling out to `pbcopy` would work on this machine and nowhere
 /// else, and would copy to the *server's* clipboard over ssh, which is the
-/// wrong one. OSC 52 crosses ssh and tmux because it is just bytes on the wire.
+/// wrong one. OSC 52 crosses ssh because it is just bytes on the wire; tmux
+/// drops it unless `set-clipboard on`, which is why a copy in tmux goes
+/// through tmux itself first (`surface::send_to_terminal`).
 ///
 /// iTerm2 gates this behind "Applications in terminal may access clipboard";
 /// if a copy silently does nothing, that is the switch.

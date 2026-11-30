@@ -55,6 +55,7 @@ pub mod history;
 pub mod host;
 pub mod image_cache;
 pub mod migration;
+mod tmux;
 mod tmux_mouse;
 
 pub mod i18n;
