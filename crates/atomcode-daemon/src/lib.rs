@@ -890,6 +890,20 @@ pub struct ToolCallInfo {
     pub display: String,
 }
 
+/// The `+N -M` a successful `edit_file` result shows beside its file. A
+/// history message carries no tool name (`name` is `None`); the edit's own
+/// `Edited …` preamble is what tells it apart there.
+pub(crate) fn edit_diff_stats(
+    name: Option<&str>,
+    content: &str,
+    is_error: bool,
+) -> Option<atomcode_capabilities::tools::edit::EditLineCounts> {
+    if is_error || name.is_some_and(|name| name != "edit_file") {
+        return None;
+    }
+    atomcode_capabilities::tools::edit::edit_line_counts(content)
+}
+
 /// Tool result info for API response
 #[derive(Debug, Serialize)]
 pub struct ToolResultInfo {
@@ -899,6 +913,10 @@ pub struct ToolResultInfo {
     pub line_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageData>,
+    /// `+N -M` of a successful `edit_file` result; the summary keeps only its
+    /// first line, so the diff it counts never reaches the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
 }
 
 /// Message info for API response
@@ -1017,6 +1035,7 @@ impl MessageInfo {
                 summary,
                 line_count: msg.text.lines().count(),
                 images: msg.images.iter().cloned().map(ImageData::from).collect(),
+                diff_stats: edit_diff_stats(None, &msg.text, msg.is_error),
             }
         });
         let artifacts = extract_artifacts_from_call_fields(
@@ -4448,6 +4467,8 @@ pub enum ChatEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
     },
     /// Token usage update
     #[serde(rename = "tokens")]
@@ -5555,6 +5576,7 @@ impl ChatRuntimeProjector {
                     .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
                 vec![ChatEvent::ToolCallResult {
                     id: result.call_id,
+                    diff_stats: edit_diff_stats(Some(&name), &result.content, result.is_error),
                     name,
                     output: result.content,
                     images: result.images.into_iter().map(ImageData::from).collect(),
@@ -9032,6 +9054,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_projector_counts_the_lines_an_edit_changed() {
+        use atomcode_kernel::event::AgentEvent;
+        let mut projector = ChatRuntimeProjector::default();
+        let mut finish = |id: &str, name: &str| {
+            projector.project_agent(AgentEvent::ToolStarted {
+                call: atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            });
+            projector.project_agent(AgentEvent::ToolResult {
+                result: atomcode_kernel::tool::ToolResult {
+                    call_id: id.into(),
+                    content: "Edited a.rs (1 replacement)\n@@ -1 +1,2 @@\n-a\n+b\n+c".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            })
+        };
+        assert!(matches!(
+            finish("e1", "edit_file").as_slice(),
+            [ChatEvent::ToolCallResult { diff_stats: Some(stats), .. }]
+                if (stats.additions, stats.deletions) == (2, 1)
+        ));
+        assert!(matches!(
+            finish("b1", "bash").as_slice(),
+            [ChatEvent::ToolCallResult {
+                diff_stats: None,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
     fn chat_projector_keeps_output_truncation_recovery_visible() {
         let mut projector = ChatRuntimeProjector::default();
         let events = projector.project_agent(
@@ -12417,6 +12474,27 @@ done
         assert!(json.contains(r#""reset_label":"5h""#), "{json}");
         assert!(json.contains(r#""secs_until_reset":7200"#), "{json}");
         assert!(json.contains(r#""auto_resuming":false"#), "{json}");
+    }
+
+    #[test]
+    fn message_info_counts_the_lines_a_history_edit_changed() {
+        use atomcode_kernel::message::Message;
+
+        let edit = "Edited src/a.vue (1 replacement)\n--- a\n+++ b\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n keep";
+        let info = MessageInfo::from_kernel(&Message::tool_result("e1", edit, false));
+        let result = info.tool_result.expect("a tool message has a result");
+        // The summary is the first line only; the counts are what survive of the diff.
+        assert_eq!(result.summary, "Edited src/a.vue (1 replacement)");
+        let stats = result.diff_stats.expect("an edit result is counted");
+        assert_eq!(
+            (stats.additions, stats.deletions, stats.partial),
+            (2, 1, false)
+        );
+
+        let failed = MessageInfo::from_kernel(&Message::tool_result("e2", edit, true));
+        assert!(failed.tool_result.unwrap().diff_stats.is_none());
+        let plain = MessageInfo::from_kernel(&Message::tool_result("b1", "ok", false));
+        assert!(plain.tool_result.unwrap().diff_stats.is_none());
     }
 
     #[test]

@@ -101,3 +101,11 @@ test('live and history result patches preserve ordered pictures and failure with
   assert.equal(patch.duration_ms, 12);
   assert.equal(completedToolPatch(true, 'old text-only result').images, undefined);
 });
+
+test('an edit result carries its line counts only when it succeeded', () => {
+  const stats = { additions: 3, deletions: 1 };
+  assert.deepEqual(completedToolPatch(true, 'Edited a.vue (1 replacement)', undefined, 5, stats).diffStats, stats);
+  assert.equal(completedToolPatch(false, 'edit_file: old_string not found', undefined, 5, stats).diffStats, undefined);
+  // A result from a daemon that does not count yet shows no numbers.
+  assert.equal(completedToolPatch(true, 'Edited a.vue (1 replacement)').diffStats, undefined);
+});

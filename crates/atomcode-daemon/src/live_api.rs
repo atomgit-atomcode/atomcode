@@ -913,6 +913,8 @@ pub(crate) enum LiveWireEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<crate::ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
     },
     #[serde(rename = "tokens")]
     Tokens {
@@ -1157,6 +1159,11 @@ impl NativeLiveWireProjector {
                         .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
                     LiveWireEvent::ToolResult {
                         id: result.call_id,
+                        diff_stats: crate::edit_diff_stats(
+                            Some(&name),
+                            &result.content,
+                            result.is_error,
+                        ),
                         name,
                         output: result.content,
                         images: result
@@ -3249,6 +3256,47 @@ mod tests {
         assert_eq!(json["success"], false);
         assert_eq!(json["output"], "captured");
         assert_eq!(json["id"], "picture-call");
+    }
+
+    /// An `edit_file` result carries its `+N -M` on the wire; a failed edit and
+    /// another tool printing the same diff do not.
+    #[test]
+    fn an_edit_result_crosses_the_live_wire_with_its_line_counts() {
+        let mut projector = NativeLiveWireProjector::default();
+        let mut result = |id: &str, name: &str, is_error: bool| {
+            let start = atomcode_kernel::event::AgentEvent::ToolStarted {
+                call: atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            };
+            projector.project(crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::Agent(start),
+            ));
+            let event = atomcode_kernel::event::AgentEvent::ToolResult {
+                result: atomcode_kernel::tool::ToolResult {
+                    call_id: id.into(),
+                    content: "Edited src/a.vue (1 replacement)\n--- a\n+++ b\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n keep".into(),
+                    is_error,
+                    images: Vec::new(),
+                },
+            };
+            serde_json::to_value(
+                &projector
+                    .project(crate::live_hub::LiveViewEvent::Runtime(
+                        atomcode_coding::CodingRuntimeEvent::Agent(event),
+                    ))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let json = result("e1", "edit_file", false);
+        assert_eq!(json["diff_stats"]["additions"], 2);
+        assert_eq!(json["diff_stats"]["deletions"], 1);
+        assert!(json["diff_stats"].get("partial").is_none());
+        assert!(result("e2", "edit_file", true).get("diff_stats").is_none());
+        assert!(result("b1", "bash", false).get("diff_stats").is_none());
     }
 
     #[test]
