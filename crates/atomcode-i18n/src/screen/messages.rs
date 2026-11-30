@@ -1024,7 +1024,7 @@ pub enum Msg<'a> {
     WorkNoSuchJob {
         job_id: &'a str,
     },
-    /// 任务被留下了:宿主不敢安全地发信号,条目留在表里,还能看。
+    /// 任务被留下了:宿主没法安全地发信号,条目留在 `/work` 的列表里,还能看。
     WorkKept {
         job_id: &'a str,
     },
