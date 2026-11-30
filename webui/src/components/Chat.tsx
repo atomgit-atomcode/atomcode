@@ -3594,7 +3594,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         await stopChat(requestAlias);
         if (detached && stillCurrent()) {
           // Stop acknowledges cancellation, which may precede registry cleanup.
-          const active = stopSession && (await getActiveChatSessions()).includes(stopSession);
+          let active = false;
+          if (stopSession) {
+            try {
+              active = (await getActiveChatSessions()).includes(stopSession);
+            } catch {
+              if (stillCurrent()) pushCommandNotice(t('chat.detachedStopUnconfirmed'));
+              return;
+            }
+          }
           if (!stillCurrent()) return;
           if (active) {
             pushCommandNotice(t('chat.detachedStopping'));
