@@ -1234,23 +1234,49 @@ impl SessionManager {
                                 index + 1
                             ),
                         };
-                        let images = match &mut event {
+                        let (images, words) = match &mut event {
                             // The first v16 writer also moved inline user pictures
                             // during resume. Recover those records as written.
-                            SessionEvent::ToolResultLogged { images, .. }
-                            | SessionEvent::UserMessage { images, .. } => images,
+                            SessionEvent::ToolResultLogged {
+                                images, content, ..
+                            } => (images, content),
+                            SessionEvent::UserMessage { images, text, .. } => (images, text),
                             _ => return Err(invalid("unexpected image reference")),
                         };
+                        // A malformed reference is the log itself being wrong:
+                        // nothing sound to read past.
                         if count == 0 || !images.is_empty() {
                             return Err(invalid("invalid image reference"));
                         }
-                        let saved = self
-                            .read_tool_images(id, seq)?
-                            .ok_or_else(|| invalid("missing sidecar"))?;
-                        if saved.count != count || saved.images.len() != count {
-                            return Err(invalid("sidecar image count does not match the log"));
+                        // A sidecar that is gone or does not match is the
+                        // pictures being lost, not the conversation: the fact
+                        // stays, says so in its own words, and the session still
+                        // opens. Refusing it would make one deleted file cost
+                        // resume, fork, recall and every runtime write after.
+                        match self.read_tool_images(id, seq) {
+                            Ok(Some(saved))
+                                if saved.count == count && saved.images.len() == count =>
+                            {
+                                *images = saved.images;
+                            }
+                            found => {
+                                tracing::warn!(
+                                    session = id,
+                                    seq,
+                                    count,
+                                    problem = %match &found {
+                                        Ok(None) => "missing sidecar".to_string(),
+                                        Ok(Some(_)) => "sidecar image count does not match the log".to_string(),
+                                        Err(error) => error.to_string(),
+                                    },
+                                    "tool images could not be restored; the fact is kept without them"
+                                );
+                                if !words.is_empty() {
+                                    words.push_str("\n\n");
+                                }
+                                words.push_str(&lost_images_note(count));
+                            }
                         }
-                        *images = saved.images;
                     }
                     events.push(LoggedEvent {
                         seq,
@@ -1899,6 +1925,15 @@ const SIDECARS: [(&str, &str); 4] = [
     ("rewind.txn.json", "rewind.txn"),
     ("todos.json", "todos"),
 ];
+
+/// What stands in for pictures a fact recorded but whose sidecar is gone or
+/// damaged. Written into the fact's own text, so a person reading the
+/// conversation and the model shown it both learn the pictures were there.
+fn lost_images_note(count: usize) -> String {
+    format!(
+        "[{count} image(s) could not be restored: the session's saved copy is missing or damaged]"
+    )
+}
 
 fn read_event_header_from(file: impl Read, path: &Path) -> SessionResult<SessionHeader> {
     let mut reader = BufReader::new(file.take(MAX_JSONL_LINE_BYTES as u64 + 1));
@@ -3536,31 +3571,52 @@ mod tests {
         assert_eq!(manager.load_events(id).unwrap(), vec![tool, user]);
     }
 
+    /// A sidecar that is gone or does not match loses the pictures, not the
+    /// session: the fact is read back without them and says so in its own
+    /// text, and every other fact is as written. A malformed reference in the
+    /// log itself is still refused.
     #[test]
-    fn a_committed_tool_image_requires_a_matching_sidecar() {
+    fn a_lost_or_mismatched_sidecar_keeps_the_fact_and_says_the_pictures_are_gone() {
         let (_dir, manager) = store();
         let lease = created(&manager, "broken-shots");
         manager
             .append_event_allocating(&lease, 0, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
             .unwrap();
+        let after = logged(
+            2,
+            14,
+            SessionEvent::TurnEnd {
+                turn: 1,
+                stop: StopReason::Stopped,
+                error: None,
+            },
+        );
+        manager
+            .append_events(&lease, std::slice::from_ref(&after))
+            .unwrap();
         assert_eq!(
             manager.load_events(lease.id()).unwrap(),
-            vec![pictured_tool_result(1)]
+            vec![pictured_tool_result(1), after.clone()]
         );
 
-        let assert_corrupt = || {
-            assert!(matches!(
-                manager.load_events(lease.id()),
-                Err(SessionStoreError::Corrupt {
-                    kind: "tool images",
-                    ..
-                })
-            ));
+        let degraded = || {
+            let events = manager.load_events(lease.id()).unwrap();
+            let SessionEvent::ToolResultLogged {
+                content, images, ..
+            } = &events[0].event
+            else {
+                panic!("{events:?}");
+            };
+            assert!(images.is_empty(), "{images:?}");
+            assert_eq!(content, &format!("a picture\n\n{}", lost_images_note(1)));
+            assert_eq!(events[1], after, "the rest of the log is untouched");
         };
+        // More pictures beside the log than the line recorded.
         manager
             .write_tool_images(&lease, 1, vec![stored_picture(), stored_picture()])
             .unwrap();
-        assert_corrupt();
+        degraded();
+        // A file whose own count disagrees with what it holds.
         let file = manager
             .path_for(lease.id(), "tool-images")
             .unwrap()
@@ -3569,10 +3625,31 @@ mod tests {
             count: 1,
             images: vec![stored_picture(), stored_picture()],
         };
-        fs::write(file, serde_json::to_vec(&forged_count).unwrap()).unwrap();
-        assert_corrupt();
+        fs::write(&file, serde_json::to_vec(&forged_count).unwrap()).unwrap();
+        degraded();
+        // Unreadable.
+        fs::write(&file, b"not json").unwrap();
+        degraded();
+        // Gone.
         manager.write_tool_images(&lease, 1, Vec::new()).unwrap();
-        assert_corrupt();
+        degraded();
+        // And the session still takes writes: a runtime mutation reads the log.
+        let snapshot = manager.project_snapshot(lease.id()).unwrap();
+        manager
+            .commit_native_runtime_mutation(&lease, &snapshot, |_, _, _| Ok(()))
+            .unwrap();
+
+        // A reference the log itself got wrong is not a lost picture.
+        let path = manager.events_path(lease.id()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(&path, raw.replace("\"image_count\":1", "\"image_count\":0")).unwrap();
+        assert!(matches!(
+            manager.load_events(lease.id()),
+            Err(SessionStoreError::Corrupt {
+                kind: "tool images",
+                ..
+            })
+        ));
     }
 
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`
