@@ -878,7 +878,13 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                     // The id goes through the same fence as the command: it is
                     // foreign text like any other, and the list row already
                     // refuses to let it escape onto the screen.
-                    let job_id = crate::text::for_buffer(&job.job_id);
+                    //
+                    // **And onto one line, like the list row's id.** The id
+                    // shares the first line with the state and the time, so
+                    // a newline in it would break that row — the command is
+                    // the part that keeps its line structure here, and it is
+                    // the part that gets its own line below.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
                     let mut said = match crate::content::clock_of_with_date(job.started_at) {
                         Some(started) => t_verbatim(Msg::WorkDetail {
                             job_id: &job_id,
@@ -941,8 +947,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
             {
                 Ok(HostReply::BackgroundJobDropped { job_id, stopped }) => {
                     // The same fence the list row and the detail put it
-                    // through: an id is foreign text like any other.
-                    let job_id = crate::text::for_buffer(&job_id);
+                    // through: an id is foreign text like any other, and it
+                    // shares its row with the rest of the sentence.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job_id));
                     Outcome::Said(if stopped {
                         t_verbatim(Msg::WorkDropped { job_id: &job_id }).into_owned()
                     } else {

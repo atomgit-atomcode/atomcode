@@ -3378,15 +3378,20 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(readiness_for(reason))
             }
-            // The shell jobs still going, as the process table holds them.
+            // The shell jobs the host holds, as the process table holds them.
             //
             // **Not the sessions above.** A background *session* is a
             // conversation out of view (`/bg`); a background *job* is a
-            // command still running (`/work`). The table behind these is the
-            // host's own — one process, one set of jobs — so it is not
+            // command the agent started (`/work`). The table behind these is
+            // the host's own — one process, one set of jobs — so it is not
             // filtered by session: a job a background session started is in
             // it too, and that is the truth rather than a guess about who
             // started what.
+            //
+            // The whole table, not only the running part: a job that has
+            // ended and that nobody collected is still here, and each one
+            // says which state it is in.
+            //
             // The detail decodes a job's output tail, and the drop signals a
             // process tree — neither belongs on the runtime that is drawing the
             // screen. `session_disk` is the same `spawn_blocking` seam the disk
@@ -3438,10 +3443,22 @@ impl HostControl for RuntimeControl {
 /// had already finished had nothing left running, and saying so is different
 /// from claiming a tree came down.
 ///
-/// **"Something the host could still stop."** A holder that escaped the tree
-/// the kill went to may still be running, but the reader is gone and its
-/// channel with it — so the host cannot reach it, and saying "nothing to
-/// stop" is the truth about what the host could do.
+/// **"Something the host could still stop."** The two cases that decide it:
+///
+/// * **A child still running behind a shell that exited.** The reader is
+///   still alive — it is waiting for that child's output — and it is
+///   listening on the kill channel the whole time, so the drop's signal
+///   reaches it, and the world's kill takes the whole process group (or the
+///   Windows job object) with it. There was something to stop, and it was
+///   stopped: `stopped` is true.
+/// * **A holder that escaped the tree entirely** — one that left the process
+///   group behind. It may still be running, but the reader is gone and its
+///   channel with it, so the host has no way left to reach it. "Nothing to
+///   stop" is the truth about what the host could do.
+///
+/// A function rather than an inline comparison: the direction of that
+/// comparison *is* the contract, and a comparison nobody can call is a
+/// comparison nobody can check.
 fn stopped_by(outcome: DropOutcome) -> bool {
     outcome == DropOutcome::Dropped
 }

@@ -938,9 +938,15 @@ async fn reader_task(
     // job, or a kill that arrived while the first was being applied, would
     // leave the second in the queue for the next reader — and there is no
     // next reader, because this one is the last.)
-    while !killed && kill_rx.try_recv().is_ok() {
-        killed = true;
-        process.kill().await;
+    //
+    // **The queue is emptied, not one message taken.** `!killed` in the
+    // condition would stop after the first: a second pending kill would stay
+    // in the queue for a reader that will never come.
+    while kill_rx.try_recv().is_ok() {
+        if !killed {
+            killed = true;
+            process.kill().await;
+        }
     }
     set_status(&shared, killed, code);
     shared.left_running.store(false, Ordering::Release);

@@ -664,7 +664,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgSlotsFull { most } => format!("后台已经放了 {most} 个会话,先丢掉一个(/bg drop <N>)").into(),
 
         // ── 后台任务(`/work`:还在跑的命令行) ──
-        Msg::CmdAboutWork => "后台进程:还在跑的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
+        Msg::CmdAboutWork => "后台进程:agent 起的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
         Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
         Msg::WorkEmpty => "没有后台进程在跑".into(),

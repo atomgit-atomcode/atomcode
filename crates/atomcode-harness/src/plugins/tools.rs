@@ -287,10 +287,11 @@ impl Plugin for BashToolPlugin {
              status-printing wrappers can hide failures.",
         );
         // The person has a way to see and stop these jobs without asking you:
-        // `/work` lists what is still running, `/work see <job>` reads one, and
-        // `/work drop <job>` stops it and forgets it. Said here because this row
-        // is the one that creates the jobs — a model that does not know can
-        // leave a dev server running with no way for the person to reach it.
+        // `/work` lists what the host still holds, `/work see <job>` reads
+        // one, and `/work drop <job>` stops it and forgets it. Said here
+        // because this row is the one that creates the jobs — a model that
+        // does not know can leave a dev server running with no way for the
+        // person to reach it.
         //
         // **Its own topic id, and its own row's id.** `describe_self` keys
         // these by id and takes one away with the row that wrote it, so two
