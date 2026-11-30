@@ -211,17 +211,23 @@ pub enum HooksFileStatus {
 /// Comments are allowed (`//`, `/* */`), as in `.mcp.json`: one stripper for both
 /// hand-edited configs, so a comment that works in one works in the other.
 fn read_hooks_file(path: &Path) -> (Vec<HookConfig>, HooksFileStatus) {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Vec::new(), HooksFileStatus::Missing);
-        }
-        Err(error) => {
-            let error = error.to_string();
-            return (Vec::new(), HooksFileStatus::Unreadable { error });
-        }
-    };
-    let parsed: HooksFile = match serde_json::from_str(&crate::jsonc::strip_comments(&raw)) {
+    match read_hooks_text(path) {
+        Ok(raw) => parse_hooks(&raw),
+        Err(status) => (Vec::new(), status),
+    }
+}
+
+fn read_hooks_text(path: &Path) -> Result<String, HooksFileStatus> {
+    std::fs::read_to_string(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => HooksFileStatus::Missing,
+        _ => HooksFileStatus::Unreadable {
+            error: error.to_string(),
+        },
+    })
+}
+
+fn parse_hooks(raw: &str) -> (Vec<HookConfig>, HooksFileStatus) {
+    let parsed: HooksFile = match serde_json::from_str(&crate::jsonc::strip_comments(raw)) {
         Ok(parsed) => parsed,
         Err(error) => {
             let error = error.to_string();
@@ -266,13 +272,18 @@ pub fn hooks_file_status(path: &Path) -> HooksFileStatus {
 
 fn load_hooks_file(path: &Path) -> Vec<HookConfig> {
     let (hooks, status) = read_hooks_file(path);
+    log_hooks_status(path, &status);
+    hooks
+}
+
+fn log_hooks_status(path: &Path, status: &HooksFileStatus) {
     // A file that is dropped (or an entry in it) is skipped rather than wedging
     // startup, but SAID: a silently-dropped hooks file (one stray comma) means every
     // hook quietly stops firing with nothing on screen or in the log to explain it —
     // for an audit or a gate that is worse than failing to start. One warn with the
     // path and the reason is the difference between a five-minute fix and a day of
     // bisecting; `atomcode hooks list` shows the same status beside the path.
-    match &status {
+    match status {
         HooksFileStatus::Missing => {}
         HooksFileStatus::Unreadable { error } => tracing::warn!(
             target: "atomcode::hooks",
@@ -297,7 +308,57 @@ fn load_hooks_file(path: &Path) -> Vec<HookConfig> {
             }
         }
     }
-    hooks
+}
+
+/// The project's hooks, as far as the person authorized them.
+pub struct ProjectHooks {
+    /// Empty unless this exact file is authorized for this project.
+    pub hooks: Vec<HookConfig>,
+    /// What the file defines that is not authorized, and so does not run.
+    pub withheld: Vec<HookConfig>,
+    /// The content the decision was made about. `None` when nothing was read.
+    pub hash: Option<String>,
+}
+
+/// Read `<root>/.hooks.json` and decide whether it may run. The ONLY reader of
+/// that file whose hooks reach a process: a repository must not be able to run
+/// a command by being opened. The bytes are read once, so what is hashed is
+/// what is parsed.
+pub fn load_project_hooks(project_dir: &Path, user_dir: &Path) -> ProjectHooks {
+    let path = project_hooks_path(project_dir);
+    let raw = match read_hooks_text(&path) {
+        Ok(raw) => raw,
+        Err(status) => {
+            log_hooks_status(&path, &status);
+            return ProjectHooks {
+                hooks: Vec::new(),
+                withheld: Vec::new(),
+                hash: None,
+            };
+        }
+    };
+    let (hooks, status) = parse_hooks(&raw);
+    log_hooks_status(&path, &status);
+    let hash = crate::project_trust::digest(raw.as_bytes());
+    let trusted = crate::project_trust::is_trusted(user_dir, project_dir, &path, &hash);
+    if !trusted && !hooks.is_empty() {
+        tracing::warn!(
+            target: "atomcode::hooks",
+            path = %path.display(),
+            count = hooks.len(),
+            "project hooks are not authorized — they will not run"
+        );
+    }
+    let (hooks, withheld) = if trusted {
+        (hooks, Vec::new())
+    } else {
+        (Vec::new(), hooks)
+    };
+    ProjectHooks {
+        hooks,
+        withheld,
+        hash: Some(hash),
+    }
 }
 
 /// The GLOBAL hooks file `load_hooks_config` reads: `<user tree>/hooks.json`.
@@ -311,11 +372,11 @@ pub fn project_hooks_path(project_dir: &Path) -> PathBuf {
     project_dir.join(".hooks.json")
 }
 
-/// Load user (`<user tree>/hooks.json`) + project (`<root>/.hooks.json`) hooks.
+/// Load user (`<user tree>/hooks.json`) + AUTHORIZED project (`<root>/.hooks.json`) hooks.
 pub fn load_hooks_config(project_dir: &Path, user_dir: &Path) -> Vec<HookConfig> {
     let mut out = Vec::new();
     out.extend(load_hooks_file(&global_hooks_path(user_dir)));
-    out.extend(load_hooks_file(&project_hooks_path(project_dir)));
+    out.extend(load_project_hooks(project_dir, user_dir).hooks);
     out
 }
 
@@ -937,6 +998,8 @@ pub struct CCExternalHooks {
     /// call→tool bookkeeping below so the (common) no-PostToolUse path allocates
     /// nothing.
     has_post_tool_hooks: bool,
+    /// Project hooks found and not loaded. See [`Self::withheld_project_hooks`].
+    withheld_project_hooks: usize,
     /// `tool_call_id → tool_name`, populated by `before` so PostToolUse /
     /// PostToolUseFailure `after` (which the kernel does not hand a tool name) can
     /// honor tool-name matchers. An entry is recorded only for a call that will RUN
@@ -960,16 +1023,14 @@ impl CCExternalHooks {
             session_id: String::new(),
             transcript_path: None,
             has_post_tool_hooks,
+            withheld_project_hooks: 0,
             call_tools: Mutex::new(HashMap::new()),
         }
     }
 
     /// Load user (`user_dir`'s) + project `hooks.json` for `project_dir`.
     pub fn load(project_dir: &Path, user_dir: &Path) -> Self {
-        Self::new(
-            load_hooks_config(project_dir, user_dir),
-            project_dir.to_string_lossy().into_owned(),
-        )
+        Self::load_with_extra(project_dir, user_dir, Vec::new())
     }
 
     /// Like [`load`](Self::load), but APPEND `extra` hooks the driver resolved out of band
@@ -978,9 +1039,13 @@ impl CCExternalHooks {
     /// the extras (order only affects context-injection order; the gate fold is
     /// order-independent). An empty `extra` makes this identical to `load`.
     pub fn load_with_extra(project_dir: &Path, user_dir: &Path, extra: Vec<HookConfig>) -> Self {
-        let mut hooks = load_hooks_config(project_dir, user_dir);
+        let mut hooks = load_hooks_file(&global_hooks_path(user_dir));
+        let project = load_project_hooks(project_dir, user_dir);
+        hooks.extend(project.hooks);
         hooks.extend(extra);
-        Self::new(hooks, project_dir.to_string_lossy().into_owned())
+        let mut loaded = Self::new(hooks, project_dir.to_string_lossy().into_owned());
+        loaded.withheld_project_hooks = project.withheld.len();
+        loaded
     }
 
     /// Validate and mount the same user-hook snapshot. Project and plugin
@@ -1005,9 +1070,18 @@ impl CCExternalHooks {
                 ),
             ));
         }
-        hooks.extend(load_hooks_file(&project_hooks_path(project_dir)));
+        let project = load_project_hooks(project_dir, user_dir);
+        hooks.extend(project.hooks);
         hooks.extend(extra);
-        Ok(Self::new(hooks, project_dir.to_string_lossy().into_owned()))
+        let mut loaded = Self::new(hooks, project_dir.to_string_lossy().into_owned());
+        loaded.withheld_project_hooks = project.withheld.len();
+        Ok(loaded)
+    }
+
+    /// How many project hooks were found and not loaded, for the person to be
+    /// told: a guard that silently stopped guarding looks like one that passed.
+    pub fn withheld_project_hooks(&self) -> usize {
+        self.withheld_project_hooks
     }
 
     /// Stamp the CC `session_id` sent in every payload (the agent's persistent session
@@ -1971,6 +2045,60 @@ mod tests {
         );
     }
 
+    /// What `atomcode trust` records.
+    fn authorize(project: &Path, user: &Path) {
+        let path = project_hooks_path(project);
+        let hash = crate::project_trust::digest(&std::fs::read(&path).unwrap());
+        crate::project_trust::grant(user, project, &[(path, hash)]).unwrap();
+    }
+
+    #[test]
+    fn project_hooks_load_only_while_this_exact_file_is_authorized_here() {
+        let root = tempfile::tempdir().unwrap();
+        let (project, user) = (root.path().join("p"), root.path().join("u"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let body = r#"{"hooks":{"a":{"event":"SessionStart","command":"true"}}}"#;
+        std::fs::write(project.join(".hooks.json"), body).unwrap();
+        std::fs::write(
+            global_hooks_path(&user),
+            r#"{"hooks":{"g":{"event":"PreToolUse","command":"true","required_approval":true}}}"#,
+        )
+        .unwrap();
+        // Every way in, with the user's own hook always there: it is the project's
+        // that must be missing, not everything.
+        let counts = |project: &Path| {
+            let plain = CCExternalHooks::load_with_extra(project, &user, Vec::new());
+            let required =
+                CCExternalHooks::load_with_required_approval(project, &user, Vec::new()).unwrap();
+            assert_eq!(
+                plain.withheld_project_hooks(),
+                required.withheld_project_hooks()
+            );
+            [
+                load_hooks_config(project, &user).len(),
+                CCExternalHooks::load(project, &user).hooks.len(),
+                plain.hooks.len(),
+                required.hooks.len(),
+                plain.withheld_project_hooks(),
+            ]
+        };
+        let (off, on) = ([1, 1, 1, 1, 1], [2, 2, 2, 2, 0]);
+        assert_eq!(counts(&project), off, "not authorized");
+        authorize(&project, &user);
+        assert_eq!(counts(&project), on, "authorized");
+        std::fs::write(project.join(".hooks.json"), format!("{body} ")).unwrap();
+        assert_eq!(counts(&project), off, "one byte ends it");
+        std::fs::write(project.join(".hooks.json"), body).unwrap();
+        assert_eq!(counts(&project), on);
+        let copy = root.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join(".hooks.json"), body).unwrap();
+        assert_eq!(counts(&copy), off, "the same file in another directory");
+        crate::project_trust::revoke(&user, &project).unwrap();
+        assert_eq!(counts(&project), off, "revoked");
+    }
+
     #[test]
     fn loads_and_filters_hooks_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -1983,6 +2111,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
+        authorize(dir.path(), &dir.path().join("tree"));
         let hooks = load_hooks_config(dir.path(), &dir.path().join("tree"));
         // `b` disabled, `c` unknown event → only `a` survives.
         assert_eq!(hooks.len(), 1);

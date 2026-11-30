@@ -192,8 +192,9 @@ notify = ["dep:atomcode-config"]
 # Pulls the config leaf (i18n + Config) + the light serde/anyhow/sha2/chrono/thiserror/fs2
 # stack. Opt-in (NOT default) — only CLI/TUI hosts that run `atomcode setup` enable it.
 setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:tracing", "dep:zstd", "dep:tar"]
-# Skills: markdown/frontmatter skill loader + use_skill / list_skills tools. No new deps.
-skills = []
+# Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
+# sha2/tempfile: the project trust store that decides which project skills run commands.
+skills = ["dep:sha2", "dep:tempfile"]
 # CC-compatible external hooks: run the user's hooks.json commands on the kernel
 # seams (LifecycleHooks + ToolMiddleware). Spawns subprocesses, so it pulls the
 # process/io tokio features; `dirs` resolves $ATOMCODE_HOME. Opt-in (NOT default).

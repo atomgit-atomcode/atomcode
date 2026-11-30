@@ -788,6 +788,18 @@ pub struct CodingParts {
     rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
 }
 
+/// What a project brought that will not run until the person authorizes it.
+/// Said rather than left out: a guard hook that silently stopped guarding
+/// looks exactly like one that passed.
+fn project_code_warning(hooks: usize) -> Option<String> {
+    (hooks > 0).then(|| {
+        format!(
+            "[trust] Not authorized, so not active: {hooks} hook(s) in .hooks.json. Review and \
+             authorize them with `atomcode trust` in this directory, then start a new session."
+        )
+    })
+}
+
 /// Phase 1 — gather + connect everything the agent needs (async: MCP connect,
 /// snapshot load, skill-dir scans). Errors only on a broken EXPLICIT persistent
 /// session request whose native aggregate is invalid; everything optional degrades
@@ -1087,6 +1099,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // leading system message by SkillCatalogHook below (without it the model never
     // learns which skills exist — only the use_skill/list_skills tools were mounted).
     startup_warnings.extend(skills.take_new_warnings());
+    startup_warnings.extend(project_code_warning(cc_hooks.withheld_project_hooks()));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {
         registry: Arc::clone(&skills),
@@ -3829,7 +3842,24 @@ mod tests {
             proj.path(),
             crate::config::product_dirs_from_env(),
         );
-        let parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        // Not authorized → not wired, and said.
+        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(
+            parts.cc_external_hooks.is_none(),
+            "an unauthorized project .hooks.json must not be wired"
+        );
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(warnings.contains("atomcode trust"), "{warnings}");
+
+        let hooks = proj.path().join(".hooks.json");
+        let hash = atomcode_capabilities::project_trust::digest(&std::fs::read(&hooks).unwrap());
+        atomcode_capabilities::project_trust::grant(home.path(), proj.path(), &[(hooks, hash)])
+            .unwrap();
+        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(!parts
+            .take_startup_warnings()
+            .join("\n")
+            .contains("atomcode trust"));
         assert!(
             parts.cc_external_hooks.is_some(),
             "project .hooks.json ⇒ wired"

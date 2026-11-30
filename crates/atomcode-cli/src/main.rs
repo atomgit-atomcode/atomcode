@@ -4543,6 +4543,15 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 &hooks_file_status(&project_hooks)
             )
         );
+        let withheld = atomcode_capabilities::cc_hooks::load_project_hooks(
+            &cwd,
+            atomcode_coding::config::product_dirs_from_env().user(),
+        )
+        .withheld
+        .len();
+        if withheld > 0 {
+            println!("    {withheld} project hook(s) NOT authorized, so not loaded · run: atomcode trust");
+        }
     };
 
     match cmd {
