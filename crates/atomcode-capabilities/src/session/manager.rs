@@ -336,6 +336,11 @@ pub struct CatalogEntry {
     pub needs_newer_version: bool,
     /// How the session was created. Legacy-only sessions read as `Manual`.
     pub origin: SessionOrigin,
+    /// The index counts no message and no turn, but the event log records a
+    /// prompt: a first turn cut off before it committed (#1851). The
+    /// conversation is in the log; only the count, written when a turn
+    /// commits, is missing.
+    pub unindexed_conversation: bool,
 }
 
 /// A preview of a native event session and the delegated sessions it owns.
@@ -355,6 +360,14 @@ struct GcMember {
 }
 
 impl CatalogEntry {
+    /// Whether there is a conversation to go back to: the index counted one,
+    /// or the log holds one the index never counted. Every list, switch and
+    /// `--continue` asks this, not `message_count`, so a session whose first
+    /// turn was cut off is found and opened like any other.
+    pub fn has_conversation(&self) -> bool {
+        self.message_count > 0 || self.unindexed_conversation
+    }
+
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
@@ -910,6 +923,7 @@ struct LegacyCatalogMeta {
 struct CatalogAggregate {
     native: Option<SessionMeta>,
     legacy: Option<LegacyCatalogMeta>,
+    unindexed_conversation: bool,
 }
 
 /// One completed turn's stats — drives a resume-time `✓ … tokens` divider.
@@ -4971,7 +4985,20 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
         } else {
             out.native_meta_ids.insert(key.clone());
             match manager.read_meta(id) {
-                Ok(meta) => out.sessions.entry(key).or_default().native = Some(meta),
+                Ok(meta) => {
+                    // Only a session whose index never saw a turn commit is
+                    // read further. A log that cannot be read now (a writer
+                    // holds it) counts as no conversation, as before.
+                    let unindexed = meta.message_count == 0
+                        && meta.turn_count == 0
+                        && meta.parent.is_none()
+                        && !meta.needs_newer_version()
+                        && manager.is_event_session(id)
+                        && manager.logs_a_prompt(id).unwrap_or(false);
+                    let slot = out.sessions.entry(key).or_default();
+                    slot.native = Some(meta);
+                    slot.unindexed_conversation = unindexed;
+                }
                 Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
                     Some(bucket.to_string()),
                     path,
@@ -5147,6 +5174,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             let slot = sessions.entry(key).or_default();
             if let Some(native) = sources.native {
                 slot.native = Some(native);
+                slot.unindexed_conversation = sources.unindexed_conversation;
             }
             if let Some(legacy) = sources.legacy {
                 slot.legacy = Some(legacy);
@@ -5334,6 +5362,7 @@ fn catalog_entry(
                 CatalogPresence::NativeOnly
             },
             origin: native.origin,
+            unindexed_conversation: sources.unindexed_conversation,
         }),
         (None, Some(legacy)) => Some(CatalogEntry {
             id,
@@ -5348,6 +5377,7 @@ fn catalog_entry(
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
             origin: SessionOrigin::Manual,
+            unindexed_conversation: false,
         }),
         (None, None) => None,
     }

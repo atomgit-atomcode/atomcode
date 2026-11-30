@@ -2675,7 +2675,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let from_bucket = atomcode_daemon::legacy_convert::catalog_for_bucket(&working_dir)?
                 .into_iter()
                 .find(|entry| {
-                    entry.message_count > 0
+                    entry.has_conversation()
                         && !entry.delegated()
                         && entry.working_directory_available()
                 })
@@ -2685,7 +2685,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 None => atomcode_daemon::legacy_convert::catalog_for_project(&working_dir)?
                     .into_iter()
                     .find(|entry| {
-                        entry.message_count > 0
+                        entry.has_conversation()
                             && !entry.delegated()
                             && entry.working_directory_available()
                     })
@@ -5816,6 +5816,7 @@ mod tests {
             turn_count: 1,
             presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         }
     }

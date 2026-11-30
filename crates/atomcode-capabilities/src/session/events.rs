@@ -40,12 +40,13 @@ pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = 15;
 
 fn first_prompt_in_prefix(
     path: &Path,
+    budget: u64,
     mut preview: impl FnMut(&[u8], usize) -> SessionResult<Option<String>>,
 ) -> SessionResult<Option<String>> {
     regular_file_len(path)?;
     let file = open_read_file(path)?;
     fs2::FileExt::try_lock_shared(&file).map_err(|error| io_at(path, error))?;
-    let mut reader = BufReader::new(file.take(PROMPT_PREVIEW_BYTES));
+    let mut reader = BufReader::new(file.take(budget));
     let mut line = Vec::new();
     for index in 0.. {
         line.clear();
@@ -956,7 +957,7 @@ impl SessionManager {
         let preview = if self.is_event_session(id) {
             self.first_event_prompt_preview(id)?
         } else {
-            first_prompt_in_prefix(&self.jsonl_path(id)?, |raw, _| {
+            first_prompt_in_prefix(&self.jsonl_path(id)?, PROMPT_PREVIEW_BYTES, |raw, _| {
                 let record: TurnRecord = super::manager::deserialize(raw, "transcript record")?;
                 if record.v > super::transcript::RECORD_VERSION {
                     return Err(SessionStoreError::FutureSchema {
@@ -980,9 +981,32 @@ impl SessionManager {
     }
 
     fn first_event_prompt_preview(&self, id: &str) -> SessionResult<Option<String>> {
+        self.first_event_prompt(id, PROMPT_PREVIEW_BYTES, prompt_preview)
+    }
+
+    /// Whether the log records a prompt, including one whose turn never
+    /// committed. The index counts messages only when a turn commits, so a
+    /// first turn cut off by a crash leaves a conversation the index calls
+    /// empty (#1851); this is how a reader tells that apart from a session
+    /// nothing was said in. A picture-only prompt counts. Reads up to the
+    /// first prompt, which may be one line as large as a record can be.
+    pub fn logs_a_prompt(&self, id: &str) -> SessionResult<bool> {
+        let budget = MAX_JSONL_LINE_BYTES as u64 + PROMPT_PREVIEW_BYTES;
+        Ok(self
+            .first_event_prompt(id, budget, |_| Some(String::new()))?
+            .is_some())
+    }
+
+    /// The first prompt in an event log for which `pick` gives a value.
+    fn first_event_prompt(
+        &self,
+        id: &str,
+        budget: u64,
+        pick: impl Fn(&str) -> Option<String>,
+    ) -> SessionResult<Option<String>> {
         let path = self.events_path(id)?;
         let mut header = None;
-        first_prompt_in_prefix(&path, |raw, index| {
+        first_prompt_in_prefix(&path, budget, |raw, index| {
             let line: Line = super::manager::deserialize(raw, "session events")?;
             if let Some(found) = line.header {
                 if found.version > SESSION_FORMAT_VERSION {
@@ -998,7 +1022,7 @@ impl SessionManager {
                 }
             } else if let (Some(header), Some(_), Some(event)) = (&header, line.seq, line.event) {
                 return match event_of(event, &path, index, Some(header))? {
-                    SessionEvent::UserMessage { text, .. } => Ok(prompt_preview(&text)),
+                    SessionEvent::UserMessage { text, .. } => Ok(pick(&text)),
                     _ => Ok(None),
                 };
             }
@@ -3089,6 +3113,91 @@ mod tests {
         );
         manager.rename("preview", "default").unwrap();
         assert_eq!(manager.first_prompt_preview("preview").unwrap(), None);
+    }
+
+    /// #1851: a first turn cut off before it committed leaves its prompt in
+    /// the log and a count of 0 in the index. The catalog finds the
+    /// conversation in the log; a session nothing was said in stays empty.
+    #[test]
+    fn a_first_turn_cut_off_before_commit_still_has_a_conversation() {
+        let (dir, manager) = store();
+        let prompt = |text: &str, images: Vec<atomcode_kernel::message::ImageContent>| {
+            vec![
+                logged(1, 0, SessionEvent::TurnStart { turn: 1 }),
+                logged(
+                    2,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: text.into(),
+                        images,
+                    },
+                ),
+            ]
+        };
+        let crashed = created(&manager, "crashed");
+        manager
+            .append_events(&crashed, &prompt("fix the build", vec![]))
+            .unwrap();
+        created(&manager, "empty");
+        // A picture with no words is still something said.
+        let picture = created(&manager, "picture");
+        let image = atomcode_kernel::message::ImageContent {
+            data: "AAAA".into(),
+            media_type: "image/png".into(),
+        };
+        manager
+            .append_events(&picture, &prompt("", vec![image]))
+            .unwrap();
+        // A first prompt past the label's 64 KiB read budget is still found.
+        let large = created(&manager, "large");
+        let big = "x".repeat(PROMPT_PREVIEW_BYTES as usize * 2);
+        manager
+            .append_events(&large, &prompt(&big, vec![]))
+            .unwrap();
+        assert_eq!(manager.first_prompt_preview("large").unwrap(), None);
+
+        for id in ["crashed", "empty", "picture", "large"] {
+            assert_eq!(manager.read_meta(id).unwrap().message_count, 0, "{id}");
+        }
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = |id: &str| scan.entries.iter().find(|e| e.id == id).unwrap();
+        assert!(entry("crashed").unindexed_conversation);
+        assert!(entry("crashed").has_conversation());
+        assert!(entry("picture").has_conversation());
+        assert!(entry("large").has_conversation());
+        assert!(!entry("empty").has_conversation());
+        assert!(!manager.logs_a_prompt("empty").unwrap());
+    }
+
+    /// Once a turn commits, the index is the authority: its count is used and
+    /// the log is not read.
+    #[test]
+    fn a_committed_session_is_counted_by_its_index() {
+        let (dir, manager) = store();
+        let lease = created(&manager, "done");
+        manager
+            .append_events(
+                &lease,
+                &[logged(
+                    1,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "hi".into(),
+                        images: vec![],
+                    },
+                )],
+            )
+            .unwrap();
+        let mut meta = manager.read_meta("done").unwrap();
+        meta.message_count = 2;
+        meta.turn_count = 1;
+        manager.write_meta(&meta).unwrap();
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = scan.entries.iter().find(|e| e.id == "done").unwrap();
+        assert!(!entry.unindexed_conversation);
+        assert!(entry.has_conversation());
     }
 
     #[test]

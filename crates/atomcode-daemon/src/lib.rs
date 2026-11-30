@@ -1839,7 +1839,7 @@ fn catalog_entry_is_visible(
     if !entry.working_directory_available() {
         return false;
     }
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         return true;
     }
     if entry.presence == atomcode_capabilities::session::CatalogPresence::LegacyOnly {
@@ -3676,7 +3676,7 @@ fn search_sessions_by_name_in_root(
         .entries
         .into_iter()
         .filter(|entry| {
-            entry.message_count > 0
+            entry.has_conversation()
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
@@ -11508,6 +11508,40 @@ mod tests {
         assert_eq!(sessions[0].id, "active-empty");
     }
 
+    /// #1851: the WebUI lists a session whose first turn was cut off before
+    /// it committed — the index counts 0, the log holds the conversation —
+    /// and still hides one nothing was said in.
+    #[test]
+    fn a_session_with_an_unindexed_conversation_is_listed() {
+        use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
+        let root = tempfile::tempdir().unwrap();
+        let entry = |id: &str, unindexed_conversation| CatalogEntry {
+            id: id.into(),
+            name: String::new(),
+            fork_root_id: None,
+            project_bucket: "0123456789abcdef".into(),
+            working_dir: root.path().to_path_buf(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            message_count: 0,
+            turn_count: 0,
+            presence: CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            unindexed_conversation,
+            origin: Default::default(),
+        };
+        assert!(catalog_entry_is_visible(
+            root.path(),
+            &entry("cut-off", true),
+            None
+        ));
+        assert!(!catalog_entry_is_visible(
+            root.path(),
+            &entry("empty", false),
+            None
+        ));
+    }
+
     #[test]
     fn active_catalog_identity_uses_the_physical_historical_bucket() {
         use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
@@ -11533,6 +11567,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 

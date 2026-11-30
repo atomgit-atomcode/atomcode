@@ -1806,7 +1806,9 @@ impl RuntimeControl {
             .entries
             .into_iter()
             .filter(|entry| {
-                entry.message_count > 0 && !entry.delegated() && entry.working_directory_available()
+                entry.has_conversation()
+                    && !entry.delegated()
+                    && entry.working_directory_available()
             })
             .map(|entry| {
                 (
@@ -3565,7 +3567,7 @@ pub(crate) fn find_switchable_entry<'a>(
     target: &str,
 ) -> Result<&'a atomcode_capabilities::session::CatalogEntry, HostError> {
     let entry = unique_stored_entry(entries, target)?;
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         Ok(entry)
     } else {
         Err(HostError::Failed {
@@ -3979,6 +3981,7 @@ mod tests {
                 turn_count: 0,
                 presence: CatalogPresence::NativeOnly,
                 needs_newer_version: false,
+                unindexed_conversation: false,
                 origin: atomcode_capabilities::session::manager::SessionOrigin::Manual,
             }
         }
@@ -3992,6 +3995,13 @@ mod tests {
             Err(HostError::Failed { message }) if message.contains("no messages")
         ));
         let found = find_switchable_entry(&entries, "full").expect("switchable");
+        // #1851: the index never counted the first turn, the log holds it.
+        let cut_off = CatalogEntry {
+            unindexed_conversation: true,
+            ..entry("cut-off", 0)
+        };
+        let entries_with_cut_off = vec![cut_off];
+        assert!(find_switchable_entry(&entries_with_cut_off, "cut-off").is_ok());
         assert_eq!(found.id, "full");
     }
 
