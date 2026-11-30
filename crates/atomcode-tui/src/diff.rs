@@ -237,14 +237,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
         if let Some(cut) =
             atomcode_capabilities::tools::output_artifact::spill_tail_starts_mid_line(line)
         {
-            if !out.is_empty() {
-                out.push(Entry {
-                    kind: Kind::Separator,
-                    old_lineno: None,
-                    new_lineno: None,
-                    text: String::new(),
-                });
-            }
+            push_gap(&mut out);
             mid_line = cut;
             numbered = false;
             continue;
@@ -257,14 +250,7 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
             if let Some((o, n)) = parse_hunk_header(rest) {
                 // A later hunk means a gap of unchanged lines was elided: mark it
                 // so the two hunks read as one file block rather than run together.
-                if !out.is_empty() {
-                    out.push(Entry {
-                        kind: Kind::Separator,
-                        old_lineno: None,
-                        new_lineno: None,
-                        text: String::new(),
-                    });
-                }
+                push_gap(&mut out);
                 old_ln = o;
                 new_ln = n;
                 seen_hunk = true;
@@ -316,6 +302,20 @@ fn parse_unified(diff: &str, max: usize) -> Vec<Entry> {
         }
     }
     out
+}
+
+/// Mark a gap of lines the diff does not show — between two hunks, or where
+/// the runtime's spill cut it. Not before the first row, and once per gap: a
+/// spill whose tail opens on a hunk header names one gap twice.
+fn push_gap(out: &mut Vec<Entry>) {
+    if out.last().is_some_and(|e| e.kind != Kind::Separator) {
+        out.push(Entry {
+            kind: Kind::Separator,
+            old_lineno: None,
+            new_lineno: None,
+            text: String::new(),
+        });
+    }
 }
 
 /// The two 1-based start line numbers from a hunk header body (`rest` = the text
@@ -522,6 +522,9 @@ mod tests {
         let rows = texts(&r);
         let forty = rows.iter().find(|l| l.contains("forty")).expect("{rows:?}");
         assert!(forty.contains("40"), "{rows:?}");
+        // The marker and the hunk header name one gap: it is drawn once.
+        let gaps = rows.iter().filter(|l| l.contains('\u{22ee}')).count();
+        assert_eq!(gaps, 1, "{rows:?}");
         assert_eq!((r.added, r.removed, r.partial), (1, 1, true));
     }
 
