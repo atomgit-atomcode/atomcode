@@ -4,45 +4,12 @@ import { ModalOverlay } from './ModalOverlay';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { listDir, getProjects, changeDir, deleteProject, updateProject, mkdir, ProjectInfo } from '../api';
 import { useT } from '../settings';
+import { parseBreadcrumb, joinPath } from '../lib/parseBreadcrumb';
 
 interface CwdPickerProps {
   current: string;
   onPick: (path: string, sessionId?: string) => void;
   onClose: () => void;
-}
-
-function parseBreadcrumb(path: string): { label: string; fullPath: string }[] {
-  // Normalize: replace home dir with ~
-  const crumbs: { label: string; fullPath: string }[] = [];
-  const parts = path.replace(/\/+$/, '').split('/');
-
-  // If path starts with ~, first crumb is ~
-  if (path.startsWith('~')) {
-    crumbs.push({ label: '~', fullPath: '~' });
-    for (let i = 1; i < parts.length; i++) {
-      if (parts[i]) {
-        const soFar = parts.slice(0, i + 1).join('/');
-        crumbs.push({ label: parts[i], fullPath: soFar });
-      }
-    }
-    return crumbs;
-  }
-
-  // Absolute path
-  if (path.startsWith('/')) {
-    crumbs.push({ label: '/', fullPath: '/' });
-    for (let i = 1; i < parts.length; i++) {
-      if (parts[i]) {
-        const soFar = '/' + parts.slice(1, i + 1).join('/');
-        crumbs.push({ label: parts[i], fullPath: soFar });
-      }
-    }
-    return crumbs;
-  }
-
-  // Fallback
-  crumbs.push({ label: path, fullPath: path });
-  return crumbs;
 }
 
 export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
@@ -57,22 +24,33 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState('');
   const [mkdirError, setMkdirError] = useState<string | null>(null);
+  const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Load directory listing when browsePath changes
   useEffect(() => {
+    let cancelled = false;
     setDirLoading(true);
     setDirError(null);
     listDir(browsePath)
       .then((result) => {
+        // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
+        if (cancelled) return;
+        setWindowsHost(result.os === 'windows');
         setBrowsePath(result.path); // server may normalize the path
         setDirs(result.dirs);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setDirError(e instanceof Error ? e.message : String(e));
         setDirs([]);
       })
-      .finally(() => setDirLoading(false));
+      .finally(() => {
+        if (!cancelled) setDirLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [browsePath]);
 
   // Load recent projects once
@@ -88,7 +66,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
   }
 
   function handleSubdirClick(dirName: string) {
-    const newPath = browsePath.replace(/\/+$/, '') + '/' + dirName;
+    const newPath = joinPath(browsePath, dirName, windowsHost);
     setBrowsePath(newPath);
     setInputPath(newPath);
   }
@@ -152,7 +130,7 @@ export function CwdPicker({ current, onPick, onClose }: CwdPickerProps) {
     }
   }
 
-  const crumbs = parseBreadcrumb(browsePath);
+  const crumbs = parseBreadcrumb(browsePath, windowsHost);
 
   return (
     <ModalOverlay>

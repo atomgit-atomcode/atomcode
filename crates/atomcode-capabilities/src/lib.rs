@@ -57,6 +57,11 @@ pub mod jsonc;
 /// Provider- and UI-neutral contracts shared by Team Agent orchestration and drivers.
 pub mod team;
 
+/// Which files of a project may run commands here: `.hooks.json` and the shell
+/// snippets of project skills, each authorized by content.
+#[cfg(any(feature = "skills", feature = "cc-hooks"))]
+pub mod project_trust;
+
 /// Claude-Code-compatible EXTERNAL hooks ([`cc_hooks::CCExternalHooks`]) — runs the
 /// user's `hooks.json` commands on the kernel's [`LifecycleHooks`]/[`ToolMiddleware`]
 /// seams (the port of core's hook engine onto the native stack). Opt-in: spawns

@@ -435,7 +435,7 @@ const zh = {
   'filepicker.title': '选择文件',
   'filepicker.empty': '（空目录）',
   'filepicker.loading': '加载中…',
-  'filepicker.noFiles': '（无文件）',
+  'filepicker.pickDir': '选择当前目录',
 
   // Tool rows
   'tool.waiting': '等待批准…',
@@ -1318,7 +1318,7 @@ const en: Record<MsgKey, string> = {
   'filepicker.title': 'Choose a file',
   'filepicker.empty': '(empty)',
   'filepicker.loading': 'Loading…',
-  'filepicker.noFiles': '(no files)',
+  'filepicker.pickDir': 'Use this directory',
 
   'tool.waiting': 'Awaiting approval…',
   'tool.running': 'Running…',

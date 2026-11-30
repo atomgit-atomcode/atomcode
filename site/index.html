@@ -14,7 +14,7 @@
 (() => {
   let saved;
   try { saved = localStorage.getItem('atomcode_theme'); } catch {}
-  const light = saved === 'light' || (saved !== 'dark' && matchMedia('(prefers-color-scheme: light)').matches);
+  const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
   document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
 })();
@@ -34,7 +34,7 @@
   --ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1);
   --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:8,10,8;
   --on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
-  --error:#ff7a6b;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
+  --error:#ff7a6b;--on-error:#050605;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
   color-scheme:dark;
 }
 :root.light{
@@ -45,7 +45,7 @@
   --ph:#42610f;--ph2:#286340;--ph3:#21617a;
   --s-core:#42610f;--s-graph:#256b46;--s-model:#106969;--s-eco:#215b8d;
   --on-accent:#fff;--on-ink:#fff;--accent-hover:#334d09;
-  --error:#a72b24;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
+  --error:#a72b24;--on-error:#fff;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
   color-scheme:light;
 }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -72,6 +72,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .hud-primary{display:contents}
 .hero-actions,.rail .rail-close{display:none}
 .hud{position:fixed;z-index:45;display:flex;align-items:center;gap:8px;font:12px/1 var(--mono);color:var(--fg2)}
+.hud[hidden]{display:none}
 .hud-tl{top:calc(var(--fr) + 12px);left:calc(var(--fr) + 12px)}
 .hud-tr{top:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
 .hud-bl{bottom:calc(var(--fr) + 12px);left:calc(var(--fr) + 12px);color:var(--fg3)}
@@ -329,32 +330,68 @@ section{position:relative;padding:150px var(--pad) 0}
 .tasks button{height:38px;padding:0 14px;border:1px solid var(--line2);border-radius:8px;font:12.5px var(--mono);color:var(--fg2);transition:.2s}
 .tasks button:hover{color:var(--ink);border-color:var(--line3)}
 .tasks button.on{color:var(--on-ink);background:var(--ink);border-color:var(--ink)}
-.iso{position:relative;height:clamp(320px,42vw,460px);border:1px solid var(--line2);border-radius:18px;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:pan-y;cursor:ew-resize;--s:50%}
-.iso-l{position:absolute;inset:0;display:flex;flex-direction:column;padding:22px 26px 20px}
-.iso-a{background:radial-gradient(ellipse at 20% 100%,rgba(var(--accent-rgb),.1),transparent 60%),var(--bg2)}
-.iso-b{background:var(--bg);clip-path:inset(0 0 0 var(--s));-webkit-clip-path:inset(0 0 0 var(--s))}
-.iso-lab{display:flex;align-items:center;gap:12px}
-.iso-b .iso-lab{justify-content:flex-end;text-align:right}
-.iso-lab .cellm{position:relative;display:grid;place-items:center;width:52px;height:52px;border-radius:9px;border:1px solid var(--line3);font:700 20px var(--mono);color:var(--ink)}
-.iso-a .cellm{border-color:rgba(var(--accent-rgb),.55);color:var(--ph);box-shadow:0 0 24px rgba(var(--accent-rgb),.2)}
-.iso-lab .cellm img{width:30px;height:30px;object-fit:contain}
-.iso-lab .cellm sup{position:absolute;left:4px;top:2px;font:8px var(--mono);color:var(--fg3)}
-.iso-lab b{display:block;font:600 17px var(--sans);color:var(--ink)}
-.iso-lab span{font:11.5px var(--mono);color:var(--fg3)}
-.blocks{flex:1;display:flex;align-items:flex-end;gap:6px;padding:24px 0 4px;border-bottom:1px solid var(--line2)}
-.blk{position:relative;flex:1;min-width:0;border-radius:5px 5px 2px 2px;animation:grow .6s var(--spring) both;transform-origin:bottom}
-.blk.a{background:linear-gradient(180deg,rgba(var(--accent-rgb),.4),rgba(var(--accent-rgb),.08));border:1px solid rgba(var(--accent-rgb),.6)}
-.blk.a::after,.blk.b.last::after{content:"✓";position:absolute;left:50%;top:-20px;transform:translateX(-50%);font:11px var(--mono);color:var(--ph)}
-.blk.b{background:linear-gradient(180deg,#3a3d39,#1b1d1b);border:1px solid #4a4e48}
-.blk.b.last::after{color:var(--fg2)}
-@keyframes grow{from{transform:scaleY(0)}}
-.iso-ax{display:flex;justify-content:space-between;padding-top:8px;font:10.5px var(--mono);color:var(--fg3)}
-.iso-h{position:absolute;top:0;bottom:0;left:var(--s);width:0;z-index:3}
-.iso-h::before{content:"";position:absolute;top:0;bottom:0;left:-.5px;width:1px;background:var(--ph);box-shadow:0 0 14px var(--ph)}
-.iso-h button{position:absolute;top:50%;left:0;transform:translate(-50%,-50%);width:46px;height:46px;border-radius:50%;background:var(--ph);color:var(--on-accent);font:600 15px var(--mono);box-shadow:0 0 0 6px rgba(var(--accent-rgb),.15),0 0 30px rgba(var(--accent-rgb),.5);cursor:ew-resize}
-.iso-meta{display:grid;grid-template-columns:1fr 1fr;margin-top:14px;font:12.5px var(--mono);color:var(--fg2)}
-.iso-meta div:last-child{text-align:right}
-.iso-meta b{color:var(--ink);font-weight:500}
+/* 出错时间线：两条泳道共用一根时间轴，播放头同步推进，对比「何时发现错误」 */
+.iso-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:16px}
+.iso-top .tasks{margin-bottom:0}
+.iso-play{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 14px;border:1px solid var(--line2);border-radius:8px;font:12.5px var(--mono);color:var(--fg2);transition:.2s}
+.iso-play:hover{color:var(--ink);border-color:var(--line3)}
+.tl{position:relative;--lab:210px;--tp:26px;--tg:22px;padding:var(--tp);border:1px solid var(--line2);border-radius:18px;background:radial-gradient(ellipse at 10% 0%,rgba(var(--accent-rgb),.07),transparent 55%),var(--bg2)}
+.tl-lane{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);gap:var(--tg);align-items:end;padding-top:34px}
+.tl-lane+.tl-lane{margin-top:14px;padding-top:44px;border-top:1px dashed var(--line)}
+.tl-lab{display:flex;align-items:center;gap:12px;min-width:0;padding-bottom:4px}
+.tl-lab .cellm{position:relative;flex:none;display:grid;place-items:center;width:46px;height:46px;border-radius:9px;border:1px solid var(--line3);font:700 18px var(--mono);color:var(--ink)}
+.tl-a .cellm{border-color:rgba(var(--accent-rgb),.55);box-shadow:0 0 24px rgba(var(--accent-rgb),.2)}
+.tl-lab .cellm img{width:26px;height:26px;object-fit:contain}
+.tl-lab b{display:block;font:600 16px var(--sans);color:var(--ink)}
+.tl-lab span{display:block;font:11.5px/1.45 var(--mono);color:var(--fg3)}
+.tl-tr{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:3px;height:54px}
+.tl-c{position:relative;display:grid;place-items:center;min-width:0;border-radius:5px;font:600 12px var(--mono);opacity:.14;transform:scaleY(.6);transform-origin:bottom;transition:opacity .25s,transform .4s var(--spring),background .3s,border-color .3s}
+.tl-c.on{opacity:1;transform:none}
+.tl-c.ed{background:linear-gradient(180deg,rgba(var(--accent-rgb),.38),rgba(var(--accent-rgb),.1));border:1px solid rgba(var(--accent-rgb),.55);color:var(--ph)}
+.tl-c.bd{background:linear-gradient(180deg,rgba(var(--ink-rgb),.16),rgba(var(--ink-rgb),.05));border:1px solid var(--line3);color:var(--fg3)}
+.tl-c.bd.bad{border-color:color-mix(in srgb,var(--error) 70%,transparent);background:color-mix(in srgb,var(--error) 14%,transparent)}
+.tl-c.vf{background:rgba(var(--accent-rgb),.16);border:1px solid rgba(var(--accent-rgb),.7);color:var(--ph)}
+.tl-c.er{background:color-mix(in srgb,var(--error) 24%,transparent);border:1px solid var(--error);color:var(--error)}
+.tl-c.er.on{animation:tlHit .6s ease-out}
+@keyframes tlHit{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--error) 60%,transparent)}100%{box-shadow:0 0 0 12px transparent}}
+.tl-c.fx{background:color-mix(in srgb,var(--syntax-type) 20%,transparent);border:1px solid var(--syntax-type);color:var(--syntax-type)}
+.tl-c.bt{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--error) 22%,transparent) 0 5px,transparent 5px 10px);border:1px dashed color-mix(in srgb,var(--error) 60%,transparent);color:var(--error)}
+.tl-c.dn{background:var(--ph);border:1px solid var(--ph);color:var(--on-accent)}
+/* 关键时刻的标注：贴在对应格子上方 */
+.tl-call{position:absolute;bottom:calc(100% + 8px);left:50%;margin-left:var(--call-shift,0px);transform:translate(-50%,4px);padding:4px 9px;border-radius:6px;font:500 11.5px var(--mono);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .35s var(--ease),transform .35s var(--ease);z-index:2}
+.tl-call::after{content:"";position:absolute;left:clamp(8px,calc(50% - var(--call-shift,0px)),calc(100% - 8px));top:100%;margin-left:-4px;border:4px solid transparent;border-top-color:inherit}
+.tl-c.on .tl-call{opacity:1;transform:translate(-50%,0)}
+.tl-call.dw{bottom:auto;top:calc(100% + 8px);transform:translate(-50%,-4px)}.tl-c.on .tl-call.dw{transform:translate(-50%,0)}
+.tl-call.dw::after{top:auto;bottom:100%;border-top-color:transparent;border-bottom-color:inherit}
+.tl-a .tl-tr{margin-bottom:30px}.tl-a .tl-lab{margin-bottom:34px}
+.tl-call.ok{background:var(--ph);color:var(--on-accent);border-color:var(--ph)}
+.tl-call.bad{background:var(--error);color:var(--on-error);border-color:var(--error)}
+/* 回溯箭头：从「最后才发现」指回出错的那一步 */
+.tl-bk{position:absolute;bottom:-14px;height:10px;border:1.5px solid var(--error);border-top:0;border-radius:0 0 8px 8px;opacity:0;transition:opacity .4s}
+.tl-bk.on{opacity:1}
+.tl-bk span{position:absolute;left:50%;top:100%;margin-left:var(--call-shift,0px);transform:translate(-50%,5px);padding:2px 8px;border-radius:5px;background:var(--error);color:var(--on-error);font:500 11px var(--mono);white-space:nowrap}
+.tl-b .tl-tr{margin-bottom:34px}
+.tl-lane{align-items:end}.tl-b .tl-lab{margin-bottom:38px}
+.tl-bk::before{content:"";position:absolute;left:-5px;top:-6px;border:4.5px solid transparent;border-bottom-color:var(--error)}
+.tl-ax{display:grid;grid-template-columns:var(--lab) minmax(0,1fr);gap:var(--tg);margin-top:4px;font:10.5px var(--mono);color:var(--fg3)}
+.tl-ax div{display:flex;justify-content:space-between}
+.tl-ov{position:absolute;top:calc(var(--tp) + 20px);bottom:calc(var(--tp) + 20px);left:calc(var(--tp) + var(--lab) + var(--tg));right:var(--tp);pointer-events:none}
+.tl-head{position:absolute;top:0;bottom:0;left:calc(var(--p,0) * 100%);width:1px;background:var(--ph);box-shadow:0 0 12px var(--ph);opacity:0;transition:opacity .3s}
+.tl-head.on{opacity:.9}
+.tl-head::after{content:attr(data-t);position:absolute;top:100%;left:50%;transform:translate(-50%,4px);padding:1px 6px;border-radius:4px;background:var(--ph);color:var(--on-accent);font:600 10px var(--mono);white-space:nowrap}
+/* 结论 */
+.tl-sum{margin-top:18px}
+.tl-sum h3{font:500 clamp(17px,1.8vw,21px)/1.5 var(--sans);color:var(--ink);letter-spacing:-.01em}
+.tl-sum h3 em{font-style:normal;color:var(--ph)}.tl-sum h3 i{font-style:normal;color:var(--error)}
+.tl-st{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;margin-top:14px;border:1px solid var(--line2);border-radius:12px;overflow:hidden;background:var(--line)}
+.tl-st div{padding:14px 16px;background:var(--bg2)}
+.tl-st small{display:block;font:11px var(--mono);color:var(--fg3);margin-bottom:6px}
+.tl-st p{display:flex;align-items:baseline;gap:8px;font:12px var(--mono);color:var(--fg3)}
+.tl-st p b{font:600 20px var(--mono);color:var(--ph)}
+.tl-st p+p b{color:var(--fg2)}
+.tl-lg{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:12px;font:11px var(--mono);color:var(--fg3)}
+.tl-lg span{display:inline-flex;align-items:center;gap:6px}
+.tl-lg i{display:inline-grid;place-items:center;width:16px;height:14px;border-radius:3px;font:600 9px var(--mono);font-style:normal}
 /* 物性表 */
 
 /* ==================== §05 合成路线（安装） ==================== */
@@ -402,7 +439,9 @@ section{position:relative;padding:150px var(--pad) 0}
 .sf-hd em{flex-basis:100%;font:normal 11px/1.5 var(--mono);color:var(--fg3)}
 .sf-b p{margin:10px 0 18px;font-size:14px;color:var(--fg2);flex:1}
 .sf-act{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+.sf-act-web{column-gap:8px}
 .btn.sm{height:38px;padding:0 14px;font-size:13px;border-radius:8px}
+.sf-act-web .btn.sm{padding-inline:10px}
 .lnk{font:12.5px var(--mono);color:var(--fg2);transition:color .2s}.lnk:hover{color:var(--ph)}
 /* 封面：每张卡一幅动态图 */
 .cv{position:relative;height:340px;border-bottom:1px solid var(--line);background:radial-gradient(ellipse at 50% 115%,rgba(var(--accent-rgb),.1),transparent 60%),var(--bg);overflow:hidden;isolation:isolate}
@@ -634,13 +673,19 @@ footer nav a:hover{color:var(--ph)}
   .op{width:100%;height:52px}
   .op small{top:auto;left:calc(50% + 30px)}
   .energy{display:none}
-  .iso{height:240px}
-  .iso-l{padding:14px 12px}
-  .iso-lab .cellm,.iso-lab span{display:none}
-  .iso-lab b{font-size:12px}
-  .iso-h button{width:44px;height:44px}
-  .iso-meta{gap:10px;font-size:11px}
-  .blocks{gap:3px}
+  .tl{--lab:0px;--tg:0px;--tp:14px}
+  .tl-lane{grid-template-columns:minmax(0,1fr);gap:8px;padding-top:6px}
+  .tl-lane+.tl-lane{padding-top:14px}
+  .tl-lab .cellm{width:34px;height:34px;font-size:14px}.tl-lab .cellm img{width:20px;height:20px}
+  .tl-lab b{font-size:14px}
+  .tl-tr{height:40px;gap:2px;margin-top:26px}
+  .tl-c{font-size:0;border-radius:3px}
+  .tl-call{font-size:10.5px;padding:3px 7px}
+  .tl-ax{grid-template-columns:minmax(0,1fr);gap:0}.tl-ax>span{display:none}
+  .tl-ov{display:none}
+  .tl-st{grid-template-columns:minmax(0,1fr)}
+  .tl-st div>span{display:flex;flex-wrap:wrap;gap:4px 18px}
+  .tl-st p b{font-size:18px}
   .syn{gap:20px}
   .flask-h{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:8px;overflow:visible}
   .flask-h button{height:auto;padding:6px 3px;font-size:11px;overflow-wrap:anywhere}
@@ -686,6 +731,7 @@ footer nav a:hover{color:var(--ph)}
   .btn.sm,.split .caret,.mini-ins .tabs button,.mini-ins .cp,.tasks button,.legend button,.flask-h button,.rx-steps button{min-height:44px}
   .split .caret{min-width:44px}
   .rx-ctl button{width:44px;height:44px}
+  .iso-play{min-height:44px}
   .lnk,footer nav a{display:inline-flex;align-items:center;min-height:44px}
   footer nav a{min-width:44px;justify-content:center}
   footer nav{gap:0 12px}
@@ -709,7 +755,6 @@ footer nav a:hover{color:var(--ph)}
 .anchor-alias{position:absolute;top:0}
 .light .p-ghost,.light .tui-ghost,.light .ide-gh{color:var(--fg2);background:none}
 .light .wm-t{background-image:linear-gradient(100deg,#42610f,#236e59,#42610f);color:transparent}
-.light .blk.b{background:linear-gradient(#dde5d6,#aebba7);border-color:var(--line3)}
 .code-copy{width:min(560px,calc(100% - 32px));margin:auto;padding:20px;border:1px solid var(--line3);border-radius:14px;background:var(--bg2);color:var(--ink)}
 .code-copy::backdrop{background:rgba(0,0,0,.55)}
 .code-copy textarea{display:block;width:100%;margin:12px 0;padding:10px;font:13px/1.5 var(--mono);background:var(--bg3);color:var(--ink);border:1px solid var(--line3);border-radius:8px}
@@ -725,7 +770,7 @@ footer nav a:hover{color:var(--ph)}
 <div class="frame" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
 <aside class="rail" id="rail" aria-label="主菜单">
   <button class="pill rail-close" id="railClose" aria-label="关闭菜单" type="button">×</button>
-  <a class="brand" href="#top"><img class="site-mark" src="assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>v5.2.9</em></a>
+  <a class="brand" href="#top"><img class="site-mark" src="assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>v5.2.10</em></a>
   <nav class="menu" id="menu">
     <a href="#surf"><i>[1]</i><span data-i="mn2">产品</span></a>
     <a href="#table" data-act="models"><i>[2]</i><span data-i="mn3">模型</span></a>
@@ -803,7 +848,7 @@ footer nav a:hover{color:var(--ph)}
       <div class="elem" id="elem">
         <div class="e-c e-tl"><b>21</b><small data-i="e1">种能力</small></div>
         <div class="e-sym" aria-hidden="true"><span data-flap-board>Ac</span></div>
-        <div class="e-c e-tr"><span class="e-version" data-flap-board>5.2.9</span><small data-i="e2">版本</small></div>
+        <div class="e-c e-tr"><span class="e-version" data-flap-board>5.2.10</span><small data-i="e2">版本</small></div>
         <div class="e-name">AtomCode</div>
         <div class="e-c e-bl">[Rs] 4g⁸<small data-i="e3">内核配置</small></div>
         <div class="e-c e-br">MIT<small data-i="e4">开源协议</small></div>
@@ -848,8 +893,8 @@ footer nav a:hover{color:var(--ph)}
       </div>
       <div class="sf-b">
         <div class="sf-hd"><span class="sf-z">Wb</span><h3 data-i="u.n2">WebUI · 桌面应用</h3><em>/webui · Chrome / Edge</em></div>
-        <p data-i="u.d2">电脑上先安装 AtomCode。在系统终端运行 <code>atomcode webui</code>，或在 AtomCode TUI 内输入 <code>/webui</code>。浏览器打开后，可通过 Chrome / Edge 安装为桌面应用。</p>
-        <div class="sf-act"><a class="btn btn-p sm" data-doc="webui" href="docs/zh/webui.html" data-i="u.a2">安装与启动</a><button class="lnk" data-copy="atomcode webui" data-i="u.l2">已安装？复制启动命令</button></div>
+        <p><span data-i="u.d2">有 Node.js 18+ 就能直接启动。在系统终端运行复制的命令，首次运行可能需要确认下载。WebUI 启动后会尝试打开浏览器，也可通过 Chrome / Edge 安装为桌面应用。</span> <a class="lnk" data-doc="webui" href="docs/zh/webui.html" data-i="u.guide2">使用指南 ↗</a></p>
+        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx &quot;@atomgit.com/atomcode@latest&quot; webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
       </div>
     </article>
     <article class="sf">
@@ -939,25 +984,27 @@ footer nav a:hover{color:var(--ph)}
   <header class="sh rv">
     <div class="sh-cell"><span>05</span><b>Is</b></div>
     <div><p class="eyebrow" data-i="i.eb">§05 · 工作流程</p><h2 data-i="i.h">同一个任务<span class="dim">，两种验证节奏</span></h2></div>
-    <p class="sh-meta">FIG.05 — workflow illustration</p>
+    <p class="sh-meta">FIG.05 — error timeline</p>
   </header>
   <div class="iso-wrap rv">
-    <div class="tasks" id="tasks"></div>
-    <div class="iso" id="isoBox">
-      <div class="iso-l iso-a">
-        <div class="iso-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
-        <div class="blocks" id="blkA"></div>
-        <div class="iso-ax"><span>t₀</span><span data-i="i.t">时间 →</span></div>
+    <div class="iso-top"><div class="tasks" id="tasks" role="tablist"></div><button class="iso-play" id="isoPlay" type="button">↻ <span data-i="i.play">重播</span></button></div>
+    <div id="isoPanel" role="tabpanel" tabindex="0">
+      <div class="tl" id="isoBox">
+        <div class="tl-lane tl-a">
+          <div class="tl-lab"><span class="cellm"><img src="assets/atomgit-mark.svg" alt=""></span><div><b>AtomCode</b><span data-i="i.a">小步快跑 · 每步验证</span></div></div>
+          <div class="tl-tr" id="trA"></div>
+        </div>
+        <div class="tl-lane tl-b">
+          <div class="tl-lab"><span class="cellm">B</span><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div></div>
+          <div class="tl-tr" id="trB"></div>
+        </div>
+        <div class="tl-ax"><span></span><div><span>t₀</span><span data-i="i.t">时间 →</span></div></div>
+        <div class="tl-ov" aria-hidden="true"><i class="tl-head" id="tlHead"></i></div>
       </div>
-      <div class="iso-l iso-b">
-        <div class="iso-lab"><div><b data-i="i.alt">集中修改</b><span data-i="i.b">集中修改 · 最后验证</span></div><span class="cellm"><sup>—</sup>B</span></div>
-        <div class="blocks" id="blkB"></div>
-        <div class="iso-ax"><span>t₀</span><span data-i="i.t2">时间 →</span></div>
-      </div>
-      <div class="iso-h"><button role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" id="isoKnob">⇆</button></div>
+      <div class="tl-sum" id="isoMeta" aria-live="polite"></div>
+      <div class="tl-lg" id="tlLg"></div>
+      <p class="compare-note" data-i="i.note">示意图：每格代表一个操作，同一任务里预设在同一步引入一个错误，用来对比两种节奏发现错误的时机。</p>
     </div>
-    <div class="iso-meta" id="isoMeta"></div>
-    <p class="compare-note" data-i="i.note">流程示意。步骤数与验证次数用于解释工作方式。</p>
   </div>
 </section>
 
@@ -1096,23 +1143,29 @@ function scramble(el,text,dur=520){
 }
 
 /* ==================== 安装命令 ==================== */
-const VERSION='v5.2.9';
+const VERSION='v5.2.10';
 const RELEASE_BASE='https://atomgit.com/atomgit_atomcode/atomcode/releases/download/'+VERSION;
 const SCRIPT_BASE='https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts';
 const invitePath=location.pathname.match(/^\/invite\/([A-Za-z0-9]{8})\/?$/);
 const inviteCandidate=new URLSearchParams(location.search).get('invite')||invitePath?.[1]||'';
 const INVITE=/^[A-Za-z0-9]{8}$/.test(inviteCandidate)?inviteCandidate:'';
 const binaryUrl=(arch,ext='')=>`${RELEASE_BASE}/atomcode-${VERSION}-${arch}${ext}${INVITE?'?invite='+encodeURIComponent(INVITE):''}`;
+const installPlatform=navigator.userAgentData?.platform||navigator.platform;
+const isWindows=installPlatform?/^Win/i.test(installPlatform):/\bWindows\b/i.test(navigator.userAgent);
+const windowsDownload=['Windows x64','windows-x64','.exe'];
 const DOWNLOADS=[
+  ...(isWindows?[windowsDownload]:[]),
   ['macOS · Apple Silicon','darwin-arm64'],['macOS · Intel','darwin-x64'],
   ['Linux x64','linux-x64'],['Linux arm64','linux-arm64'],
-  ['HarmonyOS PC','ohos-arm64'],['Windows x64','windows-x64','.exe'],
+  ['HarmonyOS PC','ohos-arm64'],
+  ...(!isWindows?[windowsDownload]:[]),
 ];
+const curlInstall={k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'};
+const npmInstall={k:'npm',cmd:'npm install -g "@atomgit.com/atomcode"',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}};
+const brewInstall={k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'};
+const powershellInstall={k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'};
 const INSTALL=[
- {k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'},
- {k:'npm',cmd:'npm install -g @atomgit.com/atomcode',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}},
- {k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'},
- {k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'},
+ ...(isWindows?[powershellInstall,npmInstall,curlInstall,brewInstall]:[curlInstall,npmInstall,brewInstall,powershellInstall]),
  {k:{zh:'源码',en:'source'},cmd:'git clone https://atomgit.com/atomgit_atomcode/atomcode.git\ncd atomcode\nnpm ci --prefix webui\nnpm run build --prefix webui\ncargo build --release -p atomcode',note:{zh:'需要 Rust 1.88+。仅使用终端可跳过 npm 命令；构建 WebUI 需要 Node.js 22.6+。',en:'Requires Rust 1.88+. Skip the npm commands for terminal-only use. WebUI builds require Node.js 22.6+.'}},
  {k:{zh:'二进制',en:'binary'},binary:true,cmd:'',note:{zh:'选择适合你的系统和 CPU 架构',en:'Choose your operating system and CPU architecture'}},
 ];
@@ -1125,7 +1178,7 @@ const T={
  s1:'01 Element',s2:'02 Surfaces',s3:'03 Table',s4:'04 Reaction',s5:'05 Workflow',s6:'06 Synthesis',s7:'07 Docs','hud.doc':'Docs',mn1:'Docs',mn2:'Product',mn3:'Models',mn5:'SkillHub',mn6:'Changelog','u.esc':'esc interrupt','u.ph':'Ask anything, / for commands, @ for context…','u.loc':'Local','u.gh':';  // Ac: prefix fixed ✓',
  'u.eb':'§02 · Surfaces','u.h':'One core<span class="dim">, four surfaces</span>','u.t0':'fix the login callback 404',
  'u.n1':'Terminal TUI','u.d1':'A terminal UI for your shell, editor terminal, or remote server.','u.a1':'Install AtomCode','u.l1':'Download packages →',
- 'u.n2':'WebUI · Desktop app','u.d2':'Install AtomCode on your computer first. Run <code>atomcode webui</code> in your shell or <code>/webui</code> inside AtomCode. Once the browser opens, you can install it as a desktop app from Chrome or Edge.','u.a2':'Install and launch','u.l2':'Already installed? Copy launch command','u.w1':'match the mock spacing','u.w2':'3 edits · tests pass ✓',
+ 'u.n2':'WebUI · Desktop app','u.d2':'Run the copied command in your terminal with Node.js 18+. The first run may ask you to confirm the download. WebUI tries to open your browser once it starts, and you can install it as a desktop app from Chrome or Edge.','u.guide2':'WebUI guide ↗','u.a2':'Copy npx','u.l2':'Copy CLI','u.w1':'match the mock spacing','u.w2':'3 edits · tests pass ✓',
  'u.n3':'Mobile','u.d3':'Install and run AtomCode on your computer. Enter <code>/webui</code> inside AtomCode, then scan the QR code in the terminal or the WebUI Remote Access panel with your phone. Keep AtomCode running on your computer.','u.a3':'Connect your phone','u.m1':'Launch on desktop · Scan on phone',
  'u.n4':'IDE plugins','u.d4':'Call AtomCode without leaving your editor, sharing the same models and config as the terminal.',
  'u.sync':'<code>/sync</code> keeps terminal, browser and phone on the same live session, reusing your local login, models and history',
@@ -1144,7 +1197,7 @@ const T={
  d1:'Series',d2:'Period · Group',
  'r.hint':'Keep scrolling — the reaction moves right','r.eb':'§04 · The reaction','r.h':'Small steps<span class="dim">, self-repair on failure</span>',
  'i.eb':'§05 · Workflow','i.h':'Same task<span class="dim">, two ways to verify changes</span>',
- 'i.a':'small steps · verify each','i.alt':'Batch edits','i.b':'batch edits · verify at end','i.note':'Illustrative workflows. Step and check counts describe the examples shown.','i.t':'time →','i.t2':'time →',
+ 'i.a':'small steps · verify each','i.alt':'Batch edits','i.b':'batch edits · verify at end','i.note':'Illustration: each cell is one operation. Both lanes introduce the same bug at the same step, to compare when each rhythm catches it.','i.play':'Replay','i.t':'time →','i.t2':'time →',
  'y.eb':'§06 · Synthesis route','y.h':'Three steps<span class="dim"> to your coding agent</span>',
  f1:'Run the installer',f1p:'Choose a command or package for your operating system',f2:'Configure a model',f2p:'Use <code>/login</code> in an official build to claim the free quota, or configure a model with <code>/provider</code>',f3:'Start coding',f3p:'<code>cd</code> into a project and run <code>atomcode</code>',
  'cta.t':'Run <code>/login</code> in AtomCode<br>to claim your free CodingPlan quota','cta.p':'You can also configure your own model and API key.','cta.b1':'Claim free quota →','cta.b2':'Read the docs',
@@ -1320,9 +1373,7 @@ pIn.addEventListener('keydown',e=>{
 });
 
 /* ==================== 安装选择（Hero / HUD / §05 共享） ==================== */
-const platform=navigator.userAgentData?.platform||navigator.platform;
-const defaultInstall=/^Win/i.test(platform)?3:0;
-let sel=defaultInstall;
+let sel=0;
 const downloadRow=$('#downloadRow');
 downloadRow.innerHTML=DOWNLOADS.map(([name,arch,ext])=>`<a href="${esc(binaryUrl(arch,ext))}"><span>${esc(name)}<small>${arch}</small></span><em>↓</em></a>`).join('');
 function pick(i){sel=i;renderInstall()}
@@ -1334,7 +1385,7 @@ function renderInstall(){
   $('#miniCp').hidden=m.binary;
   $('#hudCopy').hidden=m.binary;
   const downloadLabel=lang==='zh'?'选择平台下载':'Choose a platform to download';
-  $('#miniTabs').innerHTML=INSTALL.slice(0,4).map((x,i)=>`<button data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
+  $('#miniTabs').innerHTML=INSTALL.slice(0,4).map((x,i)=>`<button aria-pressed="${i===sel}" data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
   /* 折行断点放在 / 之后：URL 不在单词中间断开；复制仍走 INSTALL[sel].cmd，不受 wbr 影响 */
   $('#miniCmd').innerHTML=esc(m.binary?downloadLabel:m.cmd.split('\n')[0]).replace(/\//g,'/<wbr>');
   $('#synTabs').innerHTML=INSTALL.map((x,i)=>`<button aria-pressed="${i===sel}" data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
@@ -1359,7 +1410,7 @@ $('[data-downloads]').addEventListener('click',()=>{
   downloadRow.focus({preventScroll:true});
 });
 $$('.sf-act a[href="#install"],.hero-actions a[href="#install"]').forEach(link=>link.addEventListener('click',()=>{
-  pick(defaultInstall);$('#install').focus({preventScroll:true});
+  pick(0);$('#install').focus({preventScroll:true});
 }));
 $('#miniCp').onclick=$('#synCp').onclick=$('#hudCopy').onclick=()=>copy(INSTALL[sel].cmd);
 $('#vsBtn').onclick=()=>copy(VSCODE);
@@ -1553,29 +1604,132 @@ function rxScroll(){
   const pt=enLit.getPointAtLength(enLen*p);enDot.style.left=pt.x/10+'%';enDot.style.top=pt.y/1.2+'%';
 }
 
-/* ==================== §04 同位素：拖动分割对比 ==================== */
-const PERF=[[{zh:'简单编辑',en:'Simple edit'},3,3],[{zh:'模块重构',en:'Refactor'},7,6],[{zh:'启动开发服务器',en:'Dev server'},4,4],[{zh:'Bug 修复',en:'Bug fix'},5,5],[{zh:'复杂任务',en:'Complex task'},13,10]];
-
+/* ==================== §05 出错时间线 ==================== */
+/* 任务：[名称, 修改步数 N, 第 e 步引入错误] */
+/* 双语短句：LL(中文, 英文) */
+const LL=(zh,en)=>lang==='zh'?zh:en;
+const PERF=[[{zh:'简单编辑',en:'Simple edit'},3,2],[{zh:'模块重构',en:'Refactor'},7,3],[{zh:'启动开发服务器',en:'Dev server'},4,2],[{zh:'Bug 修复',en:'Bug fix'},5,2],[{zh:'复杂任务',en:'Complex task'},13,4]];
 let task=4;
-function renderIso(){
-  $('#tasks').innerHTML=PERF.map(([n],i)=>`<button data-t="${i}" class="${i===task?'on':''}">${esc(L(n))}</button>`).join('');
-  const [,a,c]=PERF[task];
-  // 小步：矮而均匀、每块带 ✓；一步到位：块更高更「重」，只在末尾验证
-  $('#blkA').innerHTML=Array.from({length:a},(_,i)=>`<div class="blk a" style="height:${30+((i*37)%5)*7}%;animation-delay:${i*40}ms"></div>`).join('');
-  $('#blkB').innerHTML=Array.from({length:c},(_,i)=>`<div class="blk b${i===c-1?' last':''}" style="height:${58+((i*53)%4)*11}%;animation-delay:${i*40}ms"></div>`).join('');
-  $('#isoMeta').innerHTML=lang==='zh'
-    ?`<div>Ac · <b>${a}</b> 步 · 验证 <b>${a}</b> 次</div><div>B · <b>${c}</b> 步 · 验证 <b>1</b> 次</div>`
-    :`<div>Ac · <b>${a}</b> steps · <b>${a}</b> checks</div><div>B · <b>${c}</b> steps · <b>1</b> check</div>`;
+/* 生成两条泳道的格子序列（每格一个时间单位）
+   AtomCode：改一步验一步，第 e 步验证失败 → 当场修 → 继续
+   集中修改：N 步一口气改完 → 最后验证失败 → 回溯第 e..N 步排查 → 修 → 再验证 */
+function isoPlan(N,e){
+  const A=[];
+  for(let i=1;i<=N;i++){A.push(i===e?{k:'er',g:'✗',call:['bad',LL(`第 ${e} 步 · 当场发现`,`step ${e} · caught now`)]}:{k:'ed',g:'✓'});if(i===e)A.push({k:'fx',g:'↻'})}
+  A[A.length-1]={...A[A.length-1],k:'dn',call:['ok dw',LL('完成','done')]};
+  const k=N-e+1,B=[];
+  for(let i=1;i<=N;i++)B.push({k:'bd',g:'',bad:i>=e});
+  B.push({k:'er',g:'✗',call:['bad',LL(`跑完 ${N} 步才发现`,`found after ${N} steps`)]});
+  for(let i=0;i<k;i++)B.push({k:'bt',g:'?'});
+  B.push({k:'fx',g:'↻'},{k:'dn',g:'✓',call:['ok',LL('完成','done')]});
+  return {A,B,k};
 }
-$('#tasks').addEventListener('click',e=>{const b=e.target.closest('button');if(b){task=+b.dataset.t;renderIso()}});
-const isoBox=$('#isoBox'),knob=$('#isoKnob');
-let split=50,drag=false;
-function setSplit(v){split=clamp(v,4,96);isoBox.style.setProperty('--s',split+'%');knob.setAttribute('aria-valuenow',Math.round(split))}
-const fromEv=e=>{const r=isoBox.getBoundingClientRect();setSplit((e.clientX-r.left)/r.width*100)};
-isoBox.addEventListener('pointerdown',e=>{drag=true;try{isoBox.setPointerCapture(e.pointerId)}catch(_){}fromEv(e)});
-isoBox.addEventListener('pointermove',e=>{if(drag)fromEv(e)});
-['pointerup','pointercancel'].forEach(t=>isoBox.addEventListener(t,()=>drag=false));
-knob.addEventListener('keydown',e=>{const d={ArrowLeft:-5,ArrowRight:5}[e.key];if(d){e.preventDefault();setSplit(split+d)}});
+const trA=$('#trA'),trB=$('#trB'),tlHead=$('#tlHead'),isoBox=$('#isoBox');
+const tasks=$('#tasks'),isoPanel=$('#isoPanel');
+tasks.innerHTML=PERF.map((_,i)=>`<button type="button" id="isoTask-${i}" role="tab" aria-controls="isoPanel"></button>`).join('');
+const taskTabs=$$('button',tasks);
+let plan=null,isoT=0,isoRaf=0,isoPlayed=false;
+function laneHTML(cells){
+  return cells.map(c=>`<div class="tl-c ${c.k}${c.bad?' bad-src':''}">${esc(c.g)}${c.call?`<span class="tl-call ${c.call[0]}">${esc(c.call[1])}</span>`:''}</div>`).join('');
+}
+const isoLabels=new ResizeObserver(()=>{
+  const box=isoBox.getBoundingClientRect();
+  for(const label of $$('.tl-call,.tl-bk span',isoBox)){
+    const anchor=label.parentElement.getBoundingClientRect();
+    const center=(anchor.left+anchor.right)/2;
+    const inset=8+label.getBoundingClientRect().width/2;
+    const shift=clamp(center,box.left+inset,box.right-inset)-center;
+    label.style.setProperty('--call-shift',shift+'px');
+  }
+});
+function renderIso(){
+  tasks.setAttribute('aria-label',LL('工作流程示例','Workflow examples'));
+  taskTabs.forEach((tab,i)=>{
+    const selected=i===task;
+    tab.textContent=L(PERF[i][0]);
+    tab.classList.toggle('on',selected);
+    tab.setAttribute('aria-selected',selected);
+    tab.tabIndex=selected?0:-1;
+  });
+  isoPanel.setAttribute('aria-labelledby',taskTabs[task].id);
+  const [,N,e]=PERF[task];plan=isoPlan(N,e);
+  const n=plan.B.length;isoBox.style.setProperty('--n',n);
+  trA.innerHTML=laneHTML(plan.A);trB.innerHTML=laneHTML(plan.B);
+  // 回溯箭头：从「最后验证失败」那格指回第 e 步
+  const bk=document.createElement('i');bk.className='tl-bk';bk.innerHTML=`<span>${esc(LL(`回溯 ${plan.k} 步排查`,`backtrack ${plan.k} steps`))}</span>`;bk.style.left=`calc(${(e-1)/n*100}% + ${100/n/2}%)`;bk.style.width=`${(N-e+1)/n*100}%`;trB.style.position='relative';trB.appendChild(bk);
+  isoLabels.disconnect();
+  isoLabels.observe(isoBox);
+  $$('.tl-call,.tl-bk span',isoBox).forEach(label=>isoLabels.observe(label));
+  const tA=plan.A.length,tB=n,fast=Math.round((1-tA/tB)*100);
+  $('#isoMeta').innerHTML=LL(
+    `<h3>同样在第 ${e} 步出错：<em>AtomCode 当场发现、修完继续</em>；集中修改要跑完 ${N} 步才发现，<i>再回溯 ${plan.k} 步排查</i>。</h3>`,
+    `<h3>Same bug at step ${e}: <em>AtomCode catches and fixes it on the spot</em>; batch edits only notice after all ${N} steps <i>and backtrack ${plan.k} steps</i>.</h3>`)+
+    `<div class="tl-st">
+      <div><small>${LL('第几个操作发现错误','Bug caught at operation')}</small><span><p><b>#${e}</b>AtomCode</p><p><b>#${N+1}</b>${LL('集中修改','Batch')}</p></span></div>
+      <div><small>${LL('需要排查的修改','Edits to inspect')}</small><span><p><b>1</b>AtomCode</p><p><b>${plan.k}</b>${LL('集中修改','Batch')}</p></span></div>
+      <div><small>${LL('完成所需操作','Operations to finish')}</small><span><p><b>${tA}</b>AtomCode · ${LL(`少 ${fast}%`,`${fast}% fewer`)}</p><p><b>${tB}</b>${LL('集中修改','Batch')}</p></span></div>
+    </div>`;
+  $('#tlLg').innerHTML=[['ed','✓',LL('修改 + 验证通过','edit + check passed')],['bd','',LL('修改（未验证）','edit (unchecked)')],['er','✗',LL('验证失败','check failed')],['bt','?',LL('回溯排查','backtrack')],['fx','↻',LL('修复','fix')]]
+    .map(([k,g,t])=>`<span><i class="tl-c on ${k}">${g}</i>${t}</span>`).join('');
+  isoDraw(isoT);
+}
+/* 一步结束时点亮对应格子，并同步更新时间标签。 */
+function isoDraw(t){
+  isoT=t;const n=plan.B.length;
+  const completed=Math.min(n,Math.floor(t));
+  const batchCaught=completed>=PERF[task][1]+1;
+  $$('.tl-c',trA).forEach((c,i)=>c.classList.toggle('on',i<completed));
+  $$('.tl-c',trB).forEach((c,i)=>{
+    c.classList.toggle('on',i<completed);
+    if(c.classList.contains('bad-src'))c.classList.toggle('bad',batchCaught);
+  });
+  $('.tl-bk',trB).classList.toggle('on',batchCaught);
+  tlHead.style.setProperty('--p',Math.min(1,t/n));tlHead.dataset.t='t'+completed;tlHead.classList.toggle('on',t>0&&t<=n);
+}
+/* 播放：每格 240ms，遇到「发现错误」的格子停顿一下 */
+function isoPlay(){
+  cancelAnimationFrame(isoRaf);isoPlayed=true;
+  const [,N,e]=PERF[task],n=plan.B.length;
+  if(reduce){isoRaf=0;isoDraw(n+1);return}
+  isoDraw(0);
+  const holds=[e,N+1];let t=0,last,holdUntil=0;
+  const step=ts=>{
+    t+=Math.max(0,ts-Math.max(last??ts,holdUntil))/240;
+    last=ts;
+    if(t>=holds[0]){
+      t=holds.shift();
+      holdUntil=ts+650;
+    }
+    isoDraw(t);
+    if(t<n+1)isoRaf=requestAnimationFrame(step);else{isoRaf=0;isoDraw(n+1)}
+  };
+  isoRaf=requestAnimationFrame(step);
+}
+function selectIsoTask(index){
+  task=index;
+  isoT=0;
+  renderIso();
+  isoPlay();
+}
+taskTabs.forEach((tab,i)=>{
+  tab.addEventListener('click',()=>selectIsoTask(i));
+  tab.addEventListener('keydown',event=>{
+    const last=taskTabs.length-1;
+    const next={
+      ArrowLeft:i===0?last:i-1,
+      ArrowRight:i===last?0:i+1,
+      Home:0,
+      End:last,
+    }[event.key];
+    if(next===undefined)return;
+    event.preventDefault();
+    selectIsoTask(next);
+    taskTabs[next].focus();
+  });
+});
+$('#isoPlay').addEventListener('click',isoPlay);
+/* 第一次滚到这里时自动播放 */
+new IntersectionObserver((es,o)=>{if(es[0].isIntersecting){o.disconnect();if(!isoPlayed)isoPlay()}},{threshold:.45}).observe(isoBox);
 
 /* ==================== §02 界面 / §07 文档 ==================== */
 // 文档目录与 atomcode.atomgit.com/docs 侧栏一致
@@ -1756,8 +1910,7 @@ addEventListener('keydown',e=>{
 
 /* ==================== 主题与语言 ==================== */
 const copyLabel=$('#copyLabel');
-const themeBtn=$('#themeBtn'),systemTheme=matchMedia('(prefers-color-scheme: light)');
-function savedTheme(){try{return localStorage.getItem('atomcode_theme')}catch{return null}}
+const themeBtn=$('#themeBtn');
 function renderTheme(){
   const light=document.documentElement.classList.contains('light');
   themeBtn.textContent=light?'☾':'☀';
@@ -1774,7 +1927,6 @@ themeBtn.onclick=()=>{
   try{localStorage.setItem('atomcode_theme',light?'light':'dark')}catch{}
   applyTheme(light);
 };
-systemTheme.addEventListener('change',e=>{if(!savedTheme())applyTheme(e.matches)});
 function applyLang(){
   const zh=lang==='zh';
   document.documentElement.lang=zh?'zh-CN':'en';
@@ -1787,7 +1939,6 @@ function applyLang(){
   renderTheme();
   palIn.placeholder=zh?'输入命令或元素符号，例如 undo、Ud、npm…':'Type a command or symbol — undo, Ud, npm…';
   pIn.setAttribute('aria-label',zh?'试着向 AtomCode 提问':'Try asking AtomCode');
-  knob.setAttribute('aria-label',zh?'拖动分割线对比':'Drag to compare');
   $('#rxPrev').setAttribute('aria-label',zh?'上一步':'Previous step');$('#rxNext').setAttribute('aria-label',zh?'下一步':'Next step');
   $$('[data-doc]').forEach(a=>a.href=docUrl(a.dataset.doc));
   menuBtn.setAttribute('aria-label',zh?'菜单':'Menu');
@@ -1811,6 +1962,10 @@ function updCoord(){
 }
 const secIO=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){curSec=e.target.dataset.s;updCoord()}}),{rootMargin:'-45% 0px -50% 0px'});
 $$('section[data-s]').forEach(s=>secIO.observe(s));
+const bottomHud=$$('.hud-bl,.hud-br');
+new IntersectionObserver(([entry])=>{
+  bottomHud.forEach(hud=>{hud.hidden=entry.isIntersecting});
+}).observe($('footer'));
 let sRaf=0;
 function onScroll(){
   if(sRaf)return;sRaf=requestAnimationFrame(()=>{sRaf=0;

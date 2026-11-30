@@ -331,7 +331,7 @@ struct Args {
     staged: bool,
     /// Explicit scope form. The legacy top-level `base` / `staged` fields remain accepted so
     /// resumed sessions and older `/review` prompts do not break.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "scope_arg")]
     scope: Option<ScopeArg>,
     /// Optional pathspec filter, applied after `--` so it cannot become a git option.
     #[serde(default)]
@@ -373,6 +373,25 @@ enum ScopeArg {
         #[serde(default = "default_head")]
         rev: String,
     },
+}
+
+/// The schema asks for `{"kind":"working_tree"}`; a weak model writes the bare
+/// `"working_tree"` for it, and in a background review that one malformed call
+/// ended the whole assignment. A bare kind means the object with only that
+/// kind, so `"range"` still fails for want of its `base`.
+fn scope_arg<'de, D>(deserializer: D) -> Result<Option<ScopeArg>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let scope = match Option::<serde_json::Value>::deserialize(deserializer)? {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::String(kind)) => json!({ "kind": kind }),
+        Some(scope) => scope,
+    };
+    serde_json::from_value(scope)
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 fn default_head() -> String {
@@ -1289,7 +1308,10 @@ fn delegated_task(args: &str, instructions: Option<&str>) -> String {
     };
     let options = serde_json::from_str::<serde_json::Value>(args).unwrap_or_default();
     let depth = options["depth"].as_str().unwrap_or("默认");
-    let scope = match options["scope"]["kind"].as_str() {
+    let kind = options["scope"]["kind"]
+        .as_str()
+        .or_else(|| options["scope"].as_str());
+    let scope = match kind {
         Some("staged") => "暂存区",
         Some("range") => options["scope"]["base"].as_str().unwrap_or("提交范围"),
         _ => "工作区改动",
@@ -1776,6 +1798,38 @@ mod tests {
                 .contains_key("_inline_command"),
             "the internal slash-command dispatch hint must not be exposed to models"
         );
+    }
+
+    /// The exact calls a background reviewer made, which ended its assignment
+    /// with "expected internally tagged enum ScopeArg".
+    #[test]
+    fn a_bare_scope_kind_reads_as_that_scope() {
+        let a: Args = serde_json::from_str(
+            r#"{"scope":"working_tree","depth":"deep","paths":["webui/src/i18n.ts"]}"#,
+        )
+        .expect("a bare kind must parse");
+        assert!(matches!(
+            a.review_scope().unwrap(),
+            ReviewScope::WorkingTree
+        ));
+        let a: Args = serde_json::from_str(r#"{"scope": "staged"}"#).unwrap();
+        assert!(matches!(a.review_scope().unwrap(), ReviewScope::Staged));
+        let a: Args = serde_json::from_str(r#"{"scope":"commit"}"#).unwrap();
+        assert!(matches!(a.review_scope().unwrap(), ReviewScope::Commit { rev } if rev == "HEAD"));
+        // The declared object form and an explicit null are unchanged.
+        let a: Args = serde_json::from_str(r#"{"scope":{"kind":"working_tree"}}"#).unwrap();
+        assert!(matches!(
+            a.review_scope().unwrap(),
+            ReviewScope::WorkingTree
+        ));
+        let a: Args = serde_json::from_str(r#"{"scope":null}"#).unwrap();
+        assert!(a.scope.is_none());
+        // A range has nothing to compare against without its base, and an
+        // unknown kind is still an error rather than a silent working-tree review.
+        assert!(serde_json::from_str::<Args>(r#"{"scope":"range"}"#).is_err());
+        assert!(serde_json::from_str::<Args>(r#"{"scope":"everything"}"#).is_err());
+        // The background task's title names the same scope.
+        assert!(delegated_task(r#"{"scope":"staged"}"#, None).starts_with("代码审查 · 暂存区"));
     }
 
     #[test]

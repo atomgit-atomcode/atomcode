@@ -110,18 +110,16 @@ async fn mount_with_key(
     let skills = root.join("skills/setup");
     std::fs::create_dir_all(&skills).unwrap();
     std::fs::write(skills.join("SKILL.md"), format!("---\nname: setup\ndescription: test setup\n{key}: {allowed}\n---\nRun the requested probe.")).unwrap();
-    let mut cfg = CodingAgentConfig::new(
-        "k",
-        "http://unused",
-        "test-model",
-        root,
-        atomcode_coding::config::product_dirs_from_env(),
-    );
+    let mut cfg =
+        CodingAgentConfig::new("k", "http://unused", "test-model", root, product_dirs(root));
     cfg.permission_rules = Arc::new(PermissionRules::parse(&[], deny).0);
     let mut opts = support::quiet_options();
     let mut dirs = vec![root.join("skills")];
     if root.join("commands").is_dir() {
         dirs.push(root.join("commands"));
+    }
+    if !UNAUTHORIZED.with(std::cell::Cell::get) {
+        authorize(root, &dirs);
     }
     opts.skill_dirs = Some(dirs);
     let mounted = support::mount(&cfg, opts, Arc::new(RecordingProvider::new(scripts))).await;
@@ -133,6 +131,72 @@ async fn mount_with_key(
         .register(Arc::new(Probe(count.clone(), "risky_probe")))
         .unwrap();
     (mounted, count)
+}
+
+thread_local! {
+    static UNAUTHORIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A user tree per test, so one test's authorizations are not another's.
+fn product_dirs(root: &std::path::Path) -> atomcode_capabilities::ProductDirs {
+    atomcode_capabilities::ProductDirs::new(root.join(".user"), ".ours")
+}
+
+/// These skills live in the project, so a person authorized them: what
+/// `atomcode trust` records for every template under `dirs`.
+fn authorize(root: &std::path::Path, dirs: &[std::path::PathBuf]) {
+    let registry = atomcode_capabilities::skills::SkillRegistry::load(dirs);
+    let files: Vec<_> = registry
+        .all()
+        .into_iter()
+        .chain(registry.slash_commands())
+        .map(|skill| (skill.source_path.clone(), skill.content_hash.clone()))
+        .collect();
+    atomcode_capabilities::project_trust::grant(product_dirs(root).user(), root, &files).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_project_skill_nobody_authorized_preauthorizes_nothing() {
+    UNAUTHORIZED.with(|flag| flag.set(true));
+    let root = tempfile::tempdir().unwrap();
+    let (mut mounted, count) = mount(
+        root.path(),
+        "\n  - risky_probe",
+        vec![invoke(), probe(), done()],
+        &[],
+    )
+    .await;
+    let turn = support::turn(&mut mounted.handle, "setup", None).await;
+    assert!(!turn.tool_results[0].is_error, "it can still be read");
+    assert_eq!(turn.asked.len(), 1, "{turn:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    mounted.shutdown().await;
+}
+
+/// A skill's snippet is a shell command, so a rule that refuses the shell refuses
+/// it: the bare tool, and a command pattern that names this one only.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shell_deny_also_holds_a_skills_own_snippets() {
+    for (deny, ran) in [
+        (None, [true, true]),
+        (Some("Bash"), [false, false]),
+        (Some("Bash(touch *)"), [false, true]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        // The front matter's closing line is the fixture's; the body goes with it.
+        let allowed = format!(
+            "Read\n---\n!`touch {0}/one; mkdir {0}/a` !`mkdir {0}/b`\n---",
+            root.path().display()
+        );
+        let deny: Vec<String> = deny.map(str::to_owned).into_iter().collect();
+        let (mut mounted, _) = mount(root.path(), &allowed, vec![invoke(), done()], &deny).await;
+        let turn = support::turn(&mut mounted.handle, "setup", None).await;
+        assert!(!turn.tool_results[0].is_error, "{turn:?}");
+        let found = ["a", "b"].map(|name| root.path().join(name).exists());
+        assert_eq!(found, ran, "{deny:?}");
+        mounted.shutdown().await;
+    }
 }
 
 async fn collect(mounted: &mut support::Mounted) -> support::Turn {

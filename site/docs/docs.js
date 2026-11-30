@@ -56,13 +56,20 @@ tocList.innerHTML=heads.map(h=>`<a href="#${esc(h.id)}" class="${h.tagName.toLow
 if(heads.length<2)toc.classList.add('empty');
 const tocA=$$('a',tocList);
 $('#toTop').onclick=()=>scrollTo({top:0,behavior:reduce?'auto':'smooth'});
-const prog=$('#prog');let raf=0;
+const prog=$('#prog');let raf=0,active=-1;
 function onScroll(){if(raf)return;raf=requestAnimationFrame(()=>{raf=0;
   const h=document.documentElement.scrollHeight-innerHeight;prog.style.transform=`scaleX(${h>0?Math.min(1,scrollY/h):0})`;
   let k=-1;const y=innerHeight*.28;heads.forEach((hd,i)=>{if(hd.getBoundingClientRect().top<y)k=i});
   if(k<0&&heads.length)k=0; /* 页面在首个标题之上时兜底高亮第一项，避免右栏目录全灭 */
-  tocA.forEach((a,i)=>a.classList.toggle('on',i===k));
-  const on=tocA[k];if(on){const r=on.getBoundingClientRect(),tr=toc.getBoundingClientRect();if(r.top<tr.top+40||r.bottom>tr.bottom-40)on.scrollIntoView({block:'nearest'})}
+  if(k===active)return;
+  tocA[active]?.classList.remove('on');
+  active=k;
+  const on=tocA[active];if(!on)return;
+  on.classList.add('on');
+  if(toc.scrollHeight<=toc.clientHeight)return;
+  const link=on.getBoundingClientRect(),panel=toc.getBoundingClientRect();
+  if(link.top<panel.top)toc.scrollTop+=link.top-panel.top;
+  else if(link.bottom>panel.bottom)toc.scrollTop+=link.bottom-panel.bottom;
 })}
 addEventListener('scroll',onScroll,{passive:true});onScroll();
 

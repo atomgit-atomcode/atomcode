@@ -264,8 +264,11 @@ fn mount_review_tools(
                                             // Each dir scanned for SKILL.md (directory skill) or <name>.md (single-file).
     let mut names: Vec<&str> = review_tool_names(no_web, mount_graph).to_vec();
     if !skill_dirs.is_empty() {
-        let skills = Arc::new(atomcode_capabilities::skills::SkillRegistry::load(
+        // Named by the person on the command line, so they may act.
+        let skills = Arc::new(atomcode_capabilities::skills::SkillRegistry::load_trusting(
             skill_dirs,
+            &[],
+            atomcode_capabilities::skills::SkillTrust::named(),
         ));
         atomcode_capabilities::skills::register_skill_tools(&mut reg, skills);
         names.extend_from_slice(atomcode_capabilities::skills::skill_tool_names());

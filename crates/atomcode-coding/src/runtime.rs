@@ -12618,6 +12618,22 @@ fn tree_inputs(
         &config.dirs,
         &config.working_dir,
     )?;
+    // A skill's shell snippet is a shell command: what the rules refuse the shell
+    // tool, they refuse here too.
+    if let Some(skills) = parts.skill_registry() {
+        let rules = permissions.rules.clone();
+        let sensitive = atomcode_capabilities::tools::SensitivePaths::of(&config.dirs);
+        let cwd = parts.shared_cwd.clone();
+        skills.registry.set_shell_deny(Arc::new(move |command| {
+            let Ok(cwd) = cwd.read() else {
+                return true;
+            };
+            let call = serde_json::json!({ "command": command }).to_string();
+            rules.denies_tool("bash")
+                || rules.decide(&sensitive, "bash", &call, &cwd)
+                    == atomcode_capabilities::tools::RuleDecision::Deny
+        }));
+    }
     let project_rules = crate::permission_settings::project_rule_store(
         parts.shared_cwd.clone(),
         config.working_dir.clone(),

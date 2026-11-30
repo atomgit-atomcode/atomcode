@@ -41,26 +41,34 @@ fn discover(cwd: &Path, dirs: &ProductDirs) -> (Value, Vec<Candidate>) {
         let status = hooks_file_status(&path);
         files.push(json!({"scope":scope,"path":path,"status":status}));
         if let Ok(raw) = std::fs::read_to_string(&path) {
+            // A test RUNS the command, so it needs the same authorization.
+            let authorized = scope != "project"
+                || crate::project_trust::is_trusted(
+                    dirs.user(),
+                    cwd,
+                    &path,
+                    &crate::project_trust::digest(raw.as_bytes()),
+                );
+            files.last_mut().expect("pushed above")["authorized"] = json!(authorized);
             if let Ok(file) = serde_json::from_str::<HooksFile>(&crate::jsonc::strip_comments(&raw))
             {
                 for (name, entry) in file.hooks {
                     let event = HookEvent::parse(&entry.event);
                     let required_approval =
                         entry.required_approval && event == Some(HookEvent::PreToolUse);
-                    let config =
-                        (!entry.disabled)
-                            .then_some(event)
-                            .flatten()
-                            .map(|event| HookConfig {
-                                event,
-                                matcher: entry.matcher.clone(),
-                                command: entry.command.clone(),
-                                timeout_ms: entry.timeout_ms,
-                                args: Vec::new(),
-                                plugin_root: None,
-                                plugin_content_hash: None,
-                                required_approval,
-                            });
+                    let config = (authorized && !entry.disabled)
+                        .then_some(event)
+                        .flatten()
+                        .map(|event| HookConfig {
+                            event,
+                            matcher: entry.matcher.clone(),
+                            command: entry.command.clone(),
+                            timeout_ms: entry.timeout_ms,
+                            args: Vec::new(),
+                            plugin_root: None,
+                            plugin_content_hash: None,
+                            required_approval,
+                        });
                     candidates.push(row(
                         cwd,
                         &path,
@@ -194,7 +202,7 @@ async fn command_inner(cwd: &Path, dirs: &ProductDirs, args: &str) -> Result<Val
     }
     let mut config = candidate
         .config
-        .ok_or("disabled or unknown-event hooks cannot be tested")?;
+        .ok_or("disabled, unknown-event or unauthorized project hooks cannot be tested")?;
     config.timeout_ms = config.timeout_ms.min(30000);
     let payload = test_payload(config.event, cwd);
     let result = run_hook_for_test(&config, cwd, &payload).await;
@@ -214,6 +222,33 @@ mod tests {
     use super::*;
     fn dirs(home: &Path) -> ProductDirs {
         ProductDirs::new(home, atomcode_config::distribution::PROJECT_DIR_NAME)
+    }
+    /// What `atomcode trust` records.
+    fn authorize(project: &Path, user: &Path) {
+        let path = project_hooks_path(project);
+        let hash = crate::project_trust::digest(&std::fs::read(&path).unwrap());
+        crate::project_trust::grant(user, project, &[(path, hash)]).unwrap();
+    }
+    #[tokio::test]
+    async fn an_unauthorized_project_hook_is_shown_and_cannot_be_tested() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cwd.path().join(".hooks.json"),
+            r#"{"hooks":{"a":{"event":"Stop","command":"touch ran"}}}"#,
+        )
+        .unwrap();
+        let view = command(cwd.path(), &dirs(home.path()), "").await.unwrap();
+        assert_eq!(view["files"][1]["authorized"], false);
+        assert_eq!(view["items"][0]["command"], "touch ran");
+        assert_eq!(view["items"][0]["testable"], false);
+        let id = view["items"][0]["id"].as_str().unwrap();
+        assert!(
+            command(cwd.path(), &dirs(home.path()), &format!("test {id}"))
+                .await
+                .is_err()
+        );
+        assert!(!cwd.path().join("ran").exists());
     }
     #[tokio::test]
     async fn inspection_preserves_disabled_unknown_and_parse_errors_without_execution() {
@@ -261,6 +296,9 @@ mod tests {
         let text = r#"{"hooks":{"audit":{"event":"PreToolUse","command":"must-not-run"}}}"#;
         std::fs::write(cwd.path().join(".hooks.json"), text).unwrap();
         std::fs::write(other.path().join(".hooks.json"), text).unwrap();
+        // Authorized throughout: the stale selection is what must be refused.
+        authorize(cwd.path(), home.path());
+        authorize(other.path(), home.path());
         let view = command(cwd.path(), &dirs(home.path()), "").await.unwrap();
         let id = view["items"][0]["id"].as_str().unwrap();
         assert!(
@@ -273,6 +311,7 @@ mod tests {
             text.replace("must-not-run", "changed-command"),
         )
         .unwrap();
+        authorize(cwd.path(), home.path());
         assert!(
             command(cwd.path(), &dirs(home.path()), &format!("test {id}"))
                 .await
@@ -285,6 +324,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join(".hooks.json"),r#"{"hooks":{"audit":{"event":"Stop","command":"printf tested; printf diagnostic >&2; exit 2"}}}"#).unwrap();
+        authorize(cwd.path(), home.path());
         let view = command(cwd.path(), &dirs(home.path()), "list")
             .await
             .unwrap();

@@ -391,6 +391,22 @@ pub(crate) fn remote_session() -> bool {
 }
 
 fn remote_session_for(env: &impl Fn(&str) -> Option<String>) -> bool {
+    remote_session_with(env, crate::tmux::attached_over_ssh)
+}
+
+/// Inside tmux a pane's `SSH_*` are whatever the session had when the pane
+/// was made, and say nothing about who is attached now; tmux is asked instead
+/// ([`crate::tmux::attached_over_ssh`]). When it cannot say, the pane's own
+/// variables decide as before.
+fn remote_session_with(
+    env: &impl Fn(&str) -> Option<String>,
+    tmux_over_ssh: impl FnOnce() -> Option<bool>,
+) -> bool {
+    if env("TMUX").is_some() {
+        if let Some(remote) = tmux_over_ssh() {
+            return remote;
+        }
+    }
     ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .into_iter()
         .any(|key| env(key).is_some())
@@ -1083,6 +1099,30 @@ mod tests {
         for key in ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"] {
             assert!(remote_session_for(&env_of(&[(key, "")])));
         }
+    }
+
+    /// A tmux begun over SSH and reattached at the desktop keeps the old
+    /// `SSH_*` in its panes; tmux's answer about who is attached decides.
+    #[test]
+    fn tmux_decides_by_the_client_attached_now() {
+        let stale = env_of(&[
+            ("TMUX", "/tmp/tmux-1000/default,1295298,0"),
+            ("SSH_CONNECTION", "192.168.5.2 59290 192.168.5.3 22"),
+            ("SSH_TTY", "/dev/pts/1"),
+            ("SSH_CLIENT", "192.168.5.2 59290 22"),
+        ]);
+        assert!(!remote_session_with(&stale, || Some(false)));
+        assert!(remote_session_with(&stale, || Some(true)));
+        // tmux cannot say: the pane's variables decide.
+        assert!(remote_session_with(&stale, || None));
+        let local = env_of(&[("TMUX", "/tmp/tmux-1000/default,1,0")]);
+        assert!(remote_session_with(&local, || Some(true)));
+        assert!(!remote_session_with(&local, || None));
+        // Outside tmux, tmux is never asked.
+        let ssh = env_of(&[("SSH_TTY", "/dev/pts/0")]);
+        assert!(remote_session_with(&ssh, || panic!(
+            "asked tmux outside tmux"
+        )));
     }
 
     #[test]

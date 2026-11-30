@@ -767,21 +767,12 @@ pub async fn ensure_headless_runtime(
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
     let runtime_config: CodingRuntimeConfig =
         crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
-    let (session_mode, initial_snapshot) = match requested_session_id {
-        Some(id) => {
-            let snapshot = load_snapshot(&working_dir, &id)?;
-            (
-                atomcode_coding::SessionMode::ExternalSnapshot {
-                    id,
-                    snapshot: snapshot.clone(),
-                },
-                snapshot,
-            )
-        }
-        None => (
-            atomcode_coding::SessionMode::Fresh,
-            SessionSnapshot::new(Vec::new()),
-        ),
+    let session_mode = match requested_session_id {
+        Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
+            snapshot: load_snapshot(&working_dir, &id)?,
+            id,
+        },
+        None => atomcode_coding::SessionMode::Fresh,
     };
     let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
         .await
@@ -790,40 +781,44 @@ pub async fn ensure_headless_runtime(
         handle,
         mut events,
         task,
-        session,
         ..
     } = runtime;
-    handle
-        .set_mode(mode)
-        .await
-        .map_err(|error| format!("failed to set live mode: {error}"))?;
+    let binding = async {
+        handle
+            .set_mode(mode)
+            .await
+            .map_err(|error| format!("failed to set live mode: {error}"))?;
 
-    // Wait for initial MCP tools to be published to the mounted kernel catalog
-    // before the first turn. Without this, a headless
-    // runtime created by `atomcode.exe webui` (which has no pre-existing
-    // CodingRuntime from the TUI) would start its first turn before background
-    // MCP connections complete, making MCP tools invisible to the agent even
-    // though `/mcp/status` shows them as connected.
-    // Timeout prevents a stalled MCP server from blocking the first message.
-    let session_id = session
-        .map(|session| session.id)
-        .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
-    let binding = bind_after_mcp_ready(
-        handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
-        || {
-            hub()
-                .bind_with_provider(
-                    session_id.clone(),
-                    working_dir.clone(),
-                    provider_name,
-                    provider_fingerprint,
-                    initial_snapshot,
-                    Arc::new(handle.clone()),
-                )
-                .map_err(|error| format!("live hub bind failed: {error:?}"))
-        },
-    )
-    .await?;
+        // Let the initial MCP catalog finish loading before admitting a turn.
+        bind_after_mcp_ready(
+            handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
+            || {
+                let mut view = handle.live_view().map_err(|error| error.to_string())?;
+                // SetMode has acknowledged this mode. Its observation can still
+                // be queued, and an unchanged mode produces no observation.
+                view.mode = mode;
+                hub()
+                    .bind_live_view(
+                        view,
+                        provider_name,
+                        provider_fingerprint,
+                        Arc::new(handle.clone()),
+                    )
+                    .map_err(|error| format!("live hub bind failed: {error:?}"))
+            },
+        )
+        .await
+    }
+    .await;
+    let binding = match binding {
+        Ok(binding) => binding,
+        Err(error) => {
+            if let Err(shutdown_error) = handle.shutdown().await {
+                tracing::warn!(%shutdown_error, "failed to stop an unbound live runtime");
+            }
+            return Err(error.into());
+        }
+    };
     let event_binding = binding.clone();
     let event_handle = handle.clone();
     tokio::spawn(async move {

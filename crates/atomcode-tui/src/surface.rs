@@ -2060,13 +2060,11 @@ fn read_clipboard_text() -> Option<String> {
 /// Hand the text to whatever this machine uses for a clipboard. `true` when one
 /// of them took it — which is the only part of a copy that can be confirmed.
 ///
-/// Skipped over ssh: the helper would put it on the *server's* clipboard, which
-/// is not the one anybody is looking at. There OSC 52 is the only thing that
-/// can work, and it is already on its way — and nothing can be confirmed.
+/// Never over ssh — the caller has decided that already: the helper would put
+/// it on the *server's* clipboard, which is not the one anybody is looking at.
+/// There OSC 52 is the only thing that can work, and it is already on its way
+/// — and nothing can be confirmed.
 fn local_clipboard(text: &str) -> bool {
-    if crate::caps::remote_session() {
-        return false;
-    }
     #[cfg(windows)]
     let _guard = windows_clipboard_guard();
     // Windows: the clipboard API itself, in UTF-16. `clip.exe` reads its input
@@ -2713,15 +2711,18 @@ impl Surface for Terminal {
             return Copied::HandedOver;
         }
         // Both paths, because either can be unavailable and they fail
-        // differently. OSC 52 crosses ssh and tmux, but the terminal may refuse
-        // it — iTerm2 ships with clipboard access *off* and the refusal is
+        // differently. OSC 52 crosses ssh (and tmux, handed to tmux itself),
+        // but the terminal may refuse it — iTerm2 ships with clipboard access *off* and the refusal is
         // silent, which is a copy that looks like it worked. A local helper
         // always works locally and is the wrong machine over ssh. Doing both
         // means the copy lands whichever of those is true; writing the same
         // text to the same clipboard twice costs nothing.
-        let terminal_result = send_clipboard(std::io::stdout().lock(), text);
+        let terminal_result = send_to_terminal(text);
+        // Decided once: in tmux it is a question to the server, and the same
+        // copy must not take the local road on one answer and not the next.
+        let remote = self.remote_clipboard();
         #[cfg(target_os = "linux")]
-        if !crate::caps::remote_session() {
+        if !remote {
             // GNOME does not expose the data-control protocol used by native
             // Wayland clipboard libraries. wl-copy also supports its regular
             // data-device protocol; prefer it over the XWayland bridge.
@@ -2746,7 +2747,7 @@ impl Surface for Terminal {
                 terminal_result.err().unwrap_or(Copied::LocalUnavailable)
             };
         }
-        if self.remote_clipboard() {
+        if remote {
             return terminal_result.err().unwrap_or(Copied::RemoteHandedOver);
         }
         // 这一句是唯一能确认的那一半 —— OSC 52 写出去了不等于终端收下了。
@@ -2860,6 +2861,25 @@ impl Copied {
 
 /// Bound only the terminal payload; native clipboard writes keep the full text.
 const OSC52_MAX_RAW_BYTES: usize = 100_000;
+
+/// The terminal half of a copy. Inside tmux an application's OSC 52 is dropped
+/// under the default `set-clipboard external`, so the text is handed to tmux
+/// (`load-buffer -w`, tmux 3.2+) to forward as its own copy, to every client
+/// that can take one; when tmux cannot, the escape goes out directly, which
+/// `set-clipboard on` still accepts.
+fn send_to_terminal(text: &str) -> Result<(), Copied> {
+    if text.len() > OSC52_MAX_RAW_BYTES {
+        return Err(Copied::TooLarge);
+    }
+    let mut forwarded = false;
+    for client in crate::tmux::clipboard_clients() {
+        forwarded |= clipboard_helper("tmux", &["load-buffer", "-w", "-t", &client, "-"], text);
+    }
+    if forwarded {
+        return Ok(());
+    }
+    send_clipboard(std::io::stdout().lock(), text)
+}
 
 fn send_clipboard(mut out: impl std::io::Write, text: &str) -> Result<(), Copied> {
     if text.len() > OSC52_MAX_RAW_BYTES {

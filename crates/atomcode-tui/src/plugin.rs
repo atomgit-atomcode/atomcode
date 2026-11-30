@@ -3831,7 +3831,7 @@ impl UserInterface for Tui {
                     }
                 }
                 Wake::Input(Input::Paste(text)) if self.host.providers_open() => {
-                    stale |= self.host.providers_paste(&text);
+                    stale |= self.host.providers_paste(&zeroize::Zeroizing::new(text));
                 }
                 // And a paste while the plugins panel is up: a marketplace
                 // address is exactly the thing that arrives by paste, and
@@ -4029,6 +4029,17 @@ impl UserInterface for Tui {
                             {
                                 self.copy_text(url, t(Msg::CopiedSelection).into_owned());
                             }
+                        }
+                        // 先不配:收起这一屏,回到平常的输入框。没有模型时那里本来
+                        // 就会说清楚(`unready`),欢迎区列的 /login、/provider 也
+                        // 从这一刻起打得进去。
+                        (Key::Esc, Mods::NONE) if !setup.signing_in() => {
+                            setup.ready();
+                            self.host
+                                .moment
+                                .write()
+                                .expect("moment poisoned")
+                                .model_setup_required = false;
                         }
                         (key, Mods::NONE) if !setup.signing_in() => {
                             let choice = match key {
@@ -4807,6 +4818,23 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_providers_key(&self, press: crate::surface::KeyPress) -> bool {
+        use crate::surface::{Key, Mods};
+        if matches!(
+            (press.key, press.mods),
+            (
+                Key::Char('v' | 'V'),
+                Mods {
+                    ctrl: true,
+                    alt: false,
+                    cmd: false,
+                    ..
+                }
+            )
+        ) && self.host.provider_form_open()
+        {
+            self.paste_clipboard_text(&self.client);
+            return true;
+        }
         // Only a form's write is put back when it fails, so the person need not
         // type it again. An add from a detail page keeps its failure on its own
         // row instead: putting back the panel as it stood before the press
@@ -9575,11 +9603,14 @@ impl Tui {
                 return false;
             }
             Action::AttachImage => {
+                // The clipboard is read with the moment unlocked: a read copies
+                // a picture's pixels out and encodes them, and the background
+                // look and every agent event wait on this lock meanwhile.
+                drop(m);
                 // Ctrl+V is a paste attempt, not evidence of an image. SSH has
                 // no access to the client's clipboard; keep this guidance on
                 // the replaceable tip row instead of appending red errors.
                 if self.surface.remote_clipboard() {
-                    drop(m);
                     return self.paste_clipboard_text(client);
                 }
                 // Read first, mutate second: a clipboard with no image in it
@@ -9592,7 +9623,6 @@ impl Tui {
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
                 let Some(image) = self.surface.clipboard_image() else {
-                    drop(m);
                     if self
                         .surface
                         .clipboard_text()
@@ -9610,7 +9640,6 @@ impl Tui {
                 // has the runtime caption the image (a configured or auto-detected
                 // VL helper) or report on send that it could not.
                 if let Err(reason) = images_reach_the_model(client) {
-                    drop(m);
                     self.say_refused(&reason);
                     return false;
                 }
@@ -9618,10 +9647,14 @@ impl Tui {
                 // picture: the look on the next keystroke has to recognize what
                 // was just taken instead of reading it as a new one.
                 let mark = self.surface.clipboard_image_mark();
+                let mut m = self.host.moment.write().expect("moment poisoned");
                 m.insert_image(image);
                 // The offer is answered.
                 m.clip.taken(mark);
                 m.clipboard_hint = false;
+                drop(m);
+                self.refresh_menu();
+                return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
             // attaches; anything else goes in as text — and which it is is
@@ -11338,10 +11371,13 @@ impl Tui {
             return false;
         };
         if self.host.secret_waiting() {
-            use zeroize::Zeroize;
-            let mut text = text;
+            let text = zeroize::Zeroizing::new(text);
             self.host.secret_paste(&text);
-            text.zeroize();
+            return false;
+        }
+        if self.host.providers_open() {
+            let text = zeroize::Zeroizing::new(text);
+            self.host.providers_paste(&text);
             return false;
         }
         self.act(Action::Paste(text), client)
@@ -16007,7 +16043,9 @@ mod provider_probe_tests {
         let (host, tui, mut woken) = screen_with(port.clone());
         open_connect(&host, &port);
         tui.run_providers_key(KeyPress::plain(Key::Enter)); // the unconfigured offer
-        assert!(host.providers_paste("sk-private"));
+        tui.surface.copy("sk-private\r\n");
+        assert!(tui.run_providers_key(KeyPress::ctrl('v')));
+        assert!(host.moment.read().unwrap().input.is_empty());
         tui.run_providers_key(KeyPress::plain(Key::Enter)); // save the connection
         assert!(port.saved.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(

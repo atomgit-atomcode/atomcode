@@ -36,7 +36,7 @@ def read_version():
         with open(os.path.join(ROOT, 'package.json'), encoding='utf-8') as f:
             return 'v' + json.load(f)['version']
     except Exception:
-        return 'v5.2.9'
+        return 'v5.2.10'
 
 
 VERSION = read_version()
@@ -211,11 +211,11 @@ def read_releases(filename):
 def changelog_page(lang, zh_releases, en_releases):
     zh = lang == 'zh'
     title = '更新日志' if zh else 'Changelog'
-    desc = '按版本查看 AtomCode 的新功能、修复和关联议题。' if zh else 'Browse AtomCode features, fixes and related issues by release.'
+    desc = '按版本查看 AtomCode 的新功能、修复和关联Issues。' if zh else 'Browse AtomCode features, fixes and related issues by release.'
     versions = sorted(zh_releases.keys() | en_releases.keys(),
                       key=lambda version: tuple(map(int, version[1:].split('.'))), reverse=True)
     jump = '按版本浏览' if zh else 'Browse by version'
-    issues_label = '关联议题' if zh else 'Related issues'
+    issues_label = '关联Issues' if zh else 'Related issues'
     source_label = '查看发行版和安装包' if zh else 'View releases and downloads'
     links = ''.join(f'<li><a href="#{v}">{v}</a></li>' for v in versions)
     body = [

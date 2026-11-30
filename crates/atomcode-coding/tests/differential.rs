@@ -3384,6 +3384,13 @@ async fn a_users_hook_can_refuse_a_tool_on_both_engines() {
     let dir = scratch("cc-hooks-onharness");
     seed(&dir);
     seed_hooks(&dir, &deny_read_file());
+    // A user tree of its own: authorizing must not write into the real one.
+    let user = tempfile::tempdir().expect("user tree");
+    let hooks = dir.join(".hooks.json");
+    let hash = atomcode_capabilities::project_trust::digest(&std::fs::read(&hooks).expect("hooks"));
+    atomcode_capabilities::project_trust::grant(user.path(), &dir, &[(hooks, hash)])
+        .expect("authorize");
+    let dirs = atomcode_capabilities::ProductDirs::new(user.path(), ".ours");
     let script = || {
         Script::new(&[
             Reply::call("c1", "read_file", r#"{"file_path":"a.rs"}"#),
@@ -3400,7 +3407,7 @@ async fn a_users_hook_can_refuse_a_tool_on_both_engines() {
     );
     let (handle, mut app) = atomcode_coding::on_harness::mount(
         &dir,
-        &atomcode_coding::config::product_dirs_from_env(),
+        &dirs,
         atomcode_coding::on_harness::Presence::Attended,
         script(),
         &[

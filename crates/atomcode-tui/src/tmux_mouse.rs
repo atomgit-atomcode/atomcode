@@ -3,7 +3,12 @@
 
 pub(crate) fn disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| disabled_for(|key| std::env::var(key).ok(), query))
+    *DISABLED.get_or_init(|| {
+        disabled_for(
+            |key| std::env::var(key).ok(),
+            |args| crate::tmux::query(args, 32),
+        )
+    })
 }
 
 fn disabled_for(
@@ -20,40 +25,6 @@ fn disabled_for(
     }
     args.push("#{mouse}");
     query(&args).is_some_and(|answer| matches!(answer.trim(), "0" | "off"))
-}
-
-fn query(args: &[&str]) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let mut output = tempfile::tempfile().ok()?;
-    let mut child = Command::new("tmux")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(output.try_clone().ok()?))
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + Duration::from_millis(150);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    if output.metadata().ok()?.len() > 32 {
-        return None;
-    }
-    output.seek(SeekFrom::Start(0)).ok()?;
-    let mut answer = String::new();
-    output.take(32).read_to_string(&mut answer).ok()?;
-    Some(answer)
 }
 
 #[cfg(test)]

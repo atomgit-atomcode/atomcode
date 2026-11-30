@@ -300,7 +300,7 @@
   <a class="hdr-logo" href="/index.html">
     <img src="https://cdn-news.gitcode.com/news/logo_1794046182088.png" alt="AtomCode">
     <span>AtomCode</span>
-    <span class="ver" id="verBadge" title="当前版本" data-i18n-title="brand.version.title">v5.2.9</span>
+    <span class="ver" id="verBadge" title="当前版本" data-i18n-title="brand.version.title">v5.2.10</span>
   </a>
   <nav class="hdr-nav" id="hdrNav">
     <a href="/index.html#features" data-i18n="nav.features">功能</a>
@@ -1022,7 +1022,7 @@ function normalizeRate(value, devices, active) {
     if(announce) showToast(t(light?'toast.theme.light':'toast.theme.dark'));
   }
   let saved='dark';
-  try{saved=localStorage.getItem('atomcode_theme')||(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark')}catch(e){}
+  try{saved=localStorage.getItem('atomcode_theme')||'dark'}catch(e){}  // 默认深色
   apply(saved,false);
   btn.addEventListener('click',()=>{apply(html.classList.contains('light')?'dark':'light',true);});
 })();

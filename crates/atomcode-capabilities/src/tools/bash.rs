@@ -532,7 +532,12 @@ fn shell_tool_description(
              editors (vim/nano), pagers (less/more), or full-screen/monitor programs \
              (top/htop, the mysql/psql prompt) — they can't receive input and just block \
              until the timeout. Run the work non-interactively instead: `python3 -c '…'` \
-             (or a script file), `git --no-pager …`, `mysql -e '…'`."
+             (or a script file), `git --no-pager …`, `mysql -e '…'`.\n\
+             Git commits are reviewed against the index as it stands, so run `git commit` as \
+             its own call, with nothing chained before or after it (`git add … && git commit`, \
+             `cd … && git commit`, `git commit … && git push` are refused before running). \
+             Stage explicit paths first (`git add a b`, optionally `&& git diff --cached \
+             --stat`), then commit in a separate call; use `git -C <dir>` instead of `cd`."
         };
     }
     macro_rules! cmd_suffix {
@@ -5127,6 +5132,31 @@ mod tests {
                 "desc must warn off REPLs (win={win},bash={bash},askpass={askpass}): {d}"
             );
         }
+    }
+
+    // The Git index review refuses `git add … && git commit …` before running it. A model
+    // that is not told so writes that chain on nearly every commit and pays a refused call.
+    // The shapes the description recommends must be the ones the review lets through.
+    #[test]
+    fn description_says_a_commit_runs_on_its_own() {
+        use super::super::git_index::classify;
+        for (win, bash, askpass) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let d = shell_tool_description(win, bash, askpass, false);
+            assert!(
+                d.contains("run `git commit` as its own call"),
+                "desc must say a commit runs alone (win={win},bash={bash},askpass={askpass}): {d}"
+            );
+        }
+        assert!(classify("git add a.md b.md && git commit -m docs").is_err());
+        assert!(classify("git commit -m docs && git push").is_err());
+        assert!(classify("git add a.md b.md && git diff --cached --stat").is_ok());
+        assert!(classify("git commit -m docs").is_ok());
+        assert!(classify("git -C sub commit -m docs").is_ok());
     }
 
     // On Windows the description must explicitly tell the model it runs via
