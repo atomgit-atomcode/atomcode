@@ -943,7 +943,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 // job is gone — the session has nothing to do with it.
                 Err(HostError::NotFound) => Outcome::Refused(
                     t_verbatim(Msg::WorkNoSuchJob {
-                        job_id: &crate::text::for_buffer(job_id),
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
                     })
                     .into_owned(),
                 ),
@@ -982,7 +984,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 ),
                 Err(HostError::NotFound) => Outcome::Refused(
                     t_verbatim(Msg::WorkNoSuchJob {
-                        job_id: &crate::text::for_buffer(job_id),
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
                     })
                     .into_owned(),
                 ),
