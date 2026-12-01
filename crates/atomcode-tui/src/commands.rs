@@ -1374,11 +1374,17 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 /// **Which of `t` and `t_verbatim` a branch uses depends on the value, not
 /// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
 /// and the like — so it is right for a sentence the build wrote and for
-/// values the build made up (`Busy`'s reason is this build's own wording;
-/// `ProviderUnavailable`'s is a variant name). `t_verbatim` leaves them
-/// alone, so it is right for text that came from outside: a job id, a
-/// session id, a command, a title somebody typed. An id that came back
-/// with `{user_dir}` filled in would be one the screen had renamed.
+/// values the build made up (`Busy`'s reason is this build's own wording).
+/// `t_verbatim` leaves them alone, so it is right for text that came from
+/// outside: a job id, a session id, a command, a title somebody typed. An id
+/// that came back with `{user_dir}` filled in would be one the screen had
+/// renamed.
+///
+/// **`ProviderUnavailable` is not a precedent.** Its branch still speaks
+/// `{reason:?}` — a variant name, a Debug form — because no localized sentence
+/// exists for those reasons yet. That branch is one of the leftovers this
+/// function exists to remove, not an example of how to put a value on screen;
+/// do not copy it when adding a branch.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
