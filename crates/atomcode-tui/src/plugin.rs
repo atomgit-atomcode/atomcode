@@ -6187,10 +6187,17 @@ impl Tui {
         let host = self.host.clone();
         let wake = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
-            let mark = tokio::task::spawn_blocking(move || surface.clipboard_image_mark())
+            let reader = surface.clone();
+            let mark = tokio::task::spawn_blocking(move || reader.clipboard_image_mark())
                 .await
                 .ok()
                 .flatten();
+            // Nobody answered, which is not "the clipboard is empty": recording
+            // it as empty would forget the picture already seen and offer it
+            // again as new once the clipboard answers.
+            if mark.is_none() && surface.clipboard_unresponsive() {
+                return;
+            }
             let showing = {
                 let mut m = host.moment.write().expect("moment poisoned");
                 let at = std::time::Instant::now();
@@ -9777,7 +9784,7 @@ impl Tui {
                         m.clip.taken(mark);
                         m.clipboard_hint = false;
                     }
-                } else if text.trim().is_empty() && self.surface.clipboard_unresponsive() {
+                } else if text.is_empty() && self.surface.clipboard_unresponsive() {
                     // The empty paste was a picture's door and the picture's
                     // owner never answered: say so, rather than nothing at all.
                     self.say_refused(&t(Msg::ClipboardUnresponsive));
@@ -18492,6 +18499,10 @@ mod paste_habit_tests {
             );
         }
         assert_eq!(host.moment.read().unwrap().input, "draft");
+        // Whitespace the terminal pasted is the person's text, not the
+        // picture's door: it goes in even while the clipboard is not answering.
+        assert!(!tui.act(Action::Paste("  ".into()), &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "draft  ");
 
         // Once it answers again, the same gestures paste as before.
         headless.set_clipboard_unresponsive(false);

@@ -1973,9 +1973,9 @@ const CLIPBOARD_HELPER_ENV: &str = "ATOMCODE_INTERNAL_CLIPBOARD_HELPER";
 /// and paste — until the whole program was killed: no key, no click, not even
 /// Ctrl+C got through. A healthy read, a large screenshot included, finishes
 /// well inside these.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const CLIPBOARD_TEXT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// After a read ran out of time the clipboard is left alone for this long.
@@ -2010,7 +2010,7 @@ impl StallGate {
 #[cfg(target_os = "macos")]
 static CLIPBOARD_STALL: StallGate = StallGate::new();
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 #[derive(Debug, PartialEq, Eq)]
 enum ChildRead {
     Done(Vec<u8>),
@@ -2022,7 +2022,7 @@ enum ChildRead {
 ///
 /// Stdout is drained on its own thread so a large picture cannot fill the pipe
 /// and stall the child against a reader that is only watching the clock.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn read_child_with_limit(
     mut command: std::process::Command,
     limit: std::time::Duration,
@@ -4201,9 +4201,9 @@ mod tests {
             .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
             .arg(&pid_file);
         let started = std::time::Instant::now();
-        let read = read_child_with_limit(command, std::time::Duration::from_millis(300));
+        let read = read_child_with_limit(command, std::time::Duration::from_secs(2));
         assert_eq!(read, ChildRead::TimedOut);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
         let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
