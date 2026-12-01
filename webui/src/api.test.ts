@@ -471,9 +471,41 @@ test('streamChat rejects a clean EOF without an authoritative terminal', async (
     const events: unknown[] = [];
     await assert.rejects(
       () => streamChat({ message: 'hello' }, (event) => events.push(event)),
-      /ended before an authoritative terminal/i,
+      { name: 'ApiStreamInterruptedError' },
     );
     assert.deepEqual(events, [{ type: 'text', content: 'partial' }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamChat counts SSE keepalives and rejects a silently stalled response', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalFetch = globalThis.fetch;
+  const { streamChat } = await import('./api.ts');
+  const { readable, writable } = new TransformStream<Uint8Array>();
+  const writer = writable.getWriter();
+  let streamSignal: AbortSignal | undefined;
+  globalThis.fetch = async (_url, init) => {
+    streamSignal = init?.signal ?? undefined;
+    streamSignal?.addEventListener('abort', () => { void writer.abort(streamSignal?.reason); }, { once: true });
+    return new Response(readable);
+  };
+
+  try {
+    const events: unknown[] = [];
+    const pending = streamChat({ message: 'hello' }, event => events.push(event));
+    const failure = assert.rejects(pending, { name: 'ApiStreamInterruptedError' });
+    const encoder = new TextEncoder();
+    await writer.write(encoder.encode('data: {"type":"text","content":"partial"}\n\n'));
+    t.mock.timers.tick(30000);
+    await writer.write(encoder.encode(': ping\n\n'));
+    t.mock.timers.tick(44999);
+    assert.equal(streamSignal?.aborted, false);
+    t.mock.timers.tick(1);
+    await failure;
+    assert.deepEqual(events, [{ type: 'text', content: 'partial' }]);
+    assert.equal(readable.locked, false);
   } finally {
     globalThis.fetch = originalFetch;
   }

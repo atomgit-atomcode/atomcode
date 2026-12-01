@@ -39,6 +39,48 @@ pub fn t_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
     substitute_placeholders(raw)
 }
 
+/// Split a user message into what the person typed and the VL caption the
+/// runtime folded in, when there is one. `None` for an ordinary message.
+///
+/// Locale-robust: the marker's fixed parts are read from the very i18n string
+/// that wrote it ([`Msg::VisionRecognised`]), so a translated marker still
+/// splits — there is no hardcoded `[图片内容` prefix to drift.
+///
+/// It lives here, beside the sentence it parses, because a host translating a
+/// stored prompt into display text needs it and a front end's `content` module
+/// is not something a host should have to depend on.
+#[allow(
+    clippy::string_slice,
+    reason = "`start` is an `rfind(pre)` on `text`, and `start + pre.len()` is the end of that same match: both char boundaries"
+)]
+pub fn split_vl_caption(text: &str) -> Option<(String, String, String)> {
+    const MODEL: &str = "\u{1}";
+    const BODY: &str = "\u{2}";
+    let tmpl = t(Msg::VisionRecognised {
+        model: MODEL,
+        text: BODY,
+    })
+    .into_owned();
+    let (pre, rest) = tmpl.split_once(MODEL)?;
+    let (mid, suf) = rest.split_once(BODY)?;
+    // A marker with no fixed prefix or separator could match anything.
+    if pre.is_empty() || mid.is_empty() {
+        return None;
+    }
+    // `rfind`, not `find`: the runtime APPENDS the marker to the end of the
+    // message, so the last occurrence is the real one — a person who typed the
+    // prefix themselves earlier does not steal the split.
+    let start = text.rfind(pre)?;
+    let after_pre = &text[start + pre.len()..];
+    let (model, after_model) = after_pre.split_once(mid)?;
+    let caption = after_model.strip_suffix(suf).unwrap_or(after_model);
+    Some((
+        text[..start].trim_end().to_string(),
+        model.to_string(),
+        caption.to_string(),
+    ))
+}
+
 /// Format the localized marker shown after a committed compaction.
 pub fn format_compaction_mark(
     removed_messages: usize,

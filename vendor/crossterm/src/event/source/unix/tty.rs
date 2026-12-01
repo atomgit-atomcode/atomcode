@@ -144,6 +144,11 @@ impl EventSource for UnixInternalEventSource {
                 }
                 Ok(_) => (),
             };
+            if fds[0].revents & POLLIN == 0 {
+                // The tty had nothing this time round: only now may an
+                // unterminated paste give up waiting for its end marker.
+                self.parser.idle();
+            }
             if fds[0].revents & POLLIN != 0 {
                 // The tty may be blocking with VMIN=1. Poll again before
                 // another read, even if this read only completed part of OSC.

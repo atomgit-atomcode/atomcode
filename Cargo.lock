@@ -338,6 +338,7 @@ dependencies = [
  "atomcode-kernel",
  "atomcode-plexus",
  "atomcode-review",
+ "atomcode-runtime-host",
  "atomcode-schedule",
  "atomcode-telemetry",
  "atomcode-tui",
@@ -668,6 +669,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomcode-runtime-host"
+version = "5.2.9"
+dependencies = [
+ "async-trait",
+ "atomcode-auth",
+ "atomcode-capabilities",
+ "atomcode-coding",
+ "atomcode-config",
+ "atomcode-harness",
+ "atomcode-host-api",
+ "atomcode-i18n",
+ "atomcode-kernel",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "atomcode-schedule"
 version = "5.2.9"
 dependencies = [
@@ -686,6 +707,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "wait-timeout",
+ "winreg 0.55.0",
 ]
 
 [[package]]
@@ -745,7 +767,11 @@ dependencies = [
  "crossterm",
  "ctor",
  "futures",
+ "image",
  "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "png",
  "qrcode",
  "rand 0.8.7",

@@ -336,6 +336,11 @@ pub struct CatalogEntry {
     pub needs_newer_version: bool,
     /// How the session was created. Legacy-only sessions read as `Manual`.
     pub origin: SessionOrigin,
+    /// The index counts no message and no turn, but the event log records a
+    /// prompt: a first turn cut off before it committed (#1851). The
+    /// conversation is in the log; only the count, written when a turn
+    /// commits, is missing.
+    pub unindexed_conversation: bool,
 }
 
 /// A preview of a native event session and the delegated sessions it owns.
@@ -355,6 +360,14 @@ struct GcMember {
 }
 
 impl CatalogEntry {
+    /// Whether there is a conversation to go back to: the index counted one,
+    /// or the log holds one the index never counted. Every list, switch and
+    /// `--continue` asks this, not `message_count`, so a session whose first
+    /// turn was cut off is found and opened like any other.
+    pub fn has_conversation(&self) -> bool {
+        self.message_count > 0 || self.unindexed_conversation
+    }
+
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
@@ -510,7 +523,7 @@ pub struct SessionMeta {
     pub name: String,
     #[serde(default)]
     pub user_renamed: bool,
-    /// True once the AI session namer has assigned `name`. Kept separate from
+    /// True once the session titler has assigned `name`. Kept separate from
     /// `user_renamed` so a resumed session does not run the one-shot namer again.
     #[serde(default)]
     pub ai_named: bool,
@@ -670,8 +683,9 @@ impl SessionMeta {
                     && !message.synthetic
                     && !crate::reminder::is_system_reminder(&message.text)
             })
-            .map(|message| strip_leading_image_markers(message.text.trim()))
-            .find(|text| !text.is_empty())
+            .find_map(|message| {
+                crate::attachment_prompt::user_prompt(strip_leading_image_markers(&message.text))
+            })
         else {
             return;
         };
@@ -910,6 +924,7 @@ struct LegacyCatalogMeta {
 struct CatalogAggregate {
     native: Option<SessionMeta>,
     legacy: Option<LegacyCatalogMeta>,
+    unindexed_conversation: bool,
 }
 
 /// One completed turn's stats — drives a resume-time `✓ … tokens` divider.
@@ -4776,7 +4791,12 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
         }
     }
     // Miss: the lock is intentionally NOT held across the (slow) scan.
-    let scan = scan_catalog_root(sessions_root);
+    let (scan, uncertain) = scan_catalog_root_checked(sessions_root);
+    // A log read failed just now: the next scan must read it again, and the
+    // file it could not read may not change to say so.
+    if uncertain {
+        return scan;
+    }
     let arc = Arc::new(scan.clone());
     catalog_cache()
         .lock()
@@ -4807,6 +4827,9 @@ struct BucketPartial {
     native_meta_ids: BTreeSet<(String, String)>,
     native_sidecars: BTreeMap<(String, String), PathBuf>,
     diagnostics: Vec<CatalogDiagnostic>,
+    /// A log could not be read just now (its writer held it, a read failed),
+    /// so an answer in this scan is a guess that must not be cached.
+    uncertain: bool,
 }
 
 /// Read + parse one project bucket's session files into `out`. This is the expensive
@@ -4971,7 +4994,29 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
         } else {
             out.native_meta_ids.insert(key.clone());
             match manager.read_meta(id) {
-                Ok(meta) => out.sessions.entry(key).or_default().native = Some(meta),
+                Ok(meta) => {
+                    // Only a session whose index never saw a turn commit is
+                    // read further. A log that cannot be read now (a writer
+                    // holds it) is not listed this time and marks the scan
+                    // uncertain, so the next one reads it again; a damaged or
+                    // newer log is a settled "no".
+                    let unindexed = meta.message_count == 0
+                        && meta.turn_count == 0
+                        && meta.parent.is_none()
+                        && !meta.needs_newer_version()
+                        && manager.is_event_session(id)
+                        && match manager.logs_a_prompt(id) {
+                            Ok(found) => found,
+                            Err(SessionStoreError::Io { .. }) => {
+                                out.uncertain = true;
+                                false
+                            }
+                            Err(_) => false,
+                        };
+                    let slot = out.sessions.entry(key).or_default();
+                    slot.native = Some(meta);
+                    slot.unindexed_conversation = unindexed;
+                }
                 Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
                     Some(bucket.to_string()),
                     path,
@@ -4982,7 +5027,15 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
+    scan_catalog_root_checked(sessions_root).0
+}
+
+/// Scan every bucket under `sessions_root`, and say whether any answer in the
+/// scan is uncertain (see [`BucketPartial::uncertain`]) and so must not be
+/// cached.
+fn scan_catalog_root_checked(sessions_root: &Path) -> (CatalogScan, bool) {
     let mut scan = CatalogScan::default();
     // Phase 1 (serial, cheap): enumerate valid bucket directories. Bucket-level
     // validation diagnostics are produced here; the expensive per-file read + JSON
@@ -4990,14 +5043,14 @@ pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
     let mut valid_buckets: Vec<(String, PathBuf)> = Vec::new();
     let buckets = match fs::read_dir(sessions_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return scan,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (scan, false),
         Err(error) => {
             scan.diagnostics.push(io_catalog_diagnostic(
                 None,
                 sessions_root.to_path_buf(),
                 error,
             ));
-            return scan;
+            return (scan, false);
         }
     };
 
@@ -5129,7 +5182,7 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
     }
     let mut partial = BucketPartial::default();
     scan_bucket_into(bucket, &bucket_path, &mut partial);
-    finalize_catalog_scan(vec![partial], scan)
+    finalize_catalog_scan(vec![partial], scan).0
 }
 
 /// Phase 3 of a catalog scan: fold per-bucket partials into sorted entries and
@@ -5138,7 +5191,11 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
 /// `or_insert`/field-set never actually conflict; the combine is defensive. The
 /// single deterministic sort fixes ordering. Shared by the full-root and
 /// single-bucket scanners so both produce identical `CatalogEntry` shapes.
-fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) -> CatalogScan {
+fn finalize_catalog_scan(
+    partials: Vec<BucketPartial>,
+    mut scan: CatalogScan,
+) -> (CatalogScan, bool) {
+    let uncertain = partials.iter().any(|partial| partial.uncertain);
     let mut sessions: BTreeMap<(String, String), CatalogAggregate> = BTreeMap::new();
     let mut native_meta_ids: BTreeSet<(String, String)> = BTreeSet::new();
     let mut native_sidecars: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
@@ -5147,6 +5204,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             let slot = sessions.entry(key).or_default();
             if let Some(native) = sources.native {
                 slot.native = Some(native);
+                slot.unindexed_conversation = sources.unindexed_conversation;
             }
             if let Some(legacy) = sources.legacy {
                 slot.legacy = Some(legacy);
@@ -5186,7 +5244,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             .then_with(|| a.project_bucket.cmp(&b.project_bucket))
     });
     scan.diagnostics.sort_by(|a, b| a.path.cmp(&b.path));
-    scan
+    (scan, uncertain)
 }
 
 fn directory_bytes(path: PathBuf) -> u64 {
@@ -5334,6 +5392,7 @@ fn catalog_entry(
                 CatalogPresence::NativeOnly
             },
             origin: native.origin,
+            unindexed_conversation: sources.unindexed_conversation,
         }),
         (None, Some(legacy)) => Some(CatalogEntry {
             id,
@@ -5348,6 +5407,7 @@ fn catalog_entry(
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
             origin: SessionOrigin::Manual,
+            unindexed_conversation: false,
         }),
         (None, None) => None,
     }

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 pub mod auto_load;
 pub mod catalog_hook;
+pub mod check;
 pub mod registry;
 pub mod render;
 pub mod skill;
@@ -21,6 +22,10 @@ pub mod spelling;
 pub mod use_skill;
 
 pub use catalog_hook::SkillCatalogHook;
+pub use check::{
+    check_dirs, check_explicit_dirs, check_paths, check_standard_dirs, CheckSeverity,
+    SkillCheckFinding, SkillCheckReport,
+};
 pub use registry::{
     skill_install_dirs, standard_skill_dirs, DiscoveredTemplate, EntryKind, FailedAsset,
     LoadFailure, SkillDiagnostic, SkillRegistry, SkillRoots, TemplateDirectory, TemplateKind,

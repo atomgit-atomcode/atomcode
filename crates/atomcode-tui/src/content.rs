@@ -1119,40 +1119,11 @@ impl Content for VlCaptionBlock {
 /// Split a user message into what the person typed and the VL caption the
 /// runtime folded in, when there is one. `None` for an ordinary message.
 ///
-/// Locale-robust: the marker's fixed parts are read from the very i18n string
-/// that wrote it ([`PMsg::VisionRecognised`]), so a translated marker still
-/// splits — there is no hardcoded `[图片内容` prefix to drift.
-#[allow(
-    clippy::string_slice,
-    reason = "`start` is an `rfind(pre)` on `text`, and `start + pre.len()` is the end of that same match: both char boundaries"
-)]
-pub fn split_vl_caption(text: &str) -> Option<(String, String, String)> {
-    const MODEL: &str = "\u{1}";
-    const BODY: &str = "\u{2}";
-    let tmpl = pt(PMsg::VisionRecognised {
-        model: MODEL,
-        text: BODY,
-    })
-    .into_owned();
-    let (pre, rest) = tmpl.split_once(MODEL)?;
-    let (mid, suf) = rest.split_once(BODY)?;
-    // A marker with no fixed prefix or separator could match anything.
-    if pre.is_empty() || mid.is_empty() {
-        return None;
-    }
-    // `rfind`, not `find`: the runtime APPENDS the marker to the end of the
-    // message, so the last occurrence is the real one — a person who typed the
-    // prefix themselves earlier does not steal the split.
-    let start = text.rfind(pre)?;
-    let after_pre = &text[start + pre.len()..];
-    let (model, after_model) = after_pre.split_once(mid)?;
-    let caption = after_model.strip_suffix(suf).unwrap_or(after_model);
-    Some((
-        text[..start].trim_end().to_string(),
-        model.to_string(),
-        caption.to_string(),
-    ))
-}
+/// Moved beside the sentence it parses ([`atomcode_i18n::product`]): a host
+/// translating a stored prompt needs it, and a host should not have to depend
+/// on a front end's content module for it. Re-exported here so screen call
+/// sites keep the name they already use.
+pub use atomcode_i18n::product::split_vl_caption;
 
 /// What the model said. Grows while the block is live.
 #[derive(Debug, Default)]
@@ -1785,8 +1756,10 @@ impl ToolCallBlock {
     }
 
     /// ` (+N -M)` — the change's shape, appended after the file on the naming
-    /// line: `+N` green, `-M` red, the parens dim.
-    fn diff_count_spans(&self, added: usize, removed: usize) -> Vec<Span> {
+    /// line: `+N` green, `-M` red, the parens dim. ` (+N -M…)` when the diff was
+    /// cut on its way here and the counts cover only what was kept.
+    fn diff_count_spans(&self, added: usize, removed: usize, partial: bool) -> Vec<Span> {
+        let close = if partial { "…)" } else { ")" };
         vec![
             Span::styled(" (".to_string(), muted()),
             Span::styled(
@@ -1798,7 +1771,7 @@ impl ToolCallBlock {
                 format!("-{removed}"),
                 Style::new().fg(Color::role(Role::DiffRemove)),
             ),
-            Span::styled(")".to_string(), muted()),
+            Span::styled(close.to_string(), muted()),
         ]
     }
 
@@ -2392,7 +2365,7 @@ impl Content for ToolCallBlock {
         if let Some(diff) = self.diff_view(w, ctx.caps.wrap_diff) {
             if let Some(mut last) = out.pop() {
                 last.spans
-                    .extend(self.diff_count_spans(diff.added, diff.removed));
+                    .extend(self.diff_count_spans(diff.added, diff.removed, diff.partial));
                 out.push(last.truncate(w as usize));
             }
             out.extend(diff.lines);
@@ -5818,6 +5791,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A diff cut on its way here says so in its count, the way the webui's
+    /// row does: `(+N -M…)`.
+    #[test]
+    fn a_cut_edit_diff_says_its_count_is_partial() {
+        let block = ToolCallBlock {
+            call_id: "c".into(),
+            name: "edit_file".into(),
+            args: r#"{"file_path":"a.rs"}"#.into(),
+            outcome: Outcome::Ok(
+                "Edited a.rs (1 replacement)\n@@ -1,2 +1,2 @@\n-old\n+new\n… (40 more diff lines)"
+                    .into(),
+            ),
+            dir: None,
+            progress: None,
+        };
+        let lines = block.lines(&crate::block::RenderCtx::bare(80));
+        let naming = lines
+            .iter()
+            .find(|l| l.plain().contains("EditFile"))
+            .expect("the naming line");
+        assert!(naming.plain().contains("(+1 -1…)"), "{}", naming.plain());
     }
 
     #[test]

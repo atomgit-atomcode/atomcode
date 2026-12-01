@@ -391,47 +391,25 @@ pub(crate) fn remote_session() -> bool {
 }
 
 fn remote_session_for(env: &impl Fn(&str) -> Option<String>) -> bool {
-    remote_session_with(env, tmux_session_ssh_connection)
+    remote_session_with(env, crate::tmux::attached_over_ssh)
 }
 
 /// Inside tmux a pane's `SSH_*` are whatever the session had when the pane
-/// was made: a tmux started over SSH and reattached at the machine's own
-/// desktop keeps saying "remote", and the clipboard stays shut for nothing.
-/// tmux refreshes `SSH_CONNECTION` (in its default `update-environment`) on
-/// every attach, so its session copy names the client actually attached.
-/// When tmux cannot answer, the pane's own variables decide as before.
+/// was made, and say nothing about who is attached now; tmux is asked instead
+/// ([`crate::tmux::attached_over_ssh`]). When it cannot say, the pane's own
+/// variables decide as before.
 fn remote_session_with(
     env: &impl Fn(&str) -> Option<String>,
-    tmux_ssh_connection: impl FnOnce() -> Option<String>,
+    tmux_over_ssh: impl FnOnce() -> Option<bool>,
 ) -> bool {
     if env("TMUX").is_some() {
-        if let Some(remote) = tmux_ssh_connection()
-            .as_deref()
-            .and_then(tmux_client_is_ssh)
-        {
+        if let Some(remote) = tmux_over_ssh() {
             return remote;
         }
     }
     ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
         .into_iter()
         .any(|key| env(key).is_some())
-}
-
-/// Read `tmux show-environment SSH_CONNECTION`: `SSH_CONNECTION=…` for an SSH
-/// client, `-SSH_CONNECTION` for one that is not; anything else is unknown.
-fn tmux_client_is_ssh(output: &str) -> Option<bool> {
-    let line = output.trim();
-    if line.starts_with("SSH_CONNECTION=") {
-        Some(true)
-    } else if line == "-SSH_CONNECTION" {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-fn tmux_session_ssh_connection() -> Option<String> {
-    crate::tmux::query(&["show-environment", "SSH_CONNECTION"], 1024)
 }
 
 impl Caps {
@@ -1124,7 +1102,7 @@ mod tests {
     }
 
     /// A tmux begun over SSH and reattached at the desktop keeps the old
-    /// `SSH_*` in its panes; the attached client, as tmux reports it, decides.
+    /// `SSH_*` in its panes; tmux's answer about who is attached decides.
     #[test]
     fn tmux_decides_by_the_client_attached_now() {
         let stale = env_of(&[
@@ -1133,20 +1111,13 @@ mod tests {
             ("SSH_TTY", "/dev/pts/1"),
             ("SSH_CLIENT", "192.168.5.2 59290 22"),
         ]);
-        assert!(!remote_session_with(&stale, || Some(
-            "-SSH_CONNECTION\n".into()
-        )));
-        assert!(remote_session_with(&stale, || Some(
-            "SSH_CONNECTION=192.168.5.2 59290 192.168.5.3 22\n".into()
-        )));
-        // tmux unreachable or not tracking it: the pane's variables decide.
+        assert!(!remote_session_with(&stale, || Some(false)));
+        assert!(remote_session_with(&stale, || Some(true)));
+        // tmux cannot say: the pane's variables decide.
         assert!(remote_session_with(&stale, || None));
-        assert!(remote_session_with(&stale, || Some(String::new())));
-        // A local tmux attached over SSH is remote even if the pane says not.
         let local = env_of(&[("TMUX", "/tmp/tmux-1000/default,1,0")]);
-        assert!(remote_session_with(&local, || Some(
-            "SSH_CONNECTION=a 1 b 22".into()
-        )));
+        assert!(remote_session_with(&local, || Some(true)));
+        assert!(!remote_session_with(&local, || None));
         // Outside tmux, tmux is never asked.
         let ssh = env_of(&[("SSH_TTY", "/dev/pts/0")]);
         assert!(remote_session_with(&ssh, || panic!(

@@ -668,6 +668,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
         Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
         Msg::WorkEmpty => "没有可查看的后台命令".into(),
+        Msg::WorkRunningStatus { count } => format!("后台任务 {count} 个运行中 · /work 查看").into(),
         Msg::WorkStateRunning => "在跑".into(),
         Msg::WorkStateExited { code } => format!("已退出({code})").into(),
         Msg::WorkStateKilled => "已停掉".into(),
@@ -1083,6 +1084,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "选中的内容没有可复制的文字".into(),
         Msg::NothingToCopy => "没有可复制的内容".into(),
         Msg::ClipboardHasNoTextShort => "剪贴板里没有文本".into(),
+        Msg::ClipboardUnresponsive => "剪贴板所属的应用没有响应，请重新复制后再试".into(),
         Msg::ModelCannotSeeImages { model } => format!("当前模型 `{model}` 看不了图片:贴进去也只会在发出去时被丢掉,所以没贴。\n换成能看图的模型再贴。").into(),
         Msg::ModelUnknownForImages => "还不知道这个 agent 用的是什么模型,图片没有去处,所以没贴。".into(),
 

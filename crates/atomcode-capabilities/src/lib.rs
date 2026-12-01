@@ -50,6 +50,9 @@ pub mod datalog;
 /// Dependency-free, so it is always available regardless of capability features.
 pub mod reminder;
 
+/// Extract user-authored text from IDE prompts with inline attachments.
+pub mod attachment_prompt;
+
 /// JSONC comment stripping shared by the hand-edited JSON configs (`.mcp.json`,
 /// `.hooks.json`). Dependency-free, so it is always available.
 pub mod jsonc;

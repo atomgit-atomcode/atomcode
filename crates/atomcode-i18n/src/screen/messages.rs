@@ -979,6 +979,9 @@ pub enum Msg<'a> {
     WorkUsage,
     /// 一个后台任务都没有。
     WorkEmpty,
+    WorkRunningStatus {
+        count: usize,
+    },
     /// 列表的一行:任务 id、状态、命令。
     /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
     WorkStateRunning,
@@ -1755,6 +1758,9 @@ pub enum Msg<'a> {
     SelectionHasNoText,
     NothingToCopy,
     ClipboardHasNoTextShort,
+    /// A read timed out: the app that owns the clipboard did not hand over
+    /// what it put there, so neither "no picture" nor "no text" is true.
+    ClipboardUnresponsive,
     ModelCannotSeeImages {
         model: &'a str,
     },

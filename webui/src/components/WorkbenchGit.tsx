@@ -636,11 +636,11 @@ function ChangeSection({
         </p>
       )}
       {groupByDirectory(entries).map((group) => (
-        <div class="git-group" key={`group:${group.id}`}>
-          <div class="git-group-head">
+        <details class="git-group" key={`group:${group.id}`} open>
+          <summary class="git-group-head">
             <code>{group.label === "." ? "/" : `${group.label}/`}</code>
             <span>{group.entries.length}</span>
-          </div>
+          </summary>
           {group.entries.map((entry) => {
             const active =
               selected?.kind === "file" &&
@@ -709,7 +709,7 @@ function ChangeSection({
               </div>
             );
           })}
-        </div>
+        </details>
       ))}
       {footer}
     </section>

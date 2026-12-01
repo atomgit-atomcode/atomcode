@@ -6,7 +6,7 @@ use atomcode_harness::session::SessionEvent;
 // One frame per tick, shared with the live line above the composer: two panels
 // cycling two different sets, or the same set out of phase, is two front ends
 // on one screen. Which set is the terminal's answer, so it comes from `caps`.
-use crate::frame::{Color, Line, Style};
+use crate::frame::{Color, Line, Span, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Moment, Viewport};
 use crate::theme::{self, Role};
@@ -427,7 +427,20 @@ impl View for Status {
                 row.push(El::styled(text.clone(), dim));
             }
         }
-        El::row(row).lay(w)
+        let mut lines = El::row(row).lay(w);
+        let count = vp.moment.running_shell_jobs;
+        if let Some(line) = lines.first_mut().filter(|_| count > 0) {
+            let badge = t(Msg::WorkRunningStatus { count }).into_owned();
+            // Leave one cell at the edge and a gap after the existing status.
+            // Measure the laid-out line so the badge never pushes anything off.
+            let gap = (w as usize).saturating_sub(line.width() + width::str_width(&badge) + 1);
+            if gap >= 2 {
+                line.push(Span::raw(" ".repeat(gap)).decoration());
+                line.push(Span::styled(badge, theme::fg(Role::Warning)));
+                line.push(Span::raw(" ").decoration());
+            }
+        }
+        lines
     }
 
     fn height(_: &State, _: &Moment, _: u16) -> Height {
@@ -912,6 +925,29 @@ mod tests {
             .first()
             .map(|l| l.plain())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn shell_jobs_use_only_the_free_space_at_the_right() {
+        let state = State::default();
+        let mut moment = Moment {
+            model: "test-model".into(),
+            cwd: "/projects/wide-worktree".into(),
+            ctx_window: 512_000,
+            ..Default::default()
+        };
+        let wide_idle = draw::<Status>(&state, 120, &moment);
+        let narrow_idle = draw::<Status>(&state, 50, &moment);
+        moment.running_shell_jobs = 1;
+        let wide = draw::<Status>(&state, 120, &moment);
+        let badge = t(Msg::WorkRunningStatus { count: 1 });
+        assert!(wide.starts_with(&wide_idle), "{wide:?}");
+        assert!(wide.ends_with(&format!("{badge} ")), "{wide:?}");
+        assert_eq!(width::str_width(&wide), 120);
+        assert_eq!(draw::<Status>(&state, 50, &moment), narrow_idle);
+
+        moment.running_shell_jobs = 0;
+        assert_eq!(draw::<Status>(&state, 120, &moment), wide_idle);
     }
 
     /// The recovery tip has its own row above the composer.

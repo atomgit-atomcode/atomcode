@@ -92,7 +92,7 @@ export type SSEEvent =
   | { type: 'tool_start'; id: string; name: string; arguments: unknown }
   | { type: 'tool_output'; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
-  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[] }
+  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
   | UserInputRequestEvent
@@ -291,18 +291,32 @@ export async function streamChat(
   onEvent: (event: SSEEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await apiFetch('/chat', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders(),
-    },
-    body: encodeChatBody(body),
-    signal,
-  });
-
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  // The daemon sends a keepalive every 15s, including while tools are running.
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 45000);
+  };
+  resetIdleTimer();
   let terminalSeen = false;
   try {
+    const resp = await apiFetch('/chat', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+      },
+      body: encodeChatBody(body),
+      signal: controller.signal,
+    });
     await readEventStream<SSEEvent>(resp, event => {
       // Preserve /chat's existing callback isolation; /live dispatch errors
       // propagate so its caller can reconnect rather than appear healthy.
@@ -312,13 +326,17 @@ export async function streamChat(
         }
         onEvent(event);
       } catch { /* legacy /chat dispatch isolation */ }
-    }, { flushTrailing: true, signal });
+    }, { flushTrailing: true, signal: controller.signal, onActivity: resetIdleTimer });
   } catch (error) {
-    // An authoritative terminal has already settled the turn. A later
-    // transport or framing error cannot put the chat back into recovery.
-    if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
+    // A terminal already delivered to the UI wins over a later stream failure.
+    if (timedOut && !signal?.aborted) {
+      if (!terminalSeen) throw new ApiStreamInterruptedError();
+    } else if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
       throw error;
     }
+  } finally {
+    clearTimeout(idleTimer);
+    signal?.removeEventListener('abort', abort);
   }
 
   if (signal?.aborted) {
@@ -327,7 +345,7 @@ export async function streamChat(
     throw error;
   }
   if (!terminalSeen) {
-    throw new Error('chat stream ended before an authoritative terminal event');
+    throw new ApiStreamInterruptedError();
   }
 }
 
@@ -412,12 +430,21 @@ export interface ToolCallInfo {
   display: string;
 }
 
+/** `+N -M` of a successful `edit_file` result, counted by the daemon from the
+ *  diff the result carries. `partial` when that diff was cut for length. */
+export interface DiffStats {
+  additions: number;
+  deletions: number;
+  partial?: boolean;
+}
+
 export interface ToolResultInfo {
   call_id: string;
   success: boolean;
   summary: string;
   line_count: number;
   images?: ImageData[];
+  diff_stats?: DiffStats;
 }
 
 export interface SessionMessage {
@@ -1272,7 +1299,7 @@ export type LiveWireEvent =
   | { type: 'tool_start'; id: string; name: string; arguments: string }
   | { type: 'tool_output'; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
-  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[] }
+  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'state'; running: boolean; stop_reason?: string; message?: string; stats?: TurnStats }
   | { type: 'error'; message: string }

@@ -22,6 +22,7 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod skill_cmd;
 mod telemetry_cmd;
 mod vision;
 use atomcode::uninstall;
@@ -874,6 +875,18 @@ enum Commands {
         /// 仅本机访问，不连接中继服务
         #[arg(long)]
         local: bool,
+        /// 设为常驻服务：登录后自动运行，关掉终端也不停（仅本机 127.0.0.1）
+        #[arg(long, conflicts_with_all = ["uninstall_service", "service_status"])]
+        install_service: bool,
+        /// 卸载常驻服务
+        #[arg(long, conflicts_with_all = ["service_status"])]
+        uninstall_service: bool,
+        /// 查看常驻服务状态
+        #[arg(long)]
+        service_status: bool,
+        /// Windows 登录项内部使用：无窗口启动常驻服务后退出
+        #[arg(long, hide = true)]
+        resident_launch: bool,
     },
     /// Telemetry controls
     Telemetry {
@@ -924,6 +937,9 @@ enum Commands {
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
     Hooks(HookCommands),
+    /// Validate skill files and directories, then exit.
+    #[command(subcommand)]
+    Skill(skill_cmd::SkillCli),
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -1427,6 +1443,9 @@ async fn async_main(process_start: std::time::Instant) {
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Skill(command)) => {
+                std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
+            }
             _ => None,
         };
         if let Some(result) = local_result {
@@ -2108,14 +2127,88 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 host,
                 no_open,
                 local,
+                install_service,
+                uninstall_service,
+                service_status,
+                resident_launch,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
+                use atomcode::webui_service;
+                let resident_port = port
+                    .or_else(webui_service::installed_port)
+                    .unwrap_or(atomcode_config::distribution::WEBUI_PORT);
+                if resident_launch {
+                    let exe = std::env::current_exe()?;
+                    // A `Run` entry carries no environment: the service binary
+                    // sits inside the product directory it belongs to.
+                    let home = webui_service::home_of(&exe).unwrap_or_else(|| {
+                        atomcode_coding::config::product_dirs_from_env()
+                            .user()
+                            .to_path_buf()
+                    });
+                    return Ok(
+                        match webui_service::spawn_resident(&exe, resident_port, &home) {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                tracing::error!(target: "atomcode::webui", %error, "resident webui failed to start");
+                                1
+                            }
+                        },
+                    );
+                }
+                if service_status {
+                    println!("{}", webui_service::status(resident_port).await);
+                    return Ok(0);
+                }
+                if uninstall_service {
+                    return Ok(match webui_service::uninstall().await {
+                        Ok(message) => {
+                            eprintln!("{message}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("{error:#}");
+                            1
+                        }
+                    });
+                }
                 // Fail before binding a port and opening a browser: without the
                 // assets every page would be a 404, and the cause is a build
                 // step, not anything the running server can recover from.
                 if !atomcode_daemon::webui::is_built() {
                     eprint!("{}", atomcode_daemon::webui::NOT_BUILT_HELP);
                     return Ok(1);
+                }
+                let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                if install_service {
+                    if !loopback {
+                        eprintln!("常驻服务只能绑定本机（127.0.0.1）；暴露到网络请用前台运行的 atomcode webui --host。");
+                        return Ok(2);
+                    }
+                    return Ok(
+                        match webui_service::install(resident_port, !no_open).await {
+                            Ok(message) => {
+                                eprintln!("{message}");
+                                0
+                            }
+                            Err(error) => {
+                                eprintln!("{error:#}");
+                                1
+                            }
+                        },
+                    );
+                }
+                // A resident server is already up: open it and leave, so this
+                // terminal can be closed. Exposing to a network is a different
+                // request and still gets a foreground server of its own.
+                if loopback {
+                    if let Some(resident) = webui_service::discover(resident_port).await {
+                        eprintln!("{}", resident.open(!no_open));
+                        if !local && atomcode_config::endpoints::relay_enabled() {
+                            eprintln!("{}", webui_service::RESIDENT_NO_RELAY_HINT);
+                        }
+                        return Ok(0);
+                    }
                 }
                 let launched = atomcode::webui_relay::launch(
                     &host,
@@ -2127,6 +2220,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 .await;
                 let msg = launched.message;
                 eprintln!("{msg}");
+                if loopback && atomcode_daemon::webui_port().is_some() {
+                    eprintln!("{}", webui_service::FOREGROUND_HINT);
+                }
                 // Nothing is listening: say so and exit non-zero. Waiting on
                 // Ctrl+C anyway is what left a launcher script piling up idle
                 // `atomcode webui` processes, none of them serving, with no
@@ -2586,7 +2682,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let from_bucket = atomcode_daemon::legacy_convert::catalog_for_bucket(&working_dir)?
                 .into_iter()
                 .find(|entry| {
-                    entry.message_count > 0
+                    entry.has_conversation()
                         && !entry.delegated()
                         && entry.working_directory_available()
                 })
@@ -2596,7 +2692,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 None => atomcode_daemon::legacy_convert::catalog_for_project(&working_dir)?
                     .into_iter()
                     .find(|entry| {
-                        entry.message_count > 0
+                        entry.has_conversation()
                             && !entry.delegated()
                             && entry.working_directory_available()
                     })
@@ -4454,6 +4550,9 @@ async fn handle_command(
             unreachable!("completion is handled before runtime startup")
         }
         Commands::Hooks(subcmd) => handle_hooks(subcmd).await,
+        Commands::Skill(_) => {
+            unreachable!("Skill is handled inline in async_main before handle_command")
+        }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
         }
@@ -5727,6 +5826,7 @@ mod tests {
             turn_count: 1,
             presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         }
     }
@@ -5883,6 +5983,34 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(matches!(cli.command, Some(Commands::Webui { port, .. }) if port == expected));
+        }
+    }
+
+    #[test]
+    fn webui_service_actions_are_exclusive() {
+        let cli = Cli::try_parse_from(["atomcode", "webui", "--install-service"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Webui {
+                install_service: true,
+                ..
+            })
+        ));
+        for args in [
+            vec![
+                "atomcode",
+                "webui",
+                "--install-service",
+                "--uninstall-service",
+            ],
+            vec![
+                "atomcode",
+                "webui",
+                "--uninstall-service",
+                "--service-status",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
         }
     }
 

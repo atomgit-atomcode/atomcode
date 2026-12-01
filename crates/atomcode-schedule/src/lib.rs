@@ -2,6 +2,7 @@
 //!
 //! Receives its storage directory from the host. Conversation content remains
 //! owned by the native session log; this ledger only links to those sessions.
+pub mod login_agent;
 #[cfg(feature = "model-tools")]
 mod model;
 pub mod os;
