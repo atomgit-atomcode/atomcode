@@ -1673,6 +1673,17 @@ pub trait HostControl: Send + Sync {
     async fn call(&self, command: HostCommand) -> Result<HostReply, HostError>;
     /// Every event from now on.
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent>;
+    /// The session this control was opened for, when the host knows it up front.
+    ///
+    /// A local host answers from its live session. A remote one may have been
+    /// attached without naming a session, so it has nothing to say until the
+    /// first [`HostEvent::SessionChanged`] — `None` means "not known yet", and a
+    /// caller must not spell it as an empty id: an empty session id is a
+    /// different thing from an unknown one, and the daemon treats a blank one as
+    /// a real name.
+    fn session_id(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything a front end gets from a host: the handle protocol to what it runs

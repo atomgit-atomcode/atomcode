@@ -8471,8 +8471,19 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // runtime's own events so the client translates them once, with the same
         // code the in-process host uses.
         .route("/host/events", get(live_api::host_events_stream))
-        .route("/host/command", post(live_api::host_command))
-        .route("/host/host-command", post(live_api::host_call))
+        // A command is not small: an `Invoke` carries the user's own images
+        // through here, and the default 2 MiB limit is below one screenshot.
+        // Same ceiling the chat routes use, so a picture that the screen accepts
+        // is not refused one hop later.
+        .route(
+            "/host/command",
+            post(live_api::host_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/host/host-command",
+            post(live_api::host_call).layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
         .route("/host/host-events", get(live_api::host_notices_stream))
         .route("/chat/stop", post(stop_chat))
         .route(

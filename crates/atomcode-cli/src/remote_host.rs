@@ -152,15 +152,31 @@ pub fn attach(target: &Target) -> Result<HostConnection, String> {
                     target.token.as_deref(),
                     |data| match serde_json::from_str::<serde_json::Value>(data) {
                         Ok(value) => {
-                            if let Some(error) = value.get("error").and_then(|e| e.as_str()) {
-                                let _ = events_tx.send(daemon_said(error));
+                            // An error frame is either the bare text an older
+                            // daemon sends or the contract's own object; both are
+                            // read here, so a version skew shows the message
+                            // instead of dropping the frame on the floor.
+                            if let Some(error) = value.get("error") {
+                                let _ = events_tx.send(daemon_said(&error_text(error)));
                                 return;
                             }
-                            if let Some(event) = value.get("event") {
-                                if let Ok(event) =
-                                    serde_json::from_value::<AgentEvent>(event.clone())
-                                {
+                            let Some(event) = value.get("event") else {
+                                let _ = events_tx.send(daemon_said(
+                                    "the daemon sent a frame with no event in it",
+                                ));
+                                return;
+                            };
+                            match serde_json::from_value::<AgentEvent>(event.clone()) {
+                                Ok(event) => {
                                     let _ = events_tx.send(event);
+                                }
+                                // Dropping this quietly broke the module's own
+                                // promise: a screen that stops hearing its
+                                // runtime has to be told, not left silent.
+                                Err(error) => {
+                                    let _ = events_tx.send(daemon_said(&format!(
+                                        "unreadable event from the daemon: {error}"
+                                    )));
                                 }
                             }
                         }
@@ -254,6 +270,7 @@ pub fn attach(target: &Target) -> Result<HostConnection, String> {
 
     let control = Arc::new(RemoteControl {
         client,
+        stream_client,
         target: target.clone(),
     });
     Ok(HostConnection {
@@ -306,11 +323,24 @@ fn daemon_said_code(code: &str, message: &str) -> AgentEvent {
 
 struct RemoteControl {
     client: reqwest::Client,
+    /// The client without a total timeout: a notice stream stays open for as
+    /// long as the window does, and reusing the 30-second one killed it on the
+    /// dot.
+    stream_client: reqwest::Client,
     target: Target,
 }
 
 #[async_trait]
 impl HostControl for RemoteControl {
+    /// The session named on the command line, when `--attach` named one.
+    ///
+    /// An attach that named none has nothing to say until the daemon reports a
+    /// session; answering with an empty string here is what turned "unknown"
+    /// into a real (and blank) session name downstream.
+    fn session_id(&self) -> Option<String> {
+        self.target.session.clone()
+    }
+
     async fn call(&self, command: HostCommand) -> Result<HostReply, HostError> {
         let url = self.target.url("/host/host-command");
         let body = serde_json::json!({ "command": command });
@@ -344,7 +374,7 @@ impl HostControl for RemoteControl {
 
     fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let client = self.client.clone();
+        let client = self.stream_client.clone();
         let target = self.target.clone();
         let url = target.url("/host/host-events");
         tokio::spawn(async move {

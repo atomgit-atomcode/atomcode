@@ -2148,12 +2148,25 @@ pub(crate) async fn host_command(
     Json(req): Json<HostCommandReq>,
 ) -> impl IntoResponse {
     let working_dir = { state.project.read().await.working_dir.clone() };
+    // A window that *names* a session has to own it before anything is built:
+    // building or rebuilding a runtime is a side effect, and a window about to
+    // be refused must not be able to cause one. The lease is kept for the whole
+    // request — dropping it here would leave this check and the dispatch
+    // separable, which is exactly what the check exists to prevent.
+    let named = parse_session_id(req.session.clone());
+    let _named_lease = match &named {
+        Some(named) => match host_owns(&q, named) {
+            Ok(lease) => Some(lease),
+            Err(refused) => return refused,
+        },
+        None => None,
+    };
     let join = match crate::native_live::ensure_headless_runtime(
         live_current_working_dir(&working_dir),
         state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(live_current_approval_mode()),
-        req.session.clone(),
+        named,
     )
     .await
     {
@@ -2178,9 +2191,12 @@ pub(crate) async fn host_command(
     };
     // Only the window that owns this session may drive it: a window that lost
     // the race for the stream must not stop, steer or answer someone else's turn.
-    if let Err(refused) = host_owns(&q, &join.binding.session_id) {
-        return refused;
-    }
+    // The lease is held until this function returns — releasing it here would
+    // let the session change hands between the check and the dispatch.
+    let _lease = match host_owns(&q, &join.binding.session_id) {
+        Ok(lease) => lease,
+        Err(refused) => return refused,
+    };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (command, receipt) = match req.command {
         atomcode_kernel::event::AgentCommand::Tagged { id, command } => (*command, Some(id)),
@@ -2348,8 +2364,14 @@ pub(crate) async fn host_notices_stream(
         // does: the handler returns the moment the response is built, so a
         // claim dropped there would free the session while its window was still
         // receiving notices from it.
-        let _attach = attach;
+        let attach = attach;
         loop {
+            // A reconnect of this window's notice stream replaces this holder.
+            // The old stream must stop pushing: its page has moved on, and the
+            // new stream is the one being read.
+            if attach.is_superseded() {
+                break;
+            }
             tokio::select! {
                 notice = notices.recv() => match notice {
                     Some(notice) => {

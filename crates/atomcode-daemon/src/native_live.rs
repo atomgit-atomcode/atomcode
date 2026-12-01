@@ -1010,6 +1010,12 @@ struct LiveHostState {
     binding: Option<LiveBinding>,
     handle: Option<atomcode_coding::CodingRuntimeHandle>,
     pending: Vec<atomcode_coding::runtime::SequencedRuntimeEvent>,
+    /// True while [`LiveHostServices::follow`] is still replaying.
+    ///
+    /// Events that arrive then must queue **behind** the ones already waiting:
+    /// publishing them straight away would let a newer event overtake an older
+    /// one, and the hub refuses an out-of-order sequence as stale.
+    replaying: bool,
 }
 
 impl LiveHostServices {
@@ -1027,15 +1033,38 @@ impl LiveHostServices {
         binding: &LiveBinding,
         handle: atomcode_coding::CodingRuntimeHandle,
     ) {
-        let pending = {
+        {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.hub = Some(hub.clone());
             state.binding = Some(binding.clone());
-            state.handle = Some(handle);
-            std::mem::take(&mut state.pending)
-        };
-        for event in pending {
-            observe_live_event(hub.clone(), binding.clone(), None, event).await;
+            state.handle = Some(handle.clone());
+            state.replaying = true;
+        }
+        // Replay what arrived before the binding existed, oldest first, and keep
+        // going until nothing is queued: events that arrive **while** this runs
+        // are appended to the same list, so taking the whole list each round is
+        // what keeps them behind the ones already waiting.
+        //
+        // The lock is released around the publishes on purpose — a publish
+        // awaits the hub, and holding the lock through it would stall the pump
+        // trying to append. The `replaying` flag is what makes that safe.
+        //
+        // `handle` is passed on: a `SessionChanged` that arrived before the
+        // binding existed is still the session change the hub has to commit a
+        // snapshot for. Replaying it with `None` made that change a bare event
+        // nobody followed.
+        loop {
+            let batch = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pending.is_empty() {
+                    state.replaying = false;
+                    break;
+                }
+                std::mem::take(&mut state.pending)
+            };
+            for event in batch {
+                observe_live_event(hub.clone(), binding.clone(), Some(handle.clone()), event).await;
+            }
         }
     }
 }
@@ -1139,7 +1168,9 @@ impl atomcode_runtime_host::HostServices for LiveHostServices {
         let (hub, binding, handle) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match (state.hub.clone(), state.binding.clone()) {
-                (Some(hub), Some(binding)) => (hub, binding, state.handle.clone()),
+                (Some(hub), Some(binding)) if !state.replaying => {
+                    (hub, binding, state.handle.clone())
+                }
                 _ => {
                     // Bounded: the hub is bound right after the runtime starts,
                     // so this list is normally empty. A bind that fails leaves

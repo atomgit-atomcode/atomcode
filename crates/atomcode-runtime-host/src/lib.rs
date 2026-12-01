@@ -1098,7 +1098,11 @@ pub async fn dispatch_agent_command(
     let (receipt, command) = match command {
         AgentCommand::Tagged { id, command } => (Some(id), command.untagged()),
         AgentCommand::Invoke { ref id, .. } => (Some(id.clone()), command),
-        other => (None, other),
+        // The caller may have unwrapped the tag itself and handed the id over
+        // separately — the daemon's `/host/command` does exactly that. Dropping
+        // it here lost the receipt, so the reply came back untagged and the
+        // remote screen could not match it to the command it sent.
+        other => (receipt.cloned(), other),
     };
     match command {
         // A team member's, not the runtime's: reached in the App, the way the
