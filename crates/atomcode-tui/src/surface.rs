@@ -2118,6 +2118,63 @@ fn clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
+/// A PNG or JPEG the pasteboard already holds, decoded, or `None` to let
+/// `arboard` read it.
+///
+/// `arboard` always asks for TIFF, even when the owner has the original PNG or
+/// JPEG on offer, and a lazy owner then renders a large TIFF just for this read
+/// — the slow read that runs into [`CLIPBOARD_IMAGE_LIMIT`]. PNG is taken from
+/// any item, lossless being worth reaching past the owner's order for; JPEG only
+/// where the owner lists it before TIFF. Runs in the clipboard child only.
+#[cfg(target_os = "macos")]
+fn native_clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
+    use objc2_foundation::{ns_string, NSString};
+
+    fn decode(
+        item: &NSPasteboardItem,
+        ty: &NSString,
+        format: image::ImageFormat,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let bytes = item.dataForType(ty)?.to_vec();
+        let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+            .into_decoder()
+            .ok()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+        let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            picture.apply_orientation(orientation);
+        }
+        let rgba = picture.into_rgba8();
+        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+        Some((width, height, rgba.into_raw()))
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+        let png = ns_string!("public.png");
+        for item in &items {
+            let types = item.types();
+            if types.containsObject(png) {
+                if let Some(found) = decode(&item, png, image::ImageFormat::Png) {
+                    return Some(found);
+                }
+            }
+            for ty in &types {
+                if *ty == *ns_string!("public.tiff") {
+                    return None;
+                }
+                if *ty == *ns_string!("public.jpeg") {
+                    if let Some(found) = decode(&item, &ty, image::ImageFormat::Jpeg) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
 /// Run the private macOS clipboard child before the CLI creates its helper
 /// thread or Tokio runtime. Returns `true` when this process was the helper and
 /// the normal product startup must stop.
@@ -2129,15 +2186,17 @@ pub fn run_clipboard_helper_if_requested() -> bool {
         return false;
     };
     let result = match kind.as_str() {
-        "image" => clipboard_rgba_direct().and_then(|(width, height, rgba)| {
-            let width = u64::try_from(width).ok()?;
-            let height = u64::try_from(height).ok()?;
-            let mut out = std::io::stdout().lock();
-            out.write_all(&width.to_le_bytes()).ok()?;
-            out.write_all(&height.to_le_bytes()).ok()?;
-            out.write_all(&rgba).ok()?;
-            Some(())
-        }),
+        "image" => clipboard_diagnostic("native_image", native_clipboard_rgba)
+            .or_else(clipboard_rgba_direct)
+            .and_then(|(width, height, rgba)| {
+                let width = u64::try_from(width).ok()?;
+                let height = u64::try_from(height).ok()?;
+                let mut out = std::io::stdout().lock();
+                out.write_all(&width.to_le_bytes()).ok()?;
+                out.write_all(&height.to_le_bytes()).ok()?;
+                out.write_all(&rgba).ok()?;
+                Some(())
+            }),
         "text" => system_clipboard::Clipboard::new()
             .ok()
             .and_then(|mut clipboard| clipboard.get_text().ok())
