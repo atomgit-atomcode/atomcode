@@ -943,7 +943,9 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 // job is gone — the session has nothing to do with it.
                 Err(HostError::NotFound) => Outcome::Refused(
                     t_verbatim(Msg::WorkNoSuchJob {
-                        job_id: &crate::text::for_buffer(job_id),
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
                     })
                     .into_owned(),
                 ),
@@ -982,10 +984,16 @@ async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &
                 ),
                 Err(HostError::NotFound) => Outcome::Refused(
                     t_verbatim(Msg::WorkNoSuchJob {
-                        job_id: &crate::text::for_buffer(job_id),
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
                     })
                     .into_owned(),
                 ),
+                // A job the host could not safely signal is **kept**: it is
+                // still on the list and can still be looked at. That has its
+                // own sentence, and `refusal` is where it lives — one place
+                // for it, so the two callers cannot drift apart.
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
@@ -1297,14 +1305,6 @@ fn change_word(change: atomcode_host_api::FileChange, staged: bool) -> Msg<'stat
     }
 }
 
-/// 一次拒绝,用话说。
-///
-/// 此前这儿是 `format!("{error:?}")`,于是屏上写的是「没有送达:Unavailable」
-/// —— 一个枚举的 Debug 形式,中文界面上的一个英文词,而且不告诉任何人
-/// 该怎么办。`Busy` 更难看:它会把整个结构体清单都印出来。
-///
-/// 宿主自己的话(比如「登录过期了」)另走一条事件 —— 它比这里的
-/// 分类更具体,因为 `Unavailable` 把好几种原因攒成了一种。
 /// 一份按模型分开的 token 账单。
 ///
 /// 每个模型一段,归不了属的单列在最后 —— 推给任一个模型都是编的。
@@ -1364,11 +1364,45 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
     }
 }
 
+/// A refusal, in the words of this screen.
+///
+/// This used to be `format!("{error:?}")`, so the row read
+/// `没有送达:Unavailable` — an enum's Debug form, an English word on a Chinese
+/// screen, and nothing about what to do next. `Busy` was worse: it printed the
+/// whole struct.
+///
+/// The host's own words (say, 「登录过期了」) take another event — they are more
+/// specific than this classification, which folds several reasons into
+/// `Unavailable`.
+///
+/// **Which of `t` and `t_verbatim` a branch uses depends on the value, not
+/// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
+/// and the like — so it is right for a sentence the build wrote and for
+/// values the build made up (`Busy`'s reason is this build's own wording).
+/// A Debug form the build derives itself counts as the build's own too
+/// (`{reason:?}`, `{other:?}`): it is our rendering of a value, not
+/// somebody's text, so the placeholders in it are ours to fill.
+/// `t_verbatim` leaves them alone, so it is right for text that came from
+/// outside: a job id, a session id, a command, a title somebody typed. An id
+/// that came back with `{user_dir}` filled in would be one the screen had
+/// renamed.
+///
+/// **`ProviderUnavailable` is not a precedent.** Its branch still speaks
+/// `{reason:?}` — a variant name, a Debug form — because no localized sentence
+/// exists for those reasons yet. That branch is one of the leftovers this
+/// function exists to remove, not an example of how to put a value on screen;
+/// do not copy it when adding a branch.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
         HostError::NotFound => t(Msg::HostNotFound).into_owned(),
-        HostError::SessionInUse { id } => t(Msg::HostSessionInUse { id: &id }).into_owned(),
+        HostError::SessionInUse { id } => t_verbatim(Msg::HostSessionInUse {
+            // **The same fence the branch below uses.** A session id is
+            // foreign text too: both layers, so it cannot carry a line
+            // break into a row of its own.
+            id: &crate::text::one_line(&crate::text::for_buffer(&id)),
+        })
+        .into_owned(),
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
@@ -1376,6 +1410,13 @@ pub(crate) fn refusal(error: HostError) -> String {
         })
         .into_owned(),
         HostError::Failed { message } => message,
+        HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
+            // **The same fence the success branch uses.** An id is foreign
+            // text like any other: it goes through both layers, so a job id
+            // cannot carry a line break into a row of its own.
+            job_id: &crate::text::one_line(&crate::text::for_buffer(&job_id)),
+        })
+        .into_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -4684,6 +4725,55 @@ mod tests {
         let said = refusal(HostError::Stale { current: 94956 });
         assert_eq!(said, t(Msg::HostStale));
         assert!(!said.contains("Stale") && !said.contains("94956"), "{said}");
+    }
+
+    /// A kept job's id goes through the same fence as every other id.
+    ///
+    /// **One place, not two.** The sentence that says a job was kept is
+    /// `refusal`'s, and `/work drop` falls through to it — so there is one
+    /// fence to agree on, and no second copy of it that can drift.
+    ///
+    /// **The whole id, not just a part of it.** Cleaning strips the escape
+    /// sequence; it must not strip the id along with it — a job the person
+    /// cannot name is a job they cannot look up again.
+    #[test]
+    fn a_kept_job_is_said_with_its_id_cleaned() {
+        let said = refusal(HostError::BackgroundJobKept {
+            job_id: "bg-\u{1b}[31m4".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(
+            said.contains("bg-4"),
+            "and the id is still whole — the escape was stripped, not the id: {said}"
+        );
+    }
+
+    /// A session id is foreign text too, so it gets the same two layers.
+    ///
+    /// **`t_verbatim` first.** The braces must survive: an id that came back
+    /// with `{user_dir}` filled in would be a session the screen had renamed,
+    /// and the person would look for a conversation that never existed. This
+    /// is the difference `t` and `t_verbatim` exist to keep.
+    ///
+    /// **Then the fence.** An escape sequence in an id is foreign text like
+    /// any other and must not reach the screen — while the id around it stays
+    /// whole, because a session nobody can name is one they cannot go back to.
+    #[test]
+    fn a_session_in_use_is_said_with_its_id_as_it_came() {
+        let said = refusal(HostError::SessionInUse {
+            id: "s-{user_dir}-\u{1b}[31m5".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(
+            said.contains("s-{user_dir}-5"),
+            "the braces are left alone and the id is still whole: {said}"
+        );
     }
 
     /// `/help` speaks the classic layout: a header line, then every command on
@@ -8740,6 +8830,46 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// A job the host could not safely signal is **kept**, not dropped.
+    ///
+    /// The screen says so in its own language. The host's English sentence
+    /// would otherwise land here verbatim — and a person reading a Chinese
+    /// screen would be told about it in English.
+    ///
+    /// **The id carries a placeholder-shaped text on purpose.** `t` and
+    /// `t_verbatim` differ on exactly this: `t` fills the build's own
+    /// placeholders, `t_verbatim` leaves them. The screen renders this
+    /// sentence verbatim, so an id that came back filled in would mean the
+    /// screen had rewritten what the job was called.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_was_kept() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::BackgroundJobKept {
+                job_id: "bg-{user_dir}".into(),
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-4", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        // **`t_verbatim`, not `t`.** The screen renders this sentence
+        // verbatim, so the assertion reads it the same way — and the
+        // placeholder-shaped id makes the difference visible.
+        assert_eq!(
+            said,
+            t_verbatim(Msg::WorkKept {
+                job_id: "bg-{user_dir}"
+            })
+        );
+        assert!(
+            said.contains("{user_dir}"),
+            "the id's own braces are not replaced: {said}"
+        );
     }
 
     /// `/work` and `/bg` are different things, so the menu must not offer one

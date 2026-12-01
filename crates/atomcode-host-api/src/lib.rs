@@ -369,6 +369,12 @@ pub enum HostCommand {
     /// Signal the original process tree and remove the job only after the
     /// signal is accepted. If the host cannot safely signal it, the job stays
     /// available so its command and output can still be inspected.
+    ///
+    /// **That second case is reported as [`HostError::BackgroundJobKept`].**
+    /// A front end that implements this command needs to know: the fact
+    /// arrives as a variant of its own, not as a `Failed` with a sentence in
+    /// it — so it can say it in its own language instead of showing an
+    /// English message or a variant name.
     DropBackgroundJob { job_id: String },
     /// Bring `target`, a background session, to where `session` is now.
     ///
@@ -1751,6 +1757,17 @@ pub enum HostError {
     /// Nothing by that id here: the addressed session is no longer live, or
     /// the one asked for does not exist.
     NotFound,
+    /// A background job was **kept**, not thrown away: the host could not
+    /// safely signal it, so the entry stays in the table — its command and
+    /// its output can still be looked at.
+    ///
+    /// **Its own variant, not a `Failed` with a sentence in it.** The
+    /// message of a `Failed` is written for a person reading English; a front
+    /// end that shows its own language has no way to say this one in it
+    /// unless the fact itself is in the contract.
+    BackgroundJobKept {
+        job_id: String,
+    },
 }
 
 /// Why there is no model to talk to.
@@ -2734,6 +2751,9 @@ mod tests {
             },
             HostError::Stale { current: 42 },
             HostError::NotFound,
+            HostError::BackgroundJobKept {
+                job_id: "bg-7".into(),
+            },
         ];
         for e in &all {
             match e {
@@ -2748,7 +2768,8 @@ mod tests {
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
                 | HostError::Stale { .. }
-                | HostError::NotFound => {}
+                | HostError::NotFound
+                | HostError::BackgroundJobKept { .. } => {}
             }
         }
         all
