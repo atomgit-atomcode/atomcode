@@ -2,7 +2,7 @@
 //! directories (the standard `~/.claude/skills` etc. precedence is a driver concern —
 //! see [`standard_skill_dirs`], which takes our own dirs from the caller too). Ported from production `skill.rs` `SkillRegistry`.
 
-use super::skill::{parse_skill_dir, parse_skill_file, Parsed, Skill};
+use super::skill::{parse_skill_dir, parse_skill_file, ParseError, Parsed, Skill};
 use crate::ProductDirs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -118,6 +118,8 @@ pub type TemplateDirectory = (PathBuf, String, TemplateKind);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillDiagnostic {
     pub path: PathBuf,
+    /// One-based source line, when the problem is tied to a declaration.
+    pub line: Option<usize>,
     pub reason: String,
     /// Overrides are informational; failures are surfaced as warnings.
     pub warning: bool,
@@ -227,6 +229,8 @@ pub struct FailedAsset {
     pub root: PathBuf,
     /// Why it could not be loaded.
     pub failure: LoadFailure,
+    /// One-based source line, when the loader tied the failure to a declaration.
+    pub line: Option<usize>,
     /// The reason, in the registry's own words. Meaningful for
     /// [`LoadFailure::Rejected`].
     pub reason: String,
@@ -424,8 +428,13 @@ impl SkillRegistry {
     }
 
     fn diagnose(&self, path: &Path, reason: String, warning: bool) {
+        self.diagnose_at(path, None, reason, warning);
+    }
+
+    fn diagnose_at(&self, path: &Path, line: Option<usize>, reason: String, warning: bool) {
         self.write().diagnostics.push(SkillDiagnostic {
             path: path.to_path_buf(),
+            line,
             reason,
             warning,
         });
@@ -440,7 +449,7 @@ impl SkillRegistry {
     /// root EXACTLY as handed to the registry.
     fn insert_parsed(
         &self,
-        parsed: Result<Parsed, String>,
+        parsed: Result<Parsed, ParseError>,
         path: &Path,
         asset: &Path,
         root: &Path,
@@ -467,10 +476,11 @@ impl SkillRegistry {
                 for warning in parsed.warnings {
                     index.diagnostics.push(SkillDiagnostic {
                         path: path.to_path_buf(),
-                        reason: warning.clone(),
+                        line: warning.line,
+                        reason: warning.message.clone(),
                         warning: true,
                     });
-                    asset_diagnostics.push((warning, true));
+                    asset_diagnostics.push((warning.message, true));
                 }
                 // Compare loaded definitions, not current disk contents: a file
                 // may have changed since the earlier source was scanned.
@@ -542,6 +552,7 @@ impl SkillRegistry {
                         let reason = format!("overridden by {}", source.display());
                         index.diagnostics.push(SkillDiagnostic {
                             path: previous.source_path.clone(),
+                            line: None,
                             reason: reason.clone(),
                             warning: false,
                         });
@@ -570,7 +581,7 @@ impl SkillRegistry {
                 //
                 // The diagnostic itself is UNCHANGED — the runtime's view of
                 // a failed load is exactly what it always was.
-                self.diagnose(path, error.clone(), true);
+                self.diagnose_at(path, error.line, error.message.clone(), true);
                 self.write().failed.push(FailedAsset {
                     path: path.to_path_buf(),
                     asset: asset.to_path_buf(),
@@ -578,7 +589,8 @@ impl SkillRegistry {
                     entry,
                     root: root.to_path_buf(),
                     failure: LoadFailure::Rejected,
-                    reason: error,
+                    line: error.line,
+                    reason: error.message,
                 });
             }
         }
@@ -757,6 +769,7 @@ impl SkillRegistry {
             entry,
             root: root.to_path_buf(),
             failure,
+            line: None,
             reason,
         });
     }

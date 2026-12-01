@@ -3687,11 +3687,13 @@ mod source_tests {
             skill_diagnostics: vec![
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("old/SKILL.md"),
+                    line: None,
                     reason: "overridden by new".into(),
                     warning: false,
                 },
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("invalid/SKILL.md"),
+                    line: Some(3),
                     reason: "invalid name".into(),
                     warning: true,
                 },

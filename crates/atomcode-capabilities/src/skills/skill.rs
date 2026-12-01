@@ -288,11 +288,19 @@ struct Frontmatter {
     description: String,
     allowed_tools: Vec<String>,
     tools_error: Option<String>,
+    /// One-based line of the declaration that produced `tools_error`.
+    tools_error_line: Option<usize>,
+    /// One-based line of `name:`, when the file declares one.
+    name_line: Option<usize>,
+    /// One-based line of `display-name:`, when the file declares one.
+    display_name_line: Option<usize>,
     /// If false (`user-invocable: false`), hidden from the `/` menu — the model can
     /// still auto-invoke. Absent → true.
     user_invocable: bool,
     auto_load: AutoLoad,
     auto_load_error: Option<String>,
+    /// One-based line of the declaration that produced `auto_load_error`.
+    auto_load_error_line: Option<usize>,
     /// Whether the front matter declared `args: required|optional|none`. The
     /// default `Unspecified` keeps a legacy skill's behaviour unchanged.
     args_requirement: ArgsRequirement,
@@ -300,6 +308,8 @@ struct Frontmatter {
     /// through the same `tools_error` slot as a bad `allowed-tools` list, so
     /// the loader's single diagnostic path carries it out.
     args_error: Option<String>,
+    /// One-based line of the declaration that produced `args_error`.
+    args_error_line: Option<usize>,
 }
 
 impl Default for Frontmatter {
@@ -310,11 +320,16 @@ impl Default for Frontmatter {
             description: String::new(),
             allowed_tools: Vec::new(),
             tools_error: None,
+            tools_error_line: None,
+            name_line: None,
+            display_name_line: None,
             user_invocable: true,
             auto_load: AutoLoad::Unspecified,
             auto_load_error: None,
+            auto_load_error_line: None,
             args_requirement: ArgsRequirement::Unspecified,
             args_error: None,
+            args_error_line: None,
         }
     }
 }
@@ -441,7 +456,9 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
     let mut tools_seen = false;
     // `description: >` / `|` / an empty value continue on the indented lines below.
     let mut desc_block: Option<(bool, Vec<&str>)> = None;
-    for line in block.lines() {
+    for (offset, line) in block.lines().enumerate() {
+        // The opening `---` is line 1, so the block's first line is line 2.
+        let line_no = offset + 2;
         if let Some((_, lines)) = desc_block.as_mut() {
             if line.trim().is_empty() || line.starts_with(' ') || line.starts_with('\t') {
                 lines.push(line.trim());
@@ -463,6 +480,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
             if let Some(value) = entry.strip_prefix("- ") {
                 if value.starts_with('[') {
                     fm.tools_error = Some("nested allowed-tools lists are not tool names".into());
+                    fm.tools_error_line = Some(line_no);
                     continue;
                 }
                 match tool_list(value) {
@@ -470,19 +488,23 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                     _ => {
                         fm.tools_error = Some(
                             "allowed-tools list entries must each name one tool or pattern".into(),
-                        )
+                        );
+                        fm.tools_error_line = Some(line_no);
                     }
                 }
             } else {
                 fm.tools_error = Some("invalid allowed-tools list entry".into());
+                fm.tools_error_line = Some(line_no);
             }
             continue;
         }
         tools_block = false;
         if let Some(v) = line.strip_prefix("name:") {
             fm.name = Some(fm_value(v));
+            fm.name_line = Some(line_no);
         } else if let Some(v) = line.strip_prefix("display-name:") {
             fm.display_name = Some(fm_value(v));
+            fm.display_name_line = Some(line_no);
         } else if let Some(v) = line.strip_prefix("description:") {
             match without_yaml_comment(v).trim() {
                 "" | ">" | ">-" | ">+" => desc_block = Some((false, Vec::new())),
@@ -499,19 +521,24 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 fm.tools_error = Some(
                     "duplicate allowed-tools declaration (including allowed_tools alias)".into(),
                 );
+                fm.tools_error_line = Some(line_no);
                 continue;
             }
             tools_seen = true;
             tools_block = without_yaml_comment(v).trim().is_empty();
             match tool_list(v) {
                 Ok(tools) => fm.allowed_tools = tools,
-                Err(error) => fm.tools_error = Some(error),
+                Err(error) => {
+                    fm.tools_error = Some(error);
+                    fm.tools_error_line = Some(line_no);
+                }
             }
         } else if let Some(v) = line.strip_prefix("auto-load:") {
             if fm.auto_load != AutoLoad::Unspecified {
                 fm.auto_load = AutoLoad::Never;
                 fm.auto_load_error =
                     Some("duplicate auto-load declaration; automatic loading disabled".into());
+                fm.auto_load_error_line = Some(line_no);
             } else {
                 fm.auto_load = match fm_value(without_yaml_comment(v))
                     .to_ascii_lowercase()
@@ -523,6 +550,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                     "off" | "never" | "false" => AutoLoad::Never,
                     _ => {
                         fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use, implementation or off); automatic loading disabled".into());
+                        fm.auto_load_error_line = Some(line_no);
                         AutoLoad::Never
                     }
                 };
@@ -547,7 +575,8 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 _ => {
                     fm.args_error = Some(format!(
                         "invalid args value `{value}` (expected `required`, `optional`, or `none`)"
-                    ))
+                    ));
+                    fm.args_error_line = Some(line_no);
                 }
             }
         }
@@ -576,7 +605,7 @@ fn block_scalar(literal: bool, lines: &[&str]) -> String {
 }
 
 /// Locate the closing `---`. Returns `(offset_of_close_newline, bytes_to_skip)`.
-fn find_frontmatter_close(after_open: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_frontmatter_close(after_open: &str) -> Option<(usize, usize)> {
     // Closing delimiter at EOF with no trailing newline (empty / minimal frontmatter).
     if after_open == "---" {
         return Some((0, 3));
@@ -648,12 +677,12 @@ fn make_name(base: &str, namespace: Option<&str>) -> String {
 }
 
 /// Parse a flat `name.md` skill (name = file stem unless overridden in frontmatter).
-pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, ParseError> {
+    let content = std::fs::read_to_string(path).map_err(|e| ParseError::new(e.to_string()))?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or("invalid file name")?;
+        .ok_or_else(|| ParseError::new("invalid file name"))?;
     build_skill(
         &content,
         stem,
@@ -688,12 +717,12 @@ pub(crate) fn parse_skill_dir(
     skill_dir: &Path,
     skill_md: &Path,
     namespace: Option<&str>,
-) -> Result<Parsed, String> {
-    let content = std::fs::read_to_string(skill_md).map_err(|e| e.to_string())?;
+) -> Result<Parsed, ParseError> {
+    let content = std::fs::read_to_string(skill_md).map_err(|e| ParseError::new(e.to_string()))?;
     let dir_name = skill_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or("invalid directory name")?;
+        .ok_or_else(|| ParseError::new("invalid directory name"))?;
     build_skill(
         &content,
         unversioned_install_name(dir_name),
@@ -702,6 +731,54 @@ pub(crate) fn parse_skill_dir(
         namespace,
         true,
     )
+}
+
+/// A load failure with the one-based source line that caused it, when the
+/// failure is tied to a declaration. Errors about the file itself (unreadable,
+/// invalid file name) carry no line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParseError {
+    pub(crate) line: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl ParseError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            line: None,
+            message: message.into(),
+        }
+    }
+
+    fn at(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line: Some(line),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A non-fatal diagnostic from a successful parse, with its source line when
+/// the problem is tied to a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedWarning {
+    pub(crate) line: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl ParsedWarning {
+    fn at(line: Option<usize>, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
 }
 
 /// A parsed skill plus any non-fatal diagnostic the loader should surface.
@@ -713,7 +790,7 @@ pub(crate) fn parse_skill_dir(
 #[derive(Debug)]
 pub(crate) struct Parsed {
     pub(crate) skill: Skill,
-    pub(crate) warnings: Vec<String>,
+    pub(crate) warnings: Vec<ParsedWarning>,
 }
 
 fn build_skill(
@@ -723,10 +800,10 @@ fn build_skill(
     source: &Path,
     namespace: Option<&str>,
     directory_style: bool,
-) -> Result<Parsed, String> {
+) -> Result<Parsed, ParseError> {
     let (fm, template) = parse_frontmatter(content);
     if let Some(error) = fm.tools_error {
-        return Err(error);
+        return Err(ParseError::at(fm.tools_error_line.unwrap_or(2), error));
     }
     // `allowed-tools` errors stay fatal: a malformed grant would otherwise
     // widen what the skill is allowed to touch, so it must refuse to load. An
@@ -734,10 +811,10 @@ fn build_skill(
     // here so the person can fix the typo without losing the command.
     let mut warnings = Vec::new();
     if let Some(error) = fm.auto_load_error {
-        warnings.push(error);
+        warnings.push(ParsedWarning::at(fm.auto_load_error_line, error));
     }
     if let Some(error) = fm.args_error {
-        warnings.push(error);
+        warnings.push(ParsedWarning::at(fm.args_error_line, error));
     }
     let declared_name = fm.name.as_deref().unwrap_or(default_name);
     // Some catalogs use `name` as a human-readable title. The install name
@@ -753,7 +830,7 @@ fn build_skill(
     } else {
         declared_name
     };
-    validate_skill_name(base)?;
+    validate_skill_name(base).map_err(|error| ParseError::at(fm.name_line.unwrap_or(1), error))?;
     let name = make_name(base, namespace);
     let description = if fm.description.is_empty() {
         first_paragraph(&template)
@@ -775,10 +852,10 @@ fn build_skill(
                     | '\u{2060}'..='\u{206f}' | '\u{feff}')
             })
         {
-            warnings.push(
-                "invalid display-name: expected at most 128 visible characters; using skill name"
-                    .into(),
-            );
+            warnings.push(ParsedWarning::at(
+                fm.display_name_line,
+                "invalid display-name: expected at most 128 visible characters; using skill name",
+            ));
             None
         } else {
             Some(title.to_string())
@@ -869,7 +946,7 @@ mod tests {
                         true,
                     )
                     .unwrap_err();
-                    assert!(error.contains("duplicate allowed-tools"), "{error}");
+                    assert!(error.message.contains("duplicate allowed-tools"), "{error}");
                 }
             }
         }
@@ -1050,8 +1127,8 @@ mod tests {
             .next()
             .expect("the typo must be reported");
         assert!(
-            warning.contains("bogus"),
-            "diagnostic names the bad value: {warning}"
+            warning.message.contains("bogus"),
+            "diagnostic names the bad value: {warning:?}"
         );
     }
 
