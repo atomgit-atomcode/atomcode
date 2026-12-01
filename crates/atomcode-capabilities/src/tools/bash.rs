@@ -3590,14 +3590,15 @@ impl crate::world::Process for LocalProcess {
             self.kill().await;
         }
         #[cfg(windows)]
-        if let Some(job) = &self.job {
-            job.terminate();
+        let job = if let Some(job) = &self.job {
+            job.begin_confirmed_termination()?;
+            job
         } else {
             if !self.exited.load(std::sync::atomic::Ordering::Acquire) {
                 self.kill().await;
             }
             return Err("no job handle to confirm batch cancellation".into());
-        }
+        };
         let observe = async {
             let exit = self.wait().await?;
             loop {
@@ -3614,7 +3615,7 @@ impl crate::world::Process for LocalProcess {
                     }
                 }
                 #[cfg(windows)]
-                if self.job.as_ref().unwrap().is_empty()? {
+                if job.termination_confirmed()? {
                     return Ok(exit);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
