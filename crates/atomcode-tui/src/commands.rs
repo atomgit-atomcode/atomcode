@@ -1375,6 +1375,9 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 /// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
 /// and the like — so it is right for a sentence the build wrote and for
 /// values the build made up (`Busy`'s reason is this build's own wording).
+/// A Debug form the build derives itself counts as the build's own too
+/// (`{reason:?}`, `{other:?}`): it is our rendering of a value, not
+/// somebody's text, so the placeholders in it are ours to fill.
 /// `t_verbatim` leaves them alone, so it is right for text that came from
 /// outside: a job id, a session id, a command, a title somebody typed. An id
 /// that came back with `{user_dir}` filled in would be one the screen had
