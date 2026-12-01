@@ -456,6 +456,13 @@ impl CommandSet for TakeAwayCommands {
             // and a reply with no block answered "no code block" to a plain
             // `/copy`).
             "copy" => {
+                // Whether there is a clipboard at all is asked **first**: it is
+                // the more fundamental refusal, and a terminal without one
+                // (no `SurfaceSvc` mounted) would otherwise answer "there is
+                // nothing to copy yet" — pointing the person at the wrong thing.
+                let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
+                    return Outcome::Refused(t(Msg::NoClipboard).into_owned());
+                };
                 // The text is read under the client's lock (so the copy is of
                 // one consistent conversation), but the clipboard write is not:
                 // it is terminal I/O, and holding the lock across it would
@@ -465,9 +472,6 @@ impl CommandSet for TakeAwayCommands {
                 match copied {
                     CopyOutcome::Refused(reason) => Outcome::Refused(reason),
                     CopyOutcome::Ready { text, said } => {
-                        let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
-                            return Outcome::Refused(t(Msg::NoClipboard).into_owned());
-                        };
                         Outcome::Said(surface.copy(&text).words(said))
                     }
                 }
@@ -7214,6 +7218,63 @@ mod tests {
         let all = Arc::new(Commands::new());
         let _ = all.add(Arc::new(TakeAwayCommands));
         (app, all, surface)
+    }
+
+    /// The commands over a session whose log is exactly `events`, on a screen
+    /// with **no clipboard** — the case where the refusal has to be about the
+    /// clipboard rather than about the content.
+    fn with_events_without_clipboard(
+        events: Vec<SessionEvent>,
+        host: Arc<Recording>,
+    ) -> (App, Arc<Commands>) {
+        let app = bare();
+        let client = Arc::new(crate::plugin::AgentClient::default());
+        let (commands, _agent) = tokio::sync::mpsc::unbounded_channel();
+        client.connect(commands, host);
+        client.follow("lead");
+        for (seq, event) in events.into_iter().enumerate() {
+            client.keep(&atomcode_kernel::session::Committed {
+                session: "lead".into(),
+                seq: seq as u64 + 1,
+                at: 0,
+                event,
+            });
+        }
+        let ctx = app.context();
+        let _ = ctx.provide::<crate::plugin::AgentClientSvc>(client);
+        // No `SurfaceSvc`: this screen has no clipboard at all.
+        let all = Arc::new(Commands::new());
+        let _ = all.add(Arc::new(TakeAwayCommands));
+        (app, all)
+    }
+
+    /// A screen with no clipboard says **that**, not "there is nothing to copy".
+    ///
+    /// The clipboard is the more fundamental refusal: without one there is
+    /// nothing to copy *into*, whatever the conversation holds. Answering
+    /// "there is nothing to copy yet" would point the person at the wrong thing
+    /// — their own conversation instead of their terminal.
+    ///
+    /// The conversation is **empty** on purpose: both content refusals ("nothing
+    /// to copy yet", "no code block") would fire before the clipboard one, so
+    /// only the order pins which refusal the person sees.
+    #[tokio::test]
+    async fn a_screen_without_a_clipboard_says_so_first() {
+        let (app, all) = with_events_without_clipboard(Vec::new(), Arc::new(Recording::default()));
+        let outcome = all.dispatch("/copy", &app.context()).await;
+        match outcome {
+            Outcome::Refused(reason) => {
+                assert!(
+                    reason.contains("剪贴板") || reason.contains("clipboard"),
+                    "the refusal is about the clipboard, not about the content: {reason}"
+                );
+                assert!(
+                    !reason.contains("还没有") && !reason.contains("nothing to copy"),
+                    "and not the content refusal that would come first in the wrong order: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[tokio::test]

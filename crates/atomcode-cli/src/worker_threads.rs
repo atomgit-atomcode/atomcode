@@ -13,8 +13,16 @@
 //!
 //! So the worker count is **shared out among the instances**: each one takes
 //! its fair share of the cores. One instance still gets them all (nothing
-//! changes for the common case); eight instances get a third each, so the
+//! changes for the common case); eight instances get three each, so the
 //! total is still one worker per core.
+//!
+//! **The share is a snapshot of one moment.** The count is taken at startup,
+//! so "one worker per core in total" holds only for the instances that were
+//! running *then* — an instance opened later counts the ones already there, so
+//! it takes a smaller share than the earlier ones did. The instance that feels
+//! it is the last one opened: it arrives to a machine already full, and the
+//! core count is divided by a number that includes the instances that are not
+//! using their share.
 //!
 //! **What this does not do.** It does not reduce the memory a long-running
 //! session accumulates (the facts the screen keeps drawing from). That is a
@@ -72,6 +80,18 @@ pub enum Reason {
     Server,
     /// The instance count could not be determined, so the cores were not shared.
     Unshared,
+    /// This invocation runs no agent, so it takes the floor.
+    ///
+    /// Its own reason because it is not a share and not a fallback: nothing was
+    /// asked of the machine and nothing was divided. A local command answers and
+    /// exits, so the floor is both all it needs and all it should reserve.
+    Local,
+    /// The core count could not be determined, so the floor was used.
+    ///
+    /// Its own reason because the two "we did not share" outcomes are
+    /// different numbers: this one is `MIN_WORKERS` (2), the other is every
+    /// core. The startup log prints the reason, and one value cannot say which.
+    UnknownCores,
 }
 
 /// The subcommands that make this process a **server** rather than a client.
@@ -81,25 +101,74 @@ pub enum Reason {
 /// at a time, so several of them can share.
 ///
 /// The standalone `atomcode-daemon` binary is a separate program and never
-/// reaches this code — it builds its own runtime. These are the two
-/// subcommands of the CLI binary that serve rather than serve-one-person.
-const SERVER_SUBCOMMANDS: [&str; 2] = ["daemon", "webui"];
+/// reaches this code — it builds its own runtime. These are the subcommands of
+/// the CLI binary that serve rather than serve-one-person.
+///
+/// `acp` is one of them: it is the protocol an editor drives, and it answers
+/// requests for as long as the editor stays connected — a client that outlives
+/// one turn.
+const SERVER_SUBCOMMANDS: [&str; 3] = ["daemon", "webui", "acp"];
+
+/// What this invocation is here to do, from the worker count's point of view.
+///
+/// Decided by the caller from the **parsed** command line, because the command
+/// line cannot be read as text: only the parser knows which argument is a
+/// subcommand and which is an option's value. Being an enum rather than a
+/// pair of flags also means a new subcommand cannot be left unclassified — the
+/// match in `main.rs` does not compile until it is decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workload {
+    /// A server: it serves every client, so it keeps the whole machine.
+    Server,
+    /// An invocation that can run an agent: the screen, a headless run, or a
+    /// subcommand that drives one. It takes a share of the cores.
+    Agent,
+    /// An invocation that answers and exits without an agent: `--version`,
+    /// `--help`, or a local subcommand that manages state.
+    ///
+    /// It takes no share, so nobody's share is computed for it — and the
+    /// process-table probe behind that computation is never run.
+    Local,
+}
 
 /// The worker count for this process, read from the environment and the
 /// machine.
 ///
 /// The order is: an explicit environment variable wins; then a server keeps
-/// the whole machine; otherwise the cores are split among the running
-/// instances. The last fallback — when the instance count cannot be
-/// determined — is to **not** share, because a failed probe must never cost
-/// someone a working program.
-pub fn plan() -> WorkerPlan {
+/// the whole machine; then a local command takes the floor; otherwise the
+/// cores are split among the running instances. The last fallback — when the
+/// instance count cannot be determined — is to **not** share, because a failed
+/// probe must never cost someone a working program.
+pub fn plan(workload: Workload) -> WorkerPlan {
+    let explicit = env::var(WORKER_THREADS_ENV).ok();
+    // Harvesting the process table is the expensive part (it enumerates every
+    // process on the machine), so it happens only when the answer can change:
+    // an explicit count wins outright, a server keeps every core, and a local
+    // command takes no share. This is the startup path — `--version` and
+    // `atomcode browser status` reach it too.
+    let instances = if needs_instance_probe(explicit.as_deref(), workload) {
+        running_instances()
+    } else {
+        None
+    };
     plan_for(
-        env::var(WORKER_THREADS_ENV).ok().as_deref(),
+        explicit.as_deref(),
         std::thread::available_parallelism().map(|n| n.get()).ok(),
-        running_instances(),
-        is_server_invocation(),
+        instances,
+        workload,
     )
+}
+
+/// Whether the process table has to be read to answer this invocation.
+///
+/// Only an agent invocation that has no explicit count can change its answer
+/// because of it. The two other kinds never look at the number: a server keeps
+/// every core whatever it is, and a local command reserves the floor.
+fn needs_instance_probe(explicit: Option<&str>, workload: Workload) -> bool {
+    match workload {
+        Workload::Server | Workload::Local => false,
+        Workload::Agent => explicit.and_then(parse_workers).is_none(),
+    }
 }
 
 /// The same decision, from parts that can be supplied — so the rules can be
@@ -109,7 +178,7 @@ pub fn plan_for(
     explicit: Option<&str>,
     cores: Option<usize>,
     instances: Option<usize>,
-    server: bool,
+    workload: Workload,
 ) -> WorkerPlan {
     if let Some(workers) = explicit.and_then(parse_workers) {
         return WorkerPlan {
@@ -117,14 +186,24 @@ pub fn plan_for(
             reason: Reason::Explicit,
         };
     }
-    let Some(cores) = cores.filter(|cores| *cores > 0) else {
-        // No usable core count: one worker is the floor Tokio will run with.
+    if workload == Workload::Local {
+        // No agent runs in this process, so the machine's size is irrelevant:
+        // the floor is all this runtime needs, and reserving a core's worth of
+        // threads for something that prints an answer and exits is the very
+        // cost this module exists to avoid.
         return WorkerPlan {
             workers: MIN_WORKERS,
-            reason: Reason::Unshared,
+            reason: Reason::Local,
+        };
+    }
+    let Some(cores) = cores.filter(|cores| *cores > 0) else {
+        // No usable core count: the floor is all this runtime can be given.
+        return WorkerPlan {
+            workers: MIN_WORKERS,
+            reason: Reason::UnknownCores,
         };
     };
-    if server {
+    if workload == Workload::Server {
         // A server is not one of several peers: it serves all of them. Sharing
         // its cores with the terminals it serves would leave the machine short
         // exactly when the server has work to do.
@@ -138,9 +217,15 @@ pub fn plan_for(
             // Split the cores among the instances, rounding UP so the total
             // still covers the machine: with 24 cores and 8 instances each gets
             // 3, and 8 × 3 = 24 — the whole machine, no more.
-            let per_instance = cores.div_ceil(instances).max(MIN_WORKERS);
+            //
+            // The floor is `MIN_WORKERS`, but never **above** the machine: one
+            // core cannot be shared by two workers, and asking for two would
+            // only add contention. So on a single-core machine the share is one
+            // worker — less than the floor, because the floor is a preference
+            // and the core count is a fact.
+            let per_instance = cores.div_ceil(instances).max(MIN_WORKERS).min(cores);
             WorkerPlan {
-                workers: per_instance.min(cores),
+                workers: per_instance,
                 reason: Reason::SharedAmongInstances { instances, cores },
             }
         }
@@ -156,18 +241,36 @@ pub fn plan_for(
 
 /// A positive worker count from an environment variable's text.
 ///
-/// Strict on purpose. `"4"` is a count; `"4 "` and `"+4"` are not (a shell
-/// quote typo should not be silently accepted as a different number than the
-/// person wrote); `"0"`, `"-1"` and `"abc"` are not counts at all. A rejected
-/// value leaves the computed count in place.
+/// Surrounding whitespace is trimmed, so `"4 "` and `"4"` are the same count —
+/// `ATOMCODE_WORKER_THREADS="$(cat file)"` carries a newline, and a person who
+/// meant four should not silently get the computed value instead.
+///
+/// What is **not** a count: anything that is not a plain decimal number —
+/// `"+4"`, `"4.5"`, `"0"`, `"-1"`, `"abc"`. A rejected value leaves the computed
+/// count in place.
+///
+/// The count is also bounded by [`MAX_WORKERS`]. A value past it is refused
+/// like any other unusable value: the computed count stays in place.
 fn parse_workers(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
     let value: usize = trimmed.parse().ok()?;
-    (value > 0).then_some(value)
+    (value > 0 && value <= MAX_WORKERS).then_some(value)
 }
+
+/// The most worker threads this process will be given.
+///
+/// A fixed ceiling on the **explicit** count: more threads than this only adds
+/// contention, and a value this large is a typo rather than an intent. It is
+/// not the core count because that is what the *share* is computed from — a
+/// person who asks for more threads than cores is asking for contention.
+///
+/// The computed share is not bounded by this: it is `cores / instances`, and
+/// the cores are what they are. The ceiling is here for the number a person
+/// typed.
+const MAX_WORKERS: usize = 1024;
 
 /// How many AtomCode instances are running on this machine, including this one.
 ///
@@ -180,20 +283,88 @@ fn parse_workers(raw: &str) -> Option<usize> {
 /// different program that happens to be called `atomcode` would be counted;
 /// that is acceptable because the consequence is a slightly different worker
 /// count, not a wrong answer about anything.
+///
+/// **Servers are not peers.** `atomcode daemon` and `atomcode webui` are the
+/// same binary as the terminal, so a name match counts them — but a server
+/// keeps every core and does not divide them, so counting it would cut a
+/// terminal's share for a process that never took one. They are left out.
+///
+/// The standalone `atomcode-daemon` binary is a separate program and never
+/// reaches this code — it builds its own runtime. So each counts only its own
+/// kind: a daemon does not divide the cores with the terminals, and vice
+/// versa.
 fn running_instances() -> Option<usize> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     let mut system = System::new();
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    // First pass: the **names** only. That is what every process has, and it
+    // is what the match is on.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .without_cmd()
+            .without_cpu()
+            .without_memory()
+            .without_disk_usage(),
+    );
     let name = current_exe_name()?;
-    let count = system
+    // Second pass: the command lines, and only for the few processes whose
+    // name is ours. Reading every command line on the machine is the expensive
+    // part, and only our own processes can change the answer.
+    let ours: Vec<sysinfo::Pid> = system
         .processes()
         .values()
         .filter(|process| {
             let process_name = process.name().to_string_lossy();
             strip_exe_suffix(&process_name).eq_ignore_ascii_case(&name)
         })
+        .map(|process| process.pid())
+        .collect();
+    if ours.is_empty() {
+        return None;
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&ours),
+        true,
+        ProcessRefreshKind::new()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .without_cpu()
+            .without_memory()
+            .without_disk_usage(),
+    );
+    let count = system
+        .processes()
+        .values()
+        .filter(|process| {
+            let process_name = process.name().to_string_lossy();
+            counts_as_instance(&process_name, &process_args(process), &name)
+        })
         .count();
     (count > 0).then_some(count)
+}
+
+/// Whether a process counts as one of this product's instances.
+///
+/// Its name has to be ours, and it must not be a **server**: a server keeps every
+/// core and does not divide them, so counting it would cut a terminal's share
+/// for a process that never took one.
+///
+/// Separate from the probing so the rule can be tested without a process table.
+fn counts_as_instance(process_name: &str, args: &[String], our_name: &str) -> bool {
+    strip_exe_suffix(process_name).eq_ignore_ascii_case(our_name) && !server_subcommand_in(args)
+}
+
+/// The arguments of a process, without the executable itself.
+///
+/// The executable is the program path, not an argument; the server subcommand
+/// is the first argument after it.
+fn process_args(process: &sysinfo::Process) -> Vec<String> {
+    process
+        .cmd()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The name of this executable, without its directory or platform suffix.
@@ -214,30 +385,94 @@ fn current_exe_name() -> Option<String> {
 }
 
 /// The executable name without the platform's suffix.
+///
+/// Case-insensitive, like the comparison it feeds: the suffix on Windows is
+/// written in either case, and `AtomCode.EXE` must lose it too.
+///
+/// No allocation: the name is compared case-insensitively anyway, so the
+/// suffix is matched on the lowercase form without building one for every
+/// process on the machine.
 fn strip_exe_suffix(name: &str) -> &str {
-    name.strip_suffix(".exe").unwrap_or(name)
-}
-
-/// Whether this invocation makes the process a **server** rather than a client.
-///
-/// Read from the command line rather than from the parsed `Cli`, because the
-/// runtime is built before the arguments are parsed (the parser needs the
-/// runtime's locale, and the runtime needs to know how many workers it should
-/// have — so the command line is read directly, here).
-///
-/// The check is for a subcommand name appearing as its own argument. It does
-/// not try to understand the whole command line: the only thing it has to get
-/// right is "is this a server", and a false negative merely costs a server the
-/// shared cores (it keeps more than it needs), while a false positive would
-/// cost a terminal the cores it should have shared.
-fn is_server_invocation() -> bool {
-    server_subcommand_in(std::env::args().skip(1).collect())
+    let trimmed = name.strip_suffix(".exe").unwrap_or(name);
+    if trimmed.len() == name.len() {
+        // Not an `.exe` name: check the upper case too, without allocating.
+        if let Some(trimmed) = name.strip_suffix(".EXE") {
+            return trimmed;
+        }
+    }
+    trimmed
 }
 
 /// Whether `args` name a server subcommand.
-fn server_subcommand_in(args: Vec<String>) -> bool {
-    args.iter()
-        .any(|arg| SERVER_SUBCOMMANDS.iter().any(|name| arg == name))
+///
+/// The server check answers a different question from the one the parser
+/// answers now: this reads the command line of **another** process, found by
+/// name in the process table, where there is no `Cli` to ask. `plan()` does
+/// not use it — the workload of this process comes from the parsed command
+/// line, which is exact.
+///
+/// The subcommand is the **first** non-flag argument, not just any argument:
+/// `atomcode resume daemon` resumes a session *named* "daemon" and is a
+/// terminal, while `atomcode daemon` is the server. Matching anywhere would
+/// mistake the first for the second.
+///
+/// A flag that takes its value as the **next** argument would otherwise make
+/// that value look like the subcommand: `atomcode --resume daemon` resumes a
+/// session named "daemon", and `atomcode -p webui` prompts with the text
+/// "webui". The options that take a separate value are listed here.
+fn server_subcommand_in(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_str();
+        if arg == "--" {
+            // Everything after `--` is positional — but the subcommand is the
+            // first **argument**, and `--` itself is one. So there is nothing
+            // here to match: the invocation named no subcommand.
+            break;
+        }
+        if !arg.starts_with('-') {
+            return SERVER_SUBCOMMANDS.contains(&arg);
+        }
+        // A flag whose value is the next argument: that value is not the
+        // subcommand.
+        if options_with_separate_value().contains(&arg) {
+            args.next();
+        }
+    }
+    false
+}
+
+/// The options whose value is the **next** argument rather than attached.
+///
+/// A value written as `--opt=value` keeps its value attached and needs no
+/// help here — only the separated form can be mistaken for a subcommand.
+///
+/// Kept in step with the real parser by the CLI's
+/// `the_worker_option_table_matches_the_parser`: an option added to the parser
+/// and forgotten here would let its value be read as the subcommand —
+/// `atomcode --resume daemon` would be taken for the server.
+pub fn options_with_separate_value() -> &'static [&'static str] {
+    &[
+        "--follow-up",
+        "--follow-up-new-file",
+        "--system-prompt",
+        "--system-prompt-file",
+        "--append-system-prompt",
+        "--append-system-prompt-file",
+        "--resume",
+        "--provider",
+        "--model",
+        "--lang",
+        "--config",
+        "--seed-config",
+        "--dir",
+        "-C",
+        "--prompt",
+        "-p",
+        "--prompt-file",
+        "--output-format",
+        "--theme",
+    ]
 }
 
 #[cfg(test)]
@@ -250,7 +485,7 @@ mod tests {
         cores: Option<usize>,
         instances: Option<usize>,
     ) -> WorkerPlan {
-        plan_for(explicit, cores, instances, false)
+        plan_for(explicit, cores, instances, Workload::Agent)
     }
 
     #[test]
@@ -300,6 +535,13 @@ mod tests {
         // Two cores, one instance: the share is 2, which is the whole machine.
         let plan = terminal(None, Some(2), Some(1));
         assert_eq!(plan.workers, 2);
+        // One core, four instances: the floor would be 2, but there is only one
+        // core to share — two workers on it would only add contention.
+        let plan = terminal(None, Some(1), Some(4));
+        assert_eq!(plan.workers, 1);
+        // One core, one instance: that one instance gets it.
+        let plan = terminal(None, Some(1), Some(1));
+        assert_eq!(plan.workers, 1);
     }
 
     #[test]
@@ -360,14 +602,18 @@ mod tests {
     fn an_unknown_core_count_falls_back_to_the_floor() {
         let plan = terminal(None, None, Some(8));
         assert_eq!(plan.workers, MIN_WORKERS);
-        assert_eq!(plan.reason, Reason::Unshared);
+        assert_eq!(
+            plan.reason,
+            Reason::UnknownCores,
+            "the log must be able to tell this from the all-cores fallback"
+        );
     }
 
     #[test]
     fn a_zero_core_count_is_not_a_core_count() {
         let plan = terminal(None, Some(0), Some(8));
         assert_eq!(plan.workers, MIN_WORKERS);
-        assert_eq!(plan.reason, Reason::Unshared);
+        assert_eq!(plan.reason, Reason::UnknownCores);
     }
 
     #[test]
@@ -384,35 +630,159 @@ mod tests {
         // A server serves every client, so sharing its cores with the
         // terminals it serves would leave the machine short when it has work
         // to do.
-        let plan = plan_for(None, Some(24), Some(8), true);
+        let plan = plan_for(None, Some(24), Some(8), Workload::Server);
         assert_eq!(plan.workers, 24);
         assert_eq!(plan.reason, Reason::Server);
     }
 
     #[test]
     fn an_explicit_value_still_wins_for_a_server() {
-        let plan = plan_for(Some("6"), Some(24), Some(8), true);
+        let plan = plan_for(Some("6"), Some(24), Some(8), Workload::Server);
         assert_eq!(plan.workers, 6);
         assert_eq!(plan.reason, Reason::Explicit);
     }
 
+    /// A command that runs no agent reserves the floor, not a share.
+    ///
+    /// It answers and exits, so a core's worth of threads would be reserved for
+    /// work that never happens — and that reservation is exactly what this
+    /// module exists to stop paying.
+    #[test]
+    fn a_local_command_takes_the_floor() {
+        let plan = plan_for(None, Some(24), Some(8), Workload::Local);
+        assert_eq!(plan.workers, MIN_WORKERS);
+        assert_eq!(plan.reason, Reason::Local);
+        // Its own reason, not `Unshared` (every core) and not `UnknownCores`
+        // (which would mean the machine could not be measured).
+        assert_ne!(plan.workers, 24);
+    }
+
+    /// An explicit count is still the answer a person asked for.
+    #[test]
+    fn an_explicit_value_still_wins_for_a_local_command() {
+        let plan = plan_for(Some("6"), Some(24), Some(8), Workload::Local);
+        assert_eq!(plan.workers, 6);
+        assert_eq!(plan.reason, Reason::Explicit);
+    }
+
+    /// The probe runs only when its answer can change the count.
+    ///
+    /// Reading the process table enumerates every process on the machine, so it
+    /// must not happen for an invocation that throws the answer away. An agent
+    /// invocation does need it — unless someone already said how many threads
+    /// they want, or the value they typed is not a count at all.
+    #[test]
+    fn only_an_agent_without_an_explicit_count_reads_the_process_table() {
+        for workload in [Workload::Server, Workload::Local] {
+            assert!(
+                !needs_instance_probe(None, workload),
+                "{workload:?} never looks at the instance count"
+            );
+            assert!(!needs_instance_probe(Some("6"), workload));
+        }
+        assert!(needs_instance_probe(None, Workload::Agent));
+        assert!(!needs_instance_probe(Some("6"), Workload::Agent));
+        // A value that is not a count is not an answer: the computed share is
+        // still what the process gets.
+        assert!(needs_instance_probe(Some("zero"), Workload::Agent));
+        assert!(needs_instance_probe(Some("0"), Workload::Agent));
+    }
+
     #[test]
     fn the_server_subcommand_is_recognised() {
-        assert!(server_subcommand_in(vec!["daemon".into()]));
-        assert!(server_subcommand_in(vec![
+        assert!(server_subcommand_in(&["daemon".into()]));
+        assert!(server_subcommand_in(&["webui".into()]));
+        // `acp` serves an editor for as long as it stays connected.
+        assert!(server_subcommand_in(&["acp".into()]));
+        // The subcommand's own options come **after** it.
+        assert!(server_subcommand_in(&[
+            "daemon".into(),
             "--port".into(),
-            "13456".into(),
+            "13456".into()
+        ]));
+        // The one global option takes no value, so it never hides the subcommand.
+        assert!(server_subcommand_in(&[
+            "--no-telemetry".into(),
             "daemon".into()
         ]));
-        assert!(server_subcommand_in(vec!["webui".into()]));
     }
 
     #[test]
     fn an_ordinary_invocation_is_not_a_server() {
-        assert!(!server_subcommand_in(vec![]));
-        assert!(!server_subcommand_in(vec!["--continue".into()]));
-        assert!(!server_subcommand_in(vec!["resume".into(), "abc".into()]));
+        assert!(!server_subcommand_in(&[]));
+        assert!(!server_subcommand_in(&["--continue".into()]));
+        assert!(!server_subcommand_in(&["resume".into(), "abc".into()]));
         // A path that merely CONTAINS a server name is not the subcommand.
-        assert!(!server_subcommand_in(vec!["daemon-notes.txt".into()]));
+        assert!(!server_subcommand_in(&["daemon-notes.txt".into()]));
+        // A session **named** like a server is not the server: the subcommand
+        // comes first, and this one is `resume`.
+        assert!(!server_subcommand_in(&["resume".into(), "daemon".into()]));
+    }
+
+    /// The value of an option that takes one is not the subcommand.
+    ///
+    /// `--resume daemon` resumes a session *named* "daemon", and `-p webui`
+    /// prompts with the text "webui"; neither is the server. Without skipping
+    /// the value, both would be taken for the subcommand — and a terminal would
+    /// keep the whole machine instead of its share.
+    #[test]
+    fn an_options_value_is_not_the_subcommand() {
+        for option in options_with_separate_value() {
+            assert!(
+                !server_subcommand_in(&[(*option).to_string(), "daemon".into()]),
+                "{option} daemon must not read as the server subcommand"
+            );
+            assert!(
+                !server_subcommand_in(&[(*option).to_string(), "webui".into()]),
+                "{option} webui must not read as the server subcommand"
+            );
+        }
+        // The same option written with an attached value is fine either way.
+        assert!(server_subcommand_in(&[
+            "--resume=abc".into(),
+            "daemon".into()
+        ]));
+    }
+
+    /// A value written attached to its option needs no help.
+    #[test]
+    fn an_attached_value_is_not_mistaken_for_the_subcommand() {
+        assert!(server_subcommand_in(&[
+            "--resume=abc".into(),
+            "daemon".into()
+        ]));
+        assert!(!server_subcommand_in(&["--resume=abc".into()]));
+    }
+
+    /// A server is not a peer of the terminals: it keeps every core and does
+    /// not divide them, so counting it would cut a terminal's share for a
+    /// process that never took one.
+    ///
+    /// The command line is read without the executable itself, because that is
+    /// the program path, not an argument.
+    #[test]
+    fn a_server_process_is_not_counted_as_an_instance() {
+        // The rule itself, apart from any process table: a process counts when
+        // its name is ours **and** it is not a server.
+        let counts = |name: &str, args: &[&str]| {
+            counts_as_instance(
+                name,
+                &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                "atomcode",
+            )
+        };
+        // A terminal is a peer: it counts.
+        assert!(counts("atomcode", &["--continue"]));
+        assert!(counts("atomcode", &[]));
+        // A server is not: it keeps every core and never took a share.
+        assert!(!counts("atomcode", &["daemon"]));
+        assert!(!counts("atomcode", &["webui"]));
+        assert!(!counts("atomcode", &["acp"]));
+        assert!(!counts("atomcode", &["daemon", "--port", "13456"]));
+        // Another program is not ours, whatever it is doing.
+        assert!(!counts("somebody-else", &[]));
+        // The name is matched without the platform's suffix, and case does not
+        // matter.
+        assert!(counts("AtomCode.exe", &[]));
     }
 }

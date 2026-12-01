@@ -361,15 +361,6 @@ impl AgentClient {
         }
     }
 
-    /// The lead's facts, borrowed — no copy. See [`Self::with_events`].
-    pub fn with_root_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
-        let views = self.view.lock().expect("client poisoned");
-        match views.sessions.get(&views.root) {
-            Some(view) => read(&view.events),
-            None => read(&[]),
-        }
-    }
-
     /// The screen's facts and the lead's, borrowed in one look.
     ///
     /// The two are the same conversation whenever the screen shows the lead —
@@ -7964,11 +7955,26 @@ impl Tui {
         // the same conversation whenever the screen shows the lead (the
         // ordinary case), and copying them apart meant copying the same
         // megabytes twice on every question.
+        // The batch case is the cheap one to rule out: `batch_for` reads the
+        // screen's facts. `call_asking` walks the whole log, so it is computed
+        // only once a question was actually found — computing it here as well
+        // made every non-batch question (an approval, an ordinary question) scan
+        // the log twice, and the log is the thing this whole change is about
+        // not reading twice.
+        // One look, both halves: the question is read from the screen's facts
+        // and the call from the lead's, and both are read **under one lock**.
+        // Two looks took the lock twice and each threw half away — and the log
+        // is the thing this whole change is about not reading twice.
+        //
+        // `call_asking` walks the whole log, so it is computed only once a
+        // question was actually found — computing it alongside the question
+        // made every approval and every ordinary question scan the log twice.
         let (questions, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::batch_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+            let questions = crate::ask::batch_for(kind, &payload, screen);
+            let call = questions
+                .as_ref()
+                .and_then(|_| crate::ask::call_asking(kind, &payload, root));
+            (questions, call)
         });
         if let Some(questions) = questions {
             // Put together, answered together: one panel with a page per
@@ -7992,11 +7998,14 @@ impl Tui {
             return;
         }
         // Borrowed, not copied: see the batch path above.
+        //
+        // One look, both halves — see the batch path for why.
         let (asked, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::question_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+            let asked = crate::ask::question_for(kind, &payload, screen);
+            let call = asked
+                .as_ref()
+                .and_then(|_| crate::ask::call_asking(kind, &payload, root));
+            (asked, call)
         });
         let Some(asked) = asked else {
             // Nothing this screen knows how to put to a person: refused, never
