@@ -153,7 +153,8 @@ unsafe fn detach_child_from_controlling_tty() {
 /// `detach_child_from_controlling_tty`) without widening their visibility.
 pub(crate) mod background;
 pub use background::{
-    observe_completion, BackgroundCompletion, BashKillTool, BashPollTool, BashStartTool,
+    drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
+    BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
 
 /// `bash`, run in whichever execution world it was handed.
@@ -3283,6 +3284,8 @@ struct LocalProcess {
 }
 
 struct ChildState {
+    #[cfg(unix)]
+    background_leader_held: bool,
     #[cfg(not(target_os = "windows"))]
     child: Option<PgroupChild>,
     #[cfg(target_os = "windows")]
@@ -3523,6 +3526,8 @@ pub(crate) async fn spawn_local_command(
         pumps,
         exited: std::sync::atomic::AtomicBool::new(false),
         state: tokio::sync::Mutex::new(ChildState {
+            #[cfg(unix)]
+            background_leader_held: false,
             child: Some(child),
             exit: None,
         }),
@@ -3555,6 +3560,40 @@ impl Drop for LocalProcess {
     }
 }
 
+/// Observe the leader without reaping it, reserving its process-group
+/// identity while the background reader still owns a stop-capable handle.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+fn observe_local_exit(pgid: i32) -> std::io::Result<Option<crate::world::Exit>> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pgid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    Ok(Some(if info.si_code == libc::CLD_EXITED {
+        crate::world::Exit {
+            code: Some(status),
+            signal: None,
+        }
+    } else {
+        crate::world::Exit {
+            code: None,
+            signal: Some(status),
+        }
+    }))
+}
+
 #[async_trait]
 impl crate::world::Process for LocalProcess {
     async fn next_chunk(&self) -> Option<crate::world::Chunk> {
@@ -3565,6 +3604,10 @@ impl crate::world::Process for LocalProcess {
         let mut state = self.state.lock().await;
         if let Some(exit) = state.exit {
             return Ok(exit);
+        }
+        #[cfg(unix)]
+        {
+            state.background_leader_held = false;
         }
         let Some(child) = state.child.as_mut() else {
             return Err("the process handle was already consumed".to_string());
@@ -3599,6 +3642,57 @@ impl crate::world::Process for LocalProcess {
         self.exited
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(exit)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    async fn wait_for_background_exit(&self) -> Result<crate::world::Exit, String> {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let Ok(mut exits) = signal(SignalKind::child()) else {
+            return self.wait().await;
+        };
+        loop {
+            {
+                let mut state = self.state.lock().await;
+                if let Some(exit) = state.exit {
+                    return Ok(exit);
+                }
+                match observe_local_exit(self.pgid) {
+                    Ok(Some(exit)) => {
+                        if let Some(child) = state.child.as_mut() {
+                            // Cancellation can drop the reader before its final reap.
+                            child.terminated = true;
+                        }
+                        state.background_leader_held = true;
+                        return Ok(exit);
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if exits.recv().await.is_none() {
+                break;
+            }
+        }
+        self.wait().await
+    }
+
+    async fn signal_background(&self, shell_exited: bool) -> bool {
+        #[cfg(unix)]
+        {
+            let state = self.state.lock().await;
+            // Keep the wait and the signal serialized. An open output pipe
+            // alone cannot authenticate a process group after the leader is reaped.
+            let target_owned = state.background_leader_held
+                || (!shell_exited && state.child.as_ref().is_some_and(|child| !child.terminated));
+            target_owned && unsafe { libc::killpg(self.pgid, libc::SIGKILL) == 0 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = shell_exited;
+            self.job.as_ref().is_some_and(|job| job.terminate())
+        }
     }
 
     async fn kill(&self) {

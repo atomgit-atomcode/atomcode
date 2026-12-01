@@ -706,6 +706,24 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgFailedTip { slot, title } => format!("background [{slot}] {title} stopped without finishing · /bg {slot} shows where").into(),
         Msg::BgSlotsFull { most } => format!("{most} sessions are already in the background — drop one first (/bg drop <N>)").into(),
 
+        // ── background jobs (`/work`: the shell commands the agent started) ──
+        Msg::CmdAboutWork => "background jobs: the shell commands the agent started — list them, look at one, or drop it".into(),
+        Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
+        Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),
+        Msg::WorkEmpty => "no background jobs to show".into(),
+        Msg::WorkRunningStatus { count: 1 } => "1 background job running · /work".into(),
+        Msg::WorkRunningStatus { count } => format!("{count} background jobs running · /work").into(),
+        Msg::WorkStateRunning => "running".into(),
+        Msg::WorkStateExited { code } => format!("exited ({code})").into(),
+        Msg::WorkStateKilled => "stopped".into(),
+        Msg::WorkStateUnknown => "in a state this build does not know".into(),
+        Msg::WorkLeftRunning => "(the shell exited, but what it started is still running)".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} dropped — its process tree was told to stop").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — no signal could be delivered to it").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
+
         // Content only, no instruction: the sentence that used to follow was a
         // decision made on the conversation's behalf, spoken in the person's own
         // voice. Whether to go through it now is that conversation's to make.
@@ -1123,6 +1141,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "the selection has no text to copy".into(),
         Msg::NothingToCopy => "there is nothing to copy".into(),
         Msg::ClipboardHasNoTextShort => "there is no text on the clipboard".into(),
+        Msg::ClipboardUnresponsive => "the app that owns the clipboard is not answering; copy again and retry".into(),
         Msg::ModelCannotSeeImages { model } => format!("the model in use, `{model}`, cannot see images: pasting one would only drop it when the message is sent, so it was not pasted.\nSwitch to a model that can see images first.").into(),
         Msg::ModelUnknownForImages => "what model this agent uses is not known yet, so an image has nowhere to go and was not pasted.".into(),
 
@@ -1241,6 +1260,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             n => format!("waiting for {n} background tasks to finish").into(),
         },
         Msg::LiveWaiting => "waiting for the model".into(),
+        Msg::LiveWaitingLong => "waiting for the model · Esc to stop".into(),
         Msg::LiveThinking => "thinking".into(),
         Msg::LiveThinkingReceiving => "thinking · Ctrl+O to view".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("request failed · retrying in {secs}s ({attempt}/{max})").into(),
@@ -1693,6 +1713,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FollowUpNone => "No follow-up is registered.".into(),
         Msg::FollowUpLeadOnly => "Return to the lead conversation to manage follow-ups.".into(),
         Msg::FollowUpCleared => "Pending follow-up cleared.".into(),
+        Msg::PromptRetracted => "Message taken back; edit and resend".into(),
         Msg::PersonaUnavailable => "This host does not provide mounted persona inspection.".into(),
         Msg::PersonaAppendUnknown => "Appended instructions: unknown".into(),
         Msg::ContextNoPrompt => "This host assembles no system prompt.".into(),

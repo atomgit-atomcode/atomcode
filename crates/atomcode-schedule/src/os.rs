@@ -89,7 +89,11 @@ impl CommandRunner for RealCommandRunner {
     }
 }
 
-fn query_registration(runner: &dyn CommandRunner, program: &str, args: &[String]) -> InstallState {
+pub(crate) fn query_registration(
+    runner: &dyn CommandRunner,
+    program: &str,
+    args: &[String],
+) -> InstallState {
     match runner.run(program, args) {
         Ok(output) if output.status.success() => InstallState::Installed,
         Ok(output) => InstallState::Unknown(format!(
@@ -104,7 +108,11 @@ fn query_registration(runner: &dyn CommandRunner, program: &str, args: &[String]
 }
 
 /// Run a command and bail if it exits non-zero.
-fn run_checked(runner: &dyn CommandRunner, prog: &str, args: &[String]) -> anyhow::Result<()> {
+pub(crate) fn run_checked(
+    runner: &dyn CommandRunner,
+    prog: &str,
+    args: &[String],
+) -> anyhow::Result<()> {
     let out = runner.run(prog, args)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -403,7 +411,7 @@ impl OsScheduler for TaskSched {
 // ---- Platform UID helper ----
 
 #[cfg(any(test, target_os = "macos"))]
-fn get_uid() -> u32 {
+pub(crate) fn get_uid() -> u32 {
     #[cfg(unix)]
     {
         // SAFETY: getuid() is always safe to call
@@ -523,7 +531,7 @@ impl OsScheduler for Unsupported {
 /// Replaces `&`, `<`, `>`, and `"` with their XML entity equivalents so that
 /// paths containing those characters produce well-formed plist XML.
 #[cfg(any(test, target_os = "macos"))]
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {

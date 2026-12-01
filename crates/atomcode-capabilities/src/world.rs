@@ -851,6 +851,22 @@ pub trait Process: Send + Sync {
     /// keeps holding the build lock.
     async fn kill(&self);
 
+    /// Observe the shell's exit for a background reader. A local Unix process
+    /// keeps the leader's identity reserved until the reader calls `wait`.
+    async fn wait_for_background_exit(&self) -> Result<Exit, String> {
+        self.wait().await
+    }
+
+    /// Signal a background job and report whether the signal was accepted.
+    /// After shell exit, only worlds with a stable tree handle may opt in.
+    async fn signal_background(&self, shell_exited: bool) -> bool {
+        if shell_exited {
+            return false;
+        }
+        self.kill().await;
+        true
+    }
+
     /// Ask the tree to stop, then make it. Where the world has a gentler
     /// signal it goes first, with a short grace — long enough for a dev server
     /// to release its port and flush its log, short enough that it still feels

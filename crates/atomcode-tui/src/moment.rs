@@ -229,6 +229,9 @@ pub struct Notice {
     /// are drawn by different modules — so the module reads this rather than the
     /// wording to decide whether the line is its to draw.
     pub below: bool,
+    /// It is about the conversation on screen, so leaving that conversation
+    /// takes it down (see [`Notice::about_view`]).
+    pub about_view: bool,
 }
 
 impl Notice {
@@ -239,7 +242,16 @@ impl Notice {
             until: Timestamp::millis(now.0.saturating_add(for_ms)),
             refused,
             below: false,
+            about_view: false,
         }
+    }
+
+    /// The same notice, scoped to the conversation on screen: a switch to
+    /// another one (`/clear`, `/resume`, a member) clears it rather than
+    /// letting it read as said about the arriving one.
+    pub fn about_view(mut self) -> Self {
+        self.about_view = true;
+        self
     }
 
     /// The same notice, drawn below the box rather than in the tip row above.
@@ -459,6 +471,8 @@ pub struct HeldGoalEnd {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
+    /// Running shell jobs reported by the same host that answers `/work`.
+    pub running_shell_jobs: usize,
     pub activity: Activity,
     /// A turn has started but its opening line is not on screen yet. The working
     /// status ("正在等待模型") waits on this: it is armed when the turn starts and
@@ -854,6 +868,13 @@ pub struct Moment {
     /// The session on screen — the lead, or one of its members the person
     /// switched to (`docs/adr/0023` §3). Everything drawn is this one's.
     pub viewing: String,
+    /// Bumped whenever what is on screen becomes something else: every switch
+    /// (`Host::switch_view`, under the same lock that clears the view) and every
+    /// turn opening. An async answer about what was on screen carries the
+    /// reading from then and lands only if it still matches — `viewing` alone
+    /// cannot say, since a switch clears the old view before it learns the new
+    /// session's id, and a next turn in the same view keeps it.
+    pub screen_epoch: u64,
     /// Navigation back to the conversation that opened this background
     /// session through the team strip. This is deliberately presentation
     /// state: both conversations remain ordinary top-level sessions and the

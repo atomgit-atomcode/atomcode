@@ -362,6 +362,15 @@ pub trait Surface: Send + Sync {
         false
     }
 
+    /// The clipboard's owner just failed to answer a read, so reads give
+    /// `None` without asking it for a short while.
+    ///
+    /// Lets a paste that came back empty say *why*: "the clipboard holds no
+    /// picture" is false when what happened is that nobody answered.
+    fn clipboard_unresponsive(&self) -> bool {
+        false
+    }
+
     /// Take an image off the system clipboard, as the value the model sees.
     ///
     /// The same seam as [`Surface::copy`], for the same reason and in the other
@@ -444,6 +453,8 @@ pub struct Headless {
     /// because they are separate clipboard flavours, and a test that says "the
     /// clipboard holds text" must not also be saying "it holds a picture".
     clipboard_text: Mutex<Option<String>>,
+    /// Whether the scripted clipboard plays an owner that does not answer.
+    clipboard_unresponsive: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
@@ -484,6 +495,7 @@ impl Headless {
             incoming: Mutex::new(Some(incoming)),
             clipboard: Mutex::new(None),
             clipboard_text: Mutex::new(None),
+            clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
@@ -510,6 +522,13 @@ impl Headless {
     /// Empty it again, so the "nothing to paste" path is reachable too.
     pub fn clear_clipboard(&self) {
         *self.clipboard.lock().expect("headless poisoned") = None;
+    }
+
+    /// Play a clipboard whose owner does not answer: reads come back empty and
+    /// [`Surface::clipboard_unresponsive`] says so, as after a timed-out read.
+    pub fn set_clipboard_unresponsive(&self, on: bool) {
+        self.clipboard_unresponsive
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Put text on the scripted clipboard, as a test would after copying from
@@ -733,16 +752,29 @@ impl Surface for Headless {
         Copied::Here
     }
     fn clipboard_text(&self) -> Option<String> {
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         self.clipboard_text
             .lock()
             .expect("headless poisoned")
             .clone()
     }
+    fn clipboard_unresponsive(&self) -> bool {
+        self.clipboard_unresponsive
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         self.clipboard.lock().expect("headless poisoned").clone()
     }
     fn clipboard_image_mark(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         let image = self.clipboard.lock().expect("headless poisoned").clone()?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         image.data.hash(&mut hasher);
@@ -1931,15 +1963,138 @@ mod system_clipboard {
 #[cfg(target_os = "macos")]
 const CLIPBOARD_HELPER_ENV: &str = "ATOMCODE_INTERNAL_CLIPBOARD_HELPER";
 
+/// How long a clipboard read may take before its owner is taken as not
+/// answering.
+///
+/// A promised pasteboard type is produced by the app that owns the clipboard
+/// when someone reads it, and `NSPasteboard` waits for that app with no limit
+/// of its own. An owner that is busy (a voice input app mid-recognition, a hung
+/// app) held the helper — and with it the screen's loop, which reads on Ctrl+V
+/// and paste — until the whole program was killed: no key, no click, not even
+/// Ctrl+C got through. A healthy read, a large screenshot included, finishes
+/// well inside these.
 #[cfg(target_os = "macos")]
-fn macos_clipboard_helper(kind: &str) -> Option<Vec<u8>> {
-    let output = std::process::Command::new(std::env::current_exe().ok()?)
-        .env(CLIPBOARD_HELPER_ENV, kind)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+const CLIPBOARD_TEXT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// After a read ran out of time the clipboard is left alone for this long.
+///
+/// The owner that did not answer one read will not answer the next either:
+/// Ctrl+V's text fallback right after its picture read, a second Ctrl+V, the
+/// background look on every few keystrokes. Without the pause each of those
+/// waited out its own limit, and the looks left a stuck child behind every time.
+#[cfg(any(target_os = "macos", test))]
+const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
+#[cfg(any(target_os = "macos", test))]
+struct StallGate(Mutex<Option<std::time::Instant>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl StallGate {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn trip(&self, now: std::time::Instant) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+    fn holding(&self, now: std::time::Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| now.saturating_duration_since(at) < CLIPBOARD_STALL_PAUSE)
+    }
+}
+
+#[cfg(target_os = "macos")]
+static CLIPBOARD_STALL: StallGate = StallGate::new();
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Debug, PartialEq, Eq)]
+enum ChildRead {
+    Done(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+/// Run `command` for its stdout, giving up — and killing it — after `limit`.
+///
+/// Stdout is drained on its own thread so a large picture cannot fill the pipe
+/// and stall the child against a reader that is only watching the clock.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_child_with_limit(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> ChildRead {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let deadline = std::time::Instant::now() + limit;
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ChildRead::Failed;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ChildRead::Failed;
+    };
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = sent.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let give_up = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+        ChildRead::TimedOut
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let bytes = match received.recv_timeout(left) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return ChildRead::Failed;
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return give_up(child),
+    };
+    // Stdout closed; the exit follows at once from a well-behaved child, and
+    // one that lingers past the deadline is not waited for either.
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return ChildRead::Done(bytes),
+            Ok(Some(_)) | Err(_) => return ChildRead::Failed,
+            Ok(None) if std::time::Instant::now() >= deadline => return give_up(child),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clipboard_helper(kind: &str, limit: std::time::Duration) -> Option<Vec<u8>> {
+    if CLIPBOARD_STALL.holding(std::time::Instant::now()) {
+        return None;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().ok()?);
+    command.env(CLIPBOARD_HELPER_ENV, kind);
+    match read_child_with_limit(command, limit) {
+        ChildRead::Done(bytes) => Some(bytes),
+        ChildRead::Failed => None,
+        ChildRead::TimedOut => {
+            tracing::warn!(
+                kind,
+                ?limit,
+                "clipboard owner did not answer; read abandoned"
+            );
+            CLIPBOARD_STALL.trip(std::time::Instant::now());
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1955,12 +2110,69 @@ fn decode_clipboard_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 fn clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
-        return decode_clipboard_rgba(&macos_clipboard_helper("image")?);
+        return decode_clipboard_rgba(&macos_clipboard_helper("image", CLIPBOARD_IMAGE_LIMIT)?);
     }
     #[cfg(not(target_os = "macos"))]
     {
         clipboard_rgba_direct()
     }
+}
+
+/// A PNG or JPEG the pasteboard already holds, decoded, or `None` to let
+/// `arboard` read it.
+///
+/// `arboard` always asks for TIFF, even when the owner has the original PNG or
+/// JPEG on offer, and a lazy owner then renders a large TIFF just for this read
+/// — the slow read that runs into [`CLIPBOARD_IMAGE_LIMIT`]. PNG is taken from
+/// any item, lossless being worth reaching past the owner's order for; JPEG only
+/// where the owner lists it before TIFF. Runs in the clipboard child only.
+#[cfg(target_os = "macos")]
+fn native_clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
+    use objc2_foundation::{ns_string, NSString};
+
+    fn decode(
+        item: &NSPasteboardItem,
+        ty: &NSString,
+        format: image::ImageFormat,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let bytes = item.dataForType(ty)?.to_vec();
+        let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+            .into_decoder()
+            .ok()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+        let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            picture.apply_orientation(orientation);
+        }
+        let rgba = picture.into_rgba8();
+        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+        Some((width, height, rgba.into_raw()))
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+        let png = ns_string!("public.png");
+        for item in &items {
+            let types = item.types();
+            if types.containsObject(png) {
+                if let Some(found) = decode(&item, png, image::ImageFormat::Png) {
+                    return Some(found);
+                }
+            }
+            for ty in &types {
+                if *ty == *ns_string!("public.tiff") {
+                    return None;
+                }
+                if *ty == *ns_string!("public.jpeg") {
+                    if let Some(found) = decode(&item, &ty, image::ImageFormat::Jpeg) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    })
 }
 
 /// Run the private macOS clipboard child before the CLI creates its helper
@@ -1974,15 +2186,17 @@ pub fn run_clipboard_helper_if_requested() -> bool {
         return false;
     };
     let result = match kind.as_str() {
-        "image" => clipboard_rgba_direct().and_then(|(width, height, rgba)| {
-            let width = u64::try_from(width).ok()?;
-            let height = u64::try_from(height).ok()?;
-            let mut out = std::io::stdout().lock();
-            out.write_all(&width.to_le_bytes()).ok()?;
-            out.write_all(&height.to_le_bytes()).ok()?;
-            out.write_all(&rgba).ok()?;
-            Some(())
-        }),
+        "image" => clipboard_diagnostic("native_image", native_clipboard_rgba)
+            .or_else(clipboard_rgba_direct)
+            .and_then(|(width, height, rgba)| {
+                let width = u64::try_from(width).ok()?;
+                let height = u64::try_from(height).ok()?;
+                let mut out = std::io::stdout().lock();
+                out.write_all(&width.to_le_bytes()).ok()?;
+                out.write_all(&height.to_le_bytes()).ok()?;
+                out.write_all(&rgba).ok()?;
+                Some(())
+            }),
         "text" => system_clipboard::Clipboard::new()
             .ok()
             .and_then(|mut clipboard| clipboard.get_text().ok())
@@ -2078,7 +2292,7 @@ fn read_clipboard_text() -> Option<String> {
     let _guard = windows_clipboard_guard();
     #[cfg(target_os = "macos")]
     {
-        let bytes = macos_clipboard_helper("text")?;
+        let bytes = macos_clipboard_helper("text", CLIPBOARD_TEXT_LIMIT)?;
         let text = String::from_utf8(bytes).ok()?;
         return (!text.is_empty()).then_some(text);
     }
@@ -2093,13 +2307,11 @@ fn read_clipboard_text() -> Option<String> {
 /// Hand the text to whatever this machine uses for a clipboard. `true` when one
 /// of them took it — which is the only part of a copy that can be confirmed.
 ///
-/// Skipped over ssh: the helper would put it on the *server's* clipboard, which
-/// is not the one anybody is looking at. There OSC 52 is the only thing that
-/// can work, and it is already on its way — and nothing can be confirmed.
+/// Never over ssh — the caller has decided that already: the helper would put
+/// it on the *server's* clipboard, which is not the one anybody is looking at.
+/// There OSC 52 is the only thing that can work, and it is already on its way
+/// — and nothing can be confirmed.
 fn local_clipboard(text: &str) -> bool {
-    if crate::caps::remote_session() {
-        return false;
-    }
     #[cfg(windows)]
     let _guard = windows_clipboard_guard();
     // Windows: the clipboard API itself, in UTF-16. `clip.exe` reads its input
@@ -2749,15 +2961,18 @@ impl Surface for Terminal {
             return Copied::HandedOver;
         }
         // Both paths, because either can be unavailable and they fail
-        // differently. OSC 52 crosses ssh and tmux, but the terminal may refuse
-        // it — iTerm2 ships with clipboard access *off* and the refusal is
+        // differently. OSC 52 crosses ssh (and tmux, handed to tmux itself),
+        // but the terminal may refuse it — iTerm2 ships with clipboard access *off* and the refusal is
         // silent, which is a copy that looks like it worked. A local helper
         // always works locally and is the wrong machine over ssh. Doing both
         // means the copy lands whichever of those is true; writing the same
         // text to the same clipboard twice costs nothing.
-        let terminal_result = send_clipboard(std::io::stdout().lock(), text);
+        let terminal_result = send_to_terminal(text);
+        // Decided once: in tmux it is a question to the server, and the same
+        // copy must not take the local road on one answer and not the next.
+        let remote = self.remote_clipboard();
         #[cfg(target_os = "linux")]
-        if !crate::caps::remote_session() {
+        if !remote {
             // GNOME does not expose the data-control protocol used by native
             // Wayland clipboard libraries. wl-copy also supports its regular
             // data-device protocol; prefer it over the XWayland bridge.
@@ -2782,7 +2997,7 @@ impl Surface for Terminal {
                 terminal_result.err().unwrap_or(Copied::LocalUnavailable)
             };
         }
-        if self.remote_clipboard() {
+        if remote {
             return terminal_result.err().unwrap_or(Copied::RemoteHandedOver);
         }
         // 这一句是唯一能确认的那一半 —— OSC 52 写出去了不等于终端收下了。
@@ -2793,6 +3008,16 @@ impl Surface for Terminal {
     }
     fn remote_clipboard(&self) -> bool {
         crate::caps::remote_session()
+    }
+    fn clipboard_unresponsive(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            CLIPBOARD_STALL.holding(std::time::Instant::now())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
         if self.remote_clipboard() {
@@ -2896,6 +3121,25 @@ impl Copied {
 
 /// Bound only the terminal payload; native clipboard writes keep the full text.
 const OSC52_MAX_RAW_BYTES: usize = 100_000;
+
+/// The terminal half of a copy. Inside tmux an application's OSC 52 is dropped
+/// under the default `set-clipboard external`, so the text is handed to tmux
+/// (`load-buffer -w`, tmux 3.2+) to forward as its own copy, to every client
+/// that can take one; when tmux cannot, the escape goes out directly, which
+/// `set-clipboard on` still accepts.
+fn send_to_terminal(text: &str) -> Result<(), Copied> {
+    if text.len() > OSC52_MAX_RAW_BYTES {
+        return Err(Copied::TooLarge);
+    }
+    let mut forwarded = false;
+    for client in crate::tmux::clipboard_clients() {
+        forwarded |= clipboard_helper("tmux", &["load-buffer", "-w", "-t", &client, "-"], text);
+    }
+    if forwarded {
+        return Ok(());
+    }
+    send_clipboard(std::io::stdout().lock(), text)
+}
 
 fn send_clipboard(mut out: impl std::io::Write, text: &str) -> Result<(), Copied> {
     if text.len() > OSC52_MAX_RAW_BYTES {
@@ -4000,5 +4244,70 @@ mod tests {
         impossible.extend_from_slice(&u64::MAX.to_le_bytes());
         impossible.extend_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(decode_clipboard_rgba(&impossible), None);
+    }
+
+    /// The freeze this exists for: an owner that never hands over what it put
+    /// on the clipboard held the read — and the screen's loop behind it — for
+    /// good. The read now gives up, and the child does not outlive it.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_is_never_answered_gives_up_and_kills_the_child() {
+        use super::{read_child_with_limit, ChildRead};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
+            .arg(&pid_file);
+        let started = std::time::Instant::now();
+        let read = read_child_with_limit(command, std::time::Duration::from_secs(2));
+        assert_eq!(read, ChildRead::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Killed and reaped: the pid names no process any more.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_answers_brings_back_all_of_it() {
+        use super::{read_child_with_limit, ChildRead};
+        let limit = std::time::Duration::from_secs(10);
+        let mut text = std::process::Command::new("printf");
+        text.arg("复制来的");
+        assert_eq!(
+            read_child_with_limit(text, limit),
+            ChildRead::Done("复制来的".as_bytes().to_vec())
+        );
+        // Past a pipe's buffer: a screenshot's pixels must not stall the child
+        // against a reader that is only watching the clock.
+        let mut big = std::process::Command::new("head");
+        big.args(["-c", "3000000", "/dev/zero"]);
+        assert!(
+            matches!(read_child_with_limit(big, limit), ChildRead::Done(bytes) if bytes.len() == 3_000_000)
+        );
+        let refused = std::process::Command::new("false");
+        assert_eq!(read_child_with_limit(refused, limit), ChildRead::Failed);
+        let missing = std::process::Command::new("/nonexistent/clipboard-helper");
+        assert_eq!(read_child_with_limit(missing, limit), ChildRead::Failed);
+    }
+
+    /// One unanswered read stands for the owner, not for that read: the reads
+    /// right behind it are not sent to wait out the same limit again, and the
+    /// clipboard is asked again once the pause is over.
+    #[test]
+    fn an_unanswered_read_pauses_the_clipboard_for_a_while() {
+        use super::{StallGate, CLIPBOARD_STALL_PAUSE};
+        let gate = StallGate::new();
+        let at = std::time::Instant::now();
+        assert!(!gate.holding(at));
+        gate.trip(at);
+        assert!(gate.holding(at));
+        assert!(gate.holding(at + CLIPBOARD_STALL_PAUSE - std::time::Duration::from_millis(1)));
+        assert!(!gate.holding(at + CLIPBOARD_STALL_PAUSE));
     }
 }

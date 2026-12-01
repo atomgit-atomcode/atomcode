@@ -5,7 +5,7 @@
 //! consumer names an implementation, which is why swapping a provider changes the
 //! product without touching anything that uses it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -225,6 +225,18 @@ fn names(pattern: &str, owner: &str, name: &str) -> bool {
 /// `*` stands for any run of characters, anywhere in the pattern. Enough for
 /// `mcp__github__*` and `*_file`, and small enough to read — a tool name is an
 /// identifier, not a path, so there is nothing for a `?` or a class to do.
+/// A cheap hash of a sentence, used to pre-filter the duplicate check.
+///
+/// The full comparison still decides — two different sentences can share a
+/// hash — but it only runs for the ones whose hash matched, so the common case
+/// (a sentence nobody has said twice) never compares anything in full.
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn glob_matches(pattern: &str, name: &str) -> bool {
     let mut rest = name;
     let mut parts = pattern.split('*');
@@ -763,6 +775,15 @@ impl Descriptions {
     }
 
     /// Everything said under `aspect`, for the agent whose context is `asking`.
+    ///
+    /// **One sentence, once.** Two rows that say the same thing — the twins
+    /// that share a table, say — would otherwise put the same paragraph in
+    /// front of the model twice. The model reads the first one and the second
+    /// is noise; and a person reading `describe_self` sees the build
+    /// repeating itself.
+    ///
+    /// The first occurrence wins, and the entries are in rank order, so the
+    /// sentence that is kept is the one the ranking prefers.
     pub fn render(&self, aspect: Aspect, asking: &Context) -> Vec<String> {
         // Taken out of the lock first: a live description reads live state, and
         // must not do it while holding what a row unloading right now needs.
@@ -777,12 +798,23 @@ impl Descriptions {
                 Said::Live(describe) => Err(describe.clone()),
             })
             .collect();
-        said.into_iter()
-            .filter_map(|s| match s {
-                Ok(text) => Some(text),
-                Err(describe) => describe(asking),
-            })
-            .collect()
+        // Dedupe by hash, and compare in full only for the ones whose hash
+        // matched: a duplicate almost surely hashes the same, and a sentence
+        // that survives is kept as it is — nothing is cloned to remember it.
+        let mut kept: Vec<String> = Vec::new();
+        let mut hashes: HashSet<u64> = HashSet::new();
+        for text in said.into_iter().filter_map(|s| match s {
+            Ok(text) => Some(text),
+            Err(describe) => describe(asking),
+        }) {
+            let hash = hash_of(&text);
+            if hashes.contains(&hash) && kept.iter().any(|said| said == &text) {
+                continue;
+            }
+            hashes.insert(hash);
+            kept.push(text);
+        }
+        kept
     }
 
     pub fn ids(&self) -> Vec<String> {

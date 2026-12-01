@@ -40,6 +40,7 @@ mod display_history;
 mod git_branch;
 mod git_credentials;
 mod git_ops;
+pub mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
 pub mod live_hub;
@@ -98,6 +99,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
+pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
 // First-run seeding of `[market] base` for builds that ship a known market (the
 // Android app). Only writes when the key is absent — see [`market::seed_base_if_absent`].
 pub use market::seed_base_if_absent;
@@ -969,6 +971,20 @@ pub struct ToolCallInfo {
     pub display: String,
 }
 
+/// The `+N -M` a successful `edit_file` result shows beside its file. A
+/// history message carries no tool name (`name` is `None`); the edit's own
+/// `Edited …` preamble is what tells it apart there.
+pub(crate) fn edit_diff_stats(
+    name: Option<&str>,
+    content: &str,
+    is_error: bool,
+) -> Option<atomcode_capabilities::tools::edit::EditLineCounts> {
+    if is_error || name.is_some_and(|name| name != "edit_file") {
+        return None;
+    }
+    atomcode_capabilities::tools::edit::edit_line_counts(content)
+}
+
 /// Tool result info for API response
 #[derive(Debug, Serialize)]
 pub struct ToolResultInfo {
@@ -978,6 +994,10 @@ pub struct ToolResultInfo {
     pub line_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageData>,
+    /// `+N -M` of a successful `edit_file` result; the summary keeps only its
+    /// first line, so the diff it counts never reaches the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
 }
 
 /// Message info for API response
@@ -1096,6 +1116,7 @@ impl MessageInfo {
                 summary,
                 line_count: msg.text.lines().count(),
                 images: msg.images.iter().cloned().map(ImageData::from).collect(),
+                diff_stats: edit_diff_stats(None, &msg.text, msg.is_error),
             }
         });
         let artifacts = extract_artifacts_from_call_fields(
@@ -1920,7 +1941,7 @@ fn catalog_entry_is_visible(
     if !entry.working_directory_available() {
         return false;
     }
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         return true;
     }
     if entry.presence == atomcode_capabilities::session::CatalogPresence::LegacyOnly {
@@ -2245,10 +2266,19 @@ struct ProjectStateResponse {
 /// GET /project - Get current project state
 async fn get_project_state(State(state): State<AppState>) -> impl IntoResponse {
     let state = state.project.read().await;
+    // Paths cross into the webui, so they must be display-form (forward
+    // slashes) — the webui breadcrumb/concat logic assumes `/`.
     Json(ProjectStateResponse {
-        working_dir: state.working_dir.clone(),
-        previous_dir: state.previous_dir.clone(),
-        recent_dirs: state.recent_dirs.clone(),
+        working_dir: atomcode_capabilities::pathnorm::to_display(&state.working_dir).into(),
+        previous_dir: state
+            .previous_dir
+            .as_ref()
+            .map(|p| atomcode_capabilities::pathnorm::to_display(p).into()),
+        recent_dirs: state
+            .recent_dirs
+            .iter()
+            .map(|p| atomcode_capabilities::pathnorm::to_display(p).into())
+            .collect(),
         name: state.name.clone(),
         project_hash: hash_path(&state.working_dir),
     })
@@ -3761,7 +3791,7 @@ fn search_sessions_by_name_in_root(
         .entries
         .into_iter()
         .filter(|entry| {
-            entry.message_count > 0
+            entry.has_conversation()
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
@@ -4550,6 +4580,8 @@ pub enum ChatEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
     },
     /// Token usage update
     #[serde(rename = "tokens")]
@@ -5700,6 +5732,7 @@ impl ChatRuntimeProjector {
                     .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
                 vec![ChatEvent::ToolCallResult {
                     id: result.call_id,
+                    diff_stats: edit_diff_stats(Some(&name), &result.content, result.is_error),
                     name,
                     output: result.content,
                     images: result.images.into_iter().map(ImageData::from).collect(),
@@ -8058,11 +8091,31 @@ async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
 
 /// 展开 `~`，返回路径（不校验存在性）。复用与 /cd 一致的展开规则。
 pub fn normalize_dir_arg(arg: &str) -> PathBuf {
+    // Only Windows interprets `\` as a separator. On POSIX a backslash is a
+    // legal filename character (`/tmp/a\b`), so leave those untouched.
+    #[cfg(windows)]
+    let arg = arg.replace('\\', "/");
+
     if let Some(rest) = arg.strip_prefix('~') {
         if let Some(home) = atomcode_config::util::real_home_dir() {
             return home.join(rest.trim_start_matches('/'));
         }
     }
+
+    // A `/C:\…`-shaped artifact (POSIX root prepended to a drive path) is not a
+    // valid path anywhere; treat the leading slash as spurious. Windows-only:
+    // `/C:/work` is a legitimate POSIX absolute path.
+    #[cfg(windows)]
+    let arg = if arg.len() > 2
+        && arg.starts_with('/')
+        && arg.as_bytes()[1].is_ascii_alphabetic()
+        && arg.as_bytes()[2] == b':'
+    {
+        &arg[1..]
+    } else {
+        arg.as_str()
+    };
+
     PathBuf::from(arg)
 }
 
@@ -8124,9 +8177,18 @@ async fn fs_list(
             "dirs": dirs,
             // 文件列表供 webui 文件选择器使用；出错则空数组（不影响目录浏览）。
             "files": list_files(&dir).unwrap_or_default(),
+            // 宿主平台：webui 路径归一化以此为准（Windows 宿主才改写 `\`）。
+            "os": std::env::consts::OS,
         }))
         .into_response(),
-        Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
+        Err(e) => {
+            // A bare OS message ("os error 123") gives the user nothing to
+            // fix. Say what to check, keep the OS text as the detail.
+            let msg = format!(
+                "无法读取目录 / Cannot list this directory (check the drive letter and separators): {e}"
+            );
+            json_error(StatusCode::BAD_REQUEST, msg).into_response()
+        }
     }
 }
 
@@ -9113,6 +9175,37 @@ mod fs_list_tests {
     }
 
     #[test]
+    fn normalizes_backslashes_and_concat_artifacts() {
+        // Windows-only shapes: backslash separators and the `/C:\…` artifact
+        // the webui used to produce from a backslash path. On POSIX these are
+        // left untouched — `\` and `/C:` are legal there.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                normalize_dir_arg("C:\\Users\\x"),
+                PathBuf::from("C:/Users/x")
+            );
+            assert_eq!(
+                normalize_dir_arg("/C:\\Users\\x"),
+                PathBuf::from("C:/Users/x")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_dir_arg("C:\\Users\\x"),
+                PathBuf::from("C:\\Users\\x")
+            );
+            assert_eq!(
+                normalize_dir_arg("/C:\\Users\\x"),
+                PathBuf::from("/C:\\Users\\x")
+            );
+        }
+        // POSIX paths pass through unchanged on every platform.
+        assert_eq!(normalize_dir_arg("/home/u"), PathBuf::from("/home/u"));
+    }
+
+    #[test]
     fn lists_subdirs_of_temp() {
         // create a temp dir with a child dir + a file; expect only the child dir name
         let base =
@@ -9269,6 +9362,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn chat_projector_counts_the_lines_an_edit_changed() {
+        use atomcode_kernel::event::AgentEvent;
+        let mut projector = ChatRuntimeProjector::default();
+        let mut finish = |id: &str, name: &str| {
+            projector.project_agent(AgentEvent::ToolStarted {
+                call: atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            });
+            projector.project_agent(AgentEvent::ToolResult {
+                result: atomcode_kernel::tool::ToolResult {
+                    call_id: id.into(),
+                    content: "Edited a.rs (1 replacement)\n@@ -1 +1,2 @@\n-a\n+b\n+c".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            })
+        };
+        assert!(matches!(
+            finish("e1", "edit_file").as_slice(),
+            [ChatEvent::ToolCallResult { diff_stats: Some(stats), .. }]
+                if (stats.additions, stats.deletions) == (2, 1)
+        ));
+        assert!(matches!(
+            finish("b1", "bash").as_slice(),
+            [ChatEvent::ToolCallResult {
+                diff_stats: None,
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn chat_projector_keeps_output_truncation_recovery_visible() {
@@ -11499,6 +11627,74 @@ mod tests {
     }
 
     #[test]
+    fn daemon_project_listing_displays_the_title_committed_for_an_attachment_prompt() {
+        use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_bucket = "0123456789abcdef";
+        let session_id = "ide-session";
+        let manager = SessionManager::with_root(tmp.path().join(project_bucket));
+        let lease = manager.acquire_lease(session_id).unwrap();
+        let mut meta = SessionMeta::new(session_id, tmp.path().to_string_lossy(), 1);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 1;
+        manager
+            .create_event_session(&lease, &SessionHeader::new(session_id), &meta)
+            .unwrap();
+
+        let text = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超时"
+            .to_owned();
+        let fact = |seq, event| LoggedEvent { seq, at: 0, event };
+        manager
+            .append_events(
+                &lease,
+                &[
+                    fact(1, SessionEvent::TurnStart { turn: 1 }),
+                    fact(
+                        2,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text,
+                            images: vec![],
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let listed_name = || {
+            list_sessions_in_root(tmp.path(), project_bucket, None)
+                .unwrap()
+                .remove(0)
+                .name
+        };
+        assert_eq!(listed_name(), "修复登录超时", "placeholder fallback");
+
+        let automatic_title = |title: &str| SessionEvent::Titled {
+            turn: 1,
+            title: title.to_owned(),
+            user_set: false,
+        };
+        manager
+            .append_events(&lease, &[fact(3, automatic_title("登录超时修复"))])
+            .unwrap();
+        assert_eq!(
+            listed_name(),
+            "登录超时修复",
+            "title projected from the log"
+        );
+
+        manager.rename(session_id, "登录问题排查").unwrap();
+        manager
+            .append_events(&lease, &[fact(4, automatic_title("较晚生成的标题"))])
+            .unwrap();
+        assert_eq!(listed_name(), "登录问题排查", "manual rename wins");
+    }
+
+    #[test]
     fn daemon_project_listing_marks_a_session_another_runtime_is_running() {
         use atomcode_capabilities::session::{
             SessionActivity, SessionManager, SessionMeta, StorageOwner,
@@ -11688,6 +11884,40 @@ mod tests {
         assert_eq!(sessions[0].id, "active-empty");
     }
 
+    /// #1851: the WebUI lists a session whose first turn was cut off before
+    /// it committed — the index counts 0, the log holds the conversation —
+    /// and still hides one nothing was said in.
+    #[test]
+    fn a_session_with_an_unindexed_conversation_is_listed() {
+        use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
+        let root = tempfile::tempdir().unwrap();
+        let entry = |id: &str, unindexed_conversation| CatalogEntry {
+            id: id.into(),
+            name: String::new(),
+            fork_root_id: None,
+            project_bucket: "0123456789abcdef".into(),
+            working_dir: root.path().to_path_buf(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            message_count: 0,
+            turn_count: 0,
+            presence: CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            unindexed_conversation,
+            origin: Default::default(),
+        };
+        assert!(catalog_entry_is_visible(
+            root.path(),
+            &entry("cut-off", true),
+            None
+        ));
+        assert!(!catalog_entry_is_visible(
+            root.path(),
+            &entry("empty", false),
+            None
+        ));
+    }
+
     #[test]
     fn active_catalog_identity_uses_the_physical_historical_bucket() {
         use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
@@ -11713,6 +11943,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -12655,6 +12886,27 @@ done
         assert!(json.contains(r#""reset_label":"5h""#), "{json}");
         assert!(json.contains(r#""secs_until_reset":7200"#), "{json}");
         assert!(json.contains(r#""auto_resuming":false"#), "{json}");
+    }
+
+    #[test]
+    fn message_info_counts_the_lines_a_history_edit_changed() {
+        use atomcode_kernel::message::Message;
+
+        let edit = "Edited src/a.vue (1 replacement)\n--- a\n+++ b\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n keep";
+        let info = MessageInfo::from_kernel(&Message::tool_result("e1", edit, false));
+        let result = info.tool_result.expect("a tool message has a result");
+        // The summary is the first line only; the counts are what survive of the diff.
+        assert_eq!(result.summary, "Edited src/a.vue (1 replacement)");
+        let stats = result.diff_stats.expect("an edit result is counted");
+        assert_eq!(
+            (stats.additions, stats.deletions, stats.partial),
+            (2, 1, false)
+        );
+
+        let failed = MessageInfo::from_kernel(&Message::tool_result("e2", edit, true));
+        assert!(failed.tool_result.unwrap().diff_stats.is_none());
+        let plain = MessageInfo::from_kernel(&Message::tool_result("b1", "ok", false));
+        assert!(plain.tool_result.unwrap().diff_stats.is_none());
     }
 
     #[test]

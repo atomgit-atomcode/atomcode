@@ -7,6 +7,7 @@ import { ModalOverlay } from './ModalOverlay';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { listDir } from '../api';
 import { useT } from '../settings';
+import { parseBreadcrumb, joinPath } from '../lib/parseBreadcrumb';
 
 interface FilePickerProps {
   /** Initial directory to browse (typically the current cwd). */
@@ -16,19 +17,6 @@ interface FilePickerProps {
   onClose: () => void;
 }
 
-function parseBreadcrumb(path: string): { label: string; fullPath: string }[] {
-  const clean = path.replace(/\/+$/, '');
-  if (!clean || clean === '/') return [{ label: '/', fullPath: '/' }];
-  const parts = clean.split('/').filter(Boolean);
-  const crumbs: { label: string; fullPath: string }[] = [{ label: '/', fullPath: '/' }];
-  let acc = '';
-  for (const p of parts) {
-    acc += '/' + p;
-    crumbs.push({ label: p, fullPath: acc });
-  }
-  return crumbs;
-}
-
 export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   const t = useT();
   const [browsePath, setBrowsePath] = useState(current || '~');
@@ -36,37 +24,71 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [windowsHost, setWindowsHost] = useState<boolean | undefined>(undefined);
   // 用于拼接选中文件的绝对路径：始终用服务端归一化后的 browsePath。
   const resolvedPath = useRef(current || '');
+  // 当前 browsePath 是否已有对应的成功响应。记录「成功响应对应的路径」，
+  // 可选状态在渲染期派生：点击面包屑切换 browsePath 的同一渲染周期内即失效
+  //（布尔标志要等 useEffect 跑完才清除，存在可插入旧目录的间隙）。两侧都是
+  // 服务端归一化后的字符串，根路径 `/` 直接相等，无需裁剪比较。
+  const [resolvedFor, setResolvedFor] = useState<string | null>(null);
+  const resolvedOk = resolvedFor === browsePath;
 
   useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
+    // 导航即失效：即使回到之前成功过的目录（resolvedFor === 新 browsePath），
+    // 也要等本次请求成功响应后才可插入，否则可能选中随后失败的路径。
+    setResolvedFor(null);
     listDir(browsePath)
       .then((result) => {
+        // 迟到的旧请求不得覆盖新路径的加载状态（快速连点面包屑时）。
+        if (cancelled) return;
         resolvedPath.current = result.path;
+        setWindowsHost(result.os === 'windows');
         if (result.path !== browsePath) setBrowsePath(result.path);
         setDirs(result.dirs);
         setFiles(result.files ?? []);
+        setResolvedFor(result.path);
       })
       .catch((e: unknown) => {
+        if (cancelled) return;
         setError(e instanceof Error ? e.message : String(e));
         setDirs([]);
         setFiles([]);
+        setResolvedFor(null);
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [browsePath]);
 
   function enterDir(name: string) {
-    setBrowsePath(resolvedPath.current.replace(/\/+$/, '') + '/' + name);
+    if (!resolvedOk) return;
+    setBrowsePath(joinPath(resolvedPath.current, name, windowsHost));
   }
 
   function pickFile(name: string) {
-    onPick(resolvedPath.current.replace(/\/+$/, '') + '/' + name);
+    if (!resolvedOk) return;
+    onPick(joinPath(resolvedPath.current, name, windowsHost));
     onClose();
   }
 
-  const crumbs = parseBreadcrumb(browsePath);
+  // 选择当前目录：交给调用方一个目录引用（尾随 `/` 与 @ 语法的目录形态一致）。
+  function pickCurrentDir() {
+    if (!resolvedOk) return;
+    onPick(resolvedPath.current.replace(/\/+$/, '') + '/');
+    onClose();
+  }
+
+  // 面包屑导航本身是安全的（点击只是换 browsePath，不读 resolvedPath），
+  // 失败时保持可点，用户才能点父目录从不可读目录中恢复。只有「插入路径」类
+  // 操作（enterDir/pickFile/pickCurrentDir）要求当前目录已成功加载。
+  const crumbs = parseBreadcrumb(browsePath, windowsHost);
 
   return (
     <ModalOverlay>
@@ -120,6 +142,9 @@ export function FilePicker({ current, onPick, onClose }: FilePickerProps) {
         <div class="modal-footer">
           <button class="btn" onClick={onClose}>
             {t('common.cancel')}
+          </button>
+          <button class="btn btn-primary" onClick={pickCurrentDir} disabled={!resolvedOk} aria-busy={loading}>
+            {t('filepicker.pickDir')}
           </button>
         </div>
       </div>

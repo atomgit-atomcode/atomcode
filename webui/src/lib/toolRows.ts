@@ -1,4 +1,4 @@
-import type { ImageData } from '../api.ts';
+import type { DiffStats, ImageData } from '../api.ts';
 
 // Tool-row model + the dedup primitive shared by the chat view.
 //
@@ -21,6 +21,8 @@ export interface ToolRow {
   duration_ms?: number;
   output?: string;
   images?: ImageData[];
+  /** Lines a successful `edit_file` added and removed, as the daemon counted them. */
+  diffStats?: DiffStats;
   /** Ephemeral latest activity for a long-running tool. Replaced in place, never persisted. */
   progress?: string;
 }
@@ -80,7 +82,7 @@ export function settlePendingToolParts(parts: MsgPart[]): MsgPart[] {
 }
 
 /** One result projection shared by live updates and persisted history. */
-export function completedToolPatch(success: boolean, output: string, images?: ImageData[], duration_ms?: number): Partial<ToolRow> {
+export function completedToolPatch(success: boolean, output: string, images?: ImageData[], duration_ms?: number, diffStats?: DiffStats): Partial<ToolRow> {
   return { status: toolResultStatus(success, output), output, duration_ms,
-    images: images?.length ? images : undefined, progress: undefined };
+    images: images?.length ? images : undefined, diffStats: success ? diffStats : undefined, progress: undefined };
 }

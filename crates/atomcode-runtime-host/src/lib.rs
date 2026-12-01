@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::session::{CatalogEntry, CatalogScan, SessionManager};
+use atomcode_capabilities::tools::bash::{
+    drop_job, job_detail, list_jobs, DropOutcome, JobInfo, JobState,
+};
 use atomcode_harness::feed::Feed;
 use atomcode_host_api::{
-    HostCommand, HostConnection, HostControl, HostError, HostEvent, HostReply, StoredSession,
+    BackgroundJob, BackgroundJobState, HostCommand, HostConnection, HostControl, HostError,
+    HostEvent, HostReply, StoredSession,
 };
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError, CommandId};
 use tokio::sync::mpsc;
@@ -27,9 +31,69 @@ use tokio::sync::mpsc;
 use atomcode_coding::front_end::FrontEnd;
 use atomcode_coding::runtime::{
     CodingRuntime, CodingRuntimeEvent, CodingRuntimeHandle, CompactionCompletion,
-    ProviderUnavailableReason, RuntimeError, TurnCompletion, UserInput,
+    ProviderUnavailableReason, RuntimeError, SequencedRuntimeEvent, TurnCompletion, UserInput,
 };
 use atomcode_coding::CodingAgentConfig;
+
+/// What the adapter needs from the process it runs in, beyond the runtime.
+///
+/// The adapter used to call back into the CLI binary directly, which meant the
+/// daemon could not embed it (a crate cycle). Each method here is one of those
+/// callbacks: a host installs an implementation once at startup and the adapter
+/// asks it, so the same adapter serves a terminal and a daemon.
+#[async_trait]
+pub trait HostServices: Send + Sync {
+    /// Hand the live runtime to whatever publishes it to sharing (`/webui` /
+    /// `/sync` / `/app`), which decides for itself whether it is sharing.
+    fn remember_live(&self, control: Arc<dyn Live>);
+    /// One sequenced event of the foreground runtime, for the sharing layers.
+    fn publish_live(&self, runtime_id: usize, event: &SequencedRuntimeEvent);
+    /// The person's input, echoed to sharing only when input was accepted.
+    fn echo_local_input(&self, input: &UserInput);
+    /// Stop every sharing channel; whether any was running.
+    fn stop_all_sharing(&self) -> bool;
+    /// Apply a language setting to the process (its tables follow on next draw).
+    fn apply_language(&self, value: &str);
+    /// A browser setup/diagnostic action, answered with the note to show. The
+    /// runtime's product directories are passed in: which installation to act on
+    /// is the runtime's configuration, not this process's.
+    async fn browser(
+        &self,
+        dirs: &atomcode_capabilities::ProductDirs,
+        action: atomcode_host_api::BrowserAction,
+    ) -> Result<String, HostError>;
+    /// Prepare a catalog session for this runtime to take over, forking when
+    /// another live runtime holds it.
+    fn prepare_catalog_resume(
+        &self,
+        project_bucket: &str,
+        id: &str,
+    ) -> Result<Option<PreparedResume>, String>;
+}
+
+/// A catalog session prepared for this runtime, as the adapter needs it: the id
+/// to resume, whether it is a copy, and the lease it was prepared under.
+pub struct PreparedResume {
+    /// The session to hand to the runtime: the one asked for, or its fork.
+    pub session_id: String,
+    /// Set to the original id when the asked-for session was busy and a copy
+    /// was opened instead.
+    pub forked_from: Option<String>,
+    /// The prepared lease, handed straight to the runtime so there is no
+    /// acquire/drop race between deciding and switching.
+    pub lease: atomcode_capabilities::session::SessionLease,
+}
+
+/// What the sharing layers need from a live runtime, without naming the runtime
+/// type. Defined here, with the adapter that implements it, so both a terminal
+/// host and a daemon host can speak it.
+pub trait Live: Send + Sync {
+    fn runtime_id(&self) -> usize;
+    fn provider_info(&self) -> Result<(String, String), String>;
+    fn handle(&self) -> CodingRuntimeHandle;
+    fn session(&self) -> String;
+    fn working_dir(&self) -> std::path::PathBuf;
+}
 
 /// The exact config revisions on either side of a host-owned settings write.
 #[derive(Debug)]
@@ -187,11 +251,12 @@ pub fn connect(
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
+    services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, false)?;
+    let (connection, control) = attach(runtime, front_end, config, host_config, false, services)?;
     // 共享(`/webui` / `/sync` / `/app`)要的是这个 runtime 的句柄,而句柄不在
     // 宿主契约里——它是产品的东西。接上时交给那一层,它自己判断现在共享没有。
-    crate::tui_share::remember(control);
+    control.services.remember_live(control.clone());
     Ok(connection)
 }
 
@@ -208,22 +273,24 @@ pub fn connect_screen(
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
+    services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, true)?;
-    crate::tui_share::remember(control);
+    let (connection, control) = attach(runtime, front_end, config, host_config, true, services)?;
+    control.services.remember_live(control.clone());
     Ok(connection)
 }
 
 /// [`connect`], for a host that holds more than one runtime
 /// (`crate::background`): the control comes back as itself. Shared event
 /// publication checks the foreground runtime identity under the sharing lock.
-pub(crate) fn attach(
+pub fn attach(
     runtime: CodingRuntime,
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
     // The screen asks `Readiness` as it starts (see [`connect_screen`]).
     asks_readiness: bool,
+    services: Arc<dyn HostServices>,
 ) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
     let events = front_end
         .take_receiver()
@@ -248,6 +315,7 @@ pub(crate) fn attach(
         } else {
             None
         }),
+        services: services.clone(),
     });
 
     // Runtime events, as the handle protocol says them.
@@ -270,10 +338,9 @@ pub(crate) fn attach(
             // 的回合不是共享出去的那段对话。
             // Check runtime identity under the sharing lock, not a flag read
             // before it: a foreground handover may happen between those reads.
-            crate::tui_share::publish_from(
-                crate::tui_share::Live::runtime_id(watched.as_ref()),
-                &sequenced,
-            );
+            watched
+                .services
+                .publish_live(Live::runtime_id(watched.as_ref()), &sequenced);
             // A provider serving again, by either road back: a model switch
             // (`ProviderChanged`) or a reload — `/login`, onboarding — which
             // reprepares and reports `Reconfigured`. Losing it after that is
@@ -573,7 +640,7 @@ pub(crate) fn attach(
                 AgentCommand::SendMessage { .. } | AgentCommand::SendMessageWithContext { .. }
             );
             let stop = matches!(command, AgentCommand::Shutdown);
-            let answered = run(&handle, &front, &out, command, receipt.as_ref()).await;
+            let answered = run(&handle, &front, &out, command, receipt.as_ref(), &services).await;
             match answered {
                 Ok(_) if answered_by_the_turn => {}
                 other => reply(&out, receipt, other),
@@ -596,7 +663,7 @@ pub(crate) fn attach(
     ))
 }
 
-impl crate::tui_share::Live for RuntimeControl {
+impl Live for RuntimeControl {
     fn runtime_id(&self) -> usize {
         self as *const Self as usize
     }
@@ -606,7 +673,9 @@ impl crate::tui_share::Live for RuntimeControl {
         let fingerprint = config
             .subagent_config
             .as_ref()
-            .map(|source| atomcode_daemon::native_live::provider_fingerprint(source, &provider))
+            .map(|source| {
+                atomcode_config::provider_fingerprint::provider_fingerprint(source, &provider)
+            })
             .transpose()?
             .unwrap_or_default();
         Ok((provider, fingerprint))
@@ -839,6 +908,7 @@ async fn run(
     out: &mpsc::UnboundedSender<AgentEvent>,
     command: AgentCommand,
     receipt: Option<&CommandId>,
+    services: &Arc<dyn HostServices>,
 ) -> Answered {
     let refused = |error: RuntimeError| {
         let message = match error {
@@ -866,7 +936,7 @@ async fn run(
                 // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
                 // 那边就只见回答不见问题。提交成功才回显。
                 Ok(_) => {
-                    crate::tui_share::echo_local_input(&input);
+                    services.echo_local_input(&input);
                     Ok(None)
                 }
                 Err(error) => Err(refused(error)),
@@ -1469,7 +1539,7 @@ fn command_error(error: RuntimeError) -> CommandError {
 }
 
 /// Host control over a runtime.
-pub(crate) struct RuntimeControl {
+pub struct RuntimeControl {
     handle: CodingRuntimeHandle,
     /// The live session, as the runtime last said. Empty for a runtime with none.
     session: Mutex<String>,
@@ -1494,6 +1564,10 @@ pub(crate) struct RuntimeControl {
     /// same moment, and the person read the same sentence twice. Cleared when a
     /// provider serves again, so losing it later is said again.
     unavailable_said: Mutex<Option<ProviderUnavailableReason>>,
+    /// What this adapter asks the process for — sharing, the browser setup
+    /// command, the language switch, catalog resume. Handed in by the host that
+    /// connects the runtime, so one adapter serves a terminal and a daemon.
+    services: Arc<dyn HostServices>,
 }
 
 impl RuntimeControl {
@@ -1545,25 +1619,25 @@ impl RuntimeControl {
     /// the language, a provider, the thinking level. It moves no fact, so the
     /// front end hears `Described` once more instead of waiting for its next
     /// subscribe to notice.
-    pub(crate) fn redescribe(&self) {
+    pub fn redescribe(&self) {
         if let Some(app) = self.front_end.app() {
             self.front_end.feed().redescribe(&app);
         }
     }
     /// The runtime this controls — for a host holding several
     /// (`crate::background`), which cancels and stops them itself.
-    pub(crate) fn runtime(&self) -> &CodingRuntimeHandle {
+    pub fn runtime(&self) -> &CodingRuntimeHandle {
         &self.handle
     }
 
     /// The live session, as the runtime last said.
-    pub(crate) fn session_id(&self) -> String {
+    pub fn session_id(&self) -> String {
         self.session.lock().expect("session poisoned").clone()
     }
 
     /// Where the runtime works now: `/cd` moves it, the configuration it was
     /// started with does not follow.
-    pub(crate) async fn working_dir_now(&self) -> std::path::PathBuf {
+    pub async fn working_dir_now(&self) -> std::path::PathBuf {
         match self.handle.context_stats().await {
             Ok(stats) => stats.working_dir,
             Err(_) => self
@@ -1576,7 +1650,7 @@ impl RuntimeControl {
     }
 
     /// The front end this runtime's App feeds.
-    pub(crate) fn front_end(&self) -> &Arc<FrontEnd> {
+    pub fn front_end(&self) -> &Arc<FrontEnd> {
         &self.front_end
     }
 
@@ -1740,7 +1814,7 @@ impl RuntimeControl {
             .await
     }
 
-    pub(crate) async fn resume_catalog_entry(
+    pub async fn resume_catalog_entry(
         &self,
         session: &str,
         entry: &CatalogEntry,
@@ -1757,16 +1831,12 @@ impl RuntimeControl {
         // continue from its last committed state in a native fork. The
         // prepared lease is handed straight to the runtime, so there is
         // no acquire/drop race between deciding and switching.
-        let prepared =
-            atomcode_daemon::legacy_convert::prepare_catalog_session_resume_or_fork_in_project(
-                &entry.project_bucket,
-                &entry.id,
-            )
-            .map_err(|error| HostError::Failed {
-                message: error.to_string(),
-            })?
+        let prepared = self
+            .services
+            .prepare_catalog_resume(&entry.project_bucket, &entry.id)
+            .map_err(|error| HostError::Failed { message: error })?
             .ok_or(HostError::NotFound)?;
-        let resumed_id = prepared.view.meta.id.clone();
+        let resumed_id = prepared.session_id.clone();
         let forked_from = prepared.forked_from;
         let changed = self
             .handle
@@ -1800,7 +1870,9 @@ impl RuntimeControl {
             .entries
             .into_iter()
             .filter(|entry| {
-                entry.message_count > 0 && !entry.delegated() && entry.working_directory_available()
+                entry.has_conversation()
+                    && !entry.delegated()
+                    && entry.working_directory_available()
             })
             .map(|entry| {
                 (
@@ -1939,13 +2011,13 @@ fn scope_sessions(
 /// the runtime recognised for a text-only model.
 ///
 /// The message a text-only model reads has the VL caption folded into it
-/// (`content::split_vl_caption`), so a reader that wants the person's half has to
-/// split it back out — the same thing the live recall does in `Host::absorb`.
-/// Skipped here once, a resumed session seeded the up-arrow history with the
-/// whole `[图片内容（由 …）]` wall, and an up-arrow dropped a 997-char image
-/// description into the composer.
+/// (`atomcode_i18n::product::split_vl_caption`), so a reader that wants the
+/// person's half has to split it back out — the same thing the live recall does
+/// in `Host::absorb`. Skipped here once, a resumed session seeded the up-arrow
+/// history with the whole `[图片内容（由 …）]` wall, and an up-arrow dropped a
+/// 997-char image description into the composer.
 fn typed_words(user: &str) -> String {
-    atomcode_tui::content::split_vl_caption(user)
+    atomcode_i18n::product::split_vl_caption(user)
         .map(|(said, ..)| said)
         .unwrap_or_else(|| user.to_string())
 }
@@ -2257,7 +2329,7 @@ async fn session_disk<T: Send + 'static>(
         })?
 }
 
-pub(crate) async fn scan_session_catalog() -> Result<CatalogScan, HostError> {
+pub async fn scan_session_catalog() -> Result<CatalogScan, HostError> {
     let dirs = atomcode_coding::config::product_dirs_from_env();
     session_disk(move || Ok(SessionManager::scan_all(&dirs))).await
 }
@@ -2390,7 +2462,10 @@ impl HostControl for RuntimeControl {
                         turns,
                     )
                     .map_err(|e| format!("History cursor refused: {e:?}"))?;
-                    let seed = atomcode_tui::history::state_seed(&id, &events[..range.start]);
+                    let seed = atomcode_capabilities::session::history_seed::state_seed(
+                        &id,
+                        &events[..range.start],
+                    );
                     Ok::<_, String>((page, seed))
                 })
                 .await
@@ -2587,52 +2662,8 @@ impl HostControl for RuntimeControl {
             }
             HostCommand::Browser { session, action } => {
                 self.addressed(&session)?;
-                use crate::browser_cmd::BrowserCli;
-                use atomcode_host_api::BrowserAction;
-                let command = match action {
-                    BrowserAction::Status => BrowserCli::Status,
-                    BrowserAction::Doctor => BrowserCli::Doctor {
-                        server: None,
-                        node: None,
-                    },
-                    BrowserAction::Enable => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: Default::default(),
-                    },
-                    BrowserAction::EnableScoped { origins } => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            deny_all_origins: origins.is_empty(),
-                            allowed_origins: origins,
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::EnablePolicyFile { path } => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            origin_policy_file: Some(path.into()),
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::EnableUnrestricted => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            unrestricted_origins: true,
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::Disable => BrowserCli::Disable,
-                };
                 let dirs = self.config.lock().expect("config poisoned").dirs.clone();
-                let note = crate::browser_cmd::execute(&dirs, command)
-                    .await
-                    .map_err(|error| HostError::Failed {
-                        message: format!("{error:#}"),
-                    })?;
+                let note = self.services.browser(&dirs, action).await?;
                 Ok(HostReply::DoneWithNote { note })
             }
             HostCommand::McpStatus { session } => {
@@ -2750,7 +2781,7 @@ impl HostControl for RuntimeControl {
                     .set_setting(&id, &value)
                     .map_err(|message| HostError::Failed { message })?;
                 if id == "language" {
-                    crate::tui_settings::apply_language(&value);
+                    self.services.apply_language(&value);
                     // The screen's own table follows the locale on its next
                     // draw; the rows' glosses are in the description it
                     // already holds, so they have to be pushed again.
@@ -2767,7 +2798,7 @@ impl HostControl for RuntimeControl {
                     .reset_setting(&id)
                     .map_err(|message| HostError::Failed { message })?;
                 if id == "language" {
-                    crate::tui_settings::apply_language("auto");
+                    self.services.apply_language("auto");
                     self.redescribe();
                 }
                 Ok(HostReply::Done)
@@ -3019,7 +3050,7 @@ impl HostControl for RuntimeControl {
                 // Best-effort by construction (`stop_all_sharing` never
                 // errors): a relay child that will not die must not be able to
                 // keep somebody logged in.
-                crate::tui_share::stop_all_sharing();
+                self.services.stop_all_sharing();
                 // Credentials, then the live provider — the same order
                 // the classic screen's logout uses: a failure below must not
                 // leave the identity file behind saying otherwise.
@@ -3371,6 +3402,61 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(readiness_for(reason))
             }
+            // The shell jobs the host holds, as the process table holds them.
+            //
+            // **Not the sessions above.** A background *session* is a
+            // conversation out of view (`/bg`); a background *job* is a
+            // command the agent started (`/work`). The table behind these is
+            // the host's own — one process, one set of jobs — so it is not
+            // filtered by session: a job a background session started is in
+            // it too, and that is the truth rather than a guess about who
+            // started what.
+            //
+            // The whole table, not only the running part: a job that has
+            // ended and that nobody collected is still here, and each one
+            // says which state it is in.
+            //
+            // The detail decodes a job's output tail, and the drop signals a
+            // process tree — neither belongs on the runtime that is drawing the
+            // screen. `session_disk` is the same `spawn_blocking` seam the disk
+            // reads use.
+            HostCommand::BackgroundJobs => {
+                let jobs = session_disk(|| Ok(list_jobs())).await?;
+                Ok(HostReply::BackgroundJobs {
+                    // The list is an index: it carries no output. That is the
+                    // contract, so it is made here rather than left to the
+                    // store happening to leave the field empty.
+                    jobs: jobs
+                        .into_iter()
+                        .map(|job| BackgroundJob {
+                            output_tail: String::new(),
+                            ..background_job(job)
+                        })
+                        .collect(),
+                })
+            }
+            HostCommand::BackgroundJob { job_id } => {
+                match session_disk(move || Ok(job_detail(&job_id))).await? {
+                    Some(job) => Ok(HostReply::BackgroundJobDetail {
+                        job: background_job(job),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
+            HostCommand::DropBackgroundJob { job_id } => {
+                match drop_job(&job_id).await {
+                    Some(DropOutcome::Dropped) => Ok(HostReply::BackgroundJobDropped {
+                        job_id,
+                        signalled: true,
+                    }),
+                    Some(DropOutcome::Unreachable) => Err(HostError::Failed {
+                        message: format!(
+                            "Could not safely signal {job_id}. The task was kept because descendants may still be running."
+                        ),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3381,6 +3467,27 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// The host's own job, in the contract's shape.
+///
+/// A translation, not a copy: the table behind it is the host's, and this
+/// says the same facts in the words the front end draws. The state keeps its
+/// meaning — `Exited { code }` is the shell's own code, `Killed` is "stopped",
+/// and nothing here invents a third way a job can end.
+fn background_job(job: JobInfo) -> BackgroundJob {
+    BackgroundJob {
+        job_id: job.job_id,
+        command: job.command,
+        state: match job.state {
+            JobState::Running => BackgroundJobState::Running,
+            JobState::Exited(code) => BackgroundJobState::Exited { code },
+            JobState::Killed => BackgroundJobState::Killed,
+        },
+        started_at: job.started_at_ms,
+        left_running: job.left_running,
+        output_tail: job.output_tail,
     }
 }
 
@@ -3451,7 +3558,7 @@ fn file_change(
 
 /// A foreign selection must still map to the bucket that supplied the row before
 /// the host takes a lease, forks a busy session, or changes the foreground.
-pub(crate) fn resume_working_dir(
+pub fn resume_working_dir(
     entry: &atomcode_capabilities::session::CatalogEntry,
     here: std::path::PathBuf,
     across_projects: bool,
@@ -3477,12 +3584,12 @@ pub(crate) fn resume_working_dir(
 /// The destination of a session switch, looked up in the catalog. A
 /// session with no messages is found but not switchable: say so, instead of
 /// answering "not found" for a session that exists.
-pub(crate) fn find_switchable_entry<'a>(
+pub fn find_switchable_entry<'a>(
     entries: &'a [atomcode_capabilities::session::CatalogEntry],
     target: &str,
 ) -> Result<&'a atomcode_capabilities::session::CatalogEntry, HostError> {
     let entry = unique_stored_entry(entries, target)?;
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         Ok(entry)
     } else {
         Err(HostError::Failed {
@@ -3491,7 +3598,7 @@ pub(crate) fn find_switchable_entry<'a>(
     }
 }
 
-pub(crate) fn unique_stored_entry<'a>(
+pub fn unique_stored_entry<'a>(
     entries: &'a [atomcode_capabilities::session::CatalogEntry],
     id: &str,
 ) -> Result<&'a atomcode_capabilities::session::CatalogEntry, HostError> {
@@ -3577,11 +3684,13 @@ mod source_tests {
             skill_diagnostics: vec![
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("old/SKILL.md"),
+                    line: None,
                     reason: "overridden by new".into(),
                     warning: false,
                 },
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("invalid/SKILL.md"),
+                    line: Some(3),
                     reason: "invalid name".into(),
                     warning: true,
                 },
@@ -3831,6 +3940,55 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
 mod tests {
     use super::*;
 
+    /// The three states the table can be in, each said in the contract's own
+    /// words.
+    ///
+    /// This is a translation, and a translation can be written backwards: put
+    /// `Exited` and `Killed` the wrong way round and every screen shows the
+    /// opposite of what happened, with nothing red anywhere.
+    #[test]
+    fn a_jobs_state_is_said_in_the_contracts_words() {
+        let job = |state| JobInfo {
+            job_id: "bg-7".into(),
+            command: "cargo build".into(),
+            state,
+            started_at_ms: 1_758_000_000_000,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        assert_eq!(
+            background_job(job(JobState::Running)).state,
+            BackgroundJobState::Running
+        );
+        assert_eq!(
+            background_job(job(JobState::Exited(3))).state,
+            BackgroundJobState::Exited { code: 3 }
+        );
+        assert_eq!(
+            background_job(job(JobState::Killed)).state,
+            BackgroundJobState::Killed
+        );
+    }
+
+    /// The rest of the job crosses over as it is.
+    #[test]
+    fn a_job_keeps_its_facts_across_the_translation() {
+        let job = JobInfo {
+            job_id: "bg-9".into(),
+            command: "npm run dev".into(),
+            state: JobState::Running,
+            started_at_ms: 1_758_000_000_000,
+            left_running: true,
+            output_tail: "listening on 3000".into(),
+        };
+        let said = background_job(job);
+        assert_eq!(said.job_id, "bg-9");
+        assert_eq!(said.command, "npm run dev");
+        assert_eq!(said.started_at, 1_758_000_000_000);
+        assert!(said.left_running, "the leftover child still holds the pipe");
+        assert_eq!(said.output_tail, "listening on 3000");
+    }
+
     #[test]
     fn find_switchable_entry_tells_missing_from_empty() {
         use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
@@ -3847,6 +4005,7 @@ mod tests {
                 turn_count: 0,
                 presence: CatalogPresence::NativeOnly,
                 needs_newer_version: false,
+                unindexed_conversation: false,
                 origin: atomcode_capabilities::session::manager::SessionOrigin::Manual,
             }
         }
@@ -3860,6 +4019,13 @@ mod tests {
             Err(HostError::Failed { message }) if message.contains("no messages")
         ));
         let found = find_switchable_entry(&entries, "full").expect("switchable");
+        // #1851: the index never counted the first turn, the log holds it.
+        let cut_off = CatalogEntry {
+            unindexed_conversation: true,
+            ..entry("cut-off", 0)
+        };
+        let entries_with_cut_off = vec![cut_off];
+        assert!(find_switchable_entry(&entries_with_cut_off, "cut-off").is_ok());
         assert_eq!(found.id, "full");
     }
 
@@ -3946,7 +4112,7 @@ mod tests {
         // 测试模块之前的那半。**这一刀是必须的**:不切的话,下面那两个
         // 字符串字面量自己就是两次命中 —— 删掉真正的调用点它照样全绿。
         // 第一版就是这么写的,做阴性对照时当场抳出来了。
-        let source = include_str!("host.rs");
+        let source = include_str!("lib.rs");
         let production = source.split("\n#[cfg(test)]").next().expect("the file");
         for (hook, at) in [
             ("notify_turn(&", "TurnFinished"),

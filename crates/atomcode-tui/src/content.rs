@@ -186,6 +186,15 @@ pub trait WelcomeWords: Send + Sync + 'static {
 
     /// One short line for `command`, without the leading slash.
     fn about(&self, command: &str) -> Option<String>;
+
+    /// Whether what `command`'s tip suggests is already done for this person —
+    /// `/login` on a machine that is signed in. Such a tip is left out: the
+    /// block would otherwise greet a signed-in person with "领取免费额度" every
+    /// launch. Only the launcher knows (the screen reads no credentials), so the
+    /// default suggests everything.
+    fn already_done(&self, _command: &str) -> bool {
+        false
+    }
 }
 
 /// What the launcher has to say about *this launch*, the moment the screen opens.
@@ -1110,40 +1119,11 @@ impl Content for VlCaptionBlock {
 /// Split a user message into what the person typed and the VL caption the
 /// runtime folded in, when there is one. `None` for an ordinary message.
 ///
-/// Locale-robust: the marker's fixed parts are read from the very i18n string
-/// that wrote it ([`PMsg::VisionRecognised`]), so a translated marker still
-/// splits — there is no hardcoded `[图片内容` prefix to drift.
-#[allow(
-    clippy::string_slice,
-    reason = "`start` is an `rfind(pre)` on `text`, and `start + pre.len()` is the end of that same match: both char boundaries"
-)]
-pub fn split_vl_caption(text: &str) -> Option<(String, String, String)> {
-    const MODEL: &str = "\u{1}";
-    const BODY: &str = "\u{2}";
-    let tmpl = pt(PMsg::VisionRecognised {
-        model: MODEL,
-        text: BODY,
-    })
-    .into_owned();
-    let (pre, rest) = tmpl.split_once(MODEL)?;
-    let (mid, suf) = rest.split_once(BODY)?;
-    // A marker with no fixed prefix or separator could match anything.
-    if pre.is_empty() || mid.is_empty() {
-        return None;
-    }
-    // `rfind`, not `find`: the runtime APPENDS the marker to the end of the
-    // message, so the last occurrence is the real one — a person who typed the
-    // prefix themselves earlier does not steal the split.
-    let start = text.rfind(pre)?;
-    let after_pre = &text[start + pre.len()..];
-    let (model, after_model) = after_pre.split_once(mid)?;
-    let caption = after_model.strip_suffix(suf).unwrap_or(after_model);
-    Some((
-        text[..start].trim_end().to_string(),
-        model.to_string(),
-        caption.to_string(),
-    ))
-}
+/// Moved beside the sentence it parses ([`atomcode_i18n::product`]): a host
+/// translating a stored prompt needs it, and a host should not have to depend
+/// on a front end's content module for it. Re-exported here so screen call
+/// sites keep the name they already use.
+pub use atomcode_i18n::product::split_vl_caption;
 
 /// What the model said. Grows while the block is live.
 #[derive(Debug, Default)]
@@ -1776,8 +1756,10 @@ impl ToolCallBlock {
     }
 
     /// ` (+N -M)` — the change's shape, appended after the file on the naming
-    /// line: `+N` green, `-M` red, the parens dim.
-    fn diff_count_spans(&self, added: usize, removed: usize) -> Vec<Span> {
+    /// line: `+N` green, `-M` red, the parens dim. ` (+N -M…)` when the diff was
+    /// cut on its way here and the counts cover only what was kept.
+    fn diff_count_spans(&self, added: usize, removed: usize, partial: bool) -> Vec<Span> {
+        let close = if partial { "…)" } else { ")" };
         vec![
             Span::styled(" (".to_string(), muted()),
             Span::styled(
@@ -1789,7 +1771,7 @@ impl ToolCallBlock {
                 format!("-{removed}"),
                 Style::new().fg(Color::role(Role::DiffRemove)),
             ),
-            Span::styled(")".to_string(), muted()),
+            Span::styled(close.to_string(), muted()),
         ]
     }
 
@@ -2383,7 +2365,7 @@ impl Content for ToolCallBlock {
         if let Some(diff) = self.diff_view(w, ctx.caps.wrap_diff) {
             if let Some(mut last) = out.pop() {
                 last.spans
-                    .extend(self.diff_count_spans(diff.added, diff.removed));
+                    .extend(self.diff_count_spans(diff.added, diff.removed, diff.partial));
                 out.push(last.truncate(w as usize));
             }
             out.extend(diff.lines);
@@ -3292,6 +3274,66 @@ fn with_links(line: &str, style: Style) -> Vec<Span> {
     runs
 }
 
+/// Where the description of a two-column row starts (a byte offset), or `None`
+/// for a line that is not one.
+///
+/// The shape `/help` and `/keys` print: an indented name, a gap of two or more
+/// spaces, then the description — `    Ctrl+R      搜索…`. Only an indented
+/// line counts, and the name itself holds no double space, so prose with a
+/// stray double space is left to the ordinary wrap.
+fn table_column(line: &str) -> Option<usize> {
+    let name = line.len() - line.trim_start_matches(' ').len();
+    if name == 0 || name == line.len() {
+        return None;
+    }
+    #[allow(
+        clippy::string_slice,
+        reason = "`name` is the length of an ASCII-space prefix, so it is a boundary"
+    )]
+    let rest = &line[name..];
+    let gap = rest.find("  ")?;
+    #[allow(
+        clippy::string_slice,
+        reason = "`gap` is where an ASCII space begins, so it is a boundary"
+    )]
+    let after = &rest[gap..];
+    let description = after.len() - after.trim_start_matches(' ').len();
+    (description < after.len()).then_some(name + gap + description)
+}
+
+/// A two-column row ([`table_column`]) wrapped under its own description: the
+/// rows after the first start where the description does, so a long one reads
+/// as one entry instead of spilling back to the left edge. `None` when the line
+/// is not such a row, or the name column leaves too little room to be worth it
+/// — the ordinary wrap is then the better answer.
+fn table_row_wrapped(line: &str, w: u16, style: Style, lead: &str) -> Option<Vec<Line>> {
+    let column = table_column(line)?;
+    #[allow(
+        clippy::string_slice,
+        reason = "`column` comes from `table_column`, which only returns boundaries"
+    )]
+    let (name, description) = (&line[..column], &line[column..]);
+    let hang = width::str_width(lead) + width::str_width(name);
+    let body = (w as usize).checked_sub(hang).filter(|body| *body >= 12)?;
+    let mut out = Vec::new();
+    for (i, piece) in width::wrap(description, body).into_iter().enumerate() {
+        let spans = if i == 0 {
+            vec![
+                Span::styled(lead.to_string(), muted()),
+                Span::styled(name.to_string(), style),
+                Span::styled(piece, style),
+            ]
+        } else {
+            vec![
+                Span::styled(" ".repeat(hang), muted()),
+                Span::styled(piece, style),
+            ]
+        };
+        out.push(Line::from_spans(spans).truncate(w as usize));
+    }
+    Some(out)
+}
+
 impl Content for CommandSaid {
     fn kind(&self) -> &'static str {
         "command"
@@ -3322,6 +3364,8 @@ impl Content for CommandSaid {
             let runs = with_links(line, style);
             if runs.iter().any(|run| run.link.is_some()) && w > 0 {
                 out.extend(crate::markdown::wrap_spans(&runs, w, lead, muted()));
+            } else if let Some(rows) = table_row_wrapped(line, w, style, lead) {
+                out.extend(rows);
             } else {
                 out.extend(wrapped(line, w, style, lead));
             }
@@ -3480,6 +3524,59 @@ pub fn clock_of(at_ms: u64) -> Option<String> {
         .timestamp_millis_opt(i64::try_from(at_ms).ok()?)
         .single()
         .map(|t| t.format("%H:%M").to_string())
+}
+
+/// A stamp as the local wall clock reads it, with the date when the date is
+/// what tells two moments apart.
+///
+/// `clock_of` answers "what time", and a `HH:MM` is enough for a turn that
+/// ended minutes ago. It is not enough for a job that started yesterday: read
+/// as a bare `HH:MM`, yesterday's afternoon reads as today's afternoon, and
+/// the person cannot tell a job that has been running for a day from one that
+/// started an hour ago.
+///
+/// So the date joins the time whenever the two are not the same day — the
+/// same shape the session list already uses for its own timestamps.
+pub fn clock_of_with_date(at_ms: u64) -> Option<String> {
+    // **A clock that cannot be read is not the epoch.** Falling back to 0 would
+    // compare the stamp against 1970 and call every job "another day" — the
+    // date would then be wrong for everything, and wrong silently. Without a
+    // "now" there is no day to compare against, so there is no date to add.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_millis() as u64)?;
+    clock_of_with_date_against(at_ms, now)
+}
+
+/// [`clock_of_with_date`] against an explicit "now".
+///
+/// The day a stamp belongs to is decided by comparison, so the comparison
+/// needs a moment to compare against. Taking it as an argument is what makes
+/// both branches testable: a test can say "this stamp is on the same day as
+/// this moment" without the answer changing when the test happens to run —
+/// which is what a stamp taken at 23:59:59.999 and compared a millisecond
+/// later would otherwise do.
+pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
+    use chrono::TimeZone;
+    // **Both moments have to be real.** A zero means "no time recorded" — for
+    // the stamp that is the host never said; for the comparison it is a clock
+    // that could not be read, and comparing against 1970 would call every
+    // stamp "another day".
+    if at_ms == 0 || now_ms == 0 {
+        return None;
+    }
+    let stamp = chrono::Local
+        .timestamp_millis_opt(i64::try_from(at_ms).ok()?)
+        .single()?;
+    let now = chrono::Local
+        .timestamp_millis_opt(i64::try_from(now_ms).ok()?)
+        .single()?;
+    if stamp.date_naive() == now.date_naive() {
+        Some(stamp.format("%H:%M").to_string())
+    } else {
+        Some(stamp.format("%m-%d %H:%M").to_string())
+    }
 }
 
 /// What one turn cost, as its own facts recorded it.
@@ -3953,6 +4050,76 @@ impl Content for TurnEndBlock {
 
 #[cfg(test)]
 mod tests {
+    /// A stamp from another day says which day: a bare `HH:MM` would read
+    /// yesterday's afternoon as today's.
+    ///
+    /// **The comparison moment is given, not taken.** A stamp read from the
+    /// clock and compared against a second reading of the clock would fall
+    /// across local midnight now and then, and the test would go red for a
+    /// reason that has nothing to do with what it checks.
+    #[test]
+    fn a_stamp_from_another_day_carries_the_date() {
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let yesterday = noon - chrono::Duration::days(1);
+        let at = yesterday.timestamp_millis() as u64;
+        let now = noon.timestamp_millis() as u64;
+        let said = super::clock_of_with_date_against(at, now).expect("a real stamp reads");
+        assert!(
+            said.contains(&yesterday.format("%m-%d").to_string()),
+            "the date is what tells two moments apart: {said}"
+        );
+        assert!(
+            said.ends_with(&yesterday.format("%H:%M").to_string()),
+            "{said}"
+        );
+    }
+
+    /// Today's stamp keeps the bare time — the date would be noise.
+    #[test]
+    fn a_stamp_from_today_is_just_the_time() {
+        let noon = chrono::Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .expect("noon is a time")
+            .and_local_timezone(chrono::Local)
+            .single()
+            .expect("noon is one moment");
+        let at = noon.timestamp_millis() as u64;
+        assert_eq!(
+            super::clock_of_with_date_against(at, at),
+            super::clock_of(at),
+            "same day, same reading"
+        );
+    }
+
+    /// A stamp that carried no time reads as no time, in both helpers.
+    #[test]
+    fn a_stamp_with_no_time_reads_as_no_time() {
+        assert_eq!(super::clock_of_with_date(0), None);
+        assert_eq!(super::clock_of(0), None);
+    }
+
+    /// A clock that could not be read is not the epoch.
+    ///
+    /// `now == 0` means "no now" — comparing a stamp against 1970 would call
+    /// every job "another day", and the date would be wrong for all of them,
+    /// silently.
+    #[test]
+    fn a_comparison_against_no_clock_reads_as_no_date() {
+        let stamp = 1_758_000_000_000;
+        assert_eq!(
+            super::clock_of_with_date_against(stamp, 0),
+            None,
+            "no clock to compare against means no date to add"
+        );
+    }
+
     #[test]
     fn flatten_matches_whitespace_join_for_empty_and_unicode_input() {
         let pieces = [
@@ -4426,6 +4593,51 @@ mod tests {
             .lines(&wctx(40, false))
             .iter()
             .all(|line| line.spans.iter().all(|span| span.link.is_none())));
+    }
+
+    /// A two-column row (`/help`, `/keys`) too wide for the screen wraps under
+    /// its own description column, not back at the left edge; the name stays on
+    /// the first row with its description beside it.
+    #[test]
+    fn a_wide_table_row_wraps_under_its_description() {
+        let said = CommandSaid {
+            text: "  ── 输入 ──\n    Ctrl+R          搜索这个项目里以前打过的东西；继续打字缩小范围，再按往更老翻，Enter 接受，Esc 还回草稿\n    Up / Down       浏览历史".into(),
+            refused: false,
+        };
+        let rows: Vec<String> = said
+            .lines(&wctx(60, false))
+            .iter()
+            .map(|line| line.plain())
+            .collect();
+        let first = rows
+            .iter()
+            .position(|row| row.contains("Ctrl+R"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let column = width::str_width(&rows[first][..rows[first].find("搜索").unwrap()]);
+        let continued: Vec<&String> = rows[first + 1..]
+            .iter()
+            .take_while(|row| !row.contains("Up / Down"))
+            .collect();
+        assert!(!continued.is_empty(), "the row wrapped: {rows:#?}");
+        for row in &continued {
+            assert_eq!(
+                row.len() - row.trim_start().len(),
+                column,
+                "a continuation starts under the description: {rows:#?}"
+            );
+        }
+        assert!(
+            rows.iter().all(|row| width::str_width(row) <= 60),
+            "{rows:#?}"
+        );
+        let short = rows.iter().find(|row| row.contains("Up / Down")).unwrap();
+        assert!(
+            short.contains("浏览历史"),
+            "a short row stays on one line: {short:?}"
+        );
+        // A sentence is not a table, even with a double space in it.
+        assert_eq!(table_column("没有缩进的  一句话"), None);
+        assert_eq!(table_column("    只有名字"), None);
     }
 
     /// The first-launch keys line sits at the foot of the welcome, under the
@@ -5589,6 +5801,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A diff cut on its way here says so in its count, the way the webui's
+    /// row does: `(+N -M…)`.
+    #[test]
+    fn a_cut_edit_diff_says_its_count_is_partial() {
+        let block = ToolCallBlock {
+            call_id: "c".into(),
+            name: "edit_file".into(),
+            args: r#"{"file_path":"a.rs"}"#.into(),
+            outcome: Outcome::Ok(
+                "Edited a.rs (1 replacement)\n@@ -1,2 +1,2 @@\n-old\n+new\n… (40 more diff lines)"
+                    .into(),
+            ),
+            dir: None,
+            progress: None,
+        };
+        let lines = block.lines(&crate::block::RenderCtx::bare(80));
+        let naming = lines
+            .iter()
+            .find(|l| l.plain().contains("EditFile"))
+            .expect("the naming line");
+        assert!(naming.plain().contains("(+1 -1…)"), "{}", naming.plain());
     }
 
     #[test]

@@ -3765,6 +3765,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -3868,6 +3869,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -4163,6 +4165,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -4354,6 +4357,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -4397,6 +4401,7 @@ mod tests {
             turn_count: session.turn_stats.len(),
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -4434,6 +4439,7 @@ mod tests {
             turn_count: session.turn_stats.len(),
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 

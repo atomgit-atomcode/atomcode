@@ -64,12 +64,10 @@ unsafe impl Sync for JobHandle {}
 impl JobHandle {
     /// Terminate every process in the job (children and grandchildren).
     /// Idempotent — a job whose processes already exited terminates to a no-op.
-    pub fn terminate(&self) {
+    pub fn terminate(&self) -> bool {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        if !self.0.is_null() {
-            // Exit code 1: the tree was force-killed, not a clean exit.
-            unsafe { TerminateJobObject(self.0, 1) };
-        }
+        // Exit code 1: the tree was force-killed.
+        !self.0.is_null() && unsafe { TerminateJobObject(self.0, 1) != 0 }
     }
 
     /// Let what the job's root left running outlive the job: clear
@@ -181,7 +179,9 @@ pub fn taskkill_tree(pid: u32) {
 #[cfg(target_os = "windows")]
 pub fn kill_windows_tree(job: &Option<JobHandle>, pid: Option<u32>) {
     match job {
-        Some(job) => job.terminate(),
+        Some(job) => {
+            job.terminate();
+        }
         None => {
             if let Some(pid) = pid {
                 taskkill_tree(pid);

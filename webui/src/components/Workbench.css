@@ -553,6 +553,27 @@
   padding: 2px 12px;
   font-size: 0.68rem;
   opacity: 0.55;
+  cursor: pointer;
+  list-style: none;
+}
+.git-group-head::-webkit-details-marker {
+  display: none;
+}
+.git-group-head::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(-45deg);
+}
+.git-group[open] > .git-group-head::before {
+  transform: rotate(45deg);
+}
+.git-group-head:hover,
+.git-group-head:focus-visible {
+  opacity: 1;
 }
 .git-group-head code {
   font-family: var(--app-monospace-font-family, ui-monospace, monospace);

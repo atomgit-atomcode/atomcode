@@ -336,6 +336,11 @@ pub struct CatalogEntry {
     pub needs_newer_version: bool,
     /// How the session was created. Legacy-only sessions read as `Manual`.
     pub origin: SessionOrigin,
+    /// The index counts no message and no turn, but the event log records a
+    /// prompt: a first turn cut off before it committed (#1851). The
+    /// conversation is in the log; only the count, written when a turn
+    /// commits, is missing.
+    pub unindexed_conversation: bool,
 }
 
 /// A preview of a native event session and the delegated sessions it owns.
@@ -355,6 +360,14 @@ struct GcMember {
 }
 
 impl CatalogEntry {
+    /// Whether there is a conversation to go back to: the index counted one,
+    /// or the log holds one the index never counted. Every list, switch and
+    /// `--continue` asks this, not `message_count`, so a session whose first
+    /// turn was cut off is found and opened like any other.
+    pub fn has_conversation(&self) -> bool {
+        self.message_count > 0 || self.unindexed_conversation
+    }
+
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
@@ -510,7 +523,7 @@ pub struct SessionMeta {
     pub name: String,
     #[serde(default)]
     pub user_renamed: bool,
-    /// True once the AI session namer has assigned `name`. Kept separate from
+    /// True once the session titler has assigned `name`. Kept separate from
     /// `user_renamed` so a resumed session does not run the one-shot namer again.
     #[serde(default)]
     pub ai_named: bool,
@@ -670,8 +683,9 @@ impl SessionMeta {
                     && !message.synthetic
                     && !crate::reminder::is_system_reminder(&message.text)
             })
-            .map(|message| strip_leading_image_markers(message.text.trim()))
-            .find(|text| !text.is_empty())
+            .find_map(|message| {
+                crate::attachment_prompt::user_prompt(strip_leading_image_markers(&message.text))
+            })
         else {
             return;
         };
@@ -910,6 +924,7 @@ struct LegacyCatalogMeta {
 struct CatalogAggregate {
     native: Option<SessionMeta>,
     legacy: Option<LegacyCatalogMeta>,
+    unindexed_conversation: bool,
 }
 
 /// One completed turn's stats — drives a resume-time `✓ … tokens` divider.
@@ -1580,6 +1595,126 @@ impl SessionManager {
         let value = super::presentation::DisplayImages::new(text, images);
         let bytes = serialize_bounded(&value, "display images", MAX_SNAPSHOT_BYTES)?;
         atomic_write(&path, &bytes)
+    }
+
+    /// The pictures one tool call produced, kept beside the log.
+    ///
+    /// The log records the FACT (a tool produced pictures) and the count; the
+    /// bytes live here, one bounded file per committed sequence. A screenshot
+    /// is hundreds of kilobytes of base64 — keeping it in the log put tens of
+    /// megabytes in every session that looked at a few dozen pictures, and the
+    /// same bytes again in every copy of the log a process held.
+    ///
+    /// Read back when the conversation is projected: unlike a user's picture
+    /// (display-only, the model sees a caption) a tool's picture IS shown to
+    /// the model, so the projection needs the bytes again.
+    ///
+    /// The active session lease is the sole writer.
+    pub fn write_tool_images(
+        &self,
+        lease: &SessionLease,
+        seq: u64,
+        images: Vec<atomcode_kernel::message::ImageContent>,
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let dir = self.path_for(lease.id(), "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && images.is_empty() => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_at(&dir, e)),
+            _ => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        if images.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_at(&path, e)),
+            };
+        }
+        fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        let value = super::presentation::ToolImages::new(images);
+        let bytes = serialize_bounded(&value, "tool images", MAX_SNAPSHOT_BYTES)?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// The pictures one committed tool result carried, if any.
+    ///
+    /// `None` when nothing is kept beside the log at that sequence. Which logs
+    /// keep pictures here is decided by their header, not by this file being
+    /// there: a v16 log moves a tool result's pictures beside it and records
+    /// `image_count` on the line; a log whose header is 15 or older keeps them
+    /// inline, in the fact itself, and never asks. A line that records a count
+    /// and finds `None` (or a count that does not match) has lost its pictures;
+    /// the reader keeps the fact and says so in its text rather than refusing
+    /// the session (`read_event_log_bounded`).
+    pub fn read_tool_images(
+        &self,
+        id: &str,
+        seq: u64,
+    ) -> SessionResult<Option<super::presentation::ToolImages>> {
+        let dir = self.path_for(id, "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&dir, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Ok(_) => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&path, e)),
+            Ok(_) => {}
+        }
+        let bytes = read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES)?;
+        deserialize(&bytes, "tool images").map(Some)
+    }
+
+    /// Drop the pictures kept beside the log for facts at or after `seq`.
+    ///
+    /// Used when the log is cut back to `seq` (a rollback): the pictures belong
+    /// to the facts that were just removed, and leaving them behind would leave
+    /// bytes no fact accounts for — and the next append at those sequence
+    /// numbers would read them back.
+    ///
+    /// Best-effort, like the todo sidecar's rebuild beside it: the log
+    /// rollback has already landed, and a sidecar that could not be cleaned is a
+    /// cache problem, not a reason to report the rollback as failed.
+    pub(crate) fn drop_tool_images_after(&self, id: &str, seq: u64) {
+        let Ok(dir) = self.path_for(id, "tool-images") else {
+            return;
+        };
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(number) = name.strip_suffix(".image") else {
+                continue;
+            };
+            let Ok(number) = number.parse::<u64>() else {
+                continue;
+            };
+            if number >= seq {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Todo-list sidecar path: `<root>/<id>.todos.json` (sibling of meta/snapshot),
@@ -3857,10 +3992,20 @@ impl SessionManager {
             // An event session's content is its log, committed fact by fact as it
             // happens: what is mutated here is only what sits beside it. Taking
             // conversation back is a `Rewound` fact, never a rewritten snapshot.
-            let (current_snapshot, original_snapshot_bytes) = if events {
-                (self.project_snapshot(lease.id())?, Vec::new())
+            let (current_snapshot, original_snapshot_bytes, event_version) = if events {
+                let (header, facts) = self.read_event_log_bounded(lease.id(), MAX_JSONL_BYTES)?;
+                let header = header.ok_or_else(|| SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}: missing header", lease.id()),
+                })?;
+                (
+                    super::events::snapshot_of(&facts),
+                    Vec::new(),
+                    Some(header.version),
+                )
             } else {
-                self.read_snapshot_artifact(lease.id())?
+                let (snapshot, bytes) = self.read_snapshot_artifact(lease.id())?;
+                (snapshot, bytes, None)
             };
             let (mut meta, original_meta_bytes) = self.read_meta_artifact(lease.id())?;
             if meta.owner != StorageOwner::Native {
@@ -3882,10 +4027,14 @@ impl SessionManager {
             let original_meta = meta.clone();
             let original_presentation = presentation.clone();
             let result = mutate(&current_snapshot, &mut meta, &mut presentation)?;
-            if events {
+            if let Some(version) = event_version {
+                // Current event kinds can require v15 even in a log whose
+                // original header is older. Only v16 headers enable sidecars.
                 meta.format_version = meta
                     .format_version
-                    .max(atomcode_kernel::session::SESSION_FORMAT_VERSION);
+                    .max(original_meta.format_version)
+                    .max(version)
+                    .max(super::events::INLINE_TOOL_IMAGE_VERSION);
             }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {
@@ -4288,6 +4437,12 @@ impl SessionManager {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_at(&images, e)),
         }
+        let tool_images = self.path_for(id, "tool-images")?;
+        match fs::remove_dir_all(&tool_images) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_at(&tool_images, e)),
+        }
         if let Ok(dir) = self.artifacts_dir(id) {
             let _ = fs::remove_dir_all(&dir); // best-effort; absent dir is fine
         }
@@ -4407,6 +4562,7 @@ impl SessionManager {
     fn gc_size(&self, id: &str) -> SessionResult<u64> {
         let paths = self.delete_file_targets(id)?.into_iter().chain([
             self.path_for(id, "display-images")?,
+            self.path_for(id, "tool-images")?,
             self.artifacts_dir(id)?,
         ]);
         Ok(paths.map(directory_bytes).fold(0, u64::saturating_add))
@@ -4674,7 +4830,12 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
         }
     }
     // Miss: the lock is intentionally NOT held across the (slow) scan.
-    let scan = scan_catalog_root(sessions_root);
+    let (scan, uncertain) = scan_catalog_root_checked(sessions_root);
+    // A log read failed just now: the next scan must read it again, and the
+    // file it could not read may not change to say so.
+    if uncertain {
+        return scan;
+    }
     let arc = Arc::new(scan.clone());
     catalog_cache()
         .lock()
@@ -4705,6 +4866,9 @@ struct BucketPartial {
     native_meta_ids: BTreeSet<(String, String)>,
     native_sidecars: BTreeMap<(String, String), PathBuf>,
     diagnostics: Vec<CatalogDiagnostic>,
+    /// A log could not be read just now (its writer held it, a read failed),
+    /// so an answer in this scan is a guess that must not be cached.
+    uncertain: bool,
 }
 
 /// Read + parse one project bucket's session files into `out`. This is the expensive
@@ -4869,7 +5033,29 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
         } else {
             out.native_meta_ids.insert(key.clone());
             match manager.read_meta(id) {
-                Ok(meta) => out.sessions.entry(key).or_default().native = Some(meta),
+                Ok(meta) => {
+                    // Only a session whose index never saw a turn commit is
+                    // read further. A log that cannot be read now (a writer
+                    // holds it) is not listed this time and marks the scan
+                    // uncertain, so the next one reads it again; a damaged or
+                    // newer log is a settled "no".
+                    let unindexed = meta.message_count == 0
+                        && meta.turn_count == 0
+                        && meta.parent.is_none()
+                        && !meta.needs_newer_version()
+                        && manager.is_event_session(id)
+                        && match manager.logs_a_prompt(id) {
+                            Ok(found) => found,
+                            Err(SessionStoreError::Io { .. }) => {
+                                out.uncertain = true;
+                                false
+                            }
+                            Err(_) => false,
+                        };
+                    let slot = out.sessions.entry(key).or_default();
+                    slot.native = Some(meta);
+                    slot.unindexed_conversation = unindexed;
+                }
                 Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
                     Some(bucket.to_string()),
                     path,
@@ -4880,7 +5066,15 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
+    scan_catalog_root_checked(sessions_root).0
+}
+
+/// Scan every bucket under `sessions_root`, and say whether any answer in the
+/// scan is uncertain (see [`BucketPartial::uncertain`]) and so must not be
+/// cached.
+fn scan_catalog_root_checked(sessions_root: &Path) -> (CatalogScan, bool) {
     let mut scan = CatalogScan::default();
     // Phase 1 (serial, cheap): enumerate valid bucket directories. Bucket-level
     // validation diagnostics are produced here; the expensive per-file read + JSON
@@ -4888,14 +5082,14 @@ pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
     let mut valid_buckets: Vec<(String, PathBuf)> = Vec::new();
     let buckets = match fs::read_dir(sessions_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return scan,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (scan, false),
         Err(error) => {
             scan.diagnostics.push(io_catalog_diagnostic(
                 None,
                 sessions_root.to_path_buf(),
                 error,
             ));
-            return scan;
+            return (scan, false);
         }
     };
 
@@ -5027,7 +5221,7 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
     }
     let mut partial = BucketPartial::default();
     scan_bucket_into(bucket, &bucket_path, &mut partial);
-    finalize_catalog_scan(vec![partial], scan)
+    finalize_catalog_scan(vec![partial], scan).0
 }
 
 /// Phase 3 of a catalog scan: fold per-bucket partials into sorted entries and
@@ -5036,7 +5230,11 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
 /// `or_insert`/field-set never actually conflict; the combine is defensive. The
 /// single deterministic sort fixes ordering. Shared by the full-root and
 /// single-bucket scanners so both produce identical `CatalogEntry` shapes.
-fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) -> CatalogScan {
+fn finalize_catalog_scan(
+    partials: Vec<BucketPartial>,
+    mut scan: CatalogScan,
+) -> (CatalogScan, bool) {
+    let uncertain = partials.iter().any(|partial| partial.uncertain);
     let mut sessions: BTreeMap<(String, String), CatalogAggregate> = BTreeMap::new();
     let mut native_meta_ids: BTreeSet<(String, String)> = BTreeSet::new();
     let mut native_sidecars: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
@@ -5045,6 +5243,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             let slot = sessions.entry(key).or_default();
             if let Some(native) = sources.native {
                 slot.native = Some(native);
+                slot.unindexed_conversation = sources.unindexed_conversation;
             }
             if let Some(legacy) = sources.legacy {
                 slot.legacy = Some(legacy);
@@ -5084,7 +5283,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             .then_with(|| a.project_bucket.cmp(&b.project_bucket))
     });
     scan.diagnostics.sort_by(|a, b| a.path.cmp(&b.path));
-    scan
+    (scan, uncertain)
 }
 
 fn directory_bytes(path: PathBuf) -> u64 {
@@ -5232,6 +5431,7 @@ fn catalog_entry(
                 CatalogPresence::NativeOnly
             },
             origin: native.origin,
+            unindexed_conversation: sources.unindexed_conversation,
         }),
         (None, Some(legacy)) => Some(CatalogEntry {
             id,
@@ -5246,6 +5446,7 @@ fn catalog_entry(
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
             origin: SessionOrigin::Manual,
+            unindexed_conversation: false,
         }),
         (None, None) => None,
     }

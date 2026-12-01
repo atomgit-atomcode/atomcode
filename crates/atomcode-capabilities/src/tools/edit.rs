@@ -488,12 +488,75 @@ fn common_prefix_chars(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
 }
 
+const MAX_DIFF_LINES: usize = 60;
+
+/// The `+N -M` an `edit_file` result shows, counted from the diff it carries.
+/// `partial` when the diff was cut — at [`MAX_DIFF_LINES`] here, or by the
+/// runtime's byte cap on a result of long lines — so the counts cover only
+/// the part that was kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EditLineCounts {
+    pub additions: usize,
+    pub deletions: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// The lines of a diff as `similar` splits them: at `\r\n`, `\n` or a lone
+/// `\r`. A diff line always carries its ` `/`+`/`-` prefix, so the empty
+/// pieces this leaves between `\r` and `\n` are never lines of the diff.
+/// Every reader of an `edit_file` diff splits with this, so a screen draws the
+/// rows the count was taken from.
+pub fn diff_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\r', '\n']).filter(|line| !line.is_empty())
+}
+
+/// Count an `edit_file` result the way the TUI does (`atomcode-tui` `diff.rs`):
+/// skip the `Edited …` preamble and the `---`/`+++` headers before the first
+/// `@@`, then count `+`/`-` lines. `None` for any other text, or a diff with
+/// no added or removed line.
+pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
+    let mut lines = diff_lines(output);
+    if !lines.next()?.starts_with("Edited ") {
+        return None;
+    }
+    let mut counts = EditLineCounts {
+        additions: 0,
+        deletions: 0,
+        partial: false,
+    };
+    let mut in_hunk = false;
+    // The runtime's spill keeps head and tail around one marker line. When it
+    // says the tail starts mid-line, the first piece after it is the end of a
+    // line whose sign was cut away.
+    let mut mid_line = false;
+    for line in lines {
+        if let Some(cut) = super::output_artifact::spill_tail_starts_mid_line(line) {
+            counts.partial = true;
+            mid_line = cut;
+        } else if mid_line {
+            mid_line = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if !in_hunk {
+            continue;
+        } else if line.starts_with("… (") && line.ends_with(" more diff lines)") {
+            counts.partial = true;
+            break;
+        } else if line.starts_with('+') {
+            counts.additions += 1;
+        } else if line.starts_with('-') {
+            counts.deletions += 1;
+        }
+    }
+    (counts.additions + counts.deletions > 0).then_some(counts)
+}
+
 /// A compact GIT UNIFIED DIFF (`@@` hunks, 3 lines of context) between the OLD
 /// and NEW whole-file contents, capped so a large edit can't flood the model
 /// context / transcript. The TUI re-parses this into a line-numbered, color-
 /// coded diff block; the model reads it as a normal unified diff.
 fn build_compact_diff(old_file: &str, new_file: &str) -> String {
-    const MAX_DIFF_LINES: usize = 60;
     // Bound the Myers diff with a deadline: this runs synchronously on the async
     // executor thread over the WHOLE file, and two large, mostly-different files
     // (e.g. replacing a minified blob) can otherwise spin for a long time and
@@ -507,7 +570,9 @@ fn build_compact_diff(old_file: &str, new_file: &str) -> String {
         .context_radius(3)
         .to_string();
     let full = full.trim_end();
-    let lines: Vec<&str> = full.lines().collect();
+    // Split as `similar` did, so a file of lone-`\r` lines is capped by its
+    // lines, not as one, and [`edit_line_counts`] reads the same lines back.
+    let lines: Vec<&str> = diff_lines(full).collect();
     if lines.len() <= MAX_DIFF_LINES {
         return full.to_string();
     }
@@ -793,6 +858,132 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[test]
+    fn line_counts_read_the_diff_an_edit_returns() {
+        let old = "a\nb\nc\n";
+        let new = "a\nB\nc\nd\n";
+        let output = format!(
+            "Edited x.rs (1 replacement)\n{}",
+            build_compact_diff(old, new)
+        );
+        assert_eq!(
+            edit_line_counts(&output),
+            Some(EditLineCounts {
+                additions: 2,
+                deletions: 1,
+                partial: false
+            })
+        );
+        // The `---`/`+++` headers are not changed lines; a removed `-- x` line
+        // that reads `--- x` inside a hunk is.
+        let output = "Edited y.rs (1 replacement)\n--- a\n+++ b\n@@ -1,2 +1,1 @@\n--- x\n keep";
+        assert_eq!(
+            edit_line_counts(output).map(|c| (c.additions, c.deletions)),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn line_counts_mark_a_cut_diff_and_ignore_other_text() {
+        let old: String = (0..100).map(|i| format!("{i}\n")).collect();
+        let new: String = (0..100).map(|i| format!("x{i}\n")).collect();
+        let output = format!(
+            "Edited z.rs (1 replacement)\n{}",
+            build_compact_diff(&old, &new)
+        );
+        let counts = edit_line_counts(&output).unwrap();
+        assert!(counts.partial);
+        assert!(counts.additions + counts.deletions < 200, "{counts:?}");
+
+        // Only an edit result counts: a bash `git diff` printing hunks does not.
+        assert_eq!(edit_line_counts("@@ -1 +1 @@\n-a\n+b"), None);
+        assert_eq!(
+            edit_line_counts("Edited x.rs (1 replacement)\n@@ -1 +1 @@\n a"),
+            None
+        );
+        assert_eq!(edit_line_counts(""), None);
+    }
+
+    /// A diff of long lines can pass 50 KiB inside its 60-line cap; the
+    /// runtime then keeps head and tail around a marker, and the tail starts
+    /// mid-line. What was cut is not counted, and the counts say so.
+    #[tokio::test]
+    async fn line_counts_of_a_spilled_result_are_partial() {
+        let long = "x".repeat(8 * 1024);
+        let old: String = (0..8).map(|i| format!("{i}{long}\n")).collect();
+        let new: String = (0..8).map(|i| format!("{i}{long}y\n")).collect();
+        let mut result = atomcode_kernel::tool::ToolResult {
+            call_id: "c".into(),
+            content: format!(
+                "Edited big.rs (1 replacement)\n{}",
+                build_compact_diff(&old, &new)
+            ),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let whole = edit_line_counts(&result.content).unwrap();
+        assert_eq!(
+            (whole.additions, whole.deletions, whole.partial),
+            (8, 8, false)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::tools::output_artifact::ArtifactStore::new(
+            dir.path().to_path_buf(),
+        ));
+        crate::tools::output_artifact::ArtifactMiddleware::new(store)
+            .spill(&mut result, false)
+            .await;
+        assert!(result
+            .content
+            .contains(crate::tools::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX));
+        let cut = edit_line_counts(&result.content).unwrap();
+        assert!(cut.partial, "{cut:?}");
+        assert!(cut.additions <= 8 && cut.deletions <= 8, "{cut:?}");
+        assert!(cut.additions + cut.deletions < 16, "{cut:?}");
+    }
+
+    /// A spill whose tail opens on a whole line keeps that line in the count;
+    /// one cut mid-line drops only the cut piece.
+    #[test]
+    fn line_counts_keep_a_whole_first_tail_line() {
+        let marker = |where_| {
+            format!(
+                "{} — 9 bytes total. {where_}]",
+                super::super::output_artifact::ARTIFACT_TRUNCATION_MARKER_PREFIX
+            )
+        };
+        let at_line = marker(super::super::output_artifact::TAIL_STARTS_AT_LINE);
+        let output =
+            format!("Edited a.rs (1 replacement)\n@@ -1,3 +1,3 @@\n-a\n\n\n{at_line}\n\n+b\n+c");
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!(
+            (counts.additions, counts.deletions, counts.partial),
+            (2, 1, true)
+        );
+
+        let mid = marker(super::super::output_artifact::TAIL_STARTS_MID_LINE);
+        let output =
+            format!("Edited a.rs (1 replacement)\n@@ -1,3 +1,3 @@\n-a\n\n\n{mid}\n\n+of b\n+c");
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!(
+            (counts.additions, counts.deletions, counts.partial),
+            (1, 1, true)
+        );
+    }
+
+    /// A file whose lines end in a lone `\r`: the diff splits there, so the
+    /// count must too.
+    #[test]
+    fn line_counts_split_where_the_diff_does() {
+        let output = format!(
+            "Edited mac.txt (1 replacement)\n{}",
+            build_compact_diff("a\rb\rc\r", "x\ry\rz\r")
+        );
+        let counts = edit_line_counts(&output).unwrap();
+        assert_eq!((counts.additions, counts.deletions), (3, 3), "{output:?}");
     }
 
     #[tokio::test]

@@ -664,6 +664,23 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgFailedTip { slot, title } => format!("后台 [{slot}] {title} 没干完就停了 · /bg {slot} 看它停在哪").into(),
         Msg::BgSlotsFull { most } => format!("后台已经放了 {most} 个会话,先丢掉一个(/bg drop <N>)").into(),
 
+        // ── 后台任务(`/work`:agent 起的命令行) ──
+        Msg::CmdAboutWork => "后台任务:agent 起的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
+        Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
+        Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
+        Msg::WorkEmpty => "没有可查看的后台命令".into(),
+        Msg::WorkRunningStatus { count } => format!("后台任务 {count} 个运行中 · /work 查看").into(),
+        Msg::WorkStateRunning => "在跑".into(),
+        Msg::WorkStateExited { code } => format!("已退出({code})").into(),
+        Msg::WorkStateKilled => "已停掉".into(),
+        Msg::WorkStateUnknown => "状态是这一版还不认识的".into(),
+        Msg::WorkLeftRunning => "(外壳已退出,它起的进程还在跑)".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · {started} 起\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} 已丢弃 —— 已通知它那棵进程树停止").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 已丢弃 —— 没有信号能送到它那儿").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
+
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以
         // 人的口吻说出来的。要不要接着核实,由那段对话自己看上下文决定。
         Msg::BackgroundIncomplete { reason, partial } => format!("后台任务未完成（{reason}）。以下仅为中断前的部分输出，不是成功结论：\n\n{partial}").into(),
@@ -1065,6 +1082,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "选中的内容没有可复制的文字".into(),
         Msg::NothingToCopy => "没有可复制的内容".into(),
         Msg::ClipboardHasNoTextShort => "剪贴板里没有文本".into(),
+        Msg::ClipboardUnresponsive => "剪贴板所属的应用没有响应，请重新复制后再试".into(),
         Msg::ModelCannotSeeImages { model } => format!("当前模型 `{model}` 看不了图片:贴进去也只会在发出去时被丢掉,所以没贴。\n换成能看图的模型再贴。").into(),
         Msg::ModelUnknownForImages => "还不知道这个 agent 用的是什么模型,图片没有去处,所以没贴。".into(),
 
@@ -1175,6 +1193,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveCompacting => "正在压缩".into(),
         Msg::LiveWaitingForBackground { n } => format!("等待 {n} 个后台任务完成").into(),
         Msg::LiveWaiting => "正在等待模型".into(),
+        Msg::LiveWaitingLong => "正在等待模型 · Esc 停止".into(),
         Msg::LiveThinking => "正在思考".into(),
         Msg::LiveThinkingReceiving => "正在思考 · Ctrl+O 查看".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("请求失败 · {secs}s 后重试（{attempt}/{max}）").into(),
@@ -1594,6 +1613,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FollowUpNone => "尚未登记后续任务。".into(),
         Msg::FollowUpLeadOnly => "请返回主会话管理后续任务。".into(),
         Msg::FollowUpCleared => "已撤销待执行的后续任务。".into(),
+        Msg::PromptRetracted => "已撤回，可修改后重发".into(),
         Msg::PersonaUnavailable => "当前宿主未提供已挂载 persona 的查看信息。".into(),
         Msg::PersonaAppendUnknown => "追加指令：未知".into(),
         Msg::ContextNoPrompt => "这个宿主没有系统提示词可说。".into(),

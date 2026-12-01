@@ -56,8 +56,7 @@ impl View for Tools {
             .collect()
     }
 
-    /// 按**没过滤**的清单数,理由同另外三块:面板的下沿是钉住的那条边,跟着过滤走
-    /// 的高度会在人打字时把搜索框顺着屏幕往下拽。
+    /// Size the panel for its current page and filter.
     fn height(_state: &State_, moment: &Moment, width: u16) -> Height {
         let Some(panel) = moment.tools_panel.as_ref() else {
             return Height::Hug(0);
@@ -65,10 +64,8 @@ impl View for Tools {
         if width == 0 {
             return Height::Hug(0);
         }
-        let mut open = panel.clone();
-        open.query.clear();
         Height::Hug(
-            layout(&moment.tools, &open, usize::MAX)
+            layout(&moment.tools, panel, usize::MAX)
                 .len()
                 .min(u16::MAX as usize) as u16,
         )

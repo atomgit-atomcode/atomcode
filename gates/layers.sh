@@ -6,7 +6,7 @@
 #   Agent 机制 (kernel, plexus, harness)  no atomcode dependency at all
 #   Agent 能力行 (capabilities, review)    may depend on the mechanism
 #   Product (coding, today)                mechanism + rows; knows no front end
-#   Host (cli, daemon)                     may depend on everything
+#   Host (cli, daemon, runtime-host)       may depend on everything
 #   UI (tui)                               the mechanism's seams and protocols;
 #                                          knows neither Host nor Product
 #
@@ -81,6 +81,8 @@ done
 # included — they are the mechanism itself, so the floor is 2 rather than 0.
 # 2026-09-18: 6 → 5, `host.rs` moved out to `atomcode-tree-host` because a host
 # answering the front-end contracts is not the mechanism's job.
+# 2026-12-01: 5 → 4, the baseline caught up with c5348a3c2 (the two review rows
+# moved to coding, so `atomcode-review` left harness).
 say "harness 欠的混层债只能变小"
 harness_debt="$(deps atomcode-harness | grep -v '^__' | wc -l | tr -d ' ')"
 harness_budget="$(cat gates/harness-layer.baseline 2>/dev/null || echo 99)"
@@ -105,7 +107,7 @@ else
 fi
 
 say "UI 不认 Host,也不认 Product"
-if out="$(forbid atomcode-tui atomcode-coding atomcode)"; then
+if out="$(forbid atomcode-tui atomcode-coding atomcode atomcode-runtime-host)"; then
   ok "UI 不认 Host,也不认 Product"
 else
   bad "UI 不认 Host,也不认 Product" \
@@ -113,11 +115,41 @@ else
 fi
 
 say "Product 不认前端,也不认宿主"
-if out="$(forbid atomcode-coding atomcode-host-api atomcode-tui atomcode)"; then
+if out="$(forbid atomcode-coding atomcode-host-api atomcode-tui atomcode atomcode-runtime-host)"; then
   ok "Product 不认前端,也不认宿主"
 else
   bad "Product 不认前端,也不认宿主" \
     "coding 依赖了:$out —— 前端契约与宿主装配都在它上面(§2.3)"
+fi
+
+# `atomcode-runtime-host` is the host's wiring: hosts embed it, nothing else may
+# reach up to it. And it must not reach sideways into the hosts that embed it —
+# the daemon embeds it (an edge back is a cycle), and a screen is not a layer
+# it may use.
+say "宿主装配只给宿主用"
+users=""
+for manifest in crates/*/Cargo.toml; do
+  crate="$(basename "$(dirname "$manifest")")"
+  case "$crate" in
+    atomcode-cli | atomcode-daemon | atomcode-runtime-host) continue ;;
+  esac
+  if forbid "$crate" atomcode-runtime-host >/dev/null; then :; else
+    users="$users $crate"
+  fi
+done
+if [ -z "$users" ]; then
+  ok "宿主装配只给宿主用"
+else
+  bad "宿主装配只给宿主用" \
+    "依赖了 atomcode-runtime-host:$users —— 只有宿主(cli、daemon)能嵌它(§2.4)"
+fi
+
+say "宿主装配不认 daemon,也不认屏幕"
+if out="$(forbid atomcode-runtime-host atomcode-daemon atomcode-tui atomcode)"; then
+  ok "宿主装配不认 daemon,也不认屏幕"
+else
+  bad "宿主装配不认 daemon,也不认屏幕" \
+    "runtime-host 依赖了:$out —— 嵌它的宿主在它上面,屏幕不是它能伸手的层"
 fi
 
 say "契约零实现:host-api 只依赖 kernel"

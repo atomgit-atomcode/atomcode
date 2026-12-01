@@ -80,6 +80,7 @@ pub use store::{ConfigCommit, ConfigRevision, ConfigSnapshot, ConfigStore};
 pub mod provider_headers;
 
 pub mod mode_models;
+pub mod provider_fingerprint;
 pub mod vision_preprocessor;
 
 #[cfg(windows)]

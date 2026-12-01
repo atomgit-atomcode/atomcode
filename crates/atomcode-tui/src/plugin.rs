@@ -8,7 +8,7 @@
 //! the new session (`docs/adr/0022` §6).
 
 use crate::i18n::product::{t as pt, Msg as PMsg};
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use std::collections::{BTreeMap, HashSet};
 
 /// When a press landed, where, and how many in a row — the three facts a
@@ -343,22 +343,63 @@ impl AgentClient {
             .unwrap_or(0)
     }
 
+    /// The facts of the session on screen, borrowed — no copy.
+    ///
+    /// [`Self::events`] clones the whole conversation: every message, every
+    /// tool output, every byte of it. On a long session that is megabytes per
+    /// call, and the callers below ask for it while a turn is going. This lends
+    /// the slice instead, so the reading happens in place and nothing is
+    /// copied.
+    ///
+    /// The lock is held while `read` runs, so `read` must not call back into
+    /// this client: the lock is not reentrant, and doing so would deadlock.
+    pub fn with_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        match views.screen() {
+            Some(view) => read(&view.events),
+            None => read(&[]),
+        }
+    }
+
+    /// The lead's facts, borrowed — no copy. See [`Self::with_events`].
+    pub fn with_root_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        match views.sessions.get(&views.root) {
+            Some(view) => read(&view.events),
+            None => read(&[]),
+        }
+    }
+
+    /// The screen's facts and the lead's, borrowed in one look.
+    ///
+    /// The two are the same conversation whenever the screen shows the lead —
+    /// which is the ordinary case — and the ask path used to copy them apart:
+    /// the same data, copied twice over. One look gives both.
+    ///
+    /// The lock is held while `read` runs; see [`Self::with_events`].
+    pub fn with_screen_and_root_events<R>(
+        &self,
+        read: impl FnOnce(&[LoggedEvent], &[LoggedEvent]) -> R,
+    ) -> R {
+        let views = self.view.lock().expect("client poisoned");
+        let screen = views
+            .screen()
+            .map(|view| view.events.as_slice())
+            .unwrap_or(&[]);
+        let root = views
+            .sessions
+            .get(&views.root)
+            .map(|view| view.events.as_slice())
+            .unwrap_or(&[]);
+        read(screen, root)
+    }
+
     /// The facts of the session on screen so far, in log order.
     pub fn events(&self) -> Vec<LoggedEvent> {
         self.view
             .lock()
             .expect("client poisoned")
             .screen()
-            .map(|v| v.events.clone())
-            .unwrap_or_default()
-    }
-
-    /// The lead's log, whoever is on screen.
-    fn root_events(&self) -> Vec<LoggedEvent> {
-        let views = self.view.lock().expect("client poisoned");
-        views
-            .sessions
-            .get(&views.root)
             .map(|v| v.events.clone())
             .unwrap_or_default()
     }
@@ -2126,9 +2167,15 @@ impl UserInterface for Tui {
         // And the second one — which mode this session is in, which a host may
         // have set before this screen subscribed.
         let mode_of_session = control.clone();
+        let work_control = control.clone();
         client.connect(commands, control);
 
         let (wake_tx, mut wake) = mpsc::unbounded_channel::<Wake>();
+        let work_pump = tokio::spawn(watch_background_jobs(
+            work_control,
+            self.host.clone(),
+            wake_tx.clone(),
+        ));
         *client.history_sink.lock().expect("client poisoned") = Some(wake_tx.clone());
         // Started before anything can commit a fact, so the first turn's
         // opening reading is measured on the same clock as every later one.
@@ -3842,6 +3889,10 @@ impl UserInterface for Tui {
                     self.host.secret_paste(&text);
                     stale = true;
                 }
+                Wake::Input(Input::Paste(text)) if self.host.sheet_open() => {
+                    quit = self.act(Action::Paste(text), &client);
+                    stale = true;
+                }
                 // A paste while a question is up is the question's, like every
                 // key: words for its typing row when one is lit, and nothing
                 // otherwise — the composer is off screen, so falling through
@@ -4224,6 +4275,7 @@ impl UserInterface for Tui {
         reader.abort();
         asks_pump.abort();
         host_pump.abort();
+        work_pump.abort();
         if let Some(pump) = remote_pump {
             pump.abort();
         }
@@ -4321,6 +4373,100 @@ impl crate::update::ProgressDisplay for UpgradeProgressDisplay {
             let _ = sender.send(Wake::Fact);
         };
     }
+}
+
+/// Shell jobs can exit in an idle conversation without sending a turn event.
+/// Read the same live index as `/work`, off the render loop.
+async fn watch_background_jobs(
+    control: Arc<dyn HostControl>,
+    host: Arc<Host>,
+    wake: mpsc::UnboundedSender<Wake>,
+) {
+    use atomcode_host_api::BackgroundJobState;
+
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            control.call(HostCommand::BackgroundJobs),
+        )
+        .await;
+        let Ok(Ok(HostReply::BackgroundJobs { jobs })) = reply else {
+            // A missed query does not say that the running jobs have stopped.
+            continue;
+        };
+        let running = jobs
+            .iter()
+            .filter(|job| job.state == BackgroundJobState::Running || job.left_running)
+            .count();
+        let mut moment = host.moment.write().expect("moment poisoned");
+        if moment.running_shell_jobs != running {
+            moment.running_shell_jobs = running;
+            let _ = wake.send(Wake::Fact);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn shell_job_status_updates_while_the_conversation_is_idle() {
+    use atomcode_host_api::{BackgroundJob, BackgroundJobState, HostError};
+
+    struct JobIndex(Mutex<std::collections::VecDeque<Result<Vec<BackgroundJob>, HostError>>>);
+
+    #[async_trait]
+    impl HostControl for JobIndex {
+        async fn call(&self, command: HostCommand) -> Result<HostReply, HostError> {
+            assert!(matches!(command, HostCommand::BackgroundJobs));
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(Vec::new()))
+                .map(|jobs| HostReply::BackgroundJobs { jobs })
+        }
+
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    let job = |id: &str, state, left_running| BackgroundJob {
+        job_id: id.into(),
+        command: String::new(),
+        state,
+        started_at: 0,
+        left_running,
+        output_tail: String::new(),
+    };
+    let exited = BackgroundJobState::Exited { code: 0 };
+    let cached = job("bg-1", exited, false);
+    let control = Arc::new(JobIndex(Mutex::new(
+        [
+            Ok(vec![
+                cached.clone(),
+                job("bg-2", BackgroundJobState::Running, false),
+                job("bg-3", exited, true),
+            ]),
+            Err(HostError::Unavailable),
+            Ok(vec![cached.clone(), job("bg-3", exited, true)]),
+            Ok(vec![cached, job("bg-3", exited, false)]),
+        ]
+        .into(),
+    )));
+    let host = Arc::new(Host::new(Arc::new(Modules::new()), default_layout()));
+    let (wake, mut received) = mpsc::unbounded_channel();
+    let pump = tokio::spawn(watch_background_jobs(control, host.clone(), wake));
+    for expected in [2, 1, 0] {
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(2500), received.recv()).await,
+            Ok(Some(Wake::Fact))
+        ));
+        assert_eq!(host.moment.read().unwrap().running_shell_jobs, expected);
+    }
+    pump.abort();
 }
 
 impl Tui {
@@ -6142,10 +6288,17 @@ impl Tui {
         let host = self.host.clone();
         let wake = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
-            let mark = tokio::task::spawn_blocking(move || surface.clipboard_image_mark())
+            let reader = surface.clone();
+            let mark = tokio::task::spawn_blocking(move || reader.clipboard_image_mark())
                 .await
                 .ok()
                 .flatten();
+            // Nobody answered, which is not "the clipboard is empty": recording
+            // it as empty would forget the picture already seen and offer it
+            // again as new once the clipboard answers.
+            if mark.is_none() && surface.clipboard_unresponsive() {
+                return;
+            }
             let showing = {
                 let mut m = host.moment.write().expect("moment poisoned");
                 let at = std::time::Instant::now();
@@ -7526,7 +7679,10 @@ impl Tui {
         };
         let root = self.client.root();
         let decision = if self.client.session() == root {
-            retract_decision(&self.client.events(), turn, &pending.text)
+            // Borrowed, not copied: the conversation can be megabytes and this
+            // runs while a turn is ending.
+            self.client
+                .with_events(|events| retract_decision(events, turn, &pending.text))
         } else {
             // A screen on a member: nothing of the lead's to take back.
             RetractDecision::Keep
@@ -7541,6 +7697,7 @@ impl Tui {
             return;
         };
         let based_on = self.client.root_high();
+        let epoch = self.host.screen_epoch();
         let host = self.host.clone();
         let keys = self.wake.lock().expect("wake poisoned").clone();
         tokio::spawn(async move {
@@ -7557,8 +7714,9 @@ impl Tui {
             // the `已中断` note stays with it — cleared early, a turn the model
             // still has sat above the same words in the composer with nothing
             // saying so, one Enter from asking it twice.
-            if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. })) {
-                host.moment.write().expect("moment poisoned").interrupted = false;
+            if matches!(undone, Ok(atomcode_host_api::HostReply::Undone { .. }))
+                && host.took_back(epoch)
+            {
                 if let Some(keys) = keys {
                     let _ = keys.send(Wake::Fact);
                 }
@@ -7567,11 +7725,15 @@ impl Tui {
     }
 
     fn mark_undone(&self) -> bool {
-        let events = self.client.events();
-        self.host.mark_undone(
-            atomcode_kernel::session::undone_turns(&events),
-            atomcode_kernel::session::rewound_turns(&events),
-        )
+        // Borrowed, not copied: this runs on every turn that was taken back,
+        // and the conversation it reads can be megabytes.
+        let (undone, rewound) = self.client.with_events(|events| {
+            (
+                atomcode_kernel::session::undone_turns(events),
+                atomcode_kernel::session::rewound_turns(events),
+            )
+        });
+        self.host.mark_undone(undone, rewound)
     }
 
     /// A key while the team panel has the keyboard: move, switch, or give it back.
@@ -7643,7 +7805,7 @@ impl Tui {
         if let Some(next) = next {
             let title = crate::text::one_line(&next.content);
             if !title.is_empty() {
-                let text = t(Msg::ComposerContinueTodo { title: &title });
+                let text = t_verbatim(Msg::ComposerContinueTodo { title: &title });
                 return took_suggestion(&self.host.moment, &session, &text);
             }
         }
@@ -7798,13 +7960,22 @@ impl Tui {
         // this" and tells the model **interactive questions are not supported
         // in this environment**. A screen that is sitting right there, with a
         // question panel, saying it cannot ask.
-        if let Some(questions) = crate::ask::batch_for(kind, &payload, &self.client.events()) {
+        // One look at the log, borrowed: the screen's facts and the lead's are
+        // the same conversation whenever the screen shows the lead (the
+        // ordinary case), and copying them apart meant copying the same
+        // megabytes twice on every question.
+        let (questions, call) = self.client.with_screen_and_root_events(|screen, root| {
+            (
+                crate::ask::batch_for(kind, &payload, screen),
+                crate::ask::call_asking(kind, &payload, root),
+            )
+        });
+        if let Some(questions) = questions {
             // Put together, answered together: one panel with a page per
             // question and a page to check them on, sent back as one reply.
             // A question left unanswered — declined, or skipped on the way
             // to the review page — is that question declined, not the batch.
             let n = questions.len();
-            let call = crate::ask::call_asking(kind, &payload, &self.client.root_events());
             let (ask, answer) = self.host.asks.push_batch_with_id(questions);
             self.remember_ask(ask, &payload, call);
             let client = self.client.clone();
@@ -7820,13 +7991,19 @@ impl Tui {
             });
             return;
         }
-        let Some(asked) = crate::ask::question_for(kind, &payload, &self.client.events()) else {
+        // Borrowed, not copied: see the batch path above.
+        let (asked, call) = self.client.with_screen_and_root_events(|screen, root| {
+            (
+                crate::ask::question_for(kind, &payload, screen),
+                crate::ask::call_asking(kind, &payload, root),
+            )
+        });
+        let Some(asked) = asked else {
             // Nothing this screen knows how to put to a person: refused, never
             // left hanging.
             self.client.respond(id, Value::Null);
             return;
         };
-        let call = crate::ask::call_asking(kind, &payload, &self.client.root_events());
         let (ask, answer) = self.host.asks.push_with_id(asked);
         self.remember_ask(ask, &payload, call);
         let client = self.client.clone();
@@ -9061,6 +9238,16 @@ impl Tui {
             action
         };
         let mut m = self.host.moment.write().expect("moment poisoned");
+        if let (Action::Paste(text), Some(sheet)) = (&action, m.sheet.as_mut()) {
+            if let crate::sheet::Page::List(list) = &mut sheet.page {
+                let filter = crate::text::one_line(&crate::text::for_buffer(text));
+                if !filter.is_empty() {
+                    list.query.push_str(&filter);
+                    list.cursor = 0;
+                }
+            }
+            return false;
+        }
         // Resolve EOF before editing bookkeeping, so deletion follows exactly the
         // same selection, history and attachment handling as the Delete key.
         let action = if action == Action::EndOfInput {
@@ -9337,16 +9524,9 @@ impl Tui {
                 // opens a new turn and reaches the model immediately — there is
                 // no gap to fill, and `Steered` will never come to close a panel
                 // that was opened for it.
+                self.host.sending(&text);
                 let steering = {
-                    let mut m = self.host.moment.write().expect("moment poisoned");
-                    // Kept for an Escape that stops the next running turn to hand
-                    // back (see the `Escape` arm); the `已中断` note is stale the
-                    // instant a new prompt is on its way.
-                    m.last_sent = Some(Arc::new(text.clone()));
-                    m.interrupted = false;
-                    // A retraction still owed by the last stop is off: an undo
-                    // goes back by turns, and would take this one with it.
-                    m.retract = None;
+                    let m = self.host.moment.read().expect("moment poisoned");
                     m.turn_in_flight()
                         || matches!(
                             client.status_of(&client.session()),
@@ -9705,6 +9885,11 @@ impl Tui {
                         m.clip.taken(mark);
                         m.clipboard_hint = false;
                     }
+                } else if text.is_empty() && self.surface.clipboard_unresponsive() {
+                    // The empty paste was a picture's door and the picture's
+                    // owner never answered: say so, rather than nothing at all.
+                    self.say_refused(&t(Msg::ClipboardUnresponsive));
+                    return false;
                 } else {
                     // A big block folds into a `[Pasted #N …]` marker rather than
                     // filling the composer; the body is put back at submit
@@ -9720,11 +9905,14 @@ impl Tui {
                 return false;
             }
             Action::AttachImage => {
+                // The clipboard is read with the moment unlocked: a read copies
+                // a picture's pixels out and encodes them, and the background
+                // look and every agent event wait on this lock meanwhile.
+                drop(m);
                 // Ctrl+V is a paste attempt, not evidence of an image. SSH has
                 // no access to the client's clipboard; keep this guidance on
                 // the replaceable tip row instead of appending red errors.
                 if self.surface.remote_clipboard() {
-                    drop(m);
                     return self.paste_clipboard_text(client);
                 }
                 // Read first, mutate second: a clipboard with no image in it
@@ -9737,7 +9925,6 @@ impl Tui {
                 // a person pasting text with the key they always paste with
                 // told 「剪贴板里没有图片」.
                 let Some(image) = self.surface.clipboard_image() else {
-                    drop(m);
                     if self
                         .surface
                         .clipboard_text()
@@ -9745,8 +9932,13 @@ impl Tui {
                     {
                         return self.paste_clipboard_text(client);
                     }
+                    let why = if self.surface.clipboard_unresponsive() {
+                        Msg::ClipboardUnresponsive
+                    } else {
+                        Msg::ClipboardHasNoImage
+                    };
                     self.say_refused(&t(no_clipboard_picture(
-                        Msg::ClipboardHasNoImage,
+                        why,
                         self.surface.remote_clipboard(),
                     )));
                     return false;
@@ -9755,7 +9947,6 @@ impl Tui {
                 // has the runtime caption the image (a configured or auto-detected
                 // VL helper) or report on send that it could not.
                 if let Err(reason) = images_reach_the_model(client) {
-                    drop(m);
                     self.say_refused(&reason);
                     return false;
                 }
@@ -9763,10 +9954,14 @@ impl Tui {
                 // picture: the look on the next keystroke has to recognize what
                 // was just taken instead of reading it as a new one.
                 let mark = self.surface.clipboard_image_mark();
+                let mut m = self.host.moment.write().expect("moment poisoned");
                 m.insert_image(image);
                 // The offer is answered.
                 m.clip.taken(mark);
                 m.clipboard_hint = false;
+                drop(m);
+                self.refresh_menu();
+                return false;
             }
             // `/paste`, from the clipboard or from a named file. A picture
             // attaches; anything else goes in as text — and which it is is
@@ -11478,8 +11673,12 @@ impl Tui {
         let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
-            self.host
-                .say(t(Msg::ClipboardHasNoTextShort).into_owned(), true);
+            let why = if self.surface.clipboard_unresponsive() {
+                Msg::ClipboardUnresponsive
+            } else {
+                Msg::ClipboardHasNoTextShort
+            };
+            self.host.say(t(why).into_owned(), true);
             return false;
         };
         if self.host.secret_waiting() {
@@ -18357,6 +18556,66 @@ mod paste_habit_tests {
         assert!(!notice.refused);
     }
 
+    /// A clipboard whose owner did not answer is not an empty clipboard: every
+    /// paste gesture says the owner is not answering, and none of them claims
+    /// there was no picture or no text — or leaves the composer touched.
+    #[test]
+    fn every_paste_gesture_says_when_the_clipboard_owner_did_not_answer() {
+        let headless = Headless::new(60, 24);
+        let (host, tui) = assemble(headless.clone());
+        headless.set_clipboard_text("在剪贴板里，但读不出来");
+        headless.set_clipboard_unresponsive(true);
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "draft".into();
+            moment.caret = moment.input.len();
+        }
+        let last_said = || {
+            let stream = host.stream.read().unwrap();
+            let slot = stream.slots().last().expect("something was said");
+            let (_, rows) = slot.rows_at(&crate::block::RenderCtx::bare(60));
+            rows.map(|rows| rows.iter().map(|row| row.plain()).collect::<String>())
+                .unwrap_or_default()
+        };
+        let unresponsive = t(Msg::ClipboardUnresponsive);
+
+        assert!(!tui.act(Action::AttachImage, &tui.client));
+        assert!(last_said().contains(unresponsive.as_ref()), "Ctrl+V");
+        let before = host.stream.read().unwrap().len();
+        // Cmd+V with nothing the terminal could paste: the picture's door.
+        assert!(!tui.act(Action::Paste(String::new()), &tui.client));
+        assert_eq!(host.stream.read().unwrap().len(), before + 1, "empty paste");
+        assert!(last_said().contains(unresponsive.as_ref()), "empty paste");
+        for gesture in ["middle", "menu"] {
+            host.moment.write().unwrap().notice = None;
+            let _ = match gesture {
+                "middle" => tui.paste_clipboard_text(&tui.client),
+                _ => tui.run_menu_item("paste", &tui.client),
+            };
+            let moment = host.moment.read().unwrap();
+            assert_eq!(
+                moment.notice.as_ref().unwrap().text,
+                unresponsive,
+                "{gesture}"
+            );
+        }
+        assert_eq!(host.moment.read().unwrap().input, "draft");
+        // Whitespace the terminal pasted is the person's text, not the
+        // picture's door: it goes in even while the clipboard is not answering.
+        assert!(!tui.act(Action::Paste("  ".into()), &tui.client));
+        assert_eq!(host.moment.read().unwrap().input, "draft  ");
+
+        // Once it answers again, the same gestures paste as before.
+        headless.set_clipboard_unresponsive(false);
+        tui.paste_clipboard_text(&tui.client);
+        assert!(host
+            .moment
+            .read()
+            .unwrap()
+            .input
+            .contains("在剪贴板里，但读不出来"));
+    }
+
     /// What people who copy with a drag paste with: the middle button, the
     /// menu's 粘贴, and Ctrl+V with text on the clipboard — all into the
     /// composer. Ctrl+V said 「剪贴板里没有图片」 where the terminal passes the
@@ -18373,6 +18632,47 @@ mod paste_habit_tests {
             };
             assert_eq!(typed(&host), "复制来的一句", "{gesture}");
         }
+    }
+
+    #[test]
+    fn pasting_in_the_work_panel_does_not_edit_the_running_turns_draft() {
+        use crate::sheet::{Doc, DocTab, List, Page, Row, Sheet};
+
+        let (host, tui) = screen();
+        host.modules
+            .add_view(Arc::new(crate::module::Mounted::<
+                crate::modules::sheet::SheetView,
+            >::new()))
+            .unwrap();
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "my next message".into();
+            moment.caret = moment.input.len();
+            moment.turn_open = true;
+        }
+        assert!(host.open_sheet(Sheet::list(List::new(
+            "work",
+            "",
+            vec![Row::new("/work see bg-52", "bg-52")],
+        ))));
+        tui.act(Action::Paste("bg-52\n".into()), &tui.client);
+        tui.surface.copy("local filter");
+        tui.run_menu_item("paste", &tui.client);
+        {
+            let moment = host.moment.read().unwrap();
+            let Some(Page::List(list)) = moment.sheet.as_ref().map(|sheet| &sheet.page) else {
+                panic!("expected the work list");
+            };
+            assert_eq!(list.query, "bg-52local filter");
+            assert_eq!(moment.input, "my next message");
+        }
+        assert!(host.open_sheet(Sheet::doc(Doc::new(
+            "work",
+            Vec::new(),
+            vec![DocTab::plain("output".into())],
+        ))));
+        tui.act(Action::Paste("ignored in the reader".into()), &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, "my next message");
     }
 
     #[test]

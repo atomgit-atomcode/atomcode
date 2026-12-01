@@ -66,6 +66,7 @@ pub mod uninstall;
 #[doc(hidden)]
 pub mod upgrade_progress;
 pub mod webui_relay;
+pub mod webui_service;
 
 /// ACP (Agent Client Protocol) stdio server — lets atomcode be driven by Zed /
 /// multi-agent orchestrators over stdin/stdout. Wired up by the `atomcode acp`
@@ -77,6 +78,13 @@ pub mod acp;
 /// Lives here because this binary is the host (`docs/architecture-target.md`
 /// §2.4), and a Product crate must not carry a front-end contract.
 pub mod host;
+
+/// How many Tokio worker threads this process gets, and why.
+///
+/// Split out of `main.rs` so the rule can be tested without starting a
+/// runtime (and without depending on how many AtomCode processes happen to be
+/// running on the machine running the tests).
+pub mod worker_threads;
 
 /// The line printed after the screen is gone: how to come back to a session.
 ///

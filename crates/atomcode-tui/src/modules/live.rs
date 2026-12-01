@@ -441,6 +441,11 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
         Activity::Stopping => Some(t(Msg::LiveStopping).into_owned()),
         Activity::Working => {
             let verb = match state.phase {
+                // Retries stay unsaid (`docs/plans/2026-11-16-response-header-timeout.md`);
+                // only the way out is added once nothing has come for a while.
+                Phase::Waiting if quiet_for(moment) >= WAIT_HINT_AFTER_MS => {
+                    t(Msg::LiveWaitingLong)
+                }
                 Phase::Waiting => t(Msg::LiveWaiting),
                 Phase::Thinking => t(Msg::LiveThinkingReceiving),
                 Phase::Writing => t(Msg::LiveWriting),
@@ -455,6 +460,16 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
             Some(verb)
         }
     }
+}
+
+/// How long nothing has arrived before the waiting line says Esc stops it.
+const WAIT_HINT_AFTER_MS: u64 = 8_000;
+
+/// Time since the turn in flight last showed a sign of life; 0 when unknown.
+fn quiet_for(moment: &Moment) -> u64 {
+    moment.quiet_since.map_or(0, |since| {
+        moment.now.as_millis().saturating_sub(since.as_millis())
+    })
 }
 
 /// The figures, most important first.
@@ -994,13 +1009,21 @@ mod tests {
         Live::absorb(&mut state, &notice(1, 3));
         let mut moment = Moment::default().working().at_tick(0);
         moment.provider_retry_started = Some(Timestamp::millis(10_000));
-        for ms in [10_500, 12_001, 13_000, 50_000, 300_000] {
+        // The retry itself is never said; a long silence only adds the way out.
+        // The silence runs from the last real fact, not from the retry (the
+        // host leaves `quiet_since` alone on one: `a_retry_does_not_restart_the_silence`).
+        moment.quiet_since = Some(Timestamp::millis(4_000));
+        for (ms, expected) in [
+            (10_500, Msg::LiveWaiting),
+            (11_999, Msg::LiveWaiting),
+            (12_000, Msg::LiveWaitingLong),
+            (300_000, Msg::LiveWaitingLong),
+        ] {
             moment.now = Timestamp::millis(ms);
-            moment.quiet_since = moment.provider_retry_started;
-            assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaiting));
+            assert_eq!(doing(&state, &moment).unwrap(), t(expected), "at {ms}ms");
         }
         Live::absorb(&mut state, &notice(2, 6));
-        assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaiting));
+        assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaitingLong));
         Live::absorb(&mut state, &a_turn()[3]);
         assert_eq!(
             doing(&state, &moment).unwrap(),
@@ -1042,10 +1065,17 @@ mod tests {
         assert!(busy.contains("正在等待模型"), "{busy}");
         assert!(!busy.contains("没有新内容"), "not yet worth saying: {busy}");
 
+        let brief = quiet(7_999);
+        assert!(!brief.contains("Esc"), "a short wait adds nothing: {brief}");
+
         let stalled = quiet(95_000);
         assert!(
             !stalled.contains("没有新内容") && stalled.contains("正在等待模型"),
             "waiting should stay quiet: {stalled}"
+        );
+        assert!(
+            stalled.contains("Esc 停止"),
+            "a long silence says how to stop: {stalled}"
         );
 
         // Something arriving resets it: 95s into the turn, 2s since the last
@@ -1056,6 +1086,10 @@ mod tests {
         moving.quiet_since = Some(Timestamp::millis(93_000));
         let line = line_at(&state, &moving, 80);
         assert!(!line.contains("没有新内容"), "{line}");
+        assert!(
+            !line.contains("Esc"),
+            "a sign of life takes the hint away: {line}"
+        );
     }
 
     #[test]

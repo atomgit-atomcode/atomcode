@@ -1287,9 +1287,7 @@ struct Pane {
     /// The offset `block_rect` is drawn at, which is `scroll` *less* the rows
     /// the tail took. Zero while any of the tail is still on screen.
     block_scroll: usize,
-    /// `(id, rect)` per tail module that is at least partly visible, top to
-    /// bottom. A module wholly above the fold is absent, which is what makes
-    /// `part("stream.tail.live")` mean "on screen" rather than "declared".
+    /// Panels allocated below the transcript, in screen order.
     tail: Vec<(String, Rect)>,
 }
 
@@ -1949,6 +1947,7 @@ impl Host {
             }
         }
         let mut m = self.moment.write().expect("moment poisoned");
+        m.screen_epoch = m.screen_epoch.wrapping_add(1);
         m.mascot_started = None;
         m.mcp_panel = None;
         m.activity = crate::moment::Activity::Idle;
@@ -1991,6 +1990,11 @@ impl Host {
         m.todo_expanded = false;
         m.todo_offset = 0;
         m.retract = None;
+        // A tip about the conversation being left (`已撤回`) is not about the
+        // arriving one; copy and exit hints are about the screen and stay.
+        if m.notice.as_ref().is_some_and(|notice| notice.about_view) {
+            m.notice = None;
+        }
         // The guess at what to say next was sampled from the conversation being
         // left. Carried across `/resume`, `/clear` or a member switch it sat in the
         // arriving session's empty composer, one Tab or → from being sent there.
@@ -2377,6 +2381,9 @@ impl Host {
         match fact {
             SessionEvent::TurnStart { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
+                // A new turn is a new thing on screen: an answer about the last
+                // one (a take-back's receipt) must not land on it.
+                m.screen_epoch = m.screen_epoch.wrapping_add(1);
                 m.last_turn_stop = None;
                 let now = m.now;
                 m.provider_retry_started = None;
@@ -2396,9 +2403,11 @@ impl Host {
                 notice: atomcode_harness::session::NoticeKind::ProviderRetry,
                 ..
             } => {
+                // Not a sign of life: a retry is the provider still saying
+                // nothing, so the silence keeps counting and the live row's
+                // `Esc 停止` stays up across it.
                 let mut m = self.moment.write().expect("moment poisoned");
                 m.provider_retry_started = Some(m.now);
-                m.quiet_since = Some(m.now);
             }
             // The newest wins, which is the whole rule the fact carries. The window
             // title takes any name; the composer pill reads `user_set` to show only
@@ -2410,15 +2419,43 @@ impl Host {
                 m.title = Some(title.clone());
                 m.title_user_set = *user_set;
             }
-            // Anything else arriving for the turn in flight is a sign of life —
-            // a chunk, a call, a result. The verb on the live row comes from the
-            // fact; how long it has been since one came is this.
-            _ => {
+            // What the model (or the person) produced for the turn in flight —
+            // a chunk, a reply, a call, a result, an answer — is a sign of life;
+            // the verb on the live row comes from the fact, how long it has been
+            // since one came is this. A team member's report or note counts too:
+            // the turn is hearing from somebody. Listed rather than "anything
+            // else": the harness's own bookkeeping (a retry, its resume nudge,
+            // the step and request headers of a continuation, usage of a
+            // discarded reply, an empty truncated reply) is the provider still
+            // saying nothing, and each of those restarting the count kept
+            // `Esc 停止` off the row through a silence.
+            SessionEvent::AssistantMessage {
+                text,
+                reasoning,
+                tool_calls,
+                ..
+            } if text.is_empty() && reasoning.is_empty() && tool_calls.is_empty() => {}
+            SessionEvent::UserMessage { .. }
+            | SessionEvent::AssistantChunk { .. }
+            | SessionEvent::AssistantMessage { .. }
+            | SessionEvent::Injected {
+                origin:
+                    atomcode_harness::session::InjectionOrigin::Peer { .. }
+                    | atomcode_harness::session::InjectionOrigin::PersonToMember { .. }
+                    | atomcode_harness::session::InjectionOrigin::TeamNote { .. },
+                ..
+            }
+            | SessionEvent::ToolStarted { .. }
+            | SessionEvent::ToolResultLogged { .. }
+            | SessionEvent::Asked { .. }
+            | SessionEvent::Answered { .. }
+            | SessionEvent::Compacted { .. } => {
                 let mut m = self.moment.write().expect("moment poisoned");
                 if m.turn_started.is_some() {
                     m.quiet_since = Some(m.now);
                 }
             }
+            _ => {}
         }
 
         // A request is the authority on the prompt it really sent, so its report
@@ -3313,7 +3350,10 @@ impl Host {
         if !rect.contains(x, y) {
             return None;
         }
-        if y != rect.y {
+        let m = self.moment.read().expect("moment poisoned");
+        let vp = crate::moment::Viewport::new(rect, &m);
+        let row = crate::modules::settings::geometry(&m, &vp).header_row()?;
+        if (y - rect.y) as usize != row {
             return None;
         }
         crate::modules::settings::tab_at((x - rect.x) as usize)
@@ -3395,9 +3435,8 @@ impl Host {
     /// The same rule as [`Host::answer_row_at`], and for the same reason: read
     /// off the rect the panel was **drawn** in, so a click and the drawn
     /// highlight cannot come from two different arrangements of one list. The
-    /// panel floats at the tail, so where it sits is a consequence of how tall
-    /// everything below it turned out — re-deriving that at the press would be a
-    /// second layout to keep in step with the frame.
+    /// panel's height depends on the current page and the available terminal
+    /// rows, so the painted frame is the source for this hit test.
     ///
     /// `None` when the panel is not up, when the point is not on it, or when it
     /// is on a row that is not a setting — the search box, the blank above the
@@ -5609,7 +5648,7 @@ impl Host {
         }
         let m = self.moment.read().expect("moment poisoned");
         m.bg_panel.as_ref()?;
-        crate::modules::bg::geometry(&m).session_at((y - rect.y) as usize)
+        crate::modules::bg::geometry(&m, usize::from(rect.h)).session_at((y - rect.y) as usize)
     }
 
     /// A click on a row of the background panel: the first selects it, a
@@ -6306,6 +6345,57 @@ impl Host {
         m.notice = Some(Notice::for_ms(text, refused, now, for_ms));
     }
 
+    /// A prompt typed here is on its way. Before its `TurnStart` comes back, so
+    /// what belongs to the last turn is retired now rather than then:
+    ///
+    /// - `last_sent` is kept for an Escape that stops the next running turn to
+    ///   hand back (see the `Escape` arm in `plugin.rs`);
+    /// - the `已中断` note is stale the instant a new prompt is on its way;
+    /// - a retraction still owed by the last stop is off: an undo goes back by
+    ///   turns, and would take this one with it;
+    /// - a take-back receipt still in flight is about the screen before this
+    ///   send ([`Host::took_back`]): Esc is live before the turn opens, and a
+    ///   stop in that gap must keep its own `已中断`.
+    pub fn sending(&self, text: &str) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        m.last_sent = Some(Arc::new(text.to_string()));
+        m.interrupted = false;
+        m.retract = None;
+        m.screen_epoch = m.screen_epoch.wrapping_add(1);
+    }
+
+    /// What is on screen now, as [`Moment::screen_epoch`] reads it — for an
+    /// async answer to carry and hand back to [`Host::took_back`].
+    pub fn screen_epoch(&self) -> u64 {
+        self.moment.read().expect("moment poisoned").screen_epoch
+    }
+
+    /// A stop's take-back went through: the turn is gone, so nothing says it was
+    /// stopped, and a tip says for a moment what happened instead — without it
+    /// the stop read as a key that did nothing. Only over what was on screen
+    /// when the undo was asked (`epoch`): the answer is async, and after a
+    /// switch, or a next turn in the same view, both the `已中断` note and the
+    /// tip would be about something no longer there. `false` when it did not
+    /// land.
+    pub fn took_back(&self, epoch: u64) -> bool {
+        let mut m = self.moment.write().expect("moment poisoned");
+        if m.screen_epoch != epoch {
+            return false;
+        }
+        m.interrupted = false;
+        let now = m.now;
+        m.notice = Some(
+            Notice::for_ms(
+                crate::i18n::t(crate::i18n::Msg::PromptRetracted),
+                false,
+                now,
+                crate::moment::NOTICE_MS,
+            )
+            .about_view(),
+        );
+        true
+    }
+
     /// Put a line in the conversation, the way a command's answer lands there.
     ///
     /// Not [`Host::say`], which is the tip row: that one fades after a few
@@ -6556,15 +6646,15 @@ impl Host {
         // One row for the conversation, at least. A pane of one row cannot hold
         // a tail and a conversation both, and the conversation is what the
         // screen is for.
-        let budget = pane_h.saturating_sub(1);
-        let mut total: u16 = heights.iter().map(|(_, h)| *h).sum();
+        let budget = u32::from(pane_h.saturating_sub(1));
+        let mut total: u32 = heights.iter().map(|(_, h)| u32::from(*h)).sum();
         // Forward, not reversed: `heights` is in layout order, top to bottom.
         for (_, h) in heights.iter_mut() {
             if total <= budget {
                 break;
             }
-            let take = total.saturating_sub(budget).min(*h);
-            *h -= take;
+            let take = (total - budget).min(u32::from(*h));
+            *h -= take as u16;
             total -= take;
         }
         heights
@@ -6602,21 +6692,26 @@ impl Host {
     /// `(B + T_rest) - (H - T_held)` is the same `(B + T) - H` — so nothing that
     /// bounds the scroll has to know.
     ///
-    /// Held only while the conversation keeps [`HOLD_LEAVES`] rows: a panel
-    /// taller than that on a short terminal would leave a strip of a row or two
-    /// to read back through, and then rolling it away as before is the better of
-    /// the two.
+    /// Browsers and the background input keep their rows on short terminals.
+    /// Other held panels can roll away when fewer than [`HOLD_LEAVES`]
+    /// transcript rows are available.
     fn pane_geometry(pane: Rect, scroll: usize, heights: &[(String, u16)]) -> Pane {
         let capped = Self::cap_tail(heights.to_vec(), pane.h);
-        let held_from = capped
-            .iter()
-            .position(|(id, h)| HELD.contains(&id.as_str()) && *h > 0);
+        let held_from = capped.iter().position(|(id, h)| {
+            *h > 0 && (HELD.contains(&id.as_str()) || BROWSE_PANELS.contains(&id.as_str()))
+        });
         let Some(held_from) = held_from else {
             return Self::pane_geometry_capped(pane, scroll, &capped);
         };
         let (rolling, held) = capped.split_at(held_from);
         let held_h: u16 = held.iter().map(|(_, h)| *h).sum();
-        if pane.h.saturating_sub(held_h) < HOLD_LEAVES {
+        // Browse panels and the background input stay accessible even when
+        // the transcript only has a few rows left.
+        let first = capped[held_from].0.as_str();
+        if first != crate::modules::bg::ID
+            && !BROWSE_PANELS.contains(&first)
+            && pane.h.saturating_sub(held_h) < HOLD_LEAVES
+        {
             return Self::pane_geometry_capped(pane, scroll, &capped);
         }
         let above = Rect::new(pane.x, pane.y, pane.w, pane.h.saturating_sub(held_h));
@@ -6632,25 +6727,40 @@ impl Host {
         out
     }
 
-    /// Fit the first-run Provider form immediately below the opening when
-    /// both fit. The ordinary Provider panel still follows the conversation's tail.
-    fn setup_pane_room(&self, mut room: Rect, heights: &[(String, u16)], moment: &Moment) -> Rect {
-        if moment.model_setup_required
-            && moment.scroll.0 == 0
-            && heights
-                .iter()
-                .any(|(id, height)| id == crate::modules::providers::ID && *height > 0)
+    /// Follow the last transcript row when a browse panel and its context fit
+    /// together. Longer conversations use the whole viewport.
+    fn browse_pane_room(
+        &self,
+        mut room: Rect,
+        heights: &[(String, u16)],
+        moment: &Moment,
+    ) -> (Rect, usize) {
+        let scroll = moment.scroll.0;
+        if !heights
+            .iter()
+            .any(|(id, height)| *height > 0 && BROWSE_PANELS.contains(&id.as_str()))
         {
-            let tail_rows = heights
-                .iter()
-                .map(|(_, height)| usize::from(*height))
-                .sum::<usize>();
-            let rows = self
-                .block_total_in(room.w, moment, usize::from(room.h))
-                .max(1);
-            room.h = rows.saturating_add(tail_rows).min(usize::from(room.h)) as u16;
+            return (room, scroll);
         }
-        room
+        let tail_rows = heights
+            .iter()
+            .map(|(_, height)| usize::from(*height))
+            .sum::<usize>();
+        if tail_rows >= usize::from(room.h) {
+            return (room, scroll);
+        }
+        let mut rows = self.block_total_in(room.w, moment, usize::from(room.h));
+        if !self.ask_panel_mounted() {
+            rows = rows.saturating_add(self.fallback_ask_lines(room.w, usize::MAX, moment).len());
+        }
+        let needed = rows.max(1).saturating_add(tail_rows);
+        if needed > usize::from(room.h) {
+            return (room, scroll);
+        }
+        room.h = needed as u16;
+        // An offset from before a resize or page switch must not hide
+        // transcript rows that now all fit.
+        (room, 0)
     }
 
     fn pane_geometry_capped(pane: Rect, scroll: usize, heights: &[(String, u16)]) -> Pane {
@@ -7151,8 +7261,9 @@ impl Host {
                     // is why every layout in this build still composes the same
                     // frame it did before the split existed.
                     let heights = self.tail_heights_of(&tail, rect.w, &moment);
-                    let pane_room = self.setup_pane_room(rect, &heights, &moment);
-                    let mut pane = Self::pane_geometry(pane_room, moment.scroll.0, &heights);
+                    let (pane_room, scroll) = self.browse_pane_room(rect, &heights, &moment);
+                    moment.scroll.0 = scroll;
+                    let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
                     let header_rect =
                         Rect::new(pane.block_rect.x, pane.block_rect.y, pane.block_rect.w, 1);
                     if let Some(header) = self.reserve_prompt_header(&mut pane, &moment) {
@@ -7200,7 +7311,7 @@ impl Host {
                         bg: None,
                         menu: None,
                     };
-                    *self.last_room.lock().expect("room poisoned") = rect;
+                    *self.last_room.lock().expect("room poisoned") = pane_room;
                     // The **blocks'** rect, not the pane's. The badge reports
                     // how much conversation is out of view, so it belongs on the
                     // conversation's bottom edge; anchored to the pane it would
@@ -7271,16 +7382,11 @@ impl Host {
                                 _ => 0,
                             };
                         }
-                        // And the same for the settings panel, which rides the
-                        // same tail: where it sits depends on how tall the
-                        // modules below it turned out, so the press has to be
-                        // answered from this frame's rect rather than from a
-                        // formula that re-splits the tail.
+                        // Record the settings rect so a resized panel keeps its click targets.
                         if id == crate::modules::settings::ID {
                             self.hits.lock().expect("hits poisoned").settings = Some(*tail_rect);
                         }
-                        // And the providers panel, which rides the same tail and
-                        // is worked with the same pointer.
+                        // The other browse panels also use their painted rects.
                         if id == crate::modules::providers::ID {
                             self.hits.lock().expect("hits poisoned").providers = Some(*tail_rect);
                         }
@@ -7557,7 +7663,8 @@ impl Host {
     pub fn stream_rows(&self, size: (u16, u16), moment: &Moment) -> u16 {
         let room = self.stream_room(size, moment);
         let heights = self.tail_heights(room.w, moment);
-        let pane = Self::pane_geometry(room, moment.scroll.0, &heights);
+        let (room, scroll) = self.browse_pane_room(room, &heights, moment);
+        let pane = Self::pane_geometry(room, scroll, &heights);
         room.h
             .saturating_sub(u16::from(self.prompt_header(&pane, moment).is_some()))
     }
@@ -7923,8 +8030,8 @@ impl Host {
                 _ => None,
             })?;
         let heights = self.tail_heights_of(&tail, rect.w, moment);
-        let pane_room = self.setup_pane_room(rect, &heights, moment);
-        let mut pane = Self::pane_geometry(pane_room, moment.scroll.0, &heights);
+        let (pane_room, scroll) = self.browse_pane_room(rect, &heights, moment);
+        let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
         self.reserve_prompt_header(&mut pane, moment);
         Some(BlockView {
             rect: pane.block_rect,
@@ -8560,16 +8667,7 @@ pub fn displaces_composer(moment: &Moment) -> bool {
 /// with and words not yet sent are what happens next. While it is there it is
 /// also the only thing on the tail that takes keys.
 ///
-/// **`providers` rides with `settings`**, because it is the same kind of thing —
-/// a panel a person edits their configuration in — and only one of the two is
-/// ever up: opening either puts the other away ([`Host::toggle_providers`]).
-///
-/// **`settings` rides here too, and directly under the live line** — above the
-/// question, because the two cannot both be up in a way that matters: a question
-/// is the model *waiting*, and a person who opened the settings is answering it
-/// by doing something else. It is placed like `ask` rather than like the
-/// composer because it is the same kind of thing: a panel a hand is working in,
-/// which takes keys while it is up and gives them back when it closes.
+/// Browse panels use this budget and follow the visible conversation.
 pub const TAIL: &[&str] = &[
     crate::modules::todo::ID,
     crate::modules::live::ID,
@@ -8587,16 +8685,17 @@ pub const TAIL: &[&str] = &[
     crate::modules::steering::ID,
 ];
 
-/// The panels in [`TAIL`] a hand is working in — every one of them but the
-/// todo list, the live line and the steering bars, which are read rather than
-/// used. Scrolling the conversation leaves them where they are
-/// (`Host::pane_geometry`).
-pub const HELD: &[&str] = &[
+/// Browse panels whose height follows their current page or filter.
+const BROWSE_PANELS: &[&str] = &[
     crate::modules::settings::ID,
     crate::modules::providers::ID,
     crate::modules::plugins::ID,
     crate::modules::tools::ID,
     crate::modules::mcp::ID,
+];
+
+/// Panels kept at the bottom while there is enough room to scroll conversation.
+pub const HELD: &[&str] = &[
     crate::modules::rewind::ID,
     crate::modules::resume::ID,
     crate::modules::sheet::ID,
@@ -10863,6 +10962,77 @@ mod tests {
         h
     }
 
+    #[test]
+    fn settings_follows_the_transcript_and_fits_the_current_page() {
+        use crate::settings::Tab;
+
+        let h = host_with_settings();
+        h.absorb(&SessionEvent::UserMessage {
+            turn: 1,
+            text: "Just one prompt".into(),
+            images: Vec::new(),
+        });
+        h.open_settings_on(Tab::Status);
+        let id = crate::modules::settings::ID;
+        let large = h.compose((100, 60));
+        let status = large.part(id).expect("status panel");
+        let transcript = large.part("stream").unwrap();
+        assert!(transcript
+            .lines
+            .iter()
+            .any(|line| line.plain().contains("Just one prompt")));
+        assert_eq!(status.rect.y, transcript.rect.bottom());
+        assert_eq!(status.rect.y as usize, transcript.lines.len());
+        assert!(status.rect.y > 0);
+        assert_eq!(usize::from(status.rect.h), status.lines.len());
+        assert!(status.rect.bottom() < 60);
+        {
+            let moment = h.moment.read().unwrap().clone();
+            assert_eq!(h.scroll_limit((100, 60), &moment), 0);
+            assert_eq!(
+                h.block_view((100, 60), &moment).unwrap().rect,
+                transcript.rect
+            );
+        }
+
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(20);
+        h.show_settings_tab(Tab::Config);
+        let config = h.compose((100, 60));
+        assert_eq!(config.part(id).unwrap().rect.y, status.rect.y);
+        assert!(config
+            .part("stream")
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.plain().contains("Just one prompt")));
+
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(0);
+        h.show_settings_tab(Tab::Status);
+        let small = h.compose((60, 6));
+        let panel = small.part(id).expect("status remains on screen");
+        assert_eq!(panel.rect.bottom(), 6);
+        assert!(panel.rect.h < status.rect.h);
+        assert!(panel.lines[0].plain().contains("Status"));
+
+        h.close_settings();
+        assert!(h.compose((100, 60)).part(id).is_none());
+    }
+
+    #[test]
+    fn settings_shares_a_short_viewport_with_a_question() {
+        let settings = crate::modules::settings::ID;
+        let ask = crate::modules::ask::ID;
+        let heights = [(settings.into(), u16::MAX), (ask.into(), 3)];
+        let pane = Host::pane_geometry(Rect::sized(60, 6), 0, &heights);
+        assert_eq!(
+            pane.tail,
+            vec![
+                (settings.into(), Rect::new(0, 1, 60, 2)),
+                (ask.into(), Rect::new(0, 3, 60, 3)),
+            ]
+        );
+    }
+
     /// A press on the inner row of tabs shows the page under the pointer, and
     /// a press anywhere else on the panel does not.
     ///
@@ -10965,12 +11135,10 @@ mod tests {
             .scroll;
         assert_eq!(after, 3, "and it moved the page");
 
-        // Above the panel is the conversation, which is the thing people scroll
-        // all day.
-        assert!(
-            !h.settings_wheel(rect.x + 1, rect.y.saturating_sub(1), 3),
-            "off the panel, the wheel is not the panel's"
-        );
+        // The transcript above and the blank rows below both sit outside the panel.
+        for y in [rect.y - 1, rect.bottom()] {
+            assert!(!h.settings_wheel(rect.x + 1, y, 3));
+        }
 
         // On Config the wheel moves the selection, which the viewport follows.
         {
@@ -13518,25 +13686,25 @@ mod tests {
         assert_eq!(p.block_scroll, 0);
     }
 
-    /// `/model`'s level list, a panel a hand is working in: a notch of the wheel
-    /// over the conversation moves the conversation and leaves the panel its
-    /// rows. It used to take one from it, and the list — three levels and the
-    /// chrome around them — re-laid itself out in nine rows and showed one level.
     #[test]
-    fn a_panel_being_worked_in_keeps_its_rows_while_the_conversation_scrolls() {
-        let pane = Rect::new(0, 0, 80, 20);
-        let heights = vec![
-            ("live".to_string(), 1u16),
-            (crate::modules::providers::ID.to_string(), 10),
-        ];
-        for scroll in [0, 1, 3, 10] {
-            let p = Host::pane_geometry(pane, scroll, &heights);
-            let panel = p
-                .tail
-                .iter()
-                .find(|(id, _)| id == crate::modules::providers::ID)
-                .map(|(_, r)| *r);
-            assert_eq!(panel, Some(Rect::new(0, 10, 80, 10)), "{scroll}");
+    fn a_short_background_panel_keeps_its_place_when_the_conversation_is_scrolled() {
+        let heights = [(crate::modules::bg::ID.into(), 24)];
+        let p = Host::pane_geometry(Rect::sized(80, 6), 50, &heights);
+        assert_eq!(p.tail[0].1, Rect::new(0, 1, 80, 5));
+        assert_eq!(p.block_rect.h, 1);
+    }
+
+    #[test]
+    fn browse_panels_keep_their_rows_below_the_conversation_while_it_scrolls() {
+        let pane = Rect::sized(80, 20);
+        for &id in BROWSE_PANELS {
+            let heights = vec![("live".into(), 1), (id.into(), 10)];
+            for scroll in [0, 1, 3, 10] {
+                let p = Host::pane_geometry(pane, scroll, &heights);
+                let (_, rect) = p.tail.iter().find(|(panel, _)| panel == id).unwrap();
+                assert_eq!(*rect, Rect::new(0, 10, 80, 10));
+                assert!(p.block_rect.bottom() <= rect.y);
+            }
         }
     }
 
@@ -16142,6 +16310,180 @@ mod tests {
         );
         h.absorb(&SessionEvent::TurnStart { turn: 2 });
         assert_eq!(h.moment.read().unwrap().provider_retry_started, None);
+    }
+
+    /// A retry is the provider still silent, not a sign of life: through the
+    /// host's own entry, it leaves the silence counting from the last real fact,
+    /// so the live row's `Esc 停止` does not drop for another 8s at each retry.
+    #[test]
+    fn a_retry_does_not_restart_the_silence() {
+        use atomcode_harness::session::{NoticeKind, RetryAttempt};
+        let h = host();
+        let at = |ms: u64| h.moment.write().unwrap().now = crate::moment::Timestamp::millis(ms);
+        at(0);
+        h.absorb(&SessionEvent::TurnStart { turn: 1 });
+        h.absorb(&SessionEvent::RequestHeader {
+            turn: 1,
+            round: 1,
+            model: "m".into(),
+            reason: atomcode_harness::session::HeaderReason::Series,
+        });
+        for (ms, attempt) in [(12_000, 1), (20_000, 2)] {
+            at(ms);
+            h.absorb(&SessionEvent::Notice {
+                turn: 1,
+                notice: NoticeKind::ProviderRetry,
+                detail: "timeout".into(),
+                retry: Some(RetryAttempt {
+                    attempt,
+                    max_attempts: 3,
+                    backoff_secs: 3,
+                }),
+            });
+            assert_eq!(
+                h.moment.read().unwrap().quiet_since,
+                Some(crate::moment::Timestamp::millis(0)),
+                "retry {attempt} at {ms}ms"
+            );
+        }
+        // Nor is the harness's own resume nudge after a stream recovery.
+        at(20_500);
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            text: "continue".into(),
+            origin: atomcode_harness::session::InjectionOrigin::Continuation,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(0)),
+            "the continuation nudge is not the model"
+        );
+        // Nor a truncated reply that came back empty, nor the next round its
+        // continuation opens: a new step and request, with nothing from the
+        // model in between.
+        h.absorb(&SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        });
+        h.absorb(&SessionEvent::StepStart { turn: 1, step: 2 });
+        h.absorb(&SessionEvent::RequestHeader {
+            turn: 1,
+            round: 2,
+            model: "m".into(),
+            reason: atomcode_harness::session::HeaderReason::Append,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(0)),
+            "an empty reply and a continuation's step and request are not the model either"
+        );
+        // A team member reporting in is somebody speaking to the turn.
+        at(20_800);
+        h.absorb(&SessionEvent::Injected {
+            turn: 1,
+            text: "done".into(),
+            origin: atomcode_harness::session::InjectionOrigin::Peer {
+                from: "lead~scout".into(),
+                source_turn: None,
+                outside: false,
+            },
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(20_800))
+        );
+        // What does arrive still counts.
+        at(21_000);
+        h.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "a".into(),
+            reasoning: false,
+        });
+        assert_eq!(
+            h.moment.read().unwrap().quiet_since,
+            Some(crate::moment::Timestamp::millis(21_000))
+        );
+    }
+
+    /// A take-back answered after the screen moved on — another view, or a next
+    /// turn in this one — lands nowhere: neither the tip nor clearing `已中断`
+    /// touches what is there now. The switch
+    /// bumps the epoch before it knows the new session's id, so a receipt in
+    /// the middle of a `/clear` or `/resume` is caught too.
+    #[test]
+    fn a_take_back_answered_after_the_screen_moved_on_touches_nothing() {
+        let h = host();
+        let epoch = h.screen_epoch();
+        h.switch_view();
+        // The arriving conversation's own stopped turn.
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the other conversation's note stays");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Same view, but the person sent and stopped a next turn before the
+        // receipt was handled: the receipt is about the turn before, and the
+        // `已中断` on screen is the new one's.
+        let epoch = h.screen_epoch();
+        h.absorb(&SessionEvent::TurnStart { turn: 2 });
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the next turn's note stays");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Same view, the next prompt sent but its `TurnStart` not back yet, and
+        // Esc already pressed in that gap: the receipt is still about before.
+        let epoch = h.screen_epoch();
+        h.sending("next");
+        h.moment.write().unwrap().interrupted = true;
+        assert!(!h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(m.interrupted, "the stop in the gap keeps its note");
+        assert_eq!(m.notice, None);
+        drop(m);
+
+        // Answered over what it was asked about, it lands.
+        let epoch = h.screen_epoch();
+        assert!(h.took_back(epoch));
+        let m = h.moment.read().unwrap();
+        assert!(!m.interrupted);
+        assert!(m.notice.as_ref().is_some_and(|n| n.about_view));
+    }
+
+    /// A tip about the conversation on screen (`已撤回`) leaves with it; one
+    /// about the screen itself (a copy hint) does not.
+    #[test]
+    fn a_switch_takes_down_only_a_tip_about_the_conversation_left() {
+        use crate::moment::{Notice, Timestamp};
+        let h = host();
+        let now = Timestamp::millis(1_000);
+        h.moment.write().unwrap().now = now;
+        h.moment.write().unwrap().notice =
+            Some(Notice::for_ms("已撤回，可修改后重发", false, now, 3_000).about_view());
+        h.switch_view();
+        assert_eq!(h.moment.read().unwrap().notice, None);
+
+        h.say("已复制", false);
+        h.switch_view();
+        assert_eq!(
+            h.moment
+                .read()
+                .unwrap()
+                .notice
+                .as_ref()
+                .map(|n| n.text.as_str()),
+            Some("已复制")
+        );
     }
 
     #[test]

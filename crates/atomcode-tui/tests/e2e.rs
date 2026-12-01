@@ -6425,6 +6425,11 @@ async fn esc_before_the_model_says_anything_takes_the_turn_back() {
         "nothing is left saying a turn was stopped — there is no turn:\n{}",
         s.screen()
     );
+    assert!(
+        s.screen().contains("已撤回，可修改后重发"),
+        "but the take-back is said for a moment, so the stop does not read as a dead key:\n{}",
+        s.screen()
+    );
 
     task.abort();
     let _ = task.await;
@@ -6464,6 +6469,11 @@ async fn a_refused_take_back_keeps_saying_the_turn_was_stopped() {
     assert!(
         s.screen().contains("已中断"),
         "the undo was refused, so the turn stands and says so:\n{}",
+        s.screen()
+    );
+    assert!(
+        !s.screen().contains("已撤回"),
+        "nothing was taken back, so nothing says it was:\n{}",
         s.screen()
     );
 
