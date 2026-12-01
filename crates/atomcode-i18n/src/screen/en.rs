@@ -723,7 +723,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — no signal could be delivered to it").into(),
         Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
         Msg::WorkKept { job_id } => format!(
-            "{job_id} was kept — the host could not safely signal it, so it is still on the list"
+            "{job_id} was kept — the host could not safely signal it, so it is still on the list and its process tree may still be running"
         )
         .into(),
 

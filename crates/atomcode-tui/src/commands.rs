@@ -4737,6 +4737,31 @@ mod tests {
         );
     }
 
+    /// A session id is foreign text too, so it gets the same two layers.
+    ///
+    /// **`t_verbatim` first.** The braces must survive: an id that came back
+    /// with `{user_dir}` filled in would be a session the screen had renamed,
+    /// and the person would look for a conversation that never existed. This
+    /// is the difference `t` and `t_verbatim` exist to keep.
+    ///
+    /// **Then the fence.** An escape sequence in an id is foreign text like
+    /// any other and must not reach the screen — while the id around it stays
+    /// whole, because a session nobody can name is one they cannot go back to.
+    #[test]
+    fn a_session_in_use_is_said_with_its_id_as_it_came() {
+        let said = refusal(HostError::SessionInUse {
+            id: "s-{user_dir}-\u{1b}[31m5".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(
+            said.contains("s-{user_dir}-5"),
+            "the braces are left alone and the id is still whole: {said}"
+        );
+    }
+
     /// `/help` speaks the classic layout: a header line, then every command on
     /// a `    /name  about` row whose description starts at one shared column.
     /// Takes placeholders stay in the slash menu; hidden commands stay out.
