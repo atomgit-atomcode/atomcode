@@ -32,6 +32,12 @@ use std::{
 // into its buffer, so the screen looks alive but takes no input until restart.
 // An idle deadline hands the bytes received so far to the composer as a paste
 // instead, the same bounded recovery the OSC path uses.
+//
+// Idle means the backend polled and the tty had nothing: bytes already waiting
+// when the deadline passes (a slow reader, a machine that slept) are read first,
+// so a whole paste sitting in the tty is not cut at its old deadline. Typing into
+// a stuck paste keeps it from ever going idle, so it also ends a few seconds after
+// it began, whatever is still arriving.
 #[derive(Debug, Default)]
 pub(crate) struct Parser {
     buffer: Vec<u8>,
@@ -39,6 +45,8 @@ pub(crate) struct Parser {
     deadline: Option<Instant>,
     osc_discard: bool,
     osc_escape: bool,
+    #[cfg(feature = "bracketed-paste")]
+    paste_started: Option<Instant>,
 }
 
 impl Parser {
@@ -51,6 +59,8 @@ impl Parser {
     const PASTE_END: &'static [u8] = b"\x1b[201~";
     #[cfg(feature = "bracketed-paste")]
     const PASTE_WAIT: Duration = Duration::from_secs(1);
+    #[cfg(feature = "bracketed-paste")]
+    const PASTE_LIMIT: Duration = Duration::from_secs(5);
 
     pub(crate) fn wait(&self, timeout: Option<Duration>) -> Option<Duration> {
         match (timeout, self.deadline) {
@@ -65,9 +75,80 @@ impl Parser {
         self.deadline = None;
         self.osc_discard = false;
         self.osc_escape = false;
+        #[cfg(feature = "bracketed-paste")]
+        {
+            self.paste_started = None;
+        }
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    fn in_paste(&self) -> bool {
+        self.buffer.starts_with(Self::PASTE_START)
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn in_paste(&self) -> bool {
+        false
+    }
+
+    /// The backend polled and the tty had nothing to read: an unterminated paste
+    /// whose idle deadline has passed ends here, and only here.
+    pub(crate) fn idle(&mut self) {
+        if self.in_paste() {
+            self.expire_paste(Instant::now());
+        }
+    }
+
+    /// End an unterminated paste once its deadline has passed.
+    #[cfg(feature = "bracketed-paste")]
+    fn expire_paste(&mut self, now: Instant) {
+        if self.deadline.map_or(false, |d| now >= d) {
+            self.flush_paste();
+        }
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn expire_paste(&mut self, _now: Instant) {}
+
+    /// Typing into a stuck paste refreshes its idle deadline forever, so a paste
+    /// that has gone on past its limit ends whatever is still arriving.
+    #[cfg(feature = "bracketed-paste")]
+    fn past_paste_limit(&self, now: Instant) -> bool {
+        self.in_paste()
+            && self
+                .paste_started
+                .map_or(false, |started| now >= started + Self::PASTE_LIMIT)
+    }
+
+    #[cfg(not(feature = "bracketed-paste"))]
+    fn past_paste_limit(&self, _now: Instant) -> bool {
+        false
+    }
+
+    /// Hand what an unterminated paste received to the composer and resynchronize.
+    #[cfg(feature = "bracketed-paste")]
+    fn flush_paste(&mut self) {
+        // No end marker: keep the text that did arrive instead of holding every
+        // following byte hostage forever. A marker with no payload yields nothing
+        // rather than an empty paste.
+        let text = String::from_utf8_lossy(Self::paste_text(&self.buffer)).into_owned();
+        if !text.is_empty() {
+            self.internal_events
+                .push_back(InternalEvent::Event(Event::Paste(text)));
+        }
+        self.reset();
     }
 
     fn expire(&mut self) {
+        // A paste ends on idle (see `idle`) or at its limit, never on a deadline
+        // checked before the backend has read what is waiting.
+        if self.in_paste() {
+            if self.past_paste_limit(Instant::now()) {
+                #[cfg(feature = "bracketed-paste")]
+                self.flush_paste();
+            }
+            return;
+        }
         if self.deadline.map_or(false, |d| Instant::now() >= d) {
             let event = match self.buffer.as_slice() {
                 b"\x1b" => Some(InternalEvent::Event(Event::Key(KeyCode::Esc.into()))),
@@ -75,18 +156,6 @@ impl Parser {
                     KeyCode::Char(']'),
                     KeyModifiers::ALT,
                 )))),
-                #[cfg(feature = "bracketed-paste")]
-                buffer if buffer.starts_with(Self::PASTE_START) => {
-                    // No end marker: keep the text that did arrive instead of
-                    // holding every following byte hostage forever. A marker
-                    // with no payload yields nothing rather than an empty paste.
-                    let text = String::from_utf8_lossy(Self::paste_text(buffer)).into_owned();
-                    if text.is_empty() {
-                        None
-                    } else {
-                        Some(InternalEvent::Event(Event::Paste(text)))
-                    }
-                }
                 _ => None,
             };
             if let Some(event) = event {
@@ -166,8 +235,10 @@ impl Parser {
             #[cfg(feature = "bracketed-paste")]
             if self.buffer.starts_with(Self::PASTE_START) {
                 // A complete paste still resolves below; an incomplete one keeps
-                // refreshing this deadline as its bytes stream in.
-                self.deadline = Some(now + Self::PASTE_WAIT);
+                // refreshing this deadline as its bytes stream in, but never past
+                // its limit.
+                let started = *self.paste_started.get_or_insert(now);
+                self.deadline = Some((now + Self::PASTE_WAIT).min(started + Self::PASTE_LIMIT));
             } else {
                 self.deadline = None;
             }
@@ -503,6 +574,7 @@ mod tests {
         );
         // Idle past the deadline, without sleeping a real second.
         p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        p.idle();
         assert_eq!(
             p.next(),
             Some(InternalEvent::Event(Event::Paste("voice text".into()))),
@@ -524,6 +596,7 @@ mod tests {
         p.advance(b"\x1b[200~ab\x1b[201", false);
         assert_eq!(p.next(), None);
         p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        p.idle();
         assert_eq!(
             p.next(),
             Some(InternalEvent::Event(Event::Paste("ab".into()))),
@@ -538,6 +611,7 @@ mod tests {
         let mut p = Parser::default();
         p.advance(b"\x1b[200~", false);
         p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        p.idle();
         assert_eq!(p.next(), None, "an empty payload is not a paste");
         assert!(p.buffer.is_empty(), "the parser still resynchronizes");
         p.advance(b"q", false);
@@ -561,6 +635,62 @@ mod tests {
         assert_eq!(
             p.next(),
             Some(InternalEvent::Event(Event::Key(KeyCode::Char('c').into())))
+        );
+        assert_eq!(p.next(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn a_paste_waiting_in_the_tty_is_read_before_its_deadline_ends_it() {
+        let mut p = Parser::default();
+        p.advance(b"\x1b[200~ab", false);
+        // The deadline has passed, but the backend has not polled yet: what is
+        // waiting in the tty must be read first, not cut off at the old deadline.
+        p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(p.next(), None, "a paste does not end on next() alone");
+        p.advance(b"cd\x1b[201~", false);
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Paste("abcd".into())))
+        );
+        assert_eq!(p.next(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn an_idle_poll_before_the_deadline_keeps_the_paste_open() {
+        let mut p = Parser::default();
+        p.advance(b"\x1b[200~ab", false);
+        p.idle();
+        assert_eq!(p.next(), None);
+        p.advance(b"\x1b[201~", false);
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Paste("ab".into())))
+        );
+    }
+
+    /// Typing into a stuck paste refreshes the idle deadline on every key; the
+    /// paste still ends at its limit, and what follows is ordinary input.
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn a_paste_that_never_goes_idle_still_ends_at_its_limit() {
+        let mut p = Parser::default();
+        p.advance(b"\x1b[200~ab", false);
+        let started = p.paste_started.expect("the paste records when it began");
+        assert!(
+            p.deadline.map_or(false, |d| d <= started + Parser::PASTE_LIMIT),
+            "the idle deadline never reaches past the limit"
+        );
+        p.paste_started = Some(Instant::now() - Parser::PASTE_LIMIT);
+        p.advance(b"q", false);
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Paste("ab".into())))
+        );
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Char('q').into())))
         );
         assert_eq!(p.next(), None);
     }
