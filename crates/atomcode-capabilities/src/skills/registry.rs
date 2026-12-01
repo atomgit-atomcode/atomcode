@@ -36,6 +36,16 @@ fn ignored_discovery_directory(path: &Path) -> bool {
         })
 }
 
+fn is_flat_skill_candidate(path: &Path) -> bool {
+    // Skills roots can also contain README.md and localized README.<locale>.md.
+    path.extension().and_then(|ext| ext.to_str()) == Some("md")
+        && !path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.split('.').next())
+            .is_some_and(|base| base.eq_ignore_ascii_case("readme"))
+}
+
 /// The failure an entry has, if it is there but cannot be used.
 ///
 /// **The entry itself, not what it points at.** `std::fs::metadata` FOLLOWS
@@ -659,7 +669,7 @@ impl SkillRegistry {
         entries.sort();
         for p in entries {
             if p.is_file() {
-                if depth == 0 && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if depth == 0 && is_flat_skill_candidate(&p) {
                     self.insert_parsed(
                         parse_skill_file(&p, namespace),
                         &p,
@@ -714,7 +724,7 @@ impl SkillRegistry {
                 // file). At depth 0 a flat `*.md` would have been a command
                 // template; deeper down it is nothing the loader loads. Either
                 // way it is an asset the walk found and could not use.
-                if depth == 0 && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if depth == 0 && is_flat_skill_candidate(&p) {
                     self.record_failed(
                         &p,
                         &p,
@@ -1318,6 +1328,28 @@ mod tests {
         assert!(reg.get("greet").is_some());
         let review = reg.get("review").unwrap();
         assert_eq!(review.description, "review code");
+    }
+
+    #[test]
+    fn flat_skill_discovery_skips_readmes_and_reports_invalid_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "README.md",
+            "README.zh.md",
+            "ReadMe.zh-CN.md",
+            "readme-helper.md",
+            "invalid.name.md",
+        ] {
+            std::fs::write(dir.path().join(file), "Some markdown\n").unwrap();
+        }
+
+        let registry = SkillRegistry::load(&[dir.path().to_path_buf()]);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get("readme-helper").is_some());
+        let diagnostics = registry.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].path, dir.path().join("invalid.name.md"));
+        assert_eq!(diagnostics[0].reason, "skill name has invalid characters");
     }
 
     /// A namespaced file skill (`skills:atomcode-smoke-test`) must resolve by
