@@ -2,8 +2,14 @@
 #
 # hardcoded_cjk 记的是**实测值**，不是目标值。base（release/v5.3.0）把它记成 3，而同一
 # 口径下的实测是 113 —— 基线与实测脱节，门一直是红的，也就一直没有真的挡住新增。本分支
-# 把写死的中文清到 89。合入 release/v5.3.0 的 111 个提交后，上游自己在
-# `cli/project_setup.rs`、`cli/tui_git_auth.rs` 等新增了写死的中文（`words(...)` 的两条
-# 分支被算作硬编码），实测变成 129。这里同样如实记下：门重新是绿的，棘轮继续只允许往下。
-hardcoded_cjk=129
+# 把写死的中文清到 89（`bash gates/tui-i18n.sh` 的口径，已计入 `i18n-exempt` 标记）。
+#
+# 合入 release/v5.3.0 的 111 个提交后，上游新增的写死中文让实测升到 125。处理方式不是抬
+# 基线：其中 38 条是 `cli/webui_service.rs`（WebUI 常驻服务的终端文案）与 `main.rs`、
+# `uninstall/frontend.rs` 各一条，已搬进 product 词表；另 2 条是 `tui/surface.rs` 里
+# `#[cfg(unix)] #[test]` 夹具，门此前只剥 `#[cfg(test)]`，把它们当成了生产代码——门已改
+# 成连 `#[test]` 项一起剥，并拒绝空计数（计数脚本崩掉时曾经会「持平基线」通过）。
+#
+# 于是实测回到 87（比合并前的 89 还低，因为那两条夹具不再计入）。棘轮继续只允许往下。
 said_twice=0
+hardcoded_cjk=87

@@ -124,7 +124,12 @@ fn lock_webui_service() -> crate::webui_service::OperationLock {
     match crate::webui_service::lock_operation() {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("atomcode uninstall: {error:#} 未做任何清理。");
+            eprintln!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::UninstallAborted {
+                    error: &format!("{error:#}"),
+                })
+            );
             std::process::exit(EXIT_PARTIAL_FAIL as i32);
         }
     }

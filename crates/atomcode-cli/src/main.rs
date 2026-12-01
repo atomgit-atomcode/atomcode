@@ -2186,7 +2186,12 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
                 if install_service {
                     if !loopback {
-                        eprintln!("常驻服务只能绑定本机（127.0.0.1）；暴露到网络请用前台运行的 atomcode webui --host。");
+                        eprintln!(
+                            "{}",
+                            atomcode_i18n::product::t(
+                                atomcode_i18n::product::Msg::WebuiServiceLoopbackOnly
+                            )
+                        );
                         return Ok(2);
                     }
                     return Ok(
@@ -2209,7 +2214,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     if let Some(resident) = webui_service::discover(resident_port).await {
                         eprintln!("{}", resident.open(!no_open));
                         if !local && atomcode_config::endpoints::relay_enabled() {
-                            eprintln!("{}", webui_service::RESIDENT_NO_RELAY_HINT);
+                            eprintln!("{}", webui_service::resident_no_relay_hint());
                         }
                         return Ok(0);
                     }
@@ -2225,7 +2230,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let msg = launched.message;
                 eprintln!("{msg}");
                 if loopback && atomcode_daemon::webui_port().is_some() {
-                    eprintln!("{}", webui_service::FOREGROUND_HINT);
+                    eprintln!("{}", webui_service::foreground_hint());
                 }
                 // Nothing is listening: say so and exit non-zero. Waiting on
                 // Ctrl+C anyway is what left a launcher script piling up idle

@@ -2604,4 +2604,100 @@ pub enum Msg<'a> {
         destination: &'a str,
         source: &'a str,
     },
+
+    // ── `atomcode webui --install-service` and its siblings ──
+    //
+    // Terminal output for the resident WebUI service. It lives here rather than
+    // as literals in `cli/webui_service.rs` because the same switch behind
+    // `/language` decides what a terminal prints, and the gate that keeps the
+    // screen honest counts the launcher too.
+    WebuiResidentNoRelay,
+    WebuiForegroundHint,
+    WebuiLegacyItemUnreadable {
+        name: &'a str,
+    },
+    WebuiLockBusy,
+    WebuiResidentRunning {
+        url: &'a str,
+    },
+    WebuiResidentOpened {
+        url: &'a str,
+    },
+    WebuiResidentRunningManually {
+        url: &'a str,
+    },
+    WebuiCannotStopProcess {
+        binary: &'a str,
+        pids: &'a str,
+    },
+    WebuiCannotReplace {
+        target: &'a str,
+    },
+    WebuiRolledBack,
+    WebuiRestoredPort {
+        port: u16,
+    },
+    WebuiRestoredNotStarted {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiRollbackFailed {
+        error: &'a str,
+    },
+    WebuiFixedPortRequired,
+    WebuiPortInUse {
+        port: u16,
+    },
+    WebuiReadLoginItemFailed,
+    WebuiReadLegacyItemFailed,
+    WebuiInstallFailed {
+        note: &'a str,
+    },
+    WebuiNotListening {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiInstalled {
+        opened: &'a str,
+    },
+    WebuiStillRunning {
+        dir: &'a str,
+        login_item: &'a str,
+    },
+    WebuiLoginItemUnregistered,
+    WebuiLoginItemNotUnregistered,
+    WebuiCannotRemoveDir {
+        dir: &'a str,
+    },
+    WebuiUnregisterFailed,
+    WebuiUninstalled,
+    WebuiStateRegistered,
+    WebuiStateMissing,
+    WebuiStateUnknown {
+        why: &'a str,
+    },
+    WebuiStatusRunning {
+        version: &'a str,
+        url: &'a str,
+    },
+    WebuiVersionUnknown,
+    WebuiStatusNotRunning,
+    WebuiStatusWithLegacyItem {
+        registered: &'a str,
+    },
+    WebuiStatusLegacyUnreadable {
+        registered: &'a str,
+        error: &'a str,
+    },
+    WebuiStatus {
+        registered: &'a str,
+        port: u16,
+        running: &'a str,
+        binary: &'a str,
+        log: &'a str,
+    },
+    WebuiServiceLoopbackOnly,
+    UninstallAborted {
+        error: &'a str,
+    },
 }
