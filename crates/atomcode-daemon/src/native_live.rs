@@ -828,11 +828,25 @@ pub async fn ensure_headless_runtime(
         None => hubs().current_session(),
     };
 
+    // isolated_workspace 会话的元数据写在其隔离目录对应的 bucket，而入参
+    // working_dir 是 daemon 全局 cwd。runtime 的 working_dir 决定 agent 的
+    // 文件落盘位置：必须解析到会话自己绑定的目录，并在复用判断、runtime
+    // 配置、hub 绑定三处保持一致，否则会写到 workspace 根或误判不可复用。
+    let effective_working_dir = requested_session_id
+        .as_deref()
+        .and_then(|id| {
+            crate::resolve_session_by_id(&id)
+                .ok()
+                .flatten()
+                .map(|entry| entry.meta.working_dir)
+        })
+        .unwrap_or_else(|| working_dir.clone());
+
     let can_reuse = target
         .as_ref()
         .and_then(|id| owner.get(id))
         .is_some_and(|current| {
-            current.binding.working_dir == working_dir
+            current.binding.working_dir == effective_working_dir
                 && requested_session_id
                     .as_deref()
                     .is_none_or(|requested| requested == current.binding.session_id)
@@ -881,18 +895,10 @@ pub async fn ensure_headless_runtime(
     }
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
     let runtime_config: CodingRuntimeConfig =
-        crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
+        crate::live_api::live_runtime_config(&config, &provider_name, &effective_working_dir, telemetry);
     let (session_mode, initial_snapshot) = match requested_session_id {
         Some(id) => {
-            // isolated_workspace 会话的元数据写在其隔离目录对应的 bucket，
-            // 而这里的 working_dir 是 daemon 全局 cwd——按 cwd 的 bucket 找
-            // 会 not found。先全量解析会话拿到它绑定的 working_dir 再加载。
-            let session_working_dir = crate::resolve_session_by_id(&id)
-                .ok()
-                .flatten()
-                .map(|entry| entry.meta.working_dir)
-                .unwrap_or_else(|| working_dir.clone());
-            let snapshot = load_snapshot(&session_working_dir, &id)?;
+            let snapshot = load_snapshot(&effective_working_dir, &id)?;
             (
                 atomcode_coding::SessionMode::ExternalSnapshot {
                     id,
@@ -940,7 +946,7 @@ pub async fn ensure_headless_runtime(
             session_hub
                 .bind_with_provider(
                     session_id.clone(),
-                    working_dir.clone(),
+                    effective_working_dir.clone(),
                     provider_name,
                     provider_fingerprint,
                     initial_snapshot,
