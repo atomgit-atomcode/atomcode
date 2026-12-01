@@ -1985,7 +1985,7 @@ fn resolve_session_in_root(
         .map(|entry| entry.as_ref().map(catalog_entry_with_project))
 }
 
-fn resolve_session_by_id(
+pub(crate) fn resolve_session_by_id(
     id_prefix: &str,
 ) -> atomcode_capabilities::session::SessionResult<Option<SessionMetaWithProject>> {
     resolve_session_in_root(

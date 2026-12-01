@@ -884,7 +884,15 @@ pub async fn ensure_headless_runtime(
         crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
     let (session_mode, initial_snapshot) = match requested_session_id {
         Some(id) => {
-            let snapshot = load_snapshot(&working_dir, &id)?;
+            // isolated_workspace 会话的元数据写在其隔离目录对应的 bucket，
+            // 而这里的 working_dir 是 daemon 全局 cwd——按 cwd 的 bucket 找
+            // 会 not found。先全量解析会话拿到它绑定的 working_dir 再加载。
+            let session_working_dir = crate::resolve_session_by_id(&id)
+                .ok()
+                .flatten()
+                .map(|entry| entry.meta.working_dir)
+                .unwrap_or_else(|| working_dir.clone());
+            let snapshot = load_snapshot(&session_working_dir, &id)?;
             (
                 atomcode_coding::SessionMode::ExternalSnapshot {
                     id,
