@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atomcode_capabilities::attachment_prompt::user_prompt;
 use atomcode_kernel::message::Message;
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort};
 use atomcode_kernel::stream::StreamEvent;
@@ -37,50 +38,9 @@ fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, St
 /// The first thing the person said.
 fn first_prompt(log: &SessionLog) -> Option<String> {
     log.events().into_iter().find_map(|e| match e.event {
-        SessionEvent::UserMessage { text, .. } => nameable_prompt(&text),
+        SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
         _ => None,
     })
-}
-
-/// The attachment-inline contract between drivers and this naming row.
-///
-/// Drivers that inline attached file context into the message text wrap the
-/// person's own words in a *generated envelope*:
-///
-/// ```text
-/// The user has attached the following <what> for context. …
-/// <file blocks>
-/// User question: <the person's words>
-/// ```
-///
-/// Two drivers compose this shape today, each with its own copy of the
-/// literal — the VSCode extension (`provider.ts _handleSend`) and the
-/// JetBrains plugin (`AtomCodeChatPanel.kt buildPromptWithContext`), and the
-/// webview's `ATTACHED_FILES_PREFIX` matches it too. They differ in trivia
-/// (em dash vs hyphen), so the contract below is matched on the stable head
-/// `The user has attached the following` and the stable tail marker — NOT on
-/// either plugin's full sentence. A new driver adopting the shape only needs
-/// these two markers; a driver changing them must extend the golden test
-/// below (`an_attached_context_envelope_never_names_the_session`).
-///
-/// The envelope is not what the person said and must not name the session —
-/// the same reason the TUI's `[Image #N]` markers are stripped in the
-/// capabilities fallback naming. `None` means "this message is envelope-only
-/// (or its question is empty)"; the caller keeps scanning for a real prompt.
-fn nameable_prompt(text: &str) -> Option<String> {
-    const ENVELOPE: &str = "The user has attached the following";
-    const QUESTION: &str = "User question: ";
-    let trimmed = text.trim_start();
-    if trimmed.starts_with(ENVELOPE) {
-        // rsplit: a file's inlined content may itself contain the marker; the
-        // person's words are the last one.
-        trimmed
-            .rsplit_once(QUESTION)
-            .map(|(_, question)| question.trim().to_string())
-            .filter(|question| !question.is_empty())
-    } else {
-        Some(trimmed.to_string())
-    }
 }
 
 /// Cut a candidate down to a title: one line, no quotes, bounded.
@@ -495,48 +455,64 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn an_attached_context_envelope_never_names_the_session() {
-        // Golden pins: the exact envelopes the two drivers send today. The
-        // contract matching in `nameable_prompt` must keep working against
-        // these literals byte for byte.
+        // Sample envelopes emitted by the VS Code and JetBrains drivers.
         let vscode = "The user has attached the following file(s)/selection(s) for context. \
 The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
 File: provider.ts\n```ts\nlet x = 1;\n```\n\nUser question: 修复登录超时";
         let jetbrains = "The user has attached the following file(s)/selection(s) for context. \
 The content is provided inline below - DO NOT use read_file to re-read them.\n\n\
 File: provider.ts\n```kotlin\nval x = 1\n```\n\nUser question: 修复登录超时";
-        // A file's inlined content may itself contain the marker; the last
-        // one is the person's words.
+        let oversized = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: first.txt\n```\nfirst file\n```\n\n\
+File: large.txt\n[File too large to attach (513 KB). Use a specific selection instead.]\n\n\
+User question: 修复登录超时";
+        // The question marker can appear in both the attachment and the question.
         let tricky = "The user has attached the following file(s) for context.\n\n\
-File: notes.md\n```\nUser question: fake\n```\n\nUser question: 真实问题";
+File: notes.md\n```\n\nUser question: fake\n```\n\nUser question: 真实问题引用 User question: retry";
         let build = |texts: &[&str]| {
             let log = SessionLog::new("envelope-test");
-            for (i, text) in texts.iter().enumerate() {
+            for (turn, text) in (1..).zip(texts) {
                 log.record(SessionEvent::UserMessage {
-                    turn: i + 1,
+                    turn,
                     text: (*text).into(),
                     images: vec![],
                 });
             }
             log
         };
-        for envelope in [vscode, jetbrains] {
+        for envelope in [vscode, jetbrains, oversized] {
             let log = build(&[envelope]);
             assert_eq!(
-                FirstPromptTitle { max_words: 8, max_bytes: 80 }
-                    .title(&log)
-                    .await
-                    .as_deref(),
+                FirstPromptTitle {
+                    max_words: 8,
+                    max_bytes: 80
+                }
+                .title(&log)
+                .await
+                .as_deref(),
                 Some("修复登录超时"),
                 "envelope must not leak into the title: {envelope}"
             );
         }
+        let titler = FirstPromptTitle {
+            max_words: 8,
+            max_bytes: 80,
+        };
         let log = build(&[tricky]);
         assert_eq!(
-            FirstPromptTitle { max_words: 8, max_bytes: 80 }
-                .title(&log)
-                .await
-                .as_deref(),
-            Some("真实问题")
+            titler.title(&log).await.as_deref(),
+            Some("真实问题引用 User question: retry")
+        );
+        let attachment_only = vscode.strip_suffix("修复登录超时").unwrap().trim_end();
+        let log = build(&["   ", attachment_only, "第二条真实问题"]);
+        assert_eq!(titler.title(&log).await.as_deref(), Some("第二条真实问题"));
+
+        let ordinary = "The user has attached the following files.";
+        let log = build(&[ordinary]);
+        assert_eq!(
+            titler.title(&log).await.as_deref(),
+            Some("The user has attached the following files")
         );
     }
 

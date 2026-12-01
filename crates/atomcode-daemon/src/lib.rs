@@ -11319,6 +11319,74 @@ mod tests {
     }
 
     #[test]
+    fn daemon_project_listing_displays_the_title_committed_for_an_attachment_prompt() {
+        use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_bucket = "0123456789abcdef";
+        let session_id = "ide-session";
+        let manager = SessionManager::with_root(tmp.path().join(project_bucket));
+        let lease = manager.acquire_lease(session_id).unwrap();
+        let mut meta = SessionMeta::new(session_id, tmp.path().to_string_lossy(), 1);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 1;
+        manager
+            .create_event_session(&lease, &SessionHeader::new(session_id), &meta)
+            .unwrap();
+
+        let text = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超时"
+            .to_owned();
+        let fact = |seq, event| LoggedEvent { seq, at: 0, event };
+        manager
+            .append_events(
+                &lease,
+                &[
+                    fact(1, SessionEvent::TurnStart { turn: 1 }),
+                    fact(
+                        2,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text,
+                            images: vec![],
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let listed_name = || {
+            list_sessions_in_root(tmp.path(), project_bucket, None)
+                .unwrap()
+                .remove(0)
+                .name
+        };
+        assert_eq!(listed_name(), "修复登录超时", "placeholder fallback");
+
+        let automatic_title = |title: &str| SessionEvent::Titled {
+            turn: 1,
+            title: title.to_owned(),
+            user_set: false,
+        };
+        manager
+            .append_events(&lease, &[fact(3, automatic_title("登录超时修复"))])
+            .unwrap();
+        assert_eq!(
+            listed_name(),
+            "登录超时修复",
+            "title projected from the log"
+        );
+
+        manager.rename(session_id, "登录问题排查").unwrap();
+        manager
+            .append_events(&lease, &[fact(4, automatic_title("较晚生成的标题"))])
+            .unwrap();
+        assert_eq!(listed_name(), "登录问题排查", "manual rename wins");
+    }
+
+    #[test]
     fn daemon_project_listing_marks_a_session_another_runtime_is_running() {
         use atomcode_capabilities::session::{
             SessionActivity, SessionManager, SessionMeta, StorageOwner,
