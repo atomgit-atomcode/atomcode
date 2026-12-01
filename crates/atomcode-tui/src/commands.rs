@@ -1301,14 +1301,6 @@ fn change_word(change: atomcode_host_api::FileChange, staged: bool) -> Msg<'stat
     }
 }
 
-/// 一次拒绝,用话说。
-///
-/// 此前这儿是 `format!("{error:?}")`,于是屏上写的是「没有送达:Unavailable」
-/// —— 一个枚举的 Debug 形式,中文界面上的一个英文词,而且不告诉任何人
-/// 该怎么办。`Busy` 更难看:它会把整个结构体清单都印出来。
-///
-/// 宿主自己的话(比如「登录过期了」)另走一条事件 —— 它比这里的
-/// 分类更具体,因为 `Unavailable` 把好几种原因攒成了一种。
 /// 一份按模型分开的 token 账单。
 ///
 /// 每个模型一段,归不了属的单列在最后 —— 推给任一个模型都是编的。
@@ -1369,6 +1361,15 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
 }
 
 /// A refusal, in the words of this screen.
+///
+/// This used to be `format!("{error:?}")`, so the row read
+/// `没有送达:Unavailable` — an enum's Debug form, an English word on a Chinese
+/// screen, and nothing about what to do next. `Busy` was worse: it printed the
+/// whole struct.
+///
+/// The host's own words (say, 「登录过期了」) take another event — they are more
+/// specific than this classification, which folds several reasons into
+/// `Unavailable`.
 ///
 /// **Which of `t` and `t_verbatim` a branch uses depends on the value, not
 /// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
