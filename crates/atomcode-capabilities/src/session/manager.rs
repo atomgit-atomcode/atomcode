@@ -523,7 +523,7 @@ pub struct SessionMeta {
     pub name: String,
     #[serde(default)]
     pub user_renamed: bool,
-    /// True once the AI session namer has assigned `name`. Kept separate from
+    /// True once the session titler has assigned `name`. Kept separate from
     /// `user_renamed` so a resumed session does not run the one-shot namer again.
     #[serde(default)]
     pub ai_named: bool,
@@ -683,8 +683,9 @@ impl SessionMeta {
                     && !message.synthetic
                     && !crate::reminder::is_system_reminder(&message.text)
             })
-            .map(|message| strip_leading_image_markers(message.text.trim()))
-            .find(|text| !text.is_empty())
+            .find_map(|message| {
+                crate::attachment_prompt::user_prompt(strip_leading_image_markers(&message.text))
+            })
         else {
             return;
         };

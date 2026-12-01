@@ -264,16 +264,14 @@ impl SessionManager {
         self.append_events_inner(lease, events, true)
     }
 
-    /// [`Self::append_events`], optionally leaving the todo cache untouched: a
-    /// fork copies the source log and then carries the source's sidecar, so a
-    /// rebuild from the copied facts would only be overwritten — and on a
-    /// source with no sidecar it could resurrect calls compaction drained.
-    #[cfg_attr(not(feature = "tools"), allow(unused_variables))]
+    /// [`Self::append_events`], optionally skipping projections for inherited
+    /// facts: a fork supplies its own index and copies the parent's todo sidecar.
+    /// Rebuilding todos here could resurrect calls compaction drained.
     fn append_events_inner(
         &self,
         lease: &SessionLease,
         events: &[LoggedEvent],
-        follow_sidecar: bool,
+        project_events: bool,
     ) -> SessionResult<()> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
@@ -319,9 +317,11 @@ impl SessionManager {
         file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
         file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
         drop(file);
-        self.index_the_chosen_name(id, events);
+        if project_events {
+            self.index_session_title(id, events);
+        }
         #[cfg(feature = "tools")]
-        if follow_sidecar
+        if project_events
             && events.iter().any(|logged| match &logged.event {
                 SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
                 // Reconcile settled calls on interruption; undone cancellation
@@ -421,7 +421,7 @@ impl SessionManager {
         file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
         file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
         drop(file);
-        self.index_the_chosen_name(id, std::slice::from_ref(&event));
+        self.index_session_title(id, std::slice::from_ref(&event));
         Ok(())
     }
 
@@ -916,33 +916,28 @@ impl SessionManager {
         self.write_todo_sidecar_full(id, &todos, message_count, through, &sources, baseline)
     }
 
-    /// Keep the index's name with the log's when the person names the session.
-    ///
-    /// A name the person chose is written to the log (`Titled { user_set }`) by
-    /// the screen that reads names from the log, and to the index alone by the
-    /// classic screen's `/rename`. An open reconciles the two the index's way
-    /// ([`Self::record_chosen_name`]) — so an index left holding an older name
-    /// would put that name back over a newer one the moment the session was
-    /// reopened. Written here, beside the one write every fact goes through, the
-    /// index follows the log whoever named it. Best-effort, like the index
-    /// updates beside it: the log is the authority, and it has the fact.
-    fn index_the_chosen_name(&self, id: &str, events: &[LoggedEvent]) {
-        let Some(title) = events.iter().rev().find_map(|logged| match &logged.event {
-            SessionEvent::Titled {
-                title,
-                user_set: true,
-                ..
-            } => Some(title.trim().to_string()),
-            _ => None,
-        }) else {
+    /// Project the log's name into the catalog. A classic-screen rename can
+    /// also update the index directly, so a background title must preserve it.
+    /// The log remains authoritative if this best-effort projection fails.
+    fn index_session_title(&self, id: &str, events: &[LoggedEvent]) {
+        let Some((title, user_set)) = events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                SessionEvent::Titled {
+                    title, user_set, ..
+                } if !title.trim().is_empty() => Some((title.trim(), *user_set)),
+                _ => None,
+            })
+            .max_by_key(|(_, user_set)| *user_set)
+        else {
             return;
         };
-        if title.is_empty() {
-            return;
-        }
         let _ = self.update_meta(id, |meta| {
-            meta.name = title;
-            meta.user_renamed = true;
+            if user_set || !meta.user_renamed {
+                meta.name = title.to_owned();
+                meta.user_renamed = user_set;
+                meta.ai_named |= !user_set;
+            }
         });
     }
 
