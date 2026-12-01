@@ -12,12 +12,17 @@
 use std::path::Path;
 
 /// `host.rs` 里 `SignOut` 那一臂的正文。
+///
+/// 宿主实现搬到了 `atomcode-runtime-host`（daemon 也要用它，而 daemon 不能依赖
+/// CLI），所以这一臂现在在那里；判据跟着它走，而不是跟着文件名。
 fn sign_out_arm() -> String {
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host.rs"))
-        .expect("读 host.rs");
+    let src = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../atomcode-runtime-host/src/lib.rs"),
+    )
+    .expect("读 atomcode-runtime-host/src/lib.rs");
     let after = src
         .split_once("HostCommand::SignOut")
-        .expect("host.rs 里没有 SignOut 这一臂了——这条判据要跟着改")
+        .expect("宿主实现里没有 SignOut 这一臂了——这条判据要跟着改")
         .1;
     // 到下一臂为止。两个名字在这个文件里各只出现一次(它们就是那两臂的臂头)。
     after

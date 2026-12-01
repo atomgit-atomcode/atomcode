@@ -25,6 +25,9 @@ pub mod context;
 // session subsystem. Re-exported here so `session::instructions::…` still resolves.
 pub use crate::instructions;
 pub mod events;
+// Bounded display bootstrap; recognizes the todo tool, so it needs `tools`.
+#[cfg(feature = "tools")]
+pub mod history_seed;
 pub mod manager;
 pub mod presentation;
 pub mod recall;
