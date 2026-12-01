@@ -82,7 +82,7 @@ fn wait_for_exclusive(file: &std::fs::File) -> std::io::Result<()> {
         match fs2::FileExt::try_lock_exclusive(file) {
             Ok(()) => return Ok(()),
             Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
+                if e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(25));

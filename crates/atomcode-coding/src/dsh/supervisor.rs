@@ -281,7 +281,7 @@ impl Supervisor {
         let activation = dsh_trust::lock_for_activation(&self.dirs);
         let profile_busy = activation.as_ref().is_err_and(|err| {
             err.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+                .is_some_and(|io| io.raw_os_error() == fs2::lock_contended_error().raw_os_error())
         });
         let result = match activation {
             Ok(lease) => tokio::select! { biased;
