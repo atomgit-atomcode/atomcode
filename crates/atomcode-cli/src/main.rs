@@ -22,6 +22,7 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod skill_cmd;
 mod telemetry_cmd;
 mod vision;
 use atomcode::uninstall;
@@ -936,6 +937,9 @@ enum Commands {
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
     Hooks(HookCommands),
+    /// Validate skill files and directories, then exit.
+    #[command(subcommand)]
+    Skill(skill_cmd::SkillCli),
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -1439,6 +1443,9 @@ async fn async_main(process_start: std::time::Instant) {
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Skill(command)) => {
+                std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
+            }
             _ => None,
         };
         if let Some(result) = local_result {
@@ -4543,6 +4550,9 @@ async fn handle_command(
             unreachable!("completion is handled before runtime startup")
         }
         Commands::Hooks(subcmd) => handle_hooks(subcmd).await,
+        Commands::Skill(_) => {
+            unreachable!("Skill is handled inline in async_main before handle_command")
+        }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
         }
