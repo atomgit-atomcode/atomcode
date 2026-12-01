@@ -78,9 +78,14 @@ impl Parser {
                 #[cfg(feature = "bracketed-paste")]
                 buffer if buffer.starts_with(Self::PASTE_START) => {
                     // No end marker: keep the text that did arrive instead of
-                    // holding every following byte hostage forever.
+                    // holding every following byte hostage forever. A marker
+                    // with no payload yields nothing rather than an empty paste.
                     let text = String::from_utf8_lossy(Self::paste_text(buffer)).into_owned();
-                    Some(InternalEvent::Event(Event::Paste(text)))
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(InternalEvent::Event(Event::Paste(text)))
+                    }
                 }
                 _ => None,
             };
@@ -107,9 +112,12 @@ impl Parser {
 
     pub(crate) fn advance(&mut self, input: &[u8], more: bool) {
         self.expire();
+        // One clock read per batch: every byte in this read arrived together, so a
+        // per-byte `Instant::now()` would only repeat the same timestamp.
+        let now = Instant::now();
         for (idx, &byte) in input.iter().enumerate() {
             if self.buffer.starts_with(b"\x1b]") {
-                self.deadline = Some(Instant::now() + Self::OSC_WAIT);
+                self.deadline = Some(now + Self::OSC_WAIT);
                 if byte == 7 || (self.osc_escape && byte == b'\\') {
                     if !self.osc_discard {
                         let end = self.buffer.len() - usize::from(self.osc_escape);
@@ -137,7 +145,7 @@ impl Parser {
                                 ))));
                             self.reset();
                         } else {
-                            self.deadline = Some(Instant::now() + Self::OSC_WAIT);
+                            self.deadline = Some(now + Self::OSC_WAIT);
                         }
                     }
                     if self.buffer.starts_with(b"\x1b]") {
@@ -152,14 +160,14 @@ impl Parser {
             }
             self.buffer.push(byte);
             if self.buffer == b"\x1b" || self.buffer == b"\x1b]" {
-                self.deadline = Some(Instant::now() + Self::ESC_WAIT);
+                self.deadline = Some(now + Self::ESC_WAIT);
                 continue;
             }
             #[cfg(feature = "bracketed-paste")]
             if self.buffer.starts_with(Self::PASTE_START) {
                 // A complete paste still resolves below; an incomplete one keeps
                 // refreshing this deadline as its bytes stream in.
-                self.deadline = Some(Instant::now() + Self::PASTE_WAIT);
+                self.deadline = Some(now + Self::PASTE_WAIT);
             } else {
                 self.deadline = None;
             }
@@ -483,6 +491,16 @@ mod tests {
         let mut p = Parser::default();
         p.advance(b"\x1b[200~voice text", false);
         assert_eq!(p.next(), None, "still waiting for the end marker");
+        // The parser itself must arm the idle deadline; this assertion fails if the
+        // PASTE_WAIT bookkeeping in `advance` is removed or compiled out.
+        let armed = p
+            .deadline
+            .expect("an incomplete paste arms an idle deadline");
+        assert!(armed > Instant::now(), "the deadline lies in the future");
+        assert!(
+            p.wait(None).map_or(false, |w| w <= Parser::PASTE_WAIT),
+            "the poll timeout is bounded by the paste deadline"
+        );
         // Idle past the deadline, without sleeping a real second.
         p.deadline = Some(Instant::now() - Duration::from_secs(1));
         assert_eq!(
@@ -501,7 +519,37 @@ mod tests {
 
     #[cfg(feature = "bracketed-paste")]
     #[test]
-    fn split_end_marker_is_not_cut_by_the_idle_deadline() {
+    fn trailing_partial_end_marker_is_stripped_on_recovery() {
+        let mut p = Parser::default();
+        p.advance(b"\x1b[200~ab\x1b[201", false);
+        assert_eq!(p.next(), None);
+        p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Paste("ab".into()))),
+            "a split end marker is not handed to the composer as paste text"
+        );
+        assert_eq!(p.next(), None);
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn start_marker_without_payload_dispatches_no_paste() {
+        let mut p = Parser::default();
+        p.advance(b"\x1b[200~", false);
+        p.deadline = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(p.next(), None, "an empty payload is not a paste");
+        assert!(p.buffer.is_empty(), "the parser still resynchronizes");
+        p.advance(b"q", false);
+        assert_eq!(
+            p.next(),
+            Some(InternalEvent::Event(Event::Key(KeyCode::Char('q').into())))
+        );
+    }
+
+    #[cfg(feature = "bracketed-paste")]
+    #[test]
+    fn split_end_marker_still_completes_the_paste() {
         let mut p = Parser::default();
         p.advance(b"\x1b[200~ab\x1b", false);
         assert_eq!(p.next(), None);
