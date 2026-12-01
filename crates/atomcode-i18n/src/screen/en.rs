@@ -1138,6 +1138,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "the selection has no text to copy".into(),
         Msg::NothingToCopy => "there is nothing to copy".into(),
         Msg::ClipboardHasNoTextShort => "there is no text on the clipboard".into(),
+        Msg::ClipboardUnresponsive => "the app that owns the clipboard is not answering; copy again and retry".into(),
         Msg::ModelCannotSeeImages { model } => format!("the model in use, `{model}`, cannot see images: pasting one would only drop it when the message is sent, so it was not pasted.\nSwitch to a model that can see images first.").into(),
         Msg::ModelUnknownForImages => "what model this agent uses is not known yet, so an image has nowhere to go and was not pasted.".into(),
 

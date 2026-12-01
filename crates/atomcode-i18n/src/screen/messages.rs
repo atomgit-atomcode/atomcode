@@ -1751,6 +1751,9 @@ pub enum Msg<'a> {
     SelectionHasNoText,
     NothingToCopy,
     ClipboardHasNoTextShort,
+    /// A read timed out: the app that owns the clipboard did not hand over
+    /// what it put there, so neither "no picture" nor "no text" is true.
+    ClipboardUnresponsive,
     ModelCannotSeeImages {
         model: &'a str,
     },

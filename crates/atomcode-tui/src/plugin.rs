@@ -9777,6 +9777,11 @@ impl Tui {
                         m.clip.taken(mark);
                         m.clipboard_hint = false;
                     }
+                } else if text.trim().is_empty() && self.surface.clipboard_unresponsive() {
+                    // The empty paste was a picture's door and the picture's
+                    // owner never answered: say so, rather than nothing at all.
+                    self.say_refused(&t(Msg::ClipboardUnresponsive));
+                    return false;
                 } else {
                     // A big block folds into a `[Pasted #N …]` marker rather than
                     // filling the composer; the body is put back at submit
@@ -9819,8 +9824,13 @@ impl Tui {
                     {
                         return self.paste_clipboard_text(client);
                     }
+                    let why = if self.surface.clipboard_unresponsive() {
+                        Msg::ClipboardUnresponsive
+                    } else {
+                        Msg::ClipboardHasNoImage
+                    };
                     self.say_refused(&t(no_clipboard_picture(
-                        Msg::ClipboardHasNoImage,
+                        why,
                         self.surface.remote_clipboard(),
                     )));
                     return false;
@@ -11555,8 +11565,12 @@ impl Tui {
         let Some(text) = self.surface.clipboard_text().filter(|t| !t.is_empty()) else {
             // A refusal of the gesture, so it belongs on the tip row with the
             // rest of them rather than in the conversation.
-            self.host
-                .say(t(Msg::ClipboardHasNoTextShort).into_owned(), true);
+            let why = if self.surface.clipboard_unresponsive() {
+                Msg::ClipboardUnresponsive
+            } else {
+                Msg::ClipboardHasNoTextShort
+            };
+            self.host.say(t(why).into_owned(), true);
             return false;
         };
         if self.host.secret_waiting() {
@@ -18432,6 +18446,62 @@ mod paste_habit_tests {
         let notice = moment.notice.as_ref().unwrap();
         assert_eq!(notice.text, t(Msg::ClipboardRemoteText));
         assert!(!notice.refused);
+    }
+
+    /// A clipboard whose owner did not answer is not an empty clipboard: every
+    /// paste gesture says the owner is not answering, and none of them claims
+    /// there was no picture or no text — or leaves the composer touched.
+    #[test]
+    fn every_paste_gesture_says_when_the_clipboard_owner_did_not_answer() {
+        let headless = Headless::new(60, 24);
+        let (host, tui) = assemble(headless.clone());
+        headless.set_clipboard_text("在剪贴板里，但读不出来");
+        headless.set_clipboard_unresponsive(true);
+        {
+            let mut moment = host.moment.write().unwrap();
+            moment.input = "draft".into();
+            moment.caret = moment.input.len();
+        }
+        let last_said = || {
+            let stream = host.stream.read().unwrap();
+            let slot = stream.slots().last().expect("something was said");
+            let (_, rows) = slot.rows_at(&crate::block::RenderCtx::bare(60));
+            rows.map(|rows| rows.iter().map(|row| row.plain()).collect::<String>())
+                .unwrap_or_default()
+        };
+        let unresponsive = t(Msg::ClipboardUnresponsive);
+
+        assert!(!tui.act(Action::AttachImage, &tui.client));
+        assert!(last_said().contains(unresponsive.as_ref()), "Ctrl+V");
+        let before = host.stream.read().unwrap().len();
+        // Cmd+V with nothing the terminal could paste: the picture's door.
+        assert!(!tui.act(Action::Paste(String::new()), &tui.client));
+        assert_eq!(host.stream.read().unwrap().len(), before + 1, "empty paste");
+        assert!(last_said().contains(unresponsive.as_ref()), "empty paste");
+        for gesture in ["middle", "menu"] {
+            host.moment.write().unwrap().notice = None;
+            let _ = match gesture {
+                "middle" => tui.paste_clipboard_text(&tui.client),
+                _ => tui.run_menu_item("paste", &tui.client),
+            };
+            let moment = host.moment.read().unwrap();
+            assert_eq!(
+                moment.notice.as_ref().unwrap().text,
+                unresponsive,
+                "{gesture}"
+            );
+        }
+        assert_eq!(host.moment.read().unwrap().input, "draft");
+
+        // Once it answers again, the same gestures paste as before.
+        headless.set_clipboard_unresponsive(false);
+        tui.paste_clipboard_text(&tui.client);
+        assert!(host
+            .moment
+            .read()
+            .unwrap()
+            .input
+            .contains("在剪贴板里，但读不出来"));
     }
 
     /// What people who copy with a drag paste with: the middle button, the

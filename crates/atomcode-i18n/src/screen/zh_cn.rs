@@ -1080,6 +1080,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "选中的内容没有可复制的文字".into(),
         Msg::NothingToCopy => "没有可复制的内容".into(),
         Msg::ClipboardHasNoTextShort => "剪贴板里没有文本".into(),
+        Msg::ClipboardUnresponsive => "剪贴板所属的应用没有响应，请重新复制后再试".into(),
         Msg::ModelCannotSeeImages { model } => format!("当前模型 `{model}` 看不了图片:贴进去也只会在发出去时被丢掉,所以没贴。\n换成能看图的模型再贴。").into(),
         Msg::ModelUnknownForImages => "还不知道这个 agent 用的是什么模型,图片没有去处,所以没贴。".into(),
 
