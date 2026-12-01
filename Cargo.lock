@@ -338,6 +338,7 @@ dependencies = [
  "atomcode-kernel",
  "atomcode-plexus",
  "atomcode-review",
+ "atomcode-runtime-host",
  "atomcode-schedule",
  "atomcode-telemetry",
  "atomcode-tui",
@@ -665,6 +666,26 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "atomcode-runtime-host"
+version = "5.2.9"
+dependencies = [
+ "async-trait",
+ "atomcode-auth",
+ "atomcode-capabilities",
+ "atomcode-coding",
+ "atomcode-config",
+ "atomcode-harness",
+ "atomcode-host-api",
+ "atomcode-i18n",
+ "atomcode-kernel",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

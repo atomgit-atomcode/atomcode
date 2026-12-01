@@ -6,7 +6,7 @@
 #   Agent 机制 (kernel, plexus, harness)  no atomcode dependency at all
 #   Agent 能力行 (capabilities, review)    may depend on the mechanism
 #   Product (coding, today)                mechanism + rows; knows no front end
-#   Host (cli, daemon)                     may depend on everything
+#   Host (cli, daemon, runtime-host)       may depend on everything
 #   UI (tui)                               the mechanism's seams and protocols;
 #                                          knows neither Host nor Product
 #
@@ -105,7 +105,7 @@ else
 fi
 
 say "UI 不认 Host,也不认 Product"
-if out="$(forbid atomcode-tui atomcode-coding atomcode)"; then
+if out="$(forbid atomcode-tui atomcode-coding atomcode atomcode-runtime-host)"; then
   ok "UI 不认 Host,也不认 Product"
 else
   bad "UI 不认 Host,也不认 Product" \
@@ -113,7 +113,7 @@ else
 fi
 
 say "Product 不认前端,也不认宿主"
-if out="$(forbid atomcode-coding atomcode-host-api atomcode-tui atomcode)"; then
+if out="$(forbid atomcode-coding atomcode-host-api atomcode-tui atomcode atomcode-runtime-host)"; then
   ok "Product 不认前端,也不认宿主"
 else
   bad "Product 不认前端,也不认宿主" \
