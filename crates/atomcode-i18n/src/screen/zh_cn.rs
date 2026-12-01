@@ -668,6 +668,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
         Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
         Msg::WorkEmpty => "没有可查看的后台命令".into(),
+        Msg::WorkRunningStatus { count } => format!("后台任务 {count} 个运行中 · /work 查看").into(),
         Msg::WorkStateRunning => "在跑".into(),
         Msg::WorkStateExited { code } => format!("已退出({code})").into(),
         Msg::WorkStateKilled => "已停掉".into(),

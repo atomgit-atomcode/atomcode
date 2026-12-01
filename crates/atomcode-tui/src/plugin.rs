@@ -2167,9 +2167,15 @@ impl UserInterface for Tui {
         // And the second one — which mode this session is in, which a host may
         // have set before this screen subscribed.
         let mode_of_session = control.clone();
+        let work_control = control.clone();
         client.connect(commands, control);
 
         let (wake_tx, mut wake) = mpsc::unbounded_channel::<Wake>();
+        let work_pump = tokio::spawn(watch_background_jobs(
+            work_control,
+            self.host.clone(),
+            wake_tx.clone(),
+        ));
         *client.history_sink.lock().expect("client poisoned") = Some(wake_tx.clone());
         // Started before anything can commit a fact, so the first turn's
         // opening reading is measured on the same clock as every later one.
@@ -4269,6 +4275,7 @@ impl UserInterface for Tui {
         reader.abort();
         asks_pump.abort();
         host_pump.abort();
+        work_pump.abort();
         if let Some(pump) = remote_pump {
             pump.abort();
         }
@@ -4366,6 +4373,100 @@ impl crate::update::ProgressDisplay for UpgradeProgressDisplay {
             let _ = sender.send(Wake::Fact);
         };
     }
+}
+
+/// Shell jobs can exit in an idle conversation without sending a turn event.
+/// Read the same live index as `/work`, off the render loop.
+async fn watch_background_jobs(
+    control: Arc<dyn HostControl>,
+    host: Arc<Host>,
+    wake: mpsc::UnboundedSender<Wake>,
+) {
+    use atomcode_host_api::BackgroundJobState;
+
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            control.call(HostCommand::BackgroundJobs),
+        )
+        .await;
+        let Ok(Ok(HostReply::BackgroundJobs { jobs })) = reply else {
+            // A missed query does not say that the running jobs have stopped.
+            continue;
+        };
+        let running = jobs
+            .iter()
+            .filter(|job| job.state == BackgroundJobState::Running || job.left_running)
+            .count();
+        let mut moment = host.moment.write().expect("moment poisoned");
+        if moment.running_shell_jobs != running {
+            moment.running_shell_jobs = running;
+            let _ = wake.send(Wake::Fact);
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn shell_job_status_updates_while_the_conversation_is_idle() {
+    use atomcode_host_api::{BackgroundJob, BackgroundJobState, HostError};
+
+    struct JobIndex(Mutex<std::collections::VecDeque<Result<Vec<BackgroundJob>, HostError>>>);
+
+    #[async_trait]
+    impl HostControl for JobIndex {
+        async fn call(&self, command: HostCommand) -> Result<HostReply, HostError> {
+            assert!(matches!(command, HostCommand::BackgroundJobs));
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(Vec::new()))
+                .map(|jobs| HostReply::BackgroundJobs { jobs })
+        }
+
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    let job = |id: &str, state, left_running| BackgroundJob {
+        job_id: id.into(),
+        command: String::new(),
+        state,
+        started_at: 0,
+        left_running,
+        output_tail: String::new(),
+    };
+    let exited = BackgroundJobState::Exited { code: 0 };
+    let cached = job("bg-1", exited, false);
+    let control = Arc::new(JobIndex(Mutex::new(
+        [
+            Ok(vec![
+                cached.clone(),
+                job("bg-2", BackgroundJobState::Running, false),
+                job("bg-3", exited, true),
+            ]),
+            Err(HostError::Unavailable),
+            Ok(vec![cached.clone(), job("bg-3", exited, true)]),
+            Ok(vec![cached, job("bg-3", exited, false)]),
+        ]
+        .into(),
+    )));
+    let host = Arc::new(Host::new(Arc::new(Modules::new()), default_layout()));
+    let (wake, mut received) = mpsc::unbounded_channel();
+    let pump = tokio::spawn(watch_background_jobs(control, host.clone(), wake));
+    for expected in [2, 1, 0] {
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(2500), received.recv()).await,
+            Ok(Some(Wake::Fact))
+        ));
+        assert_eq!(host.moment.read().unwrap().running_shell_jobs, expected);
+    }
+    pump.abort();
 }
 
 impl Tui {

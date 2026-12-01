@@ -710,6 +710,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
         Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),
         Msg::WorkEmpty => "no background jobs to show".into(),
+        Msg::WorkRunningStatus { count: 1 } => "1 background job running · /work".into(),
+        Msg::WorkRunningStatus { count } => format!("{count} background jobs running · /work").into(),
         Msg::WorkStateRunning => "running".into(),
         Msg::WorkStateExited { code } => format!("exited ({code})").into(),
         Msg::WorkStateKilled => "stopped".into(),

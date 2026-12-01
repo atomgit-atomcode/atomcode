@@ -471,6 +471,8 @@ pub struct HeldGoalEnd {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
+    /// Running shell jobs reported by the same host that answers `/work`.
+    pub running_shell_jobs: usize,
     pub activity: Activity,
     /// A turn has started but its opening line is not on screen yet. The working
     /// status ("正在等待模型") waits on this: it is armed when the turn starts and
