@@ -36,14 +36,22 @@ roots = sys.argv[1].split()
 exempt = re.compile(sys.argv[2])
 LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 CJK = re.compile(r'[一-鿿]')
+# What opens a test-only item — see `production` below.
+TEST_ITEM = re.compile(r'\s*#\[(?:cfg\(test\)|test|tokio::test)')
 
 def production(path):
-    """Lines with `#[cfg(test)]` items removed by brace matching."""
+    """Lines with test-only items removed by brace matching.
+
+    Two spellings, because both are test code and the gate is about what the
+    screen says at run time: `#[cfg(test)]` items, and items carrying a `#[test]`
+    attribute directly (`#[cfg(unix)] #[test] fn …` puts the attribute and the
+    cfg on separate lines, so matching only `#[cfg(test)]` counted that fixture's
+    literals as production debt)."""
     lines = path.read_text().split('\n')
     skip = [False] * len(lines)
     i = 0
     while i < len(lines):
-        if re.match(r'\s*#\[cfg\(test\)\]', lines[i]):
+        if TEST_ITEM.match(lines[i]):
             depth, j, opened = 0, i, False
             while j < len(lines):
                 depth += lines[j].count('{') - lines[j].count('}')
@@ -95,6 +103,14 @@ where=$(printf '%s\n' "$report" | tail -n +2)
 
 ratchet() {                      # ratchet <name> <count> <what>
   local name="$1" count="$2" what="$3" base
+  # A counter that crashed prints nothing, and `[ "" -gt N ]` is an error whose
+  # exit status reads as "not greater" — so an empty count used to sail through
+  # as "持平基线". A gate that cannot fail is worse than no gate: refuse.
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "  ✗ $name: 计数失败（拿到的是 \`${count:-<空>}\`，不是数字）—— $what"
+    [ -n "$where" ] && printf '%s\n' "$where"
+    return 1
+  fi
   [ -f "$BASE" ] && base=$(grep "^$name=" "$BASE" 2>/dev/null | cut -d= -f2)
   if [ -z "${base:-}" ]; then
     printf '%s=%s\n' "$name" "$count" >> "$BASE"
