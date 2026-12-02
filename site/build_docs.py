@@ -246,10 +246,14 @@ def changelog_page(lang, zh_releases, en_releases):
 
 
 # ==================== 页面模板 ====================
+# 侧栏分组色：主色 + 首屏 3D 键帽三色，与官网导航元素格一致
+GROUP_COLORS = ['var(--ph)', 'var(--k-blue)', 'var(--k-green)', 'var(--k-pink)']
+
+
 def side_html(lang, cur):
     out, n = [], 0
-    for (gz, ge), items in GROUPS:
-        out.append(f'<div class="sg"><div class="sg-t">{gz if lang == "zh" else ge}</div>')
+    for gi, ((gz, ge), items) in enumerate(GROUPS):
+        out.append(f'<div class="sg" style="--sc:{GROUP_COLORS[gi % len(GROUP_COLORS)]}"><div class="sg-t">{gz if lang == "zh" else ge}</div>')
         for slug, zh, en, sym in items:
             n += 1
             on = ' on' if slug == cur else ''
@@ -285,6 +289,12 @@ def page_html(lang, slug, title, desc, body, minutes):
 <title>{esc(title)} · AtomCode {u['docs']}</title>
 <meta name="description" content="{desc}">
 <meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="{esc(title)} · AtomCode {u['docs']}">
+<meta property="og:description" content="{desc}">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/{'og.png' if lang == 'zh' else 'og-en.png'}">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

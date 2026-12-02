@@ -15,3 +15,12 @@ cd site/hero3d && npm i && npm run build
 ```
 
 模型 / 集成图标、像素小人在 `../assets/hero/`。
+
+## 衍生静态图
+
+| 文件 | 用途 | 生成方式 |
+|---|---|---|
+| `../assets/hero/console-{dark,light}.webp` / `-sm.webp` | 文档首页大卡、SkillHub 首屏 | 无头 Chrome 以 `prefers-reduced-motion: reduce` 加载本场景（静态组装态），导出透明底画布后裁边 |
+| `../assets/og.png` / `og-en.png` | 分享卡片（1200×630），全站 `og:image` | 同上渲染图 + 品牌标题排版后截图 |
+
+改动 3D 场景外观后，记得重新生成这几张图。

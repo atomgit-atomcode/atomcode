@@ -6,6 +6,12 @@
 <title>AtomCode · 编程智能体元素表</title>
 <meta name="theme-color" content="#0f120f">
 <meta name="description" content="AtomCode：开源 AI 编程智能体。连接任意 OpenAI 兼容大模型，小步快跑、自我验证，用 Rust 构建。">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="AtomCode · 终端里的 AI 编程智能体">
+<meta property="og:description" content="开源 AI 编程智能体。连接任意 OpenAI 兼容大模型，小步快跑、自我验证，用 Rust 构建。">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -26,7 +32,8 @@
   --ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;--fg4:#71796f;
   --line:rgba(var(--ink-rgb),.075);--line2:rgba(var(--ink-rgb),.14);--line3:rgba(var(--ink-rgb),.24);
   --ph:#c6f24e;--ph2:#3fae5f;--ph3:#1f6f8b;          /* 唯一的「光」 */
-  --s-core:#c6f24e;--s-graph:#5ee08f;--s-model:#3fd0c9;--s-eco:#5aa9ea; /* 元素系列：同一段光谱 */
+  --k-blue:#23aeff;--k-green:#83c43e;--k-pink:#e14680;              /* 首屏 3D 键帽三色：全站辅色 */
+  --s-core:#c6f24e;--s-graph:var(--k-green);--s-model:var(--k-blue);--s-eco:var(--k-pink); /* 元素系列 = 主色 + 键帽三色 */
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --sans:Inter,-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
   --fr:14px;                                           /* HUD 外框内缩 */
@@ -43,7 +50,8 @@
   --ink-rgb:32,39,29;--overlay-rgb:252,253,248;--accent-rgb:66,97,15;
   --line:rgba(32,39,29,.12);--line2:rgba(32,39,29,.20);--line3:rgba(32,39,29,.35);
   --ph:#42610f;--ph2:#286340;--ph3:#21617a;
-  --s-core:#42610f;--s-graph:#256b46;--s-model:#106969;--s-eco:#215b8d;
+  --k-blue:#0a6fb3;--k-green:#47801a;--k-pink:#c02a62;              /* 浅色下压暗，保证白底可读 */
+  --s-core:#42610f;--s-graph:var(--k-green);--s-model:var(--k-blue);--s-eco:var(--k-pink);
   --on-accent:#fff;--on-ink:#fff;--accent-hover:#334d09;
   --error:#a72b24;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
   color-scheme:light;
@@ -119,7 +127,7 @@ section{position:relative;padding:150px var(--pad) 0}
 .sh-cell span{position:absolute;left:8px;top:6px;font:10px var(--mono);color:var(--fg3)}
 .sh-cell b{font:700 34px var(--mono);color:var(--ink);letter-spacing:-.04em}
 .eyebrow{font:12px var(--mono);color:var(--ph);letter-spacing:.06em;margin-bottom:10px}
-.sh h2{font:600 clamp(30px,4.2vw,58px)/1.06 var(--sans);color:var(--ink);letter-spacing:-.035em}
+.sh h2{font:600 clamp(30px,4.2vw,58px)/1.06 var(--sans);color:var(--ink);letter-spacing:-.035em;text-wrap:balance}
 .sh h2 .dim{color:var(--fg3)}
 .sh-meta{font:11px/1.7 var(--mono);color:var(--fg3);text-align:right;text-transform:uppercase;letter-spacing:.06em}
 .rv-pending .rv:not(.in):not(:focus-within){opacity:0;transform:translateY(18px);transition:opacity .8s var(--ease),transform .8s var(--ease)}
@@ -272,12 +280,12 @@ section{position:relative;padding:150px var(--pad) 0}
 .rx-view{overflow:hidden;cursor:grab;touch-action:pan-y;-webkit-mask:linear-gradient(90deg,transparent,#000 3%,#000 90%,transparent);mask:linear-gradient(90deg,transparent,#000 3%,#000 90%,transparent)}
 .rx-view.drag{cursor:grabbing}.rx-view.drag *{user-select:none}
 .st{position:relative;flex:none;width:clamp(300px,34vw,470px);display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:18px;background:var(--bg2);overflow:hidden;isolation:isolate;transition:border-color .4s}
-.st::before{content:"";position:absolute;right:-30px;top:-50px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,var(--ph),var(--ph2) 45%,transparent 70%);filter:blur(50px);opacity:0;transition:opacity .6s;z-index:-1}
-.st.on{border-color:rgba(var(--accent-rgb),.4)}.st.on::before{opacity:.45}
+.st::before{content:"";position:absolute;right:-30px;top:-50px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,var(--kc),color-mix(in srgb,var(--kc) 40%,transparent) 45%,transparent 70%);filter:blur(50px);opacity:0;transition:opacity .6s;z-index:-1}
+.st{--kc:var(--ph)}.st.on{border-color:color-mix(in srgb,var(--kc) 45%,transparent)}.st.on::before{opacity:.45}
 .st-hd{display:flex;align-items:flex-start;justify-content:space-between;padding:20px 22px 0}
-.st-z{font:11px/1.5 var(--mono);color:var(--fg3)}.st-z b{display:block;font:500 13px var(--mono);color:var(--ph);letter-spacing:.08em}
+.st-z{font:11px/1.5 var(--mono);color:var(--fg3)}.st-z b{display:block;font:500 13px var(--mono);color:var(--kc);letter-spacing:.08em}
 .st-sym{font:700 clamp(64px,7vw,104px)/.85 var(--mono);letter-spacing:-.07em;color:var(--bg);-webkit-text-stroke:1px rgba(var(--ink-rgb),.22);transition:text-shadow .6s,-webkit-text-stroke-color .6s}
-.st.on .st-sym{-webkit-text-stroke-color:rgba(var(--accent-rgb),.6);text-shadow:0 0 40px rgba(var(--accent-rgb),.55)}
+.st.on .st-sym{-webkit-text-stroke-color:color-mix(in srgb,var(--kc) 65%,transparent);text-shadow:0 0 40px color-mix(in srgb,var(--kc) 55%,transparent)}
 .st h3{padding:4px 22px 0;font:600 26px var(--sans);color:var(--ink);letter-spacing:-.02em}
 .st p{padding:6px 22px 0;font-size:14px;color:var(--fg2);min-height:52px}
 .st-term{margin:16px 14px 0;padding:14px 16px;flex:1;min-height:150px;border:1px solid var(--line);border-radius:11px;background:var(--bg);font:12.5px/1.8 var(--mono)}
@@ -399,7 +407,8 @@ section{position:relative;padding:150px var(--pad) 0}
 .flask-b pre::before{content:"$ ";color:var(--ph)}
 .flask-f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px 12px 26px;border-top:1px solid var(--line);font:12px var(--mono);color:var(--fg3)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:46px;padding:0 20px;border-radius:10px;font:500 14px var(--sans);transition:background .2s,color .2s,border-color .2s;will-change:transform;white-space:nowrap}
-.btn-p{background:var(--ph);color:var(--on-accent)}.btn-p:hover{background:var(--accent-hover)}
+.btn-p{background:var(--ph);color:var(--on-accent);box-shadow:inset 0 -3px 0 rgba(0,0,0,.18)}.btn-p:hover{background:var(--accent-hover)}
+.btn:active{transform:translateY(2px)}.btn-p:active{box-shadow:inset 0 -1px 0 rgba(0,0,0,.18)}   /* 键帽式按压 */
 .btn-g{border:1px solid var(--line2);color:var(--ink)}.btn-g:hover{border-color:var(--line3)}
 .ide{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
 .ide[hidden]{display:none}
@@ -1403,7 +1412,7 @@ enLit.style.strokeDasharray=enLen;
 let stEls=[],opEls=[];
 function buildRx(){
   const zh=lang==='zh';
-  rail.innerHTML=STEPS.map((s,i)=>`<article class="st">
+  rail.innerHTML=STEPS.map((s,i)=>`<article class="st" style="--kc:${['var(--k-blue)','var(--k-pink)','var(--k-green)','var(--ph)'][i]}">
     <div class="st-hd"><span class="st-z">${String(i+1).padStart(2,'0')} / 04<b>${s.w}</b></span><span class="st-sym">${s.s}</span></div>
     <h3>${esc(L(s.t))}</h3><p>${esc(L(s.d))}</p>
     <div class="st-term">${s.l.map(([c,t])=>`<div class="ln ${c}">${esc(L(t))}</div>`).join('')}</div>
