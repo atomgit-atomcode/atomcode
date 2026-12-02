@@ -496,13 +496,20 @@ section{position:relative;padding:150px var(--pad) 0}
 .rail{position:fixed;z-index:46;top:var(--fr);bottom:var(--fr);left:var(--fr);width:calc(var(--rw) - var(--fr));display:flex;flex-direction:column;padding:16px 14px 64px;border-right:1px solid var(--line);font:12.5px var(--mono)}
 .rail .brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:500;margin-bottom:34px}
 .rail .brand em{font-style:normal;color:var(--fg3);font-size:10.5px}
-.menu{display:flex;flex-direction:column;gap:2px}
-.menu a{position:relative;display:flex;align-items:center;gap:10px;min-height:38px;padding:0 10px;border-radius:7px;color:var(--fg2);transition:background .2s,color .2s}
-.menu a i{font-style:normal;color:var(--fg4);transition:color .2s}
+/* 导航 = 一列元素格：原子序数 + 两字母符号 + 系列色，用键线串起来（不用终端式的 [1] 文字列表） */
+.menu{position:relative;display:flex;flex-direction:column;gap:4px;font-family:var(--sans)}
+.menu::before{content:"";position:absolute;left:27px;top:22px;bottom:22px;width:1px;background:linear-gradient(transparent,var(--line3) 12%,var(--line3) 88%,transparent)}
+.menu a{position:relative;display:flex;align-items:center;gap:12px;min-height:44px;padding:4px 10px 4px 9px;border-radius:10px;color:var(--fg2);font-size:13.5px;transition:background .2s,color .2s}
+.mt{position:relative;flex:none;display:grid;place-items:center;width:36px;height:36px;border:1px solid color-mix(in srgb,var(--sc) 40%,transparent);border-radius:8px;background:color-mix(in srgb,var(--sc) 9%,var(--bg));font:600 13px/1 var(--mono);letter-spacing:-.02em;color:var(--sc);transition:transform .35s var(--spring),background .25s,color .25s,box-shadow .25s}
+.mt small{position:absolute;left:4px;top:3px;font:500 8px/1 var(--mono);color:var(--fg3)}
+.mt::after{content:"";position:absolute;left:5px;right:5px;bottom:3px;height:2px;border-radius:1px;background:var(--sc);opacity:.5}
 .menu a em{margin-left:auto;font-style:normal;color:var(--fg4);font-size:11px}
-.menu a:hover{background:var(--bg3);color:var(--ink)}.menu a:hover i{color:var(--ph)}
-.menu a.on{color:var(--ink)}.menu a.on i{color:var(--ph)}
-.menu a.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:2px;background:var(--ph);box-shadow:0 0 10px var(--ph)}
+.menu a:hover{background:var(--bg3);color:var(--ink)}
+.menu a:hover .mt{transform:translateX(2px) rotate(-5deg);box-shadow:0 0 18px color-mix(in srgb,var(--sc) 35%,transparent)}
+.menu a.on{color:var(--ink)}
+.menu a.on .mt{background:var(--sc);border-color:var(--sc);color:var(--on-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--sc) 18%,transparent),0 0 22px color-mix(in srgb,var(--sc) 40%,transparent)}
+.menu a.on .mt small{color:var(--on-accent);opacity:.7}
+.menu a.on .mt::after{background:var(--on-accent);opacity:.35}
 .rail-ft{margin-top:auto;display:flex;flex-direction:column;gap:2px;padding-top:16px;border-top:1px solid var(--line)}
 .rail-ft a{display:flex;align-items:center;min-height:34px;padding:0 10px;border-radius:7px;color:var(--fg3);font-size:12px}
 .rail-ft a:hover{color:var(--ink);background:var(--bg3)}
@@ -741,12 +748,12 @@ footer nav a:hover{color:var(--ph)}
   <button class="pill rail-close" id="railClose" aria-label="关闭菜单" type="button">×</button>
   <a class="brand" href="#top"><img class="site-mark" src="assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>v5.2.8</em></a>
   <nav class="menu" id="menu">
-    <a data-doc="index" href="docs/zh/index.html"><i>[1]</i><span data-i="mn1">文档</span></a>
-    <a href="#surf"><i>[2]</i><span data-i="mn2">产品</span></a>
-    <a href="#table" data-act="models"><i>[3]</i><span data-i="mn3">模型</span></a>
-    <a href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener"><i>[4]</i><span>CodingPlan</span><em>↗</em></a>
-    <a href="skillhub/index.html"><i>[5]</i><span data-i="mn5">SkillHub</span></a>
-    <a data-doc="changelog" href="docs/zh/changelog.html"><i>[6]</i><span data-i="mn6">更新日志</span></a>
+    <a data-doc="index" href="docs/zh/index.html" style="--sc:var(--s-eco)"><b class="mt" aria-hidden="true"><small>1</small>Dc</b><span data-i="mn1">文档</span></a>
+    <a href="#surf" style="--sc:var(--s-core)"><b class="mt" aria-hidden="true"><small>2</small>Pr</b><span data-i="mn2">产品</span></a>
+    <a href="#table" data-act="models" style="--sc:var(--s-model)"><b class="mt" aria-hidden="true"><small>3</small>Md</b><span data-i="mn3">模型</span></a>
+    <a href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener" style="--sc:var(--s-graph)"><b class="mt" aria-hidden="true"><small>4</small>Cp</b><span>CodingPlan</span><em>↗</em></a>
+    <a href="skillhub/index.html" style="--sc:var(--s-eco)"><b class="mt" aria-hidden="true"><small>5</small>Sk</b><span data-i="mn5">SkillHub</span></a>
+    <a data-doc="changelog" href="docs/zh/changelog.html" style="--sc:var(--s-core)"><b class="mt" aria-hidden="true"><small>6</small>Lg</b><span data-i="mn6">更新日志</span></a>
   </nav>
   <div class="rail-ft">
     <a href="https://atomgit.com/atomgit_atomcode/atomcode" target="_blank" rel="noopener">AtomGit ↗</a>
