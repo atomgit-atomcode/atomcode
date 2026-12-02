@@ -208,6 +208,8 @@ impl Tool for EditFileTool {
                 {
                     return err(msg);
                 }
+                ctx.progress
+                    .report_file_edit(&path, &content, &fuzzy_result);
                 let diff = build_compact_diff(&content, &fuzzy_result);
                 return ok(format!(
                     "Edited {} (fuzzy whitespace match, {fuzzy_count} replacement{})\n{}",
@@ -245,6 +247,7 @@ impl Tool for EditFileTool {
                 {
                     return err(msg);
                 }
+                ctx.progress.report_file_edit(&path, &content, &ws_result);
                 let diff = build_compact_diff(&content, &ws_result);
                 return ok(format!(
                     "Edited {} (whitespace-insensitive match, {ws_count} replacement{})\n{}",
@@ -271,6 +274,8 @@ impl Tool for EditFileTool {
                     {
                         return err(msg);
                     }
+                    ctx.progress
+                        .report_file_edit(&path, &content, &anchor_result);
                     let diff = build_compact_diff(&content, &anchor_result);
                     return ok(format!(
                         "Edited {} (anchored block match, 1 replacement)\n{}",
@@ -315,6 +320,7 @@ impl Tool for EditFileTool {
             return err(msg);
         }
         let replaced = if a.replace_all { count } else { 1 };
+        ctx.progress.report_file_edit(&path, &content, &updated);
         let diff = build_compact_diff(&content, &updated);
         ok(format!(
             "Edited {} ({replaced} replacement{})\n{}",
@@ -557,18 +563,7 @@ pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
 /// context / transcript. The TUI re-parses this into a line-numbered, color-
 /// coded diff block; the model reads it as a normal unified diff.
 fn build_compact_diff(old_file: &str, new_file: &str) -> String {
-    // Bound the Myers diff with a deadline: this runs synchronously on the async
-    // executor thread over the WHOLE file, and two large, mostly-different files
-    // (e.g. replacing a minified blob) can otherwise spin for a long time and
-    // stall the event loop. On timeout `similar` returns a coarser-but-valid
-    // diff instead of hanging (same guard codex uses).
-    let mut config = similar::TextDiff::configure();
-    config.timeout(std::time::Duration::from_millis(200));
-    let full = config
-        .diff_lines(old_file, new_file)
-        .unified_diff()
-        .context_radius(3)
-        .to_string();
+    let full = unified_diff(old_file, new_file, None);
     let full = full.trim_end();
     // Split as `similar` did, so a file of lone-`\r` lines is capped by its
     // lines, not as one, and [`edit_line_counts`] reads the same lines back.
@@ -582,6 +577,19 @@ fn build_compact_diff(old_file: &str, new_file: &str) -> String {
         lines.len() - MAX_DIFF_LINES
     ));
     out
+}
+
+/// Build a unified diff, optionally with absolute or git-style path labels.
+pub fn unified_diff(old_file: &str, new_file: &str, paths: Option<(&str, &str)>) -> String {
+    let mut config = similar::TextDiff::configure();
+    config.timeout(std::time::Duration::from_millis(200));
+    let diff = config.diff_lines(old_file, new_file);
+    let mut unified = diff.unified_diff();
+    unified.context_radius(3);
+    if let Some((before, after)) = paths {
+        unified.header(before, after);
+    }
+    unified.to_string()
 }
 
 /// Number of leading whitespace **characters** in `s`. Counts Unicode

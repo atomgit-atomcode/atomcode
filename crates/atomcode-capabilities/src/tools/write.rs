@@ -3,8 +3,8 @@
 //! minus the coding enrichments (file_history backup, file_store/read_cache
 //! invalidation, LSP notify).
 
-use super::{err, ok, resolve_path};
-use crate::world::{FileSystem, LocalFs};
+use super::{err, ok, resolve_path, SensitivePaths};
+use crate::world::{FileSystem, LocalFs, PreviousText};
 use async_trait::async_trait;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use serde::Deserialize;
@@ -16,12 +16,14 @@ pub struct WriteFileTool {
     /// exactly what this tool did before the seam existed — so mounting it
     /// unchanged changes nothing.
     world: Arc<dyn FileSystem>,
+    diff_sensitive_paths: Option<SensitivePaths>,
 }
 
 impl Default for WriteFileTool {
     fn default() -> Self {
         Self {
             world: Arc::new(LocalFs::unfenced()),
+            diff_sensitive_paths: None,
         }
     }
 }
@@ -30,7 +32,16 @@ impl WriteFileTool {
     /// Route this tool's writes through `world` — a fenced root, a read-only
     /// view, a sandbox. The tool cannot tell which, which is the point.
     pub fn with_world(world: Arc<dyn FileSystem>) -> Self {
-        Self { world }
+        Self {
+            world,
+            diff_sensitive_paths: None,
+        }
+    }
+
+    /// Opt in to file diffs with the host's sensitive-path policy.
+    pub fn with_file_diffs(mut self, sensitive: SensitivePaths) -> Self {
+        self.diff_sensitive_paths = Some(sensitive);
+        self
     }
 }
 
@@ -79,6 +90,8 @@ impl Tool for WriteFileTool {
             }
         };
         let path = resolve_path(&a.file_path, &ctx.working_dir);
+        let path_lock = super::edit::edit_path_lock(&path);
+        let _guard = path_lock.lock().await;
 
         // Display-only inspection must never read the entire old file.
         let existed = self.world.info(&path).await.ok().map(|info| info.exists);
@@ -108,8 +121,42 @@ impl Tool for WriteFileTool {
         // back to the original encoding (see tools::encoding) — overwriting an existing
         // GBK file here converts it to UTF-8. That asymmetry is deliberate; steer legacy-
         // encoding-preserving changes through `edit_file`.
-        if let Err(e) = self.world.write_text(&path, &a.content).await {
-            return err(format!("write_file: failed to write {disp}: {e}"));
+        let budget = ctx.progress.file_edit_budget(&path, &a.content);
+        let budget = match (budget, &self.diff_sensitive_paths) {
+            (Some(budget), Some(sensitive))
+                if !a.content.contains('\0')
+                    && !sensitive.path_is_sensitive(&path)
+                    && !sensitive
+                        .references_in(
+                            &json!({"file_path": a.file_path}).to_string(),
+                            &ctx.working_dir,
+                            &*self.world,
+                        )
+                        .await =>
+            {
+                Some(budget)
+            }
+            _ => None,
+        };
+        let written = match budget {
+            Some(budget) => {
+                self.world
+                    .write_text_with_previous(&path, &a.content, budget)
+                    .await
+            }
+            None => self
+                .world
+                .write_text(&path, &a.content)
+                .await
+                .map(|()| PreviousText::Unavailable),
+        };
+        match written {
+            Ok(PreviousText::Created) => ctx.progress.report_file_creation(&path, &a.content),
+            Ok(PreviousText::Replaced(before)) => {
+                ctx.progress.report_file_edit(&path, &before, &a.content)
+            }
+            Ok(PreviousText::Unavailable) => {}
+            Err(e) => return err(format!("write_file: failed to write {disp}: {e}")),
         }
 
         let mut msg = match old_lines {
@@ -252,6 +299,53 @@ mod tests {
             "{}",
             r.content
         );
+    }
+
+    #[tokio::test]
+    async fn file_diffs_describe_successful_text_writes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "fixture only").unwrap();
+        std::fs::write(root.join("binary.txt"), [0, 255]).unwrap();
+        std::fs::write(root.join("large.txt"), vec![b'a'; 32 * 1024]).unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = edits.clone();
+        let mut context = ctx(&root);
+        context.progress = context.progress.with_file_edits(Arc::new(move |edit| {
+            captured.lock().unwrap().push(edit);
+        }));
+        let tool =
+            WriteFileTool::default().with_file_diffs(super::super::sensitive_path::test_guard());
+        for (file, content) in [
+            ("notes.txt", ""),
+            ("notes.txt", "text\n"),
+            ("notes.txt", "text\n"),
+            (".env", "new fixture"),
+            ("binary.txt", "replacement"),
+            ("large.txt", "small"),
+        ] {
+            let result = tool
+                .execute(
+                    &json!({"file_path": file, "content": content}).to_string(),
+                    &context,
+                )
+                .await;
+            assert!(!result.is_error, "{}", result.content);
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), content);
+        }
+        let result = tool
+            .execute(r#"{"file_path":"directory","content":"fails"}"#, &context)
+            .await;
+        assert!(result.is_error);
+        let edits = edits.lock().unwrap();
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert_eq!(edits[0].path, root.join("notes.txt"));
+        assert_eq!(edits[0].before, None);
+        assert_eq!(edits[0].after, "");
+        assert_eq!(edits[1].path, edits[0].path);
+        assert_eq!(edits[1].before.as_deref(), Some(""));
+        assert_eq!(edits[1].after, "text\n");
     }
 
     #[tokio::test]

@@ -80,9 +80,10 @@ pub async fn handle_new_session(
         CodingSessionMode::Fresh,
     )
     .await?;
-    let mut resp = NewSessionResponse::new(id).modes(session_mode_state(engine.initial_mode()));
-    if !config_options.is_empty() {
-        resp = resp.config_options(config_options.to_vec());
+    let (mode, catalog) = super::sessions::session_options(sessions, id.0.as_ref()).await?;
+    let mut resp = NewSessionResponse::new(id).modes(session_mode_state(mode));
+    if !catalog.is_empty() {
+        resp = resp.config_options(catalog);
     }
     Ok(resp)
 }
@@ -118,8 +119,9 @@ pub async fn spawn_and_register_session(
         )));
     }
     validate_additional_directories(&additional_directories)?;
+    let (engine, config_options) = engine.session_settings(&cwd, config_options).await?;
     let (runtime, front_end) = crate::acp::engine::spawn_session(
-        engine,
+        &engine,
         cwd.clone(),
         provider_factory,
         extra_mcp_servers,
@@ -134,7 +136,7 @@ pub async fn spawn_and_register_session(
         engine.to_coding_config(cwd.clone()),
         engine.model_resolver(),
         cwd,
-        config_options,
+        &config_options,
         additional_directories,
     )
     .await
@@ -224,8 +226,9 @@ pub async fn handle_resume_session(
             cwd.display()
         )));
     }
+    let (engine, config_options) = engine.session_settings(&cwd, config_options).await?;
     match crate::acp::engine::spawn_session(
-        engine,
+        &engine,
         cwd.clone(),
         provider_factory,
         extra_mcp_servers,
@@ -241,7 +244,7 @@ pub async fn handle_resume_session(
                 engine.to_coding_config(cwd.clone()),
                 engine.model_resolver(),
                 cwd,
-                config_options,
+                &config_options,
                 additional_directories,
             )
             .await
@@ -275,6 +278,14 @@ fn map_resume_start_error(e: RuntimeStartError) -> agent_client_protocol::Error 
 pub fn replay_entries_to_v1_updates(
     entries: &[ReplayEntry],
     msg_ids: &AtomicU64,
+) -> Vec<SessionUpdate> {
+    replay_entries_to_v1_updates_at(entries, msg_ids, None)
+}
+
+pub(super) fn replay_entries_to_v1_updates_at(
+    entries: &[ReplayEntry],
+    msg_ids: &AtomicU64,
+    cwd: Option<&std::path::Path>,
 ) -> Vec<SessionUpdate> {
     let next_id = || MessageId::new(next_message_id(msg_ids));
     let mut updates: Vec<SessionUpdate> = Vec::new();
@@ -314,15 +325,11 @@ pub fn replay_entries_to_v1_updates(
                 // a `tool_call` (in_progress) followed by a `tool_call_update`
                 // carrying the recorded result (`completed`/`failed`). No
                 // message id is involved — tool records key off `toolCallId`.
-                updates.push(SessionUpdate::ToolCall(
-                    agent_client_protocol::schema::v1::ToolCall::new(
-                        agent_client_protocol::schema::v1::ToolCallId::new(id.clone()),
-                        name.clone(),
-                    )
-                    .kind(crate::acp::translate::tool_kind(name))
-                    .status(agent_client_protocol::schema::v1::ToolCallStatus::InProgress)
-                    .raw_input(crate::acp::replay::raw_input_from_arguments(arguments)),
-                ));
+                updates.push(SessionUpdate::ToolCall(super::translate::tool_call(
+                    id,
+                    super::tool_display::ToolDisplay::from_arguments(name, arguments, cwd),
+                    agent_client_protocol::schema::v1::ToolCallStatus::InProgress,
+                )));
                 if let Some(result) = result {
                     let status = if result.is_error {
                         agent_client_protocol::schema::v1::ToolCallStatus::Failed
@@ -425,9 +432,7 @@ pub async fn run_prompt_turn(
     images: Vec<ImageContent>,
     has_attachments: bool,
     responder: Responder<PromptResponse>,
-    auto_approve: bool,
     msg_ids: Arc<std::sync::atomic::AtomicU64>,
-    elicitation_form: &std::sync::atomic::AtomicBool,
 ) -> Result<(), agent_client_protocol::Error> {
     let cancellation = responder.cancellation();
     let mut wire = V1Wire {
@@ -435,20 +440,48 @@ pub async fn run_prompt_turn(
         sessions: sessions.clone(),
         sid: sid.clone(),
         responder: Some(responder),
-        announced: HashSet::new(),
+        announced: Default::default(),
+        cwd: None,
+        zed_shell_output: false,
     };
     crate::acp::turn::run_turn(
         &mut wire,
-        cx,
         &sessions,
         sid.0.as_ref(),
         text,
         images,
         has_attachments,
-        auto_approve,
         &msg_ids,
-        elicitation_form,
         cancellation,
+    )
+    .await
+}
+
+pub(super) async fn start_v1_events(
+    cx: &ConnectionTo<Client>,
+    sessions: &Sessions,
+    sid: &SessionId,
+    auto_approve: bool,
+    msg_ids: Arc<std::sync::atomic::AtomicU64>,
+    elicitation_form: Arc<std::sync::atomic::AtomicBool>,
+    zed_shell_output: bool,
+) -> Result<(), AcpError> {
+    crate::acp::turn::start_session_events(
+        cx,
+        sessions,
+        sid.0.as_ref(),
+        V1Wire {
+            cx: cx.clone(),
+            sessions: sessions.clone(),
+            sid: sid.clone(),
+            responder: None,
+            announced: Default::default(),
+            cwd: None,
+            zed_shell_output,
+        },
+        auto_approve,
+        msg_ids,
+        elicitation_form,
     )
     .await
 }
@@ -458,21 +491,62 @@ pub async fn run_prompt_turn(
 ///
 /// Owns the v1 `SessionId`, the deferred [`Responder`] (answered exactly once
 /// per turn — on an intercepted slash, an unknown session, a dead kernel, or
-/// the turn terminal) and the set of tool calls already announced as `pending`
-/// by the approval round-trip.
+/// the turn terminal) and the set of tool calls already sent to the client.
 struct V1Wire {
     cx: ConnectionTo<Client>,
     sessions: Sessions,
     sid: SessionId,
     responder: Option<Responder<PromptResponse>>,
-    /// Tool calls already announced as `pending` by the approval round-trip.
-    /// Their `ToolStarted` must UPDATE the pending record to `in_progress`
-    /// instead of creating a second one (protocol flow: tool_call pending →
-    /// request_permission → tool_call_update in_progress → completed/failed).
+    /// Calls announced as pending for approval or already in progress.
     announced: HashSet<String>,
+    cwd: Option<std::path::PathBuf>,
+    zed_shell_output: bool,
 }
 
+#[async_trait::async_trait]
 impl TurnWire for V1Wire {
+    fn set_working_dir(&mut self, cwd: std::path::PathBuf) {
+        self.cwd = Some(cwd);
+    }
+
+    fn request_wire(&self) -> Self {
+        Self {
+            cx: self.cx.clone(),
+            sessions: self.sessions.clone(),
+            sid: self.sid.clone(),
+            responder: None,
+            announced: HashSet::new(),
+            cwd: self.cwd.clone(),
+            zed_shell_output: self.zed_shell_output,
+        }
+    }
+
+    fn clear_requests(&mut self) {
+        self.announced.clear();
+    }
+
+    fn mode_changed(
+        &self,
+        mode: atomcode_coding::RuntimeMode,
+        catalog: &[SessionConfigOption],
+    ) -> Result<(), AcpError> {
+        super::options::notify_mode(&self.cx, &self.sid, mode, catalog)
+    }
+
+    fn session_finished(
+        &self,
+        outcome: &super::turn::Outcome,
+        msg_id: &str,
+        autonomous: bool,
+    ) -> Result<(), AcpError> {
+        if let (true, Some(error)) = (autonomous, &outcome.error) {
+            if let Some(update) = self.translate(&AgentEvent::TextDelta(error.clone()), msg_id) {
+                self.notify(update)?;
+            }
+        }
+        Ok(())
+    }
+
     type Update = SessionUpdate;
 
     fn notify(&self, update: Self::Update) -> Result<(), agent_client_protocol::Error> {
@@ -532,7 +606,29 @@ impl TurnWire for V1Wire {
     }
 
     fn translate(&self, ev: &AgentEvent, msg_id: &str) -> Option<Self::Update> {
-        crate::acp::translate::event_to_update(ev, Some(msg_id))
+        crate::acp::translate::event_to_update_at(ev, Some(msg_id), self.cwd.as_deref())
+    }
+
+    fn announce_approval(&mut self, payload: &serde_json::Value) -> Result<(), AcpError> {
+        // Announce the tool call as `pending` BEFORE the permission
+        // round-trip so the client can attach its permission dialog to a known
+        // tool-call record. On denial the kernel emits an error `ToolResult`
+        // for the same id, which finalizes the pending record as `failed`; on
+        // approval the `ToolStarted` path (`on_tool_started`) updates it to
+        // `in_progress`.
+        let (call_id, display) = super::permission::approval_display(payload, self.cwd.as_deref());
+        if !call_id.is_empty() {
+            self.cx.send_notification(SessionNotification::new(
+                self.sid.clone(),
+                SessionUpdate::ToolCall(super::translate::tool_call(
+                    call_id,
+                    display,
+                    agent_client_protocol::schema::v1::ToolCallStatus::Pending,
+                )),
+            ))?;
+            self.announced.insert(call_id.to_string());
+        }
+        Ok(())
     }
 
     async fn handle_approval_request(
@@ -542,35 +638,6 @@ impl TurnWire for V1Wire {
         payload: serde_json::Value,
         auto_approve: bool,
     ) -> Result<(), agent_client_protocol::Error> {
-        // Announce the tool call as `pending` BEFORE the permission
-        // round-trip so the client can attach its permission dialog to a known
-        // tool-call record. On denial the kernel emits an error `ToolResult`
-        // for the same id, which finalizes the pending record as `failed`; on
-        // approval the `ToolStarted` path (`on_tool_started`) updates it to
-        // `in_progress`.
-        let call_id = payload
-            .get("call_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let tool = payload
-            .get("tool")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        if !call_id.is_empty() {
-            self.cx.send_notification(SessionNotification::new(
-                self.sid.clone(),
-                SessionUpdate::ToolCall(
-                    agent_client_protocol::schema::v1::ToolCall::new(
-                        agent_client_protocol::schema::v1::ToolCallId::new(call_id.to_string()),
-                        tool.to_string(),
-                    )
-                    .kind(crate::acp::translate::tool_kind(tool))
-                    .status(agent_client_protocol::schema::v1::ToolCallStatus::Pending)
-                    .raw_input(crate::acp::permission::approval_input(&payload)),
-                ),
-            ))?;
-            self.announced.insert(call_id.to_string());
-        }
         if auto_approve {
             // `--dangerously-skip-permissions`: auto-allow without round-tripping
             // to the client (which would otherwise make the flag a no-op).
@@ -578,9 +645,15 @@ impl TurnWire for V1Wire {
                 id: req_id,
                 value: serde_json::json!({"decision": "allow"}),
             });
-        } else if let Err(e) =
-            crate::acp::permission::handle_approval(&self.cx, &self.sid, commands, req_id, payload)
-                .await
+        } else if let Err(e) = crate::acp::permission::handle_approval(
+            &self.cx,
+            &self.sid,
+            commands,
+            req_id,
+            payload,
+            self.cwd.as_deref(),
+        )
+        .await
         {
             // Defense-in-depth: `handle_approval` already fails closed internally
             // and returns `Ok`, but a `?` here would tear the WHOLE connection
@@ -620,7 +693,7 @@ impl TurnWire for V1Wire {
         // The approval round-trip already announced this call as `pending`;
         // transition it to `in_progress` instead of creating a duplicate record
         // via the translation path.
-        if self.announced.remove(&call.id) {
+        if !self.announced.insert(call.id.clone()) {
             Some(SessionUpdate::ToolCallUpdate(
                 agent_client_protocol::schema::v1::ToolCallUpdate::new(
                     agent_client_protocol::schema::v1::ToolCallId::new(call.id.clone()),
@@ -631,6 +704,56 @@ impl TurnWire for V1Wire {
         } else {
             None
         }
+    }
+
+    fn notify_tool_progress(
+        &self,
+        call_id: String,
+        message: &str,
+        shell: bool,
+        first: bool,
+        (display_delta, mut line_start): (&str, bool),
+        msg_id: &str,
+    ) -> Result<(), AcpError> {
+        let event = AgentEvent::ToolProgress {
+            call_id: call_id.clone(),
+            message: message.to_owned(),
+        };
+        if let Some(update) = self.translate(&event, msg_id) {
+            self.notify(update)?;
+        }
+        // Zed v1 renders Execute tool content only when it is attached to
+        // a client-owned terminal. Keep the output visible in the transcript
+        // for commands that ran in AtomCode's own runtime.
+        if self.zed_shell_output && shell && !display_delta.is_empty() {
+            let mut text = if first {
+                "Command output\n\n".to_owned()
+            } else {
+                String::new()
+            };
+            for line in display_delta.split_inclusive('\n') {
+                if line_start {
+                    text.push_str("    ");
+                }
+                text.push_str(line);
+                line_start = true;
+            }
+            self.notify(SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                    .message_id(MessageId::new(format!("shell-output-{call_id}"))),
+            ))?;
+        }
+        Ok(())
+    }
+
+    fn tool_result(
+        &mut self,
+        result: &atomcode_kernel::tool::ToolResult,
+        edits: Vec<atomcode_kernel::tool::ToolFileEdit>,
+        _shell_output: bool,
+    ) -> Self::Update {
+        let announced = self.announced.remove(&result.call_id);
+        super::translate::tool_result_update(result, edits, announced)
     }
 
     fn plan_update(&self, todos: &[TodoItem], _native_id: &str) -> Self::Update {
@@ -655,16 +778,8 @@ impl TurnWire for V1Wire {
             .respond_with_internal_error("acp: kernel agent is no longer running")
     }
 
-    fn finish(
-        &mut self,
-        terminal: Result<StopReason, StopReason>,
-        last_error: Option<String>,
-        _msg_id: &str,
-    ) -> Result<(), agent_client_protocol::Error> {
-        // Both arms map the same way: a terminal is a reason. `Err` only means
-        // the loop stopped waiting for one, and its own reason is already the
-        // best it has.
-        let response = prompt_terminal(terminal.unwrap_or_else(|stop| stop), last_error);
+    fn respond_prompt(&mut self, outcome: super::turn::Outcome) -> Result<(), AcpError> {
+        let response = prompt_terminal(outcome.reason, outcome.error);
         let responder = self
             .responder
             .take()

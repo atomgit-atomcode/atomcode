@@ -9,7 +9,7 @@
 //! round-trips to the single native session catalog shared with the CLI/TUI —
 //! no second persistence model.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -17,10 +17,13 @@ use agent_client_protocol::schema::v1::{
     CloseSessionResponse, DeleteSessionResponse, SessionConfigOption, SessionId,
 };
 use agent_client_protocol::Error as AcpError;
-use atomcode_capabilities::session::{CatalogScan, SessionManager, SessionStoreError};
+use atomcode_capabilities::session::{CatalogScan, SessionManager, SessionMeta, SessionStoreError};
+use atomcode_capabilities::tools::todo::{TodoItem, TodoStatus};
 use atomcode_coding::front_end::FrontEnd;
 use atomcode_coding::{CodingAgentConfig, CodingRuntime, RuntimeMode};
-use atomcode_host_api::{HostControl, HostEvent};
+use atomcode_host_api::HostControl;
+#[cfg(test)]
+use atomcode_host_api::HostEvent;
 use atomcode_kernel::event::{AgentCommand, AgentEvent};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
@@ -28,16 +31,6 @@ use tokio::sync::Mutex;
 // ── Session table ─────────────────────────────────────────────────────────────
 
 /// Per-session state held in the shared table.
-///
-/// The kernel [`AgentHandle`] is split into its three fields so the prompt turn
-/// loop can own/lock the `events` receiver for the whole turn **without**
-/// holding the [`Sessions`] map lock, while `session/cancel` can still
-/// reach the kernel via the cheaply-clonable `commands` sender concurrently.
-///
-/// `events` is wrapped in its own [`Arc<Mutex<…>>`] precisely so the turn task
-/// can clone the `Arc` out under a brief map lock, release the map, and then
-/// lock only this session's receiver for the turn's duration. One prompt runs
-/// per session at a time, so that lock is uncontended in practice.
 pub struct SessionState {
     /// What this session is driven with: the handle protocol
     /// (`docs/adr/0021` §1), the same one the full-screen UI uses.
@@ -49,17 +42,7 @@ pub struct SessionState {
     /// Kept alive because the connection borrows it: it holds the session log
     /// the host reads to answer "is what you saw still current".
     pub _front_end: Arc<FrontEnd>,
-    /// The last "the turn finished but its record did not", when there was one.
-    ///
-    /// Pushed by the host (`HostEvent::PersistenceFailed`) rather than read off
-    /// the turn's terminal: the turn did complete, and whether it was written
-    /// down is a separate fact about the store (see `docs/adr/0024` and the
-    /// plan's 6.3 note). Read once at the end of a turn and cleared.
-    pub persistence_failure: Arc<Mutex<Option<String>>>,
-    /// What to say about a goal that ended (`HostEvent::GoalEnded`), said at
-    /// the end of the turn it ended in — as the reply's own text, not as an
-    /// error: a goal met is good news.
-    pub goal_ended: Arc<Mutex<Option<String>>>,
+    pub(crate) turns: Option<Arc<super::turn::SessionTurns>>,
     /// Native session id (the single persistence owner's key). The ACP wire id
     /// is `acp-<native_id>`; resume/delete/list all round-trip through it.
     pub native_id: String,
@@ -72,10 +55,8 @@ pub struct SessionState {
     /// (prompt, completion) tokens accumulated from `AgentEvent::Usage` events
     /// across the session's turns, for `/usage` and `/cost`.
     pub usage: (u64, u64),
-    /// `todowrite`/`todo` invocations `(name, raw args)` in call order — the
-    /// single source for the session's derived todo/plan state that maps to the
-    /// ACP `plan` update and the `/todo` command.
-    pub todo_calls: Vec<(String, String)>,
+    /// Current native plan projection with successful live todo updates applied.
+    pub todos: Vec<TodoItem>,
     /// Auto-derived display title (from the first real user prompt),
     /// broadcast once via the stable v1 `session_info_update` notification.
     /// `None` until the first content-bearing turn completes.
@@ -331,23 +312,63 @@ pub async fn register_session(
     // The runtime owns session identity: a session-bearing prepare always
     // reports its native id. Missing it means the prepare ran session-less,
     // which cannot round-trip through the ACP lifecycle — fail closed.
-    let native_id = runtime
-        .session
-        .as_ref()
-        .map(|info| info.id.clone())
-        .ok_or_else(|| {
+    let initialized = async {
+        let session = runtime.session.as_ref().ok_or_else(|| {
             agent_client_protocol::util::internal_error("acp: runtime reported no session id")
         })?;
-    // The same `connect()` the full-screen UI goes through. ACP stops reading
-    // the product's own event enum here: what it sees from now on is what the
-    // contract says, which is what every other front end sees.
-    let current_mode = runtime.handle.mode().await.map_err(|error| {
-        agent_client_protocol::util::internal_error(format!("cannot read runtime mode: {error}"))
-    })?;
+        let current_mode = runtime.handle.mode().await.map_err(|error| {
+            agent_client_protocol::util::internal_error(format!(
+                "cannot read runtime mode: {error}"
+            ))
+        })?;
+        let selection = runtime.handle.model_selection().await.map_err(|error| {
+            agent_client_protocol::util::internal_error(format!(
+                "cannot read model selection: {error}"
+            ))
+        })?;
+        let mut catalog = config_options.to_vec();
+        super::options::set_config_selection(
+            &mut catalog,
+            super::options::MODE_CONFIG_ID,
+            current_mode.wire(),
+        );
+        if !selection.model.is_empty() {
+            super::options::set_config_selection(
+                &mut catalog,
+                super::options::MODEL_CONFIG_ID,
+                &selection.model,
+            );
+        }
+        super::options::set_config_selection(
+            &mut catalog,
+            super::options::REASONING_EFFORT_CONFIG_ID,
+            selection.reasoning_effort.as_deref().unwrap_or("off"),
+        );
+        let restored = session
+            .resumed
+            .then(|| load_restored_view(&config, &session.id))
+            .transpose()?;
+        Ok::<_, AcpError>((session.id.clone(), current_mode, catalog, restored))
+    }
+    .await;
+    let (native_id, current_mode, catalog_options, restored) = match initialized {
+        Ok(initialized) => initialized,
+        Err(error) => {
+            let _ = runtime.handle.shutdown().await;
+            return Err(error);
+        }
+    };
+    let resumed = restored.is_some();
+    let RestoredView {
+        title,
+        todos,
+        usage,
+    } = restored.unwrap_or_default();
     let host: Arc<dyn crate::host::HostConfig> = Arc::new(AcpHost {
         resolve_model,
         current: config.clone(),
     });
+    let handle = runtime.handle.clone();
     let connection = crate::host::connect(runtime, front_end.clone(), config, Some(host))
         .map_err(agent_client_protocol::util::internal_error)?;
     let atomcode_host_api::HostConnection {
@@ -356,35 +377,15 @@ pub async fn register_session(
         control,
         ..
     } = connection;
-    // One watcher per session for what the host pushes. Two kinds matter to
-    // this channel today, and both matter at the end of a turn.
-    let persistence_failure = Arc::new(Mutex::new(None));
-    let goal_ended = Arc::new(Mutex::new(None));
-    {
-        let mut watch = control.subscribe();
-        let seen = persistence_failure.clone();
-        let goal = goal_ended.clone();
-        tokio::spawn(async move {
-            while let Some(event) = watch.recv().await {
-                match event {
-                    HostEvent::PersistenceFailed { message, .. } => {
-                        *seen.lock().await = Some(message);
-                    }
-                    HostEvent::GoalEnded { condition, met, .. } => {
-                        *goal.lock().await = Some(goal_ended_words(&condition, met));
-                    }
-                    _ => {}
-                }
-            }
-        });
-    }
+    let host_events = control.subscribe();
 
     // Ask to be told what this agent offers, and wait briefly for the answer.
     // The description is pushed to whoever subscribes (`harness/src/feed.rs`),
     // and this channel never did.
     let events = Arc::new(Mutex::new(events));
     let catalog = Arc::new(Mutex::new(Vec::new()));
-    take_first_description(&commands, &native_id, &events, &catalog).await;
+    let initial = take_first_description(&commands, &native_id, &events, &catalog).await;
+    let turns = super::turn::SessionTurns::new(handle, host_events, initial, resumed);
 
     let id = wire_session_id(&native_id);
     sessions.lock().await.insert(
@@ -394,20 +395,89 @@ pub async fn register_session(
             control,
             events,
             _front_end: front_end,
-            persistence_failure,
-            goal_ended,
+            turns: Some(Arc::new(turns)),
             native_id,
             cwd,
             current_mode,
-            config_options: config_options.to_vec(),
-            usage: (0, 0),
-            todo_calls: Vec::new(),
-            title: None,
+            config_options: catalog_options,
+            usage,
+            todos,
+            title,
             additional_directories,
             catalog,
         },
     );
     Ok(id)
+}
+
+#[derive(Default)]
+struct RestoredView {
+    title: Option<String>,
+    todos: Vec<TodoItem>,
+    usage: (u64, u64),
+}
+
+fn load_restored_view(config: &CodingAgentConfig, id: &str) -> Result<RestoredView, AcpError> {
+    let manager = SessionManager::for_project(&config.working_dir, &config.dirs);
+    let mut loaded = manager.load_native_session(id).map_err(|error| {
+        agent_client_protocol::util::internal_error(format!(
+            "acp: cannot read restored session: {error}"
+        ))
+    })?;
+    loaded
+        .meta
+        .auto_name_from_messages(&loaded.snapshot.messages);
+    let title = (!loaded.meta.name.trim().is_empty()
+        && (loaded.meta.user_renamed
+            || loaded.meta.ai_named
+            || !SessionMeta::name_needs_fallback(&loaded.meta.name, id)))
+    .then_some(loaded.meta.name.clone());
+    let todos = atomcode_coding::session_todo_state(&loaded.snapshot, &manager, id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let status = match item.status.as_str() {
+                "pending" => TodoStatus::Pending,
+                "in_progress" => TodoStatus::InProgress,
+                "completed" => TodoStatus::Completed,
+                _ => return None,
+            };
+            Some(TodoItem {
+                content: item.content,
+                status,
+            })
+        })
+        .collect();
+    // Legacy totals without an input/output split cannot seed either counter.
+    let usage = loaded
+        .meta
+        .turn_stats
+        .iter()
+        .flat_map(|turn| &turn.model_usage)
+        .fold((0u64, 0u64), |(input, output), usage| {
+            (
+                input
+                    .saturating_add(usage.tokens.input)
+                    .saturating_add(usage.tokens.cached_input),
+                output.saturating_add(usage.tokens.output),
+            )
+        });
+    Ok(RestoredView {
+        title,
+        todos,
+        usage,
+    })
+}
+
+pub(crate) async fn session_options(
+    sessions: &Sessions,
+    id: &str,
+) -> Result<(RuntimeMode, Vec<SessionConfigOption>), AcpError> {
+    let map = sessions.lock().await;
+    let session = map.get(id).ok_or_else(|| {
+        agent_client_protocol::util::internal_error("acp: session closed before reading options")
+    })?;
+    Ok((session.current_mode, session.config_options.clone()))
 }
 
 /// Subscribe, and take the description out of the stream.
@@ -421,7 +491,8 @@ async fn take_first_description(
     session: &str,
     events: &Arc<Mutex<mpsc::UnboundedReceiver<AgentEvent>>>,
     catalog: &Arc<Mutex<Vec<atomcode_kernel::agent::CommandDescription>>>,
-) {
+) -> VecDeque<AgentEvent> {
+    let mut initial = VecDeque::new();
     // `u64::MAX`: what is wanted is the description and what happens from here,
     // not the log. This channel reports turns as they run and has no use for
     // facts that predate the connection.
@@ -432,7 +503,7 @@ async fn take_first_description(
         })
         .is_err()
     {
-        return;
+        return initial;
     }
     let deadline = tokio::time::Instant::now() + FIRST_DESCRIPTION_WAIT;
     let mut stream = events.lock().await;
@@ -440,12 +511,12 @@ async fn take_first_description(
         match tokio::time::timeout_at(deadline, stream.recv()).await {
             Ok(Some(AgentEvent::Described { description })) => {
                 *catalog.lock().await = description.commands;
-                return;
+                return initial;
             }
-            Ok(Some(_)) => continue,
+            Ok(Some(event)) => initial.push_back(event),
             // Timed out, or the stream is gone: the session still works, with
             // fewer commands advertised, and neither is this to report.
-            _ => return,
+            _ => return initial,
         }
     }
 }
@@ -478,17 +549,13 @@ pub async fn handle_cancel(sessions: &Sessions, session_id: &str) {
     }
 }
 
-/// Stop a session and **wait for it to be stopped**.
-///
-/// Sending `Shutdown` is not the same as having shut down. The runtime holds
-/// the session's lease until it actually stops, and the next thing a caller
-/// does — delete the record, resume the same session — needs the lease
-/// released. The stream is the signal: the connection's pump ends when the
-/// runtime does, which drops the sender and closes this receiver.
-///
-/// Bounded, because teardown must not hang on a runtime that is already gone:
-/// after the wait the caller proceeds either way.
+/// Stop the runtime and wait for its terminal so close/delete can proceed
+/// after the native session lease is released.
 async fn stop_and_wait(state: SessionState) {
+    if let Some(turns) = &state.turns {
+        turns.shutdown().await;
+        return;
+    }
     let _ = state.commands.send(AgentCommand::Cancel);
     let _ = state.commands.send(AgentCommand::Shutdown);
     let events = state.events.clone();
@@ -500,8 +567,7 @@ async fn stop_and_wait(state: SessionState) {
 }
 
 /// The connection has ended. Stop all its remaining sessions through the same
-/// runtime-owned path as explicit close, concurrently so the existing stop
-/// timeout bounds the whole batch rather than each session in sequence.
+/// runtime-owned path as explicit close, concurrently for all sessions.
 pub(crate) async fn shutdown_sessions(sessions: &Sessions) {
     let states: Vec<_> = sessions
         .lock()
@@ -624,14 +690,13 @@ pub(crate) mod test_support {
             control: Arc::new(super::SilentHost),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: FrontEnd::new(),
-            persistence_failure: Arc::new(Mutex::new(None)),
-            goal_ended: Arc::new(Mutex::new(None)),
+            turns: None,
             native_id: native_id.to_string(),
             cwd: std::path::PathBuf::from(cwd),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -978,14 +1043,13 @@ mod tests {
             control: Arc::new(super::SilentHost),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: FrontEnd::new(),
-            persistence_failure: Arc::new(Mutex::new(None)),
-            goal_ended: Arc::new(Mutex::new(None)),
+            turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),

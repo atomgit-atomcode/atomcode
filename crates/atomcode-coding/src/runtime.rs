@@ -10978,8 +10978,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
                                     Ordering::Release,
                                 );
+                                // This id belongs to the runtime lifecycle. A controller
+                                // may run several agent/log turns before this turn finishes.
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
-                                    AgentEvent::TurnStarted { turn: None },
+                                    AgentEvent::TurnStarted { turn: active_turn },
                                 ));
                             }
                             AgentEvent::ToolResult { result } => {

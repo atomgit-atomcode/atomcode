@@ -225,13 +225,15 @@ pub fn register_coding_tools_with_vision(
     vision: bool,
     dirs: &crate::ProductDirs,
 ) {
+    let sensitive = sensitive_path::SensitivePaths::of(dirs);
     reg.register(Arc::new(ReadFileTool::new(vision)));
-    reg.register(Arc::new(WriteFileTool::default()));
+    reg.register(Arc::new(
+        WriteFileTool::default().with_file_diffs(sensitive.clone()),
+    ));
     reg.register(Arc::new(EditFileTool::default()));
     reg.register(Arc::new(ListDirTool::new(dirs.clone())));
     reg.register(Arc::new(OpenFileTool::default()));
     reg.register(Arc::new(git_status::GitStatusTool));
-    let sensitive = sensitive_path::SensitivePaths::of(dirs);
     reg.register(Arc::new(BashTool::new(sensitive.clone())));
     // Background job path for long-running commands (start/poll/kill) — the reference-
     // informed alternative to an ever-larger `timeout` (see tools::bash::background).

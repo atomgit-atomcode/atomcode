@@ -4184,6 +4184,8 @@ impl RunningAgent {
                         progress: {
                             let events = events.clone();
                             let call_id = call.id.clone();
+                            let edit_events = events.clone();
+                            let edit_id = call_id.clone();
                             ProgressSink::with_source_id(
                                 call_id.clone(),
                                 std::sync::Arc::new(move |message| {
@@ -4192,7 +4194,12 @@ impl RunningAgent {
                                         message,
                                     });
                                 }),
-                            )
+                            ).with_file_edits(Arc::new(move |edit| {
+                                let _ = edit_events.send(AgentEvent::ToolFileEdited {
+                                    call_id: edit_id.clone(),
+                                    edit,
+                                });
+                            }))
                         },
                         requester: Some(self.rt.requester()),
                     };

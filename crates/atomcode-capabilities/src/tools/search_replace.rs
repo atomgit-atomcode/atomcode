@@ -234,10 +234,14 @@ impl Tool for SearchReplaceTool {
         })
         .await
         {
-            Ok(Ok(edits)) => edits
-                .iter()
-                .map(|edit| format!("  {} ({} replacements)", crate::pathnorm::to_display(&edit.path), edit.count))
-                .collect::<Vec<_>>(),
+            Ok(Ok(edits)) => {
+                for edit in edits.iter().take(8) {
+                    ctx.progress.report_file_edit(&edit.path, &edit.before, &edit.after);
+                }
+                edits.iter()
+                    .map(|edit| format!("  {} ({} replacements)", crate::pathnorm::to_display(&edit.path), edit.count))
+                    .collect::<Vec<_>>()
+            }
             Ok(Err(error)) => return err(error),
             Err(error) => return err(format!("search_replace: commit task failed ({error}); file states are unknown. Inspect the workspace before retrying.")),
         };

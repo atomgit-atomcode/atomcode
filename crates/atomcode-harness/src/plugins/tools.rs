@@ -152,13 +152,17 @@ impl Plugin for FsToolsPlugin {
         } else {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
+        let dirs = crate::product_dirs(ctx)?;
         mount(
             ctx,
             vec![
                 Arc::new(ReadFileTool::new(row.vision)),
-                Arc::new(WriteFileTool::default()),
+                Arc::new(
+                    WriteFileTool::default()
+                        .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
+                ),
                 Arc::new(EditFileTool::default()),
-                Arc::new(ListDirTool::new((*crate::product_dirs(ctx)?).clone())),
+                Arc::new(ListDirTool::new((*dirs).clone())),
             ],
         )?;
         contribute_prompt(

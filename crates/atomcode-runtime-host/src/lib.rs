@@ -245,7 +245,8 @@ pub struct Identity {
 /// options.
 ///
 /// Takes the runtime whole: its event stream has one reader, and from here on
-/// that reader is this connection.
+/// that reader is this connection. It projects runtime turn numbers for
+/// callers correlating completion with a runtime submit receipt.
 pub fn connect(
     runtime: CodingRuntime,
     front_end: Arc<FrontEnd>,
@@ -253,7 +254,15 @@ pub fn connect(
     host_config: Option<Arc<dyn HostConfig>>,
     services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, false, services)?;
+    let (connection, control) = attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        false,
+        true,
+        services,
+    )?;
     // 共享(`/webui` / `/sync` / `/app`)要的是这个 runtime 的句柄,而句柄不在
     // 宿主契约里——它是产品的东西。接上时交给那一层,它自己判断现在共享没有。
     control.services.remember_live(control.clone());
@@ -290,6 +299,26 @@ pub fn attach(
     host_config: Option<Arc<dyn HostConfig>>,
     // The screen asks `Readiness` as it starts (see [`connect_screen`]).
     asks_readiness: bool,
+    services: Arc<dyn HostServices>,
+) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
+    attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        asks_readiness,
+        false,
+        services,
+    )
+}
+
+fn attach_inner(
+    runtime: CodingRuntime,
+    front_end: Arc<FrontEnd>,
+    config: CodingAgentConfig,
+    host_config: Option<Arc<dyn HostConfig>>,
+    asks_readiness: bool,
+    runtime_turns: bool,
     services: Arc<dyn HostServices>,
 ) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
     let events = front_end
@@ -442,10 +471,28 @@ pub fn attach(
                     }
                     // The turn's own completion still goes through the one
                     // mapping, because the turn did complete.
-                    if let Some(event) = translate(CodingRuntimeEvent::TurnFinished(completion)) {
-                        if out.send(event).is_err() {
-                            break;
+                    let (turn_id, reason) = match completion {
+                        TurnCompletion::Completed {
+                            turn_id, reason, ..
                         }
+                        | TurnCompletion::SnapshotUnavailable {
+                            turn_id, reason, ..
+                        } => (turn_id, reason),
+                    };
+                    if out
+                        .send(AgentEvent::TurnComplete {
+                            turn: runtime_turns.then_some(turn_id),
+                            reason,
+                            provider_failure: None,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) if !runtime_turns => {
+                    if out.send(AgentEvent::TurnStarted { turn: None }).is_err() {
+                        break;
                     }
                 }
                 CodingRuntimeEvent::ProviderUnavailable { reason, forced } => {
@@ -902,6 +949,21 @@ async fn submit_named(
     }
 }
 
+/// Forward a prompt and return the same runtime receipt used to identify its terminal.
+pub async fn submit_frontend_message(
+    handle: &CodingRuntimeHandle,
+    receipt: Option<&CommandId>,
+    input: UserInput,
+    services: &dyn HostServices,
+) -> Result<atomcode_coding::SubmitReceipt, RuntimeError> {
+    let result = submit_named(handle, receipt, input.clone()).await?;
+    // Only echo input that reached the agent, including when a picture was recognized.
+    if !matches!(result, atomcode_coding::SubmitReceipt::NotSent { .. }) {
+        services.echo_local_input(&input);
+    }
+    Ok(result)
+}
+
 async fn run(
     handle: &CodingRuntimeHandle,
     front: &FrontEnd,
@@ -926,19 +988,14 @@ async fn run(
     match command {
         AgentCommand::SendMessage { text, images } => {
             let input = UserInput { text, images };
-            match submit_named(handle, receipt, input.clone()).await {
+            match submit_frontend_message(handle, receipt, input, services.as_ref()).await {
                 // 收下了,但这条消息一步都没进 agent(识图途中被停)。回执的终态就答
                 // 在调用方这一趟:拿着回执的驱动器等的是它,而不是一个永远不会来
                 // 认领这条消息的回合。不回显 —— 没送出去的话不该出现在别人的屏上。
                 Ok(atomcode_coding::SubmitReceipt::NotSent { .. }) => {
                     Err((CommandError::NotRunning, None))
                 }
-                // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
-                // 那边就只见回答不见问题。提交成功才回显。
-                Ok(_) => {
-                    services.echo_local_input(&input);
-                    Ok(None)
-                }
+                Ok(_) => Ok(None),
                 Err(error) => Err(refused(error)),
             }
         }
@@ -1330,17 +1387,6 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
             kind: request.kind,
             payload: request.payload,
         }),
-        CodingRuntimeEvent::TurnFinished(completion) => {
-            let reason = match completion {
-                TurnCompletion::Completed { reason, .. }
-                | TurnCompletion::SnapshotUnavailable { reason, .. } => reason,
-            };
-            Some(AgentEvent::TurnComplete {
-                turn: None,
-                reason,
-                provider_failure: None,
-            })
-        }
         CodingRuntimeEvent::CompactionStarted { trigger } => {
             Some(AgentEvent::CompactionStarted { trigger })
         }
