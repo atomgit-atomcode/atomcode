@@ -167,6 +167,7 @@ pub enum Msg<'a> {
     AppliesReload,
     AppliesReprepare,
     AppliesRestart,
+    AppliesNextWebuiStart,
 
     // ── shared widgets (`widget.rs`) ──
     ListEmpty,

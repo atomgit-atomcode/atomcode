@@ -76,7 +76,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>WebUI 界面</b><em>7 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>进阶</span><span>/</span><b>WebUI 界面</b><em>8 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="webui-界面">WebUI 界面</h1>
       <p class="lede">除了终端 TUI，AtomCode 还内置一个<strong>浏览器界面</strong>：在 TUI 里输入 <code>/webui</code> 即可一键启动，在浏览器里聊天、翻看历史会话、增删改模型配置、上传图片，并通过 <code>/sync</code> 让终端与浏览器<strong>实时同步</strong>同一个会话。它复用本机的登录态、模型与会话历史，不需要另外配置。</p>
@@ -122,6 +122,14 @@ atomcode webui --port 13457 --host 127.0.0.1</code></pre>
         <li>默认端口 <code>13457</code> 被占用时（比如已经有一个 <code>/webui</code> 在跑），会自动顺延到下一个空闲端口，以打印出来的链接为准。</li>
         <li>把 webui 安装成桌面应用（Chrome / Edge 的“安装应用”）后，服务没在运行时，打开应用会看到一个引导页，告诉你怎么启动，不再只显示浏览器的“无法访问此网站”。启动后用新打印的链接打开一次即可。</li>
       </ul>
+
+      <h2 id="保存绑定地址和端口">保存绑定地址和端口</h2>
+      <p>在 TUI 的 <code>/config</code> 中搜索「WebUI」，或在 <code>config.toml</code> 中设置：</p>
+      <pre><code>[webui]
+host = "127.0.0.1"
+port = 20000</code></pre>
+      <p>这两项在下次启动 WebUI 时生效。TUI 内已有服务时，先执行 <code>/webui stop</code> 再启动。<code>/webui</code> 和 <code>atomcode webui</code> 的显式参数优先于配置文件。</p>
+      <p>配置中的非零端口不可用时会报错。设为 <code>0</code> 则由系统分配，省略 <code>port</code> 则沿用从 <code>13457</code> 起查找空闲端口的行为。常驻服务安装时记录选定的端口，修改配置后需重新安装才会改变常驻端口。IDE daemon 有独立的监听配置。</p>
 
       <h2 id="界面功能">界面功能</h2>
       <p>浏览器界面把终端里的能力搬到了图形界面上，主要包括：</p>

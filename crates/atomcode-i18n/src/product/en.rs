@@ -1829,6 +1829,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::AppliesAgentReassemble => "after the agent is reassembled".into(),
         Msg::AppliesCapabilityReprepare => "after the capabilities are rebuilt".into(),
         Msg::AppliesNextStartup => "at the next start".into(),
+        Msg::AppliesNextWebuiStart => "at the next WebUI start".into(),
         Msg::NoSuchSettingCli { id } => format!("there is no `{id}`").into(),
         Msg::ConfigFileUnreadable { error } => format!("the config file cannot be read: {error}").into(),
         Msg::SettingValueRejected { value, error } => format!("`{value}` will not do: {error}").into(),

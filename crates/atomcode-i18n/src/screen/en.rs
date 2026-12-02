@@ -153,6 +153,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AppliesReload => "on reload".into(),
         Msg::AppliesReprepare => "on rebuilding capabilities".into(),
         Msg::AppliesRestart => "on restart".into(),
+        Msg::AppliesNextWebuiStart => "next WebUI start".into(),
 
         // ── shared widgets ──
         Msg::ListEmpty => "(empty)".into(),

@@ -76,7 +76,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Web UI</b><em>5 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Web UI</b><em>6 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="web-ui">Web UI</h1>
       <p class="lede">Besides the terminal TUI, AtomCode ships a built-in <strong>browser interface</strong>: type <code>/webui</code> in the TUI to launch it, then chat, browse session history, add/edit/delete model providers, and upload images in the browser — and use <code>/sync</code> to mirror one session <strong>live</strong> between the terminal and the browser. It reuses this machine's login, models, and session history, so there's nothing extra to configure.</p>
@@ -122,6 +122,14 @@ atomcode webui --port 13457 --host 127.0.0.1</code></pre>
         <li>If the default port <code>13457</code> is taken (say a <code>/webui</code> is already running), the next free port is used — go by the printed link.</li>
         <li>With the webui installed as a desktop app (Chrome / Edge “Install app”), opening the app while nothing is running shows a page that says how to start it, instead of the browser's “can't reach this page”. Once started, open the newly printed link once.</li>
       </ul>
+
+      <h2 id="save-the-bind-address-and-port">Save the bind address and port</h2>
+      <p>Search for WebUI in the TUI <code>/config</code> panel, or set these values in <code>config.toml</code>:</p>
+      <pre><code>[webui]
+host = "127.0.0.1"
+port = 20000</code></pre>
+      <p>Changes take effect at the next WebUI start. Use <code>/webui stop</code> first if the TUI server is already running. Explicit options to <code>/webui</code> and <code>atomcode webui</code> override the file.</p>
+      <p>A nonzero port in the config file must be available or startup fails. Set <code>port = 0</code> for an OS-assigned port, or omit it to let WebUI look for an available port starting at <code>13457</code>. A resident service records its port at installation. Reinstall it to change that port. The IDE daemon has separate listener settings.</p>
 
       <h2 id="what-the-interface-offers">What the interface offers</h2>
       <p>The browser UI brings the terminal's capabilities into a graphical interface:</p>

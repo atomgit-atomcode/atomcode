@@ -1763,6 +1763,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::AppliesAgentReassemble => "重装 agent 之后".into(),
         Msg::AppliesCapabilityReprepare => "重载能力之后".into(),
         Msg::AppliesNextStartup => "下次启动".into(),
+        Msg::AppliesNextWebuiStart => "下次启动 WebUI".into(),
         Msg::NoSuchSettingCli { id } => format!("没有 `{id}` 这一项").into(),
         Msg::ConfigFileUnreadable { error } => format!("配置文件读不动:{error}").into(),
         Msg::SettingValueRejected { value, error } => format!("`{value}` 不合适:{error}").into(),

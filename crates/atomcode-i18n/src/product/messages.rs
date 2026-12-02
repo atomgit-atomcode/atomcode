@@ -2354,6 +2354,7 @@ pub enum Msg<'a> {
     AppliesAgentReassemble,
     AppliesCapabilityReprepare,
     AppliesNextStartup,
+    AppliesNextWebuiStart,
     NoSuchSettingCli {
         id: &'a str,
     },

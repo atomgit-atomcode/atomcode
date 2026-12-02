@@ -867,8 +867,8 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
         /// 绑定地址（默认 127.0.0.1；用 0.0.0.0 暴露到局域网/外网，注意仅 token 保护、无 TLS）
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        #[arg(long)]
+        host: Option<String>,
         /// 不自动打开浏览器（脚本/桌面客户端集成场景）；访问 URL 仍会打印
         #[arg(long)]
         no_open: bool,
@@ -2190,9 +2190,14 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     eprint!("{}", atomcode_daemon::webui::NOT_BUILT_HELP);
                     return Ok(1);
                 }
-                let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                let config =
+                    atomcode::webui_relay::load_config(&config_path_for_tel, cli.config.is_some())?;
+                let (host, port) = atomcode::webui_relay::bind_options(&config.webui, host, port);
+                let resident_host = matches!(host.as_str(), "127.0.0.1" | "localhost");
+                let loopback = atomcode::webui_relay::is_loopback(&host);
+                let resident_port = port.requested().unwrap_or(resident_port);
                 if install_service {
-                    if !loopback {
+                    if !resident_host {
                         eprintln!("常驻服务只能绑定本机（127.0.0.1）；暴露到网络请用前台运行的 atomcode webui --host。");
                         return Ok(2);
                     }
@@ -2212,7 +2217,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 // A resident server is already up: open it and leave, so this
                 // terminal can be closed. Exposing to a network is a different
                 // request and still gets a foreground server of its own.
-                if loopback {
+                if resident_host {
                     if let Some(resident) = webui_service::discover(resident_port).await {
                         eprintln!("{}", resident.open(!no_open));
                         if !local && atomcode_config::endpoints::relay_enabled() {

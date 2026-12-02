@@ -625,8 +625,24 @@ impl CompactionConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebuiConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+impl WebuiConfig {
+    fn is_empty(&self) -> bool {
+        self.host.is_none() && self.port.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "WebuiConfig::is_empty")]
+    pub webui: WebuiConfig,
     #[serde(
         default,
         skip_serializing_if = "crate::mode_models::ModeModels::is_empty"
@@ -1227,6 +1243,7 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         let mut cfg = Self {
+            webui: WebuiConfig::default(),
             default_provider: String::new(),
             evaluator_provider: None,
             goal: GoalConfig::default(),
@@ -4202,6 +4219,7 @@ model = "missing-type"
     fn saved_config_roundtrips_datalog() {
         let tmp = std::env::temp_dir().join(format!("atomcode_cfg_rt_{}.toml", std::process::id()));
         let mut cfg = Config {
+            webui: WebuiConfig::default(),
             default_provider: "p".to_string(),
             evaluator_provider: None,
             goal: GoalConfig::default(),

@@ -7094,7 +7094,7 @@ where
         let Some(port) = start_port.checked_add(offset) else {
             break; // 触及 u16 上限
         };
-        let addr = format!("{host}:{port}");
+        let addr = webui_authority(host, port);
         match bind(addr).await {
             Ok(listener) => {
                 let actual = listener.local_addr()?.port();
@@ -7116,7 +7116,7 @@ where
             "no free port after at most {max_tries} attempts from {host}:{start_port}"
         ));
     if try_dynamic {
-        let listener = bind(format!("{host}:0")).await.map_err(|error| {
+        let listener = bind(webui_authority(host, 0)).await.map_err(|error| {
             scan_error.context(format!("failed to bind a system-assigned port: {error}"))
         })?;
         let actual = listener.local_addr()?.port();
@@ -7150,6 +7150,39 @@ fn primary_lan_ipv4() -> Option<String> {
 /// 让 webui 默认错开到 13457，端口与 token 文件一起分离，即可彻底避免
 /// （webui 的访问 URL 是生成的，端口号对用户无感；被占时仍会向上扫描）。
 pub const WEBUI_DEFAULT_PORT: u16 = atomcode_config::distribution::WEBUI_PORT;
+
+fn webui_authority(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Default and command-line launches retain the historical port scan. A port
+/// saved in config is a stable address for bookmarks and reverse proxies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebuiPort {
+    Default,
+    Preferred(u16),
+    Fixed(u16),
+}
+
+impl WebuiPort {
+    pub fn requested(self) -> Option<u16> {
+        match self {
+            Self::Default => None,
+            Self::Preferred(port) | Self::Fixed(port) => Some(port),
+        }
+    }
+
+    fn scan_limit(self) -> u16 {
+        match self {
+            Self::Fixed(_) | Self::Preferred(0) => 1,
+            _ => 100,
+        }
+    }
+}
 
 /// Launch feedback for a frontend. URLs contain credentials; do not log them.
 pub struct WebuiLaunch {
@@ -7197,7 +7230,18 @@ pub async fn launch_webui(
     sync: bool,
     open_browser: bool,
 ) -> WebuiLaunch {
-    let port = requested_port.unwrap_or(WEBUI_DEFAULT_PORT);
+    let port = requested_port.map_or(WebuiPort::Default, WebuiPort::Preferred);
+    launch_webui_with_port(host, port, sync, open_browser).await
+}
+
+/// Launch with an explicit binding policy, including fixed ports from config.
+pub async fn launch_webui_with_port(
+    host: &str,
+    requested_port: WebuiPort,
+    sync: bool,
+    open_browser: bool,
+) -> WebuiLaunch {
+    let port = requested_port.requested().unwrap_or(WEBUI_DEFAULT_PORT);
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
     //    复用时连同其绑定地址一起取出：换绑需先 /webui stop。
     let reuse = {
@@ -7211,15 +7255,23 @@ pub async fn launch_webui(
     };
 
     let (tokens, actual_port, bound_host) = if let Some((tokens, p, h)) = reuse {
+        if matches!(requested_port, WebuiPort::Fixed(port) if port != 0 && (port != p || host != h))
+        {
+            return WebuiLaunch {
+                message: format!("WebUI 已在 {h}:{p} 运行。请先执行 `/webui stop`，再启动以使用配置地址 {host}:{port}。"),
+                qr_url: None,
+                relay_target: None,
+            };
+        }
         (tokens, p, h)
     } else {
         // 2) 预绑定端口：首选 `port`，被占则递增扫描（拿到真实端口）。按请求的 host 绑定。
         let (listener, actual_port) = match bind_scanning_with(
             host,
             port,
-            100,
+            requested_port.scan_limit(),
             cfg!(windows),
-            requested_port.is_none(),
+            requested_port == WebuiPort::Default,
             |addr| tokio::net::TcpListener::bind(addr),
         )
         .await
@@ -7311,24 +7363,20 @@ pub async fn launch_webui(
         None
     };
     // 选择自动打开浏览器 + 主显示用的地址：
-    // - 回环绑定：127.0.0.1。
+    // - 回环绑定：保留绑定地址，IPv6 回环不应被替换成 IPv4。
     // - 通配绑定（0.0.0.0/::）：优先用局域网 IP —— 它在本机和其它设备上都可访问，
     //   契合 `--host 0.0.0.0` 暴露到网络的意图；用 127.0.0.1 只在本机有效、对远端
     //   设备（手机/另一台机器）打开就是连接被拒。探测不到局域网 IP 时才回退 127.0.0.1。
     // - 绑定具体非回环地址（如 Tailscale 100.x）：socket 只监听该地址，必须用它。
-    let open_host: String = if is_loopback_authority(&bound_host) {
-        "127.0.0.1".to_string()
-    } else if let Some(ip) = lan_ip.clone() {
+    let open_host: String = if let Some(ip) = lan_ip {
         ip
     } else if is_wildcard {
         "127.0.0.1".to_string()
     } else {
         bound_host.clone()
     };
-    let local_url = format!(
-        "http://{}:{}/?token={}{}",
-        open_host, actual_port, token, sync_suffix
-    );
+    let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
+    let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
     } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
@@ -7367,7 +7415,7 @@ pub async fn launch_webui(
         qr_url: webui_qr_url(&open_host, local_url),
         relay_target: Some(WebuiRelayTarget {
             port: actual_port,
-            endpoint: format!("http://{open_host}:{actual_port}"),
+            endpoint,
             token,
         }),
     }
@@ -7380,6 +7428,45 @@ fn webui_qr_url(host: &str, url: String) -> Option<String> {
 #[cfg(test)]
 mod webui_qr_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn configured_webui_port_reports_conflict_without_trying_another_port() {
+        for (windows, error) in [(false, None), (true, Some(10013)), (true, Some(10048))] {
+            let port = WebuiPort::Fixed(20000);
+            let mut attempted = Vec::new();
+            let result = bind_scanning_with(
+                "127.0.0.1",
+                20000,
+                port.scan_limit(),
+                windows,
+                false,
+                |addr| {
+                    attempted.push(addr);
+                    std::future::ready(Err(match error {
+                        Some(code) => std::io::Error::from_raw_os_error(code),
+                        None => std::io::Error::from(std::io::ErrorKind::AddrInUse),
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(attempted, ["127.0.0.1:20000"]);
+            assert!(bind_failure_hint(&result.unwrap_err(), windows).contains("--port 0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_webui_zero_requests_a_system_port() {
+        let mode = WebuiPort::Fixed(0);
+        let (_listener, actual_port) =
+            bind_scanning("127.0.0.1", mode.requested().unwrap(), mode.scan_limit())
+                .await
+                .unwrap();
+        assert_ne!(actual_port, 0);
+        assert_eq!(
+            webui_authority("::1", actual_port),
+            format!("[::1]:{actual_port}")
+        );
+    }
 
     #[test]
     fn mobile_qr_requires_an_actual_non_loopback_access_address() {

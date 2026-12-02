@@ -139,6 +139,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AppliesReload => "重新加载".into(),
         Msg::AppliesReprepare => "重建能力".into(),
         Msg::AppliesRestart => "重启后".into(),
+        Msg::AppliesNextWebuiStart => "下次启动 WebUI".into(),
 
         // ── 公共控件 ──
         Msg::ListEmpty => "（空）".into(),
