@@ -618,6 +618,13 @@ async fn probe(
             }
         }
         let exit = process.wait().await?;
+        // Git uses 129 for usage errors, including options unknown to older versions.
+        if exit.code == Some(129) && args.first().is_some_and(|arg| arg == "diff") {
+            return Err("Git rejected the staged diff inspection options. If your Git does not \
+                        support --ita-invisible-in-index, upgrade Git in this execution environment. \
+                        No staging or commit was executed."
+                .into());
+        }
         if !exit.success() && !(allow_missing && exit.code == Some(1)) {
             return Err("Git index inspection failed; no staging or commit was executed".into());
         }
@@ -786,7 +793,7 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
         .filter(|s| !s.is_empty())
         .collect();
     if fields.len() % 2 != 0 {
-        return Err("Unsupported Git index listing".into());
+        return Err("Unsupported Git staged diff format".into());
     }
     let mut lines = Vec::new();
     let mut count = 0usize;
@@ -1239,6 +1246,7 @@ mod probe_tests {
     };
     struct FakeProcess {
         oversized: bool,
+        exit_code: Option<i32>,
         killed: AtomicBool,
     }
     #[async_trait]
@@ -1246,12 +1254,20 @@ mod probe_tests {
         async fn next_chunk(&self) -> Option<Chunk> {
             if self.oversized {
                 Some(Chunk::Stdout(vec![b'x'; LIMIT + 1]))
+            } else if self.exit_code.is_some() {
+                None
             } else {
                 std::future::pending().await
             }
         }
         async fn wait(&self) -> Result<Exit, String> {
-            std::future::pending().await
+            match self.exit_code {
+                Some(code) => Ok(Exit {
+                    code: Some(code),
+                    signal: None,
+                }),
+                None => std::future::pending().await,
+            }
         }
         async fn kill(&self) {
             self.killed.store(true, Ordering::SeqCst);
@@ -1303,10 +1319,30 @@ mod probe_tests {
         }
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn staged_diff_usage_error_suggests_upgrading_git() {
+        let shell = FakeShell(Arc::new(FakeProcess {
+            oversized: false,
+            exit_code: Some(129),
+            killed: AtomicBool::new(false),
+        }));
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let error = probe(
+            &shell,
+            &plan,
+            Path::new("/remote/repo"),
+            &args(&["diff", "--cached", "--ita-invisible-in-index"]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("upgrade Git"), "{error}");
+    }
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn remote_inspection_times_out_and_kills_without_local_fallback() {
         for oversized in [false, true] {
             let process = Arc::new(FakeProcess {
                 oversized,
+                exit_code: None,
                 killed: AtomicBool::new(false),
             });
             let plan = classify("git commit -m fix").unwrap().unwrap();
