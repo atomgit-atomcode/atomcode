@@ -3111,6 +3111,20 @@ impl Host {
         sheet.key(press)
     }
 
+    /// Decline approval request `id`, with no proof of what was drawn: declining
+    /// is never consent. [`crate::ask::Step::Stay`] once it is no longer the one
+    /// waiting.
+    pub(crate) fn decline_approval(&self, id: u64) -> crate::ask::Step {
+        match self.asks.peek() {
+            Some((waiting, asked))
+                if waiting == id && asked.iter().any(crate::ask::Asked::is_tool_approval) =>
+            {
+                crate::ask::Step::Deliver(vec![None; asked.len()])
+            }
+            _ => crate::ask::Step::Stay,
+        }
+    }
+
     pub(crate) fn click_ask(
         &self,
         row: usize,
@@ -10382,6 +10396,28 @@ mod tests {
         assert!(sheet.option_edit().is_none());
         assert_eq!(sheet.edit_key, key);
         assert!(sheet.drafts[0].replacements.iter().all(Option::is_none));
+    }
+
+    /// Declining an approval is never consent, so it does not wait on proof of
+    /// what was drawn: a key that lost its receipt can still say no.
+    #[test]
+    fn an_approval_is_declined_without_a_receipt() {
+        let h = host();
+        let approval = crate::ask::question_for(
+            "request_user_input",
+            &serde_json::json!({"header":"Question", "question":"Allow?", "mode":"single",
+                "options":[{"label":"allow", "description":"Allow once"}],
+                "authorization_required": true}),
+            &[],
+        )
+        .unwrap();
+        let (id, _receiver) = h.asks.push_with_id(approval);
+        h.sync_asking();
+        assert_eq!(h.decline_approval(id + 1), crate::ask::Step::Stay);
+        assert_eq!(
+            h.decline_approval(id),
+            crate::ask::Step::Deliver(vec![None])
+        );
     }
 
     /// A question takes the field's rows without touching what is in it.

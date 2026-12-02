@@ -2901,6 +2901,11 @@ async fn until(s: &Session, text: &str) {
 /// Select the first choice and wait until that selection has been drawn.
 async fn allow_approval(s: &Session) {
     s.term.press(KeyPress::plain(Key::Down));
+    confirm_allow_once(s).await;
+}
+
+/// Wait until "allow once" is drawn selected, then confirm it.
+async fn confirm_allow_once(s: &Session) {
     let highlight = Some(atomcode_tui::Color::role(
         atomcode_tui::theme::Role::PanelSelBg,
     ));
@@ -3076,6 +3081,33 @@ async fn a_risky_call_is_asked_about_on_screen_and_an_allow_lets_it_run() {
     assert!(
         screen.contains("→ 允许一次"),
         "the answer is on the record:\n{screen}"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Browser terminals (ttyd, gotty) and handed-back wheels deliver even a single
+/// arrow as a burst; over an approval it is still the arrow key it was.
+#[tokio::test]
+async fn an_arrow_burst_selects_an_approval_answer() {
+    let dir = scratch("approve-burst");
+    let script = replay(
+        r#"{ text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Done." }"#,
+    );
+    let s = start(asking(&dir, &script)).await;
+    let task = s.open().await;
+
+    s.term.type_line("write it");
+    until(&s, "esc 拒绝").await;
+    s.term.arrows(false, 1);
+    confirm_allow_once(&s).await;
+    s.quiet().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "written",
+        "an approval answered with arrows runs"
     );
 
     task.abort();

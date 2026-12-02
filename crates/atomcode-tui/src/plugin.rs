@@ -2801,13 +2801,13 @@ impl UserInterface for Tui {
                     None => wake.recv().await.unwrap_or(Wake::Closed),
                 },
             };
-            let (woke, input_approval) = match woke {
+            let (woke, input_approval, input_receipt) = match woke {
                 Wake::InputOverApproval(input, receipt) => {
                     let approval =
                         approval_on_screen.and_then(|current| receipt.for_input(&input, current));
-                    (Wake::Input(input), approval)
+                    (Wake::Input(input), approval, Some(receipt))
                 }
-                other => (other, None),
+                other => (other, None, None),
             };
             if matches!(woke, Wake::EdgeScroll) {
                 edge_due = None;
@@ -3282,7 +3282,9 @@ impl UserInterface for Tui {
                         } else {
                             crate::surface::Key::Down
                         });
-                        replay.extend((0..n).map(|_| Wake::Input(Input::Key(key))));
+                        // With the receipt the burst arrived under: an approval
+                        // takes no key it cannot tie to the frame it was drawn in.
+                        replay.extend((0..n).map(|_| input_wake(Input::Key(key), input_receipt)));
                     }
                     stale = true;
                 }
@@ -4079,7 +4081,11 @@ impl UserInterface for Tui {
                             stale = true;
                         }
                         AskKeyRoute::Panel => {
-                            quit = self.answer_question(press, input_approval);
+                            quit = self.answer_question(
+                                press,
+                                input_approval,
+                                input_receipt.map(|receipt| receipt.presentation.id),
+                            );
                             stale = true;
                         }
                     }
@@ -10841,15 +10847,29 @@ impl Tui {
         &self,
         press: crate::surface::KeyPress,
         approval_at_input: Option<crate::ask::PresentedApproval>,
+        approval_seen_at_input: Option<u64>,
     ) -> bool {
         use crate::surface::{Key, Mods};
         let Some((id, page, asked)) = self.host.asks.current_with_id() else {
             return false;
         };
         if asked.is_tool_approval() {
-            if let Some(approval) = approval_at_input.filter(|approval| approval.id == id) {
-                self.deliver_answer(id, self.host.approval_key(approval, press));
-            }
+            let declines = matches!(
+                (press.key, press.mods),
+                (Key::Esc, _) | (Key::Char('c'), Mods::CTRL)
+            );
+            let step = match approval_at_input.filter(|approval| approval.id == id) {
+                Some(approval) => self.host.approval_key(approval, press),
+                // A key that lost its receipt cannot pick or confirm an answer,
+                // but declining is never consent: it is always one key away.
+                // Not when it was pressed over another request, though — that
+                // one was declining something else.
+                None if declines && approval_seen_at_input.is_none_or(|seen| seen == id) => {
+                    self.host.decline_approval(id)
+                }
+                None => crate::ask::Step::Stay,
+            };
+            self.deliver_answer(id, step);
             return false;
         }
         if self.panel_mounted() {
@@ -12945,7 +12965,8 @@ async fn pump_input<S>(
             let sent = if n == 1 && !single_arrow_scroll {
                 forward(event, approval)
             } else {
-                wake.send(Wake::Input(Input::ArrowBurst { up, n })).is_ok()
+                wake.send(input_wake(Input::ArrowBurst { up, n }, approval))
+                    .is_ok()
             };
             if !sent {
                 break;
@@ -18973,7 +18994,7 @@ mod skills_menu_tests {
         for _ in 0..3 {
             assert!(!tui.act(Action::EndOfInput, &tui.client));
         }
-        assert!(!tui.answer_question(crate::surface::KeyPress::ctrl('d'), None));
+        assert!(!tui.answer_question(crate::surface::KeyPress::ctrl('d'), None, None));
         assert!(!tui.team_key(crate::surface::KeyPress::ctrl('d')));
     }
 
@@ -20883,15 +20904,15 @@ mod ask_route_tests {
             }
             let (id, mut answer) = host.asks.push_with_id(approval());
             for key in [Key::Char('1'), Key::Down, Key::Enter] {
-                tui.answer_question(press(key), None);
+                tui.answer_question(press(key), None, None);
             }
             assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
 
             host.sync_asking();
             let (shown, _) = tui.paint((100, 30));
             assert_eq!(shown.unwrap().id, id);
-            tui.answer_question(press(Key::Down), shown);
-            tui.answer_question(press(Key::Enter), shown);
+            tui.answer_question(press(Key::Down), shown, shown.map(|seen| seen.id));
+            tui.answer_question(press(Key::Enter), shown, shown.map(|seen| seen.id));
             assert_eq!(
                 answer.try_recv(),
                 Err(TryRecvError::Empty),
@@ -20903,19 +20924,51 @@ mod ask_route_tests {
             let (next, mut next_answer) = host.asks.push_with_id(approval());
             assert!(host.asks.withdraw(id));
             host.sync_asking();
-            tui.answer_question(press(Key::Enter), selected);
+            tui.answer_question(press(Key::Enter), selected, selected.map(|seen| seen.id));
             assert_eq!(next_answer.try_recv(), Err(TryRecvError::Empty));
 
             let (next_shown, _) = tui.paint((100, 30));
             assert_eq!(next_shown.unwrap().id, next);
-            tui.answer_question(press(Key::Down), next_shown);
+            tui.answer_question(press(Key::Down), next_shown, next_shown.map(|seen| seen.id));
             let (next_selected, _) = tui.paint((100, 30));
-            tui.answer_question(press(Key::Enter), next_selected);
+            tui.answer_question(
+                press(Key::Enter),
+                next_selected,
+                next_selected.map(|seen| seen.id),
+            );
             assert_eq!(
                 next_answer.try_recv(),
                 Ok(Some(crate::ask::Reply::from("allow")))
             );
         }
+    }
+
+    #[test]
+    fn an_approval_declines_without_a_receipt_but_not_over_another_request() {
+        use atomcode_capabilities::tools::approval::APPROVAL_KIND;
+        use tokio::sync::oneshot::error::TryRecvError;
+        let approval = || {
+            crate::ask::question_for(
+                APPROVAL_KIND,
+                &serde_json::json!({"tool": "write_file", "args": r#"{"file_path":"note.txt"}"#}),
+                &[],
+            )
+            .expect("a tool approval")
+        };
+        let (host, tui) = assemble(Headless::new(100, 30));
+        let (old, _old_answer) = host.asks.push_with_id(approval());
+        let (id, mut answer) = host.asks.push_with_id(approval());
+        assert!(host.asks.withdraw(old));
+        host.sync_asking();
+
+        // Pressed over the request it replaced: that Esc was declining that one.
+        tui.answer_question(press(Key::Esc), None, Some(old));
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+        // Picking still needs the frame; saying no does not.
+        tui.answer_question(press(Key::Down), None, None);
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+        tui.answer_question(press(Key::Esc), None, None);
+        assert_eq!(answer.try_recv(), Ok(None));
     }
 
     #[test]
