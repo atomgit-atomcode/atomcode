@@ -172,20 +172,21 @@ section{position:relative;padding:150px var(--pad) 0}
 /* 控制台背后的一团柔光：深色底上托住金属机身，浅色下减弱 */
 .stage::before{content:"";position:absolute;inset:20% 16% 14% 22%;z-index:-1;border-radius:50%;background:radial-gradient(circle,rgba(var(--accent-rgb),.17),rgba(var(--accent-rgb),.05) 45%,transparent 70%);filter:blur(36px);pointer-events:none}
 .light .stage::before{opacity:.55}
-.console{position:absolute;inset:0 -2% 0 6%}
+.console{position:absolute;inset:8% -6% 0 16%}   /* 右移下移，避开左上的模型标签 */
 .console canvas{position:absolute;inset:0;display:block;border-radius:14px}
 .console canvas:focus-visible{outline:2px solid var(--ph);outline-offset:-3px}
 .c3-err[hidden]{display:none}
 .c3-err{position:absolute;inset:0;display:grid;place-items:center;padding:0 18%;text-align:center;font:12px/1.6 var(--mono);color:var(--fg3)}
-.hz-tag{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;padding:8px 11px;border:1px solid var(--line2);border-radius:16px;background:linear-gradient(155deg,rgba(var(--ink-rgb),.065),rgba(var(--ink-rgb),.015));backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:10.5px/1.3 var(--mono);color:var(--fg2);white-space:nowrap}
+.hz-tag{display:flex;align-items:center;gap:10px;width:max-content;max-width:100%;padding:9px 14px;border:1px solid var(--line2);border-radius:18px;background:linear-gradient(155deg,rgba(var(--ink-rgb),.065),rgba(var(--ink-rgb),.015));backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:12.5px/1.3 var(--mono);color:var(--fg2);white-space:nowrap}
 .hz-tag b{width:26px;height:1px;background:var(--line3)}
-.hz-tag img{flex:none;width:16px;height:16px}
+.hz-tag img{flex:none;width:18px;height:18px}
 :root:not(.light) .hz-tag img.mono{filter:invert(1)}   /* 黑色单色图标在深色下反白 */
 .hz-fig,.hz-note,.hz-tags{position:absolute;z-index:2;pointer-events:none}
-.hz-fig{left:0;top:7%}.hz-note{right:0;bottom:1%}
-.hz-tags{display:grid;gap:12px;margin:0;padding:0;list-style:none}
-.hz-models{right:0;top:0;justify-items:end}.hz-tools{left:6%;bottom:1%;justify-items:start}
-.hz-tags>.hz-tag{opacity:.45;transition:opacity .5s,color .5s,border-color .5s}
+/* 控制台沿右上—左下对角线摆放，标签放在空出来的左上、右下两角 */
+.hz-fig{left:0;top:0}.hz-note{right:0;bottom:0}
+.hz-tags{display:grid;gap:14px;margin:0;padding:0;list-style:none}
+.hz-models{left:0;top:62px;justify-items:start}.hz-tools{right:0;bottom:56px;justify-items:end}
+.hz-tags>.hz-tag{opacity:.6;transition:opacity .5s,color .5s,border-color .5s}
 .hz-tags>.on{opacity:1;color:var(--ink);border-color:rgba(var(--accent-rgb),.42)}
 
 /* ==================== §02 能力周期表 ==================== */
@@ -615,8 +616,8 @@ footer nav a:hover{color:var(--ph)}
   .console{position:relative;inset:auto;aspect-ratio:1/.9}
   .hz-fig,.hz-note{display:none}
   .hz-tags{position:static;display:flex;flex-wrap:wrap;justify-content:center;gap:4px}
-  .hz-tag{gap:5px;padding:5px 8px;border-radius:8px;font-size:11px}
-  .hz-tag img{width:13px;height:13px}.hz-tag b{display:none}
+  .hz-tag{gap:6px;padding:6px 10px;border-radius:9px;font-size:12px}
+  .hz-tag img{width:15px;height:15px}.hz-tag b{display:none}
   .hz-tags>.hz-tag{opacity:.72}
   .surf,.d-grid{grid-template-columns:minmax(0,1fr)}
   .sf:hover{transform:none}

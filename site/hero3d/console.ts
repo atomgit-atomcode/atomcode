@@ -3,7 +3,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-type Key = { group: THREE.Group; rest: number; time: number; led: THREE.Mesh; name: string; hover: number };
+type Key = {
+  group: THREE.Group; rest: number; time: number; led: THREE.Mesh; name: string; hover: number;
+  base: THREE.Object3D; ring: THREE.Mesh; echo: string; pitch: number;   // 所在模块 / 敲击波纹 / 屏幕回显 / 音高
+};
+// 屏幕回显：按哪个键，主屏就打出什么
+const ECHO: Record<string, string> = { 内核: 'Rs', 终端: '>_', '21种能力': '21', MIT: 'MIT', 上排点号: '•', 下排点号: '•' };
 
 /* ==================== AtomCode 首屏 3D 控制台 ====================
  * 源自设计交付包（Figma Make Version 30），在官网中做了以下适配：
@@ -61,9 +66,11 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     camera.position.copy(defaultOffset).setLength(distance).add(target);
     controls.target.copy(target);
     // Keep Make's camera direction and adjust framing for the hero column.
-    // 桌面按画布尺寸取 1.0–1.32；手机画布小，沿用设计稿的 1.55 放大构图
-    const side = Math.min(host.clientWidth, host.clientHeight);
-    camera.zoom = side < 480 ? 1.55 : THREE.MathUtils.clamp(side / 470, 1.0, 1.32);
+    // 构图：按「模型占画布宽度的比例」定缩放。桌面四角有标签，窄画布（430px）收小、宽画布（≥720px）放大；
+    // 手机标签在画布外，沿用设计稿的 1.55
+    const phone = window.matchMedia('(max-width:760px), (max-height:500px) and (orientation:landscape)').matches;  // 与页面手机断点一致
+    const fill = 0.034 + 0.012 * THREE.MathUtils.clamp((host.clientWidth - 430) / 290, 0, 1);
+    camera.zoom = phone ? 1.55 : fill * distance * aspect;
     camera.updateProjectionMatrix();
     controls.update();
   }
@@ -229,7 +236,17 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     if (!opaque) outline(group, w * 0.83, d * 0.83, h + 0.003, new THREE.Color(color).lerp(new THREE.Color('white'), 0.65).getStyle());
     text(group, w * 0.79, d * 0.79, h + 0.012, draw);
     const indicator = lamp ?? led(parent, x + w * 0.32, y - 0.2, d / 2 + 0.15, opaque ? '#8fff30' : '#57ddff');
-    const entry = { group, rest: group.position.y, time: -100, led: indicator, name, hover: 0 };
+    // 敲击波纹：键帽顶面一圈光环，按下时向外扩散淡出
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.47, 0.5, 64), new THREE.MeshBasicMaterial({
+      color: new THREE.Color(color).lerp(new THREE.Color('white'), 0.5), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    }));
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = h + 0.03;
+    ring.scale.setScalar(Math.max(w, d));
+    ring.userData.s = Math.max(w, d);
+    ring.visible = false;
+    group.add(ring);
+    const entry = { group, rest: group.position.y, time: -100, led: indicator, name, hover: 0, base: parent, ring, echo: ECHO[name] ?? name, pitch: 1.2 - Math.min(w, d) * 0.12 };
     keys.push(entry);
     shell.userData.key = entry;
     hitTargets.push(shell);
@@ -262,7 +279,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   box(ac, 1.69, 0.045, 1.6, 0, 2.575, 0, glass, 0.16);
   function paintScreenLabel(ctx: CanvasRenderingContext2D, label: string) {
     ctx.shadowColor = '#54ff17'; ctx.shadowBlur = 24;
-    caption(ctx, label, 430, 520, '#8cff24', { weight: 800, strokeWidth: 10 });
+    caption(ctx, label, label.length > 2 ? 330 : 430, 520, '#8cff24', { weight: 800, strokeWidth: 10 });
   }
   const screenSymbols = ['Lp', 'Vf', 'Ud', 'Gl', 'Td', 'Cl', 'Gp', 'Ds', 'Gm', 'Qw', 'Ol', 'Ag', 'Sy', 'Tc', 'Br', 'Cg', 'Mc', 'Sk', 'Vl', 'Qr', 'Ij'];
   const repaintScreen = text(ac, 1.5, 1.45, 2.602, ctx => {
@@ -276,18 +293,23 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   let lastScreenStep = 0;
   let lastScreenPhase = 3;
   let checkUntil = -1, lastChecking = false;   // 自主回路验证通过时，屏幕亮 ✓
+  let echo = '', echoUntil = -1, lastEcho = '';  // 键帽回显
   const symbolAt = (step: number) => step === 0 ? 'Ac' : screenSymbols[(step - 1) % screenSymbols.length];
 
   function updateScreen() {
     const elapsed = performance.now() - screenStartedAt;
     const step = Math.floor(elapsed / screenInterval);
     const phase = step > 0 && !reduceMotion.matches ? Math.min(3, Math.floor((elapsed % screenInterval) / 55)) : 3;
-    const checking = performance.now() / 1000 < checkUntil;
-    if (step === lastScreenStep && phase === lastScreenPhase && checking === lastChecking) return;
+    const t = performance.now() / 1000;
+    const checking = t < checkUntil;
+    const echoing = !checking && t < echoUntil ? echo : '';
+    if (step === lastScreenStep && phase === lastScreenPhase && checking === lastChecking && echoing === lastEcho) return;
     lastScreenStep = step;
     lastScreenPhase = phase;
     lastChecking = checking;
+    lastEcho = echoing;
     if (checking) { repaintScreen(ctx => paintScreenLabel(ctx, '✓')); return; }
+    if (echoing) { repaintScreen(ctx => paintScreenLabel(ctx, echoing)); return; }
     const next = symbolAt(step);
     repaintScreen(ctx => {
       if (phase === 3) {
@@ -413,6 +435,15 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   let hovered: Key | undefined;
   const homes = modules.map(g => g.position.clone());   // 各模块合体时的位置，拆解时沿中心向外散开
   if (!still) modules.forEach((g, i) => { g.position.y = 2.8 + i * 0.35; });  // 首帧前先悬空，避免闪一下合体态
+  // 按压曲线：50ms 快速触底 → 停 60ms → 阻尼弹簧回弹（略微冲过静止位，像真实轴体）
+  const pressDepth = (e: number) => {
+    const D = 0.16;
+    if (e < 0 || e > 0.7) return 0;
+    if (e < 0.05) return D * (1 - Math.pow(1 - e / 0.05, 2));
+    if (e < 0.11) return D;
+    const r = e - 0.11;
+    return D * Math.exp(-11 * r) * Math.cos(24 * r);
+  };
   const easeOutBack = (k: number) => 1 + 2.70158 * Math.pow(k - 1, 3) + 1.70158 * Math.pow(k - 1, 2);
   const fine = window.matchMedia('(hover:hover) and (pointer:fine)').matches;
   if (fine && !still) {
@@ -432,7 +463,38 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     raycaster.setFromCamera(pointer, camera);
     return raycaster.intersectObjects(hitTargets, false)[0]?.object.userData.key as Key | undefined;
   }
-  function press(entry: Key) { entry.time = now(); canvas.setAttribute('aria-label', zh ? `${entry.name} 已按下。拖动旋转，双击空白恢复构图。` : `${entry.name} pressed. Drag to rotate, double-click empty space to reset.`); }
+  /* ==================== 敲击音效（WebAudio 合成，无音频文件；仅用户亲手点击时发声） ==================== */
+  let audio: AudioContext | undefined;
+  function clack(pitch: number) {
+    try {
+      audio ??= new AudioContext();
+      const a = audio, t0 = a.currentTime;
+      const tick = (at: number, gain: number, freq: number) => {
+        // 轴体咔嗒：一小段衰减噪声过带通
+        const len = Math.floor(0.025 * a.sampleRate), buf = a.createBuffer(1, len, a.sampleRate), ch = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 4);
+        const src = a.createBufferSource(), bp = a.createBiquadFilter(), g = a.createGain();
+        src.buffer = buf; bp.type = 'bandpass'; bp.frequency.value = freq; bp.Q.value = 1.4; g.gain.value = gain;
+        src.connect(bp).connect(g).connect(a.destination); src.start(at);
+      };
+      tick(t0, 0.22, 3400 * pitch);          // 按下
+      tick(t0 + 0.1, 0.09, 4200 * pitch);    // 回弹
+      // 触底的「咚」
+      const o = a.createOscillator(), g = a.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(180 * pitch, t0);
+      o.frequency.exponentialRampToValueAtTime(70, t0 + 0.08);
+      g.gain.setValueAtTime(0.16, t0);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.1);
+      o.connect(g).connect(a.destination); o.start(t0); o.stop(t0 + 0.11);
+    } catch { /* 无音频环境静默 */ }
+  }
+  // 敲一下：动画 + 屏幕回显（自主回路也走这里，但不发声）
+  function strike(entry: Key, t: number, hold = 0.9) {
+    entry.time = t;
+    echo = entry.echo; echoUntil = t + hold;
+  }
+  function press(entry: Key) { strike(entry, now()); clack(entry.pitch); canvas.setAttribute('aria-label', zh ? `${entry.name} 已按下。拖动旋转，双击空白恢复构图。` : `${entry.name} pressed. Drag to rotate, double-click empty space to reset.`); }
   function pointerDown(event: PointerEvent) {
     lastUser = now(); loopIdx = loopSeq.length;
     touches++;
@@ -502,7 +564,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
       if (loopIdx >= loopSeq.length && t >= loopNext && t - lastUser > 6 && t - assembleAt > 1.6) { loopAt = t; loopIdx = 0; }
       while (loopIdx < loopSeq.length && t >= loopAt + loopIdx * loopStep) {
         const entry = keys.find(k => k.name === loopSeq[loopIdx]);
-        if (entry) entry.time = t;
+        if (entry) strike(entry, t, loopStep);
         if (++loopIdx === loopSeq.length) { checkUntil = t + 0.35 + 1.4; loopNext = t + 7.5; }
       }
     }
@@ -524,13 +586,26 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     // 数据灯条：回路进行中流光
     const looping = t - loopAt < loopSeq.length * loopStep + 0.4;
     stripMat.emissiveIntensity = looping ? 2.1 + 3 * Math.abs(Math.sin((t - loopAt) * 9)) : 2.1;
+    const dips = new Map<THREE.Object3D, number>();
     for (const entry of keys) {
       const elapsed = t - entry.time;
+      const depth = pressDepth(elapsed);
       entry.hover += ((entry === hovered ? 1 : 0) - entry.hover) * 0.18;
-      entry.group.position.y = entry.rest + explode * 0.55 + entry.hover * 0.06
-        - (elapsed < 0.42 ? 0.115 * Math.pow(Math.sin(Math.PI * elapsed / 0.42), 2) : 0);
+      entry.group.position.y = entry.rest + explode * 0.55 + entry.hover * 0.06 * (1 - Math.min(1, Math.abs(depth) * 8)) - depth;
+      if (depth > 0) dips.set(entry.base, Math.max(dips.get(entry.base) ?? 0, depth));
+      // 波纹
+      const ring = entry.ring, mat = ring.material as THREE.MeshBasicMaterial;
+      ring.visible = !still && elapsed >= 0 && elapsed < 0.55;
+      if (ring.visible) {
+        const k = elapsed / 0.55;
+        ring.scale.setScalar(ring.userData.s);
+        ring.scale.multiplyScalar(1 + k * 0.9);
+        mat.opacity = 0.85 * Math.pow(1 - k, 2);
+      }
       (entry.led.material as THREE.MeshStandardMaterial).emissiveIntensity = elapsed < 0.65 ? 3.5 + 7 * Math.max(0, 1 - elapsed / 0.65) : 3.5;
     }
+    // 敲击力传到底座：整个模块轻微下沉
+    dips.forEach((d, base) => { base.position.y -= d * 0.22; });
     controls.update();
     renderer.render(scene, camera);
   };
