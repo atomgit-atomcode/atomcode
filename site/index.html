@@ -188,6 +188,8 @@ section{position:relative;padding:150px var(--pad) 0}
 .hz-models{left:0;top:62px;justify-items:start}.hz-tools{right:0;bottom:56px;justify-items:end}
 .hz-tags>.hz-tag{opacity:.6;transition:opacity .5s,color .5s,border-color .5s}
 .hz-tags>.on{opacity:1;color:var(--ink);border-color:rgba(var(--accent-rgb),.42)}
+/* 窄双栏（画布 <480px）：去掉注释标签，集成标签沉到底部，给小键盘让位 */
+@media (min-width:961px) and (max-width:1320px){.hz-note{display:none}.hz-tools{bottom:0}}
 
 /* ==================== §02 能力周期表 ==================== */
 .pt{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:28px;max-width:1360px;margin:0 auto;align-items:start}

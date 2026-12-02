@@ -69,7 +69,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     // 构图：按「模型占画布宽度的比例」定缩放。桌面四角有标签，窄画布（430px）收小、宽画布（≥720px）放大；
     // 手机标签在画布外，沿用设计稿的 1.55
     const phone = window.matchMedia('(max-width:760px), (max-height:500px) and (orientation:landscape)').matches;  // 与页面手机断点一致
-    const fill = 0.034 + 0.012 * THREE.MathUtils.clamp((host.clientWidth - 430) / 290, 0, 1);
+    const fill = 0.037 + 0.012 * THREE.MathUtils.clamp((host.clientWidth - 430) / 290, 0, 1);
     camera.zoom = phone ? 1.55 : fill * distance * aspect;
     camera.updateProjectionMatrix();
     controls.update();
