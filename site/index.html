@@ -162,33 +162,31 @@ section{position:relative;padding:150px var(--pad) 0}
 .mini-ins .cp:hover{background:rgba(var(--accent-rgb),.08)}
 .h-meta{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:40px;font:11.5px var(--mono);color:var(--fg3)}
 .h-meta b{color:var(--fg2);font-weight:500}
-/* 元素卡 + 原子轨道 */
-.stage{position:relative;aspect-ratio:1;width:100%;max-width:640px;justify-self:center;display:grid;place-items:center}
-.orbits{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:1}
-.orbits ellipse{fill:none;stroke:rgba(var(--ink-rgb),.12);stroke-width:1}
-.orbits ellipse.o1{stroke-dasharray:2 6}
-.orbit-models{display:contents}
-.orbit-integrations{position:absolute;inset:auto 0 5%;z-index:3;display:flex;justify-content:center;gap:6px}
-.orbit-integrations span{padding:3px 7px;border:1px solid var(--line2);border-radius:6px;background:var(--bg2);color:var(--fg2);font:11px/1.4 var(--mono);white-space:nowrap}
-.chip{position:absolute;left:50%;top:50%;display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 11px;border:1px solid rgba(var(--ink-rgb),.16);border-radius:8px;background:rgba(16,19,16,.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:11.5px var(--mono);color:var(--ink);white-space:nowrap;transform:var(--orbit-position);opacity:var(--orbit-opacity,1);z-index:var(--orbit-layer,1);will-change:transform,opacity;pointer-events:none}
-.light .chip{background:rgba(var(--overlay-rgb),.8)}
-.chip i{width:6px;height:6px;border-radius:50%;background:var(--s-model);box-shadow:0 0 8px var(--s-model)}
-.elem-wrap{position:relative;z-index:2;width:min(400px,62%);aspect-ratio:1;perspective:900px}
-.elem-glow{position:absolute;inset:18%;border-radius:50%;background:radial-gradient(circle,var(--ph) 0,var(--ph2) 35%,var(--ph3) 62%,transparent 72%);filter:blur(48px);opacity:.75;animation:breathe 6s ease-in-out infinite;z-index:-1}
+/* 3D 机械控制台 + 模型标签（设计交付包），three.js 场景在 assets/console3d.js */
+.runner{display:grid;width:56px;margin:0 0 18px;pointer-events:none}
+.runner img{grid-area:1/1;display:block;width:100%;height:auto;animation:runner .36s steps(1,end) infinite}
+.runner img+img{opacity:0;animation-delay:-.18s}
+@keyframes runner{0%{opacity:1}50%{opacity:0}}
 @keyframes breathe{50%{opacity:.5;transform:scale(1.08)}}
-.elem{position:absolute;inset:0;border-radius:22px;border:1px solid rgba(var(--ink-rgb),.2);background:linear-gradient(160deg,rgba(255,255,255,.09),rgba(255,255,255,.015) 45%,rgba(255,255,255,.04));backdrop-filter:blur(22px) saturate(1.2);-webkit-backdrop-filter:blur(22px) saturate(1.2);box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 40px 90px rgba(0,0,0,.55);overflow:hidden;transition:transform .5s var(--ease);will-change:transform}
-.elem .glare{position:absolute;inset:0;background:radial-gradient(380px circle at var(--gx,30%) var(--gy,20%),rgba(255,255,255,.14),transparent 45%);pointer-events:none}
-.e-c{position:absolute;font:12px/1.35 var(--mono);color:var(--ink)}
-.e-c small{display:block;font-size:9.5px;color:rgba(var(--ink-rgb),.5);letter-spacing:.06em;text-transform:uppercase}
-.e-tl{left:22px;top:18px}.e-tl b{font:500 30px/1 var(--mono);letter-spacing:-.03em}
-.e-tr{right:22px;top:20px;text-align:right}
-.e-bl{left:22px;bottom:18px}.e-br{right:22px;bottom:18px;text-align:right}
-/* 背光巨型符号：深色剪影 + 背后的光 */
-.e-sym{position:absolute;left:50%;top:47%;transform:translate(-50%,-50%);font:700 clamp(96px,13vw,190px)/1 var(--mono);letter-spacing:-.08em;color:var(--bg);-webkit-text-stroke:1px rgba(var(--ink-rgb),.18);text-shadow:0 0 1px rgba(var(--accent-rgb),.4)}
-.e-name{position:absolute;left:0;right:0;top:72%;text-align:center;font:500 15px var(--mono);color:var(--ink);letter-spacing:.02em}
-.elem-note{position:absolute;z-index:3;font:10.5px var(--mono);color:var(--fg3);display:flex;align-items:center;gap:8px;white-space:nowrap}
-.elem-note::before{content:"";width:26px;height:1px;background:var(--line3)}
-.en1{left:2%;top:16%}.en2{right:0;bottom:14%;flex-direction:row-reverse}
+.stage{position:relative;width:100%;max-width:720px;height:clamp(560px,72vh,780px);justify-self:center;isolation:isolate}
+/* 控制台背后的一团柔光：深色底上托住金属机身，浅色下减弱 */
+.stage::before{content:"";position:absolute;inset:20% 16% 14% 22%;z-index:-1;border-radius:50%;background:radial-gradient(circle,rgba(var(--accent-rgb),.17),rgba(var(--accent-rgb),.05) 45%,transparent 70%);filter:blur(36px);pointer-events:none}
+.light .stage::before{opacity:.55}
+.console{position:absolute;inset:0 -2% 0 6%}
+.console canvas{position:absolute;inset:0;display:block;border-radius:14px}
+.console canvas:focus-visible{outline:2px solid var(--ph);outline-offset:-3px}
+.c3-err[hidden]{display:none}
+.c3-err{position:absolute;inset:0;display:grid;place-items:center;padding:0 18%;text-align:center;font:12px/1.6 var(--mono);color:var(--fg3)}
+.hz-tag{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;padding:8px 11px;border:1px solid var(--line2);border-radius:16px;background:linear-gradient(155deg,rgba(var(--ink-rgb),.065),rgba(var(--ink-rgb),.015));backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:10.5px/1.3 var(--mono);color:var(--fg2);white-space:nowrap}
+.hz-tag b{width:26px;height:1px;background:var(--line3)}
+.hz-tag img{flex:none;width:16px;height:16px}
+:root:not(.light) .hz-tag img.mono{filter:invert(1)}   /* 黑色单色图标在深色下反白 */
+.hz-fig,.hz-note,.hz-tags{position:absolute;z-index:2;pointer-events:none}
+.hz-fig{left:0;top:7%}.hz-note{right:0;bottom:1%}
+.hz-tags{display:grid;gap:12px;margin:0;padding:0;list-style:none}
+.hz-models{right:0;top:0;justify-items:end}.hz-tools{left:6%;bottom:1%;justify-items:start}
+.hz-tags>.hz-tag{opacity:.45;transition:opacity .5s,color .5s,border-color .5s}
+.hz-tags>.on{opacity:1;color:var(--ink);border-color:rgba(var(--accent-rgb),.42)}
 
 /* ==================== §02 能力周期表 ==================== */
 .pt{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:28px;max-width:1360px;margin:0 auto;align-items:start}
@@ -578,7 +576,7 @@ footer nav a:hover{color:var(--ph)}
 }
 @media (max-width:960px){
   .hero{grid-template-columns:minmax(0,1fr);gap:10px;padding-top:96px}
-  .stage{max-width:380px}
+  .stage{max-width:640px;height:clamp(420px,72vw,600px)}
   .syn{grid-template-columns:minmax(0,1fr);grid-template-areas:"controls" "route"}
 }
 @media (max-width:760px),(max-height:500px) and (orientation:landscape){
@@ -604,21 +602,15 @@ footer nav a:hover{color:var(--ph)}
   .h-sub{margin:15px 0 20px;font-size:15px;line-height:1.65}
   .hero-actions{display:flex;flex-wrap:wrap;gap:8px}
   .hero-actions .btn{flex:0 1 auto;min-height:44px;padding:0 14px}
-  .hero .prompt,.hero .prompt-note,.hero .mini-ins,.hero .h-meta,.elem-note{display:none}
-  .stage{--label-space:80px;order:0;max-width:296px;padding-bottom:var(--label-space)}
-  .elem{border-radius:14px;box-shadow:0 16px 38px rgba(0,0,0,.30)}
-  .elem-glow{filter:blur(25px)}
-  .e-c{font-size:10px}.e-c small{font-size:8px}
-  .e-tl,.e-tr{top:10px}.e-bl,.e-br{bottom:10px}
-  .e-tl,.e-bl{left:10px}.e-tr,.e-br{right:10px}
-  .e-tl b{font-size:20px}
-  .e-sym{font-size:clamp(62px,17vw,93px)}
-  .orbits{inset:0 0 auto;height:calc(100% - var(--label-space))}
-  .orbit-models{position:absolute;inset:auto 0 28px;z-index:3;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
-  .chip{position:static;justify-content:center;height:23px;padding:0 4px;font-size:9.5px;gap:4px;transform:none;opacity:1;will-change:auto}
-  .chip i{flex:none}
-  .orbit-integrations{bottom:0}
-  .orbit-integrations span{font-size:10px}
+  .hero .prompt,.hero .prompt-note,.hero .mini-ins,.hero .h-meta{display:none}
+  .runner{width:44px;margin-bottom:12px}
+  .stage{max-width:460px;height:auto;display:grid;gap:6px}
+  .console{position:relative;inset:auto;aspect-ratio:1/.9}
+  .hz-fig,.hz-note{display:none}
+  .hz-tags{position:static;display:flex;flex-wrap:wrap;justify-content:center;gap:4px}
+  .hz-tag{gap:5px;padding:5px 8px;border-radius:8px;font-size:11px}
+  .hz-tag img{width:13px;height:13px}.hz-tag b{display:none}
+  .hz-tags>.hz-tag{opacity:.72}
   .surf,.d-grid{grid-template-columns:minmax(0,1fr)}
   .sf:hover{transform:none}
   .sf-b{order:-1;padding:16px}
@@ -717,8 +709,7 @@ footer nav a:hover{color:var(--ph)}
 }
 /* 手机：功能性小字不低于 11px（封面里的示意代码保持原样） */
 @media (max-width:760px),(max-height:500px) and (orientation:landscape){
-  .e-c small,.det-card .k,.cell .k,.op small{font-size:11px}
-  .chip{font-size:11px}
+  .det-card .k,.cell .k,.op small{font-size:11px}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
@@ -797,6 +788,7 @@ footer nav a:hover{color:var(--ph)}
 <section class="hero" id="top" tabindex="-1" data-s="top" data-n="§01">
   <div class="h-floor" aria-hidden="true"></div>
   <div class="h-copy">
+    <div class="runner" aria-hidden="true"><img src="assets/hero/runner-1.svg" width="60" height="60" alt=""><img src="assets/hero/runner-2.svg" width="60" height="60" alt=""></div>
     <p class="tag"><i></i><span data-i="tag">开源 · 多模型 · Rust 构建 · MIT</span></p>
     <h1 data-i="h1">终端里的 AI<br>编程智能体<span class="dim">每一步都自我验证</span></h1>
     <p class="h-sub" data-i="sub">读、改、跑、验，像化学反应一样<b>可控、可逆、可复现</b>。接入 OpenAI 兼容模型，用 <code>/undo</code> 回退对话，或用 <code>/rewind</code> 恢复 Git 工作区中的代码。</p>
@@ -819,25 +811,22 @@ footer nav a:hover{color:var(--ph)}
     </div>
     <div class="h-meta"><span><b>8</b> <span data-i="m1">图谱工具</span></span><span><b>7+</b> <span data-i="m2">模型提供商</span></span><span><b>/undo</b> <span data-i="mUndo">回退对话</span></span><span><b>MIT</b> <span data-i="m3">开源</span></span></div>
   </div>
-  <div class="stage" id="stage">
-    <svg class="orbits" id="orbits" aria-hidden="true"></svg>
-    <div class="elem-wrap">
-      <div class="elem-glow"></div>
-      <div class="elem" id="elem">
-        <div class="e-c e-tl"><b>21</b><small data-i="e1">种能力</small></div>
-        <div class="e-c e-tr">5.2.8<small data-i="e2">版本</small></div>
-        <div class="e-sym" aria-hidden="true">Ac</div>
-        <div class="e-name">AtomCode</div>
-        <div class="e-c e-bl">[Rs] 4g⁸<small data-i="e3">内核配置</small></div>
-        <div class="e-c e-br">MIT<small data-i="e4">开源协议</small></div>
-        <i class="glare"></i>
-      </div>
-    </div>
-    <div class="orbit-models" id="orbitModels"></div>
-    <div class="orbit-integrations"><span>SiliconFlow</span><span>Ollama · local</span><span>MCP</span></div>
-    <span class="elem-note en1" data-i="en1">FIG.01 · 元素 Ac</span>
-    <span class="elem-note en2" data-i="en2">多模型绕核运转</span>
-  </div>
+  <figure class="stage" id="stage">
+    <figcaption class="hz-tag hz-fig"><b></b><span data-i="en1">FIG.01 · 元素 Ac</span></figcaption>
+    <div class="console" id="console3d"><p class="c3-err" id="c3Err" hidden data-i="c3err">无法启动 3D 预览，请开启浏览器硬件加速后刷新页面。</p></div>
+    <ul class="hz-tags hz-models">
+      <li class="hz-tag"><img src="assets/hero/glm.svg" width="16" height="16" alt=""><b></b>GLM-5.3-Flash</li>
+      <li class="hz-tag on"><img src="assets/hero/deepseek.svg" width="16" height="16" alt=""><b></b>DeepSeek-v4.1-Flash</li>
+      <li class="hz-tag"><img src="assets/hero/minimax.svg" width="16" height="16" alt=""><b></b>MiniMax-M3.1-Flash</li>
+      <li class="hz-tag"><img src="assets/hero/qwen.svg" width="16" height="16" alt=""><b></b>Qwen-3.8-27B</li>
+    </ul>
+    <ul class="hz-tags hz-tools">
+      <li class="hz-tag"><img src="assets/hero/siliconflow.svg" width="16" height="16" alt=""><b></b>SiliconFlow</li>
+      <li class="hz-tag on"><img class="mono" src="assets/hero/ollama.svg" width="16" height="16" alt=""><b></b>Ollama · local</li>
+      <li class="hz-tag"><img class="mono" src="assets/hero/mcp.svg" width="16" height="16" alt=""><b></b>MCP</li>
+    </ul>
+    <span class="hz-tag hz-note"><span data-i="en2">多模型绕核运转</span><b></b></span>
+  </figure>
 </section>
 
 
@@ -1067,6 +1056,7 @@ footer nav a:hover{color:var(--ph)}
   </form>
 </dialog>
 
+<script src="assets/console3d.js" defer></script>
 <script>
 (()=>{'use strict';
 /* ==================== 工具函数 ==================== */
@@ -1161,7 +1151,7 @@ const T={
  demoLabel:'Input preview · Install AtomCode to run it in your terminal',
  mUndo:'roll back conversation',copyClose:'Close',
  m1:'graph tools',m2:'providers',m3:'open source',
- e1:'capabilities',e2:'version',e3:'core config',e4:'license',en1:'FIG.01 · element Ac',en2:'models orbit one core',
+ en1:'FIG.01 · element Ac',en2:'models orbit one core',c3err:'Could not start the 3D preview. Enable hardware acceleration and reload.',
  't.eb':'§03 · Periodic table of capabilities','t.h':'21 elements<span class="dim"> make one coding agent</span>',
  't.hd':'Hover or use arrow keys to explore','t.hp':'Click to lock · live demo on the right · ⌘K to jump by symbol',
  d1:'Series',d2:'Period · Group',
@@ -1183,39 +1173,22 @@ const MLIST=[
   'Deepseek-v4.1-Flash',
   'Minimax-M3.1-Flash',
 ];
-const ORB=[{r:.44,k:.61,phi:-20,sp:.00016},{r:.40,k:.42,phi:28,sp:-.00021},{r:.5,k:.16,phi:4,sp:.00012}];
-const stage=$('#stage'),orbSvg=$('#orbits'),orbitModels=$('#orbitModels');
-const chips=MLIST.map((n,i)=>{const c=document.createElement('span');c.className='chip';c.innerHTML=`<i></i>${esc(n)}`;orbitModels.append(c);return {el:c,a:i*2*Math.PI/MLIST.length}});
-let SW=0,CH=0;
-function layoutOrb(){
-  SW=stage.clientWidth;CH=$('.elem-wrap').offsetWidth/2;const c=SW/2;
-  orbSvg.setAttribute('viewBox',`0 0 ${SW} ${SW}`);
-  orbSvg.innerHTML=ORB.map((o,i)=>`<ellipse class="o${i}" cx="${c}" cy="${c}" rx="${o.r*SW}" ry="${o.r*SW*o.k}" transform="rotate(${o.phi} ${c} ${c})"/>`).join('');
+/* ==================== §01 3D 机械控制台 ==================== */
+// three.js 场景由 assets/console3d.js（defer）提供，DOMContentLoaded 时它已执行完
+const stage=$('#stage');
+let c3=null;
+function bootConsole(){
+  if(c3)return;
+  try{
+    if(!window.AtomConsole)throw new Error('console3d.js 未加载');
+    c3=AtomConsole.create($('#console3d'),{light:document.documentElement.classList.contains('light'),zh:lang==='zh'});
+  }catch(e){$('#c3Err').hidden=false;console.error('AtomCode 3D',e)}
 }
-function orbFrame(now){
-  if(narrow())return;
-  chips.forEach(ch=>{
-    const o=ORB[0],a=ch.a+now*o.sp,R=o.r*SW;
-    const x0=Math.cos(a)*R,y0=Math.sin(a)*R*o.k,ph=o.phi*Math.PI/180;
-    const x=x0*Math.cos(ph)-y0*Math.sin(ph),y=x0*Math.sin(ph)+y0*Math.cos(ph);
-    const d=(Math.sin(a)+1)/2;                     // 0=远（在卡片后）1=近（在卡片前）
-    ch.el.style.setProperty('--orbit-position',`translate(-50%,-50%) translate(${x.toFixed(1)}px,${y.toFixed(1)}px) scale(${(.78+d*.32).toFixed(3)})`);
-    // 在卡片前方穿过时淡成虚影，不遮挡 Ac 字样
-    const over=Math.sin(a)>0&&Math.abs(x)<CH*.72&&Math.abs(y)<CH*.55;
-    ch.el.style.setProperty('--orbit-opacity',over?'.12':(.3+d*.7).toFixed(2));
-    ch.el.style.setProperty('--orbit-layer',Math.sin(a)>0?3:1);
-  });
-}
+if(document.readyState==='loading')addEventListener('DOMContentLoaded',bootConsole);else bootConsole();
+// 模型 / 集成标签轮流点亮
+const hzGroups=$$('.hz-tags').map(g=>({items:[...g.children],i:[...g.children].findIndex(li=>li.classList.contains('on'))}));
 watch(stage);
-// 3D 倾斜 + 高光
-const elem=$('#elem');
-if(fine&&!reduce){
-  const hero=$('#top');
-  track(hero,e=>{const r=elem.getBoundingClientRect(),x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
-    elem.style.transform=`rotateX(${clamp((.5-y)*14,-14,14).toFixed(2)}deg) rotateY(${clamp((x-.5)*16,-16,16).toFixed(2)}deg)`;
-    elem.style.setProperty('--gx',(x*100).toFixed(1)+'%');elem.style.setProperty('--gy',(y*100).toFixed(1)+'%')});
-  hero.addEventListener('pointerleave',()=>elem.style.transform='');
-}
+if(!reduce)setInterval(()=>{if(!isVis(stage))return;hzGroups.forEach(g=>{g.items[g.i].classList.remove('on');g.i=(g.i+1)%g.items.length;g.items[g.i].classList.add('on')})},2000);
 
 /* ==================== §01 光束输入框 ==================== */
 const PDEMO=[
@@ -1754,6 +1727,7 @@ function renderTheme(){
 function applyTheme(light){
   document.documentElement.classList.toggle('light',light);
   renderTheme();buildCovers();
+  if(c3)c3.setTheme(light);
 }
 themeBtn.onclick=()=>{
   const light=!document.documentElement.classList.contains('light');
@@ -1765,6 +1739,7 @@ function applyLang(){
   document.documentElement.lang=zh?'zh-CN':'en';
   $$('[data-i]:not(.pal-list li)').forEach(el=>{const k=el.dataset.i;el.innerHTML=zh?ZH[k]:(T[k]??ZH[k])});
   $('#langBtn').textContent=zh?'EN':'中';
+  if(c3)c3.setLang(zh);
   $('#langBtn').setAttribute('aria-label',zh?'Switch to English':'切换到中文');
   pal.setAttribute('aria-label',zh?'命令面板':'Command palette');
   palIn.setAttribute('aria-label',zh?'搜索命令':'Search commands');
@@ -1804,7 +1779,7 @@ function onScroll(){
   });
 }
 addEventListener('scroll',onScroll,{passive:true});
-let rzT;addEventListener('resize',()=>{clearTimeout(rzT);rzT=setTimeout(()=>{layoutOrb();if(reduce)orbFrame(0);rxLayout();rxScroll();buildCovers();wmLayout()},120)});
+let rzT;addEventListener('resize',()=>{clearTimeout(rzT);rzT=setTimeout(()=>{rxLayout();rxScroll();buildCovers();wmLayout()},120)});
 
 /* ==================== 入场 / 磁吸 / 手电筒 / 光标 ==================== */
 const rvIO=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');rvIO.unobserve(e.target)}}),{rootMargin:'0px 0px -8% 0px'});
@@ -1861,10 +1836,9 @@ else{(function wmLoop(t){if(isVis(wmWrap))wmFrame(t);requestAnimationFrame(wmLoo
 if(document.fonts)document.fonts.ready.then(wmLayout);
 
 /* ==================== 启动 ==================== */
-layoutOrb();applyLang();buildCovers();tuiNext();
+applyLang();buildCovers();tuiNext();
 if(document.fonts)document.fonts.ready.then(buildWord);
 
-if(reduce)orbFrame(0);else(function loop(now){if(isVis(stage))orbFrame(now);requestAnimationFrame(loop)})(0);
 })();
 </script>
 </body>
