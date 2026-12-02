@@ -235,9 +235,11 @@ impl Tool for SearchReplaceTool {
         .await
         {
             Ok(Ok(edits)) => {
+                // Show at most 8 diffs, and stop judging after 32 files so a
+                // tree of mostly sensitive matches costs no more than that.
                 let sensitive = super::SensitivePaths::of(&self.dirs);
                 let mut shown = 0;
-                for edit in &edits {
+                for edit in edits.iter().take(32) {
                     if shown == 8 || ctx.progress.file_edit_budget(&edit.path, "").is_none() {
                         break;
                     }

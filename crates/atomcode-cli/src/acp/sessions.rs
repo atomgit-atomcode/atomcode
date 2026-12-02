@@ -226,7 +226,12 @@ pub fn next_message_id(msg_ids: &AtomicU64) -> String {
 /// wrong. A leading path (`/usr/bin/x …`) is NOT command-shaped (its first
 /// token contains a `/`) and still titles normally.
 pub fn derive_title(text: &str) -> Option<String> {
-    let first_line = text.lines().next().unwrap_or_default();
+    // Title from what the person typed, not from a file they attached.
+    let typed = without_embedded_context(text);
+    let first_line = typed
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
     if looks_like_slash_command(first_line) {
         return None;
     }
@@ -243,6 +248,23 @@ pub fn derive_title(text: &str) -> Option<String> {
         .collect();
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `text` without the blocks [`crate::acp::dispatch::embedded_text`] inlined.
+fn without_embedded_context(text: &str) -> String {
+    const OPEN: &str = "<context ref=\"";
+    const CLOSE: &str = "\n</context>";
+    let mut typed = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        typed.push_str(&rest[..start]);
+        rest = match rest[start..].find(CLOSE) {
+            Some(end) => &rest[start + end + CLOSE.len()..],
+            None => "",
+        };
+    }
+    typed.push_str(rest);
+    typed
 }
 
 /// Whether `first_line` is a slash-command invocation (`/word` or `/word args`)
@@ -1142,6 +1164,20 @@ mod tests {
         assert_eq!(
             derive_title("/123 numbers").as_deref(),
             Some("/123 numbers")
+        );
+    }
+
+    #[test]
+    fn derive_title_skips_attached_files() {
+        let file = crate::acp::dispatch::embedded_text("file:///p/main.py", "import os\n");
+        assert_eq!(
+            derive_title(&format!("{file}fix the import")).as_deref(),
+            Some("fix the import")
+        );
+        assert_eq!(
+            derive_title(&file),
+            None,
+            "an attachment alone never titles"
         );
     }
 

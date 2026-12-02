@@ -27,16 +27,16 @@ use agent_client_protocol::schema::v2::{
     DeleteSessionRequest, DeleteSessionResponse, IdleStateUpdate, ImageContent as V2ImageContent,
     Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpServer, MediaType, MessageId,
-    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptImageCapabilities,
-    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse, RunningStateUpdate,
-    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigBoolean,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionDeleteCapabilities, SessionId, SessionInfo,
-    SessionInfoUpdate, SessionListCursor, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StateUpdate, StopReason, TextContent, ToolCallContent,
-    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind, UpdateSessionNotification, UsageUpdate,
-    UserMessage,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptEmbeddedContextCapabilities,
+    PromptImageCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest,
+    ResumeSessionResponse, RunningStateUpdate, SessionAdditionalDirectoriesCapabilities,
+    SessionCapabilities, SessionConfigBoolean, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
+    SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionDeleteCapabilities, SessionId, SessionInfo, SessionInfoUpdate, SessionListCursor,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
+    StopReason, TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
+    UpdateSessionNotification, UsageUpdate, UserMessage,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, RequestCancellation,
@@ -67,13 +67,17 @@ fn implementation_info() -> Implementation {
 }
 
 /// v2 capabilities: the baseline session surface (new/list/resume/close/prompt/
-/// cancel/update) plus prompt image support, `session/delete`,
+/// cancel/update) plus prompt image and embedded-context support, `session/delete`,
 /// `additionalDirectories` on session lifecycle requests, and MCP `http`
 /// transport.
 fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new().session(
         SessionCapabilities::new()
-            .prompt(PromptCapabilities::new().image(PromptImageCapabilities::new()))
+            .prompt(
+                PromptCapabilities::new()
+                    .image(PromptImageCapabilities::new())
+                    .embedded_context(PromptEmbeddedContextCapabilities::new()),
+            )
             .delete(SessionDeleteCapabilities::new())
             .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
             .mcp(McpCapabilities::new().http(McpHttpCapabilities::new())),
@@ -1215,7 +1219,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
 ///
 /// Mirrors the v1 [`crate::acp::dispatch::prompt_text`]: `ResourceLink`
 /// (baseline) is rendered as an inline `[resource: …]` marker so the reference
-/// survives into the kernel prompt instead of being silently dropped.
+/// survives into the kernel prompt instead of being silently dropped, and an
+/// embedded `Resource` is inlined the same way v1 inlines it.
 fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
     let mut text = String::new();
     let mut images = Vec::new();
@@ -1233,6 +1238,29 @@ fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
             }
             ContentBlock::ResourceLink(link) => {
                 text.push_str(&format!("[resource: {} ({})]", link.name, link.uri));
+            }
+            ContentBlock::Resource(embedded) => {
+                use crate::acp::dispatch::{embedded_blob_marker, embedded_text};
+                use agent_client_protocol::schema::v2::EmbeddedResourceResource as Embedded;
+                match &embedded.resource {
+                    Embedded::TextResourceContents(t) => {
+                        text.push_str(&embedded_text(&t.uri, &t.text));
+                    }
+                    Embedded::BlobResourceContents(b) => {
+                        let mime = b.mime_type.as_ref().map(ToString::to_string);
+                        match mime.as_deref() {
+                            Some(mime) if mime.starts_with("image/") => {
+                                let (media_type, data) =
+                                    atomcode_capabilities::image_normalize::normalize_image_base64(
+                                        mime, &b.blob,
+                                    );
+                                images.push(ImageContent { media_type, data });
+                            }
+                            mime => text.push_str(&embedded_blob_marker(&b.uri, mime)),
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -1880,11 +1908,38 @@ mod tests {
     }
 
     #[test]
+    fn v2_prompt_inlines_embedded_resources() {
+        let uri = "file:///home/user/project/main.py";
+        let req: PromptRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "acp-test",
+            "prompt": [
+                {"type": "text", "text": "fix this"},
+                {"type": "resource", "resource": {"uri": uri, "text": "print('unsaved')"}},
+                {"type": "resource", "resource": {
+                    "uri": "file:///p/data.bin", "blob": "AAAA",
+                    "mimeType": "application/octet-stream"
+                }},
+            ],
+        }))
+        .unwrap();
+        let (text, images) = prompt_text_v2(&req);
+        assert_eq!(
+            text,
+            format!(
+                "fix this\n<context ref=\"{uri}\">\nprint('unsaved')\n</context>\n\
+                 [resource: file:///p/data.bin (application/octet-stream, not included)]"
+            )
+        );
+        assert!(images.is_empty());
+    }
+
+    #[test]
     fn v2_capabilities_only_advertise_implemented_surfaces() {
-        // The v2 `initialize` response must advertise only what this agent
-        // implements: the baseline session surface, prompt image support,
-        // `session/delete`, `additionalDirectories`, and MCP `http` transport. It
-        // must NOT advertise auth (empty authMethods), MCP `sse` (no SSE transport
+        // The v2 base capabilities must advertise only what this agent
+        // implements: the baseline session surface, prompt image and
+        // embedded-context support, `session/delete`, `additionalDirectories`,
+        // and MCP `http` transport. The base set carries no auth (`initialize`
+        // adds auth methods only with a login handler), MCP `sse` (no SSE transport
         // in the capabilities MCP layer), or any client-side fs/terminal surface
         // (dropped from v2, not implemented).
         let caps = agent_capabilities();
@@ -1893,6 +1948,10 @@ mod tests {
         assert!(
             session.get("prompt").is_some(),
             "prompt capability advertised"
+        );
+        assert!(
+            session["prompt"].get("embeddedContext").is_some(),
+            "embedded context advertised: {json}"
         );
         assert!(
             session.get("delete").is_some(),

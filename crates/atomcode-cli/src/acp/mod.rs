@@ -98,13 +98,13 @@ pub(crate) fn require_engine(
 
 /// The v1 capabilities advertised in `initialize`: the baseline session surface
 /// (`list`/`delete`/`close`/`resume`/`additionalDirectories`), prompt image
-/// support, `load_session`, and MCP `http` transport. Must stay in lock-step
+/// and embedded-context support, `load_session`, and MCP `http` transport. Must stay in lock-step
 /// with what the v1 chain actually implements. Authentication is added to
 /// these capabilities when a login handler is configured.
 fn v1_agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
-        .prompt_capabilities(PromptCapabilities::new().image(true))
+        .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
         .mcp_capabilities(McpCapabilities::new().http(true))
         .session_capabilities(
             SessionCapabilities::new()
@@ -728,18 +728,23 @@ mod tests {
 
     #[test]
     fn v1_capabilities_only_advertise_implemented_surfaces() {
-        // The v1 `initialize` response advertises only what the v1 chain
-        // implements: `load_session`, prompt image support, MCP `http` transport,
-        // and the baseline session surface (`list`/`delete`/`close`/`resume`/
-        // `additionalDirectories`). It must NOT advertise auth (empty
-        // authMethods → no authenticate/logout), MCP `sse` (no SSE transport in
-        // the capabilities MCP layer), or any client-side fs/terminal surface.
+        // The v1 base capabilities advertise only what the v1 chain implements:
+        // `load_session`, prompt image and embedded-context support, MCP `http`
+        // transport, and the baseline session surface (`list`/`delete`/`close`/
+        // `resume`/`additionalDirectories`). The base set carries no auth:
+        // `initialize` adds logout only when a login handler is configured. It
+        // must NOT advertise MCP `sse` (no SSE transport in the capabilities MCP
+        // layer) or any client-side fs/terminal surface.
         let caps = v1_agent_capabilities();
         let json = serde_json::to_value(&caps).unwrap();
         assert_eq!(json["loadSession"], true, "load_session advertised");
         assert_eq!(
             json["promptCapabilities"]["image"], true,
             "image advertised"
+        );
+        assert_eq!(
+            json["promptCapabilities"]["embeddedContext"], true,
+            "embedded context advertised"
         );
         let session = json.get("sessionCapabilities").expect("session present");
         assert!(session.get("list").is_some(), "list advertised");

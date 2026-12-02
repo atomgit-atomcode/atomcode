@@ -371,10 +371,12 @@ pub(super) fn replay_entries_to_v1_updates_at(
 /// `ResourceLink` (a protocol-baseline block every agent MUST support) is
 /// rendered as an inline `[resource: …]` marker so the reference survives into
 /// the kernel prompt — the model can then read the resource with its own tools
-/// instead of the link being silently dropped. Audio and embedded `Resource`
-/// blocks are gated by prompt capabilities we do not advertise, so a
-/// conforming client never sends them here; they stay ignored (but still mark
-/// the prompt as attachment-bearing).
+/// instead of the link being silently dropped. An embedded `Resource` (an
+/// `@`-mentioned file, with the editor's current text) is inlined through
+/// [`embedded_text`]; an embedded image goes with the other images. Audio is
+/// gated by a prompt capability we do not advertise, so a conforming client
+/// never sends it; it stays ignored (but still marks the prompt as
+/// attachment-bearing).
 pub fn prompt_text(req: &PromptRequest) -> (String, Vec<ImageContent>, bool) {
     let mut text = String::new();
     let mut images = Vec::new();
@@ -396,8 +398,28 @@ pub fn prompt_text(req: &PromptRequest) -> (String, Vec<ImageContent>, bool) {
                 text.push_str(&format!("[resource: {} ({})]", link.name, link.uri));
                 has_attachments = true;
             }
+            ContentBlock::Resource(embedded) => {
+                use agent_client_protocol::schema::v1::EmbeddedResourceResource as Embedded;
+                match &embedded.resource {
+                    Embedded::TextResourceContents(t) => {
+                        text.push_str(&embedded_text(&t.uri, &t.text));
+                    }
+                    Embedded::BlobResourceContents(b) => match b.mime_type.as_deref() {
+                        Some(mime) if mime.starts_with("image/") => {
+                            let (media_type, data) =
+                                atomcode_capabilities::image_normalize::normalize_image_base64(
+                                    mime, &b.blob,
+                                );
+                            images.push(ImageContent { media_type, data });
+                        }
+                        mime => text.push_str(&embedded_blob_marker(&b.uri, mime)),
+                    },
+                    _ => {}
+                }
+                has_attachments = true;
+            }
             _ => {
-                // Audio / embedded Resource / future variants: capability-gated
+                // Audio / future variants: capability-gated
                 // away for conforming clients, but their presence still means
                 // the prompt is not a bare text command.
                 has_attachments = true;
@@ -405,6 +427,33 @@ pub fn prompt_text(req: &PromptRequest) -> (String, Vec<ImageContent>, bool) {
         }
     }
     (text, images, has_attachments)
+}
+
+/// Largest embedded text inlined into one prompt per resource. Beyond it the
+/// model gets the head and is pointed at the resource to read the rest.
+const MAX_EMBEDDED_TEXT_BYTES: usize = 256 * 1024;
+
+/// An embedded text resource as the model sees it: the client's current text
+/// of `uri`, which may differ from the file on disk (unsaved edits).
+pub(crate) fn embedded_text(uri: &str, text: &str) -> String {
+    let cut = text.floor_char_boundary(text.len().min(MAX_EMBEDDED_TEXT_BYTES));
+    let note = if cut < text.len() {
+        format!("\n[truncated after {cut} bytes; read {uri} for the rest]")
+    } else {
+        String::new()
+    };
+    format!(
+        "\n<context ref=\"{uri}\">\n{}{note}\n</context>\n",
+        &text[..cut]
+    )
+}
+
+/// A binary embedded resource that is not an image keeps only its reference.
+pub(crate) fn embedded_blob_marker(uri: &str, mime: Option<&str>) -> String {
+    format!(
+        "[resource: {uri} ({}, not included)]",
+        mime.unwrap_or("binary")
+    )
 }
 
 /// Drive one `session/prompt` turn to completion.
@@ -1014,6 +1063,53 @@ mod tests {
             !has_attachments,
             "pure text prompts stay eligible for local slash handling"
         );
+    }
+
+    #[test]
+    fn prompt_text_inlines_embedded_resources() {
+        use agent_client_protocol::schema::v1::{
+            BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
+            PromptRequest, TextContent, TextResourceContents,
+        };
+        let uri = "file:///home/user/project/main.py";
+        let req = PromptRequest::new(
+            SessionId::new("acp-test"),
+            vec![
+                ContentBlock::Text(TextContent::new("fix this")),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+                        "print('unsaved')",
+                        uri,
+                    )),
+                )),
+                ContentBlock::Resource(EmbeddedResource::new(
+                    EmbeddedResourceResource::BlobResourceContents(
+                        BlobResourceContents::new("AAAA", "file:///p/data.bin")
+                            .mime_type("application/octet-stream"),
+                    ),
+                )),
+            ],
+        );
+        let (text, images, has_attachments) = prompt_text(&req);
+        assert_eq!(
+            text,
+            format!(
+                "fix this\n<context ref=\"{uri}\">\nprint('unsaved')\n</context>\n\
+                 [resource: file:///p/data.bin (application/octet-stream, not included)]"
+            )
+        );
+        assert!(images.is_empty());
+        assert!(has_attachments);
+    }
+
+    #[test]
+    fn embedded_text_is_bounded_on_a_char_boundary() {
+        let text = "é".repeat(MAX_EMBEDDED_TEXT_BYTES);
+        let rendered = embedded_text("file:///big.txt", &text);
+        assert!(rendered.len() < MAX_EMBEDDED_TEXT_BYTES + 200);
+        assert!(rendered.contains(&format!(
+            "[truncated after {MAX_EMBEDDED_TEXT_BYTES} bytes; read file:///big.txt for the rest]"
+        )));
     }
 
     #[test]
