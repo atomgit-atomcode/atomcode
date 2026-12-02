@@ -651,7 +651,7 @@ fn preview_path(path: &str) -> String {
     serde_json::to_string(&short).unwrap_or_default()
 }
 
-/// Snapshot the exact staged blob IDs/modes, HEAD, and (for bulk staging) the
+/// Snapshot HEAD, staged paths with their object IDs/modes, and (for bulk staging) the
 /// candidate path list. No index mutation, refresh, diff contents or Git hooks.
 pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Option<Review>, String> {
     let mut broad = matches!(plan.operation, Operation::Commit);
@@ -755,7 +755,7 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
         true,
     )
     .await?;
-    let index = probe(
+    let staged_diff = probe(
         shell,
         plan,
         cwd,
@@ -770,25 +770,21 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
             "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
+            "--ita-invisible-in-index",
         ]),
         false,
     )
     .await?;
     let mut snapshot = inspected_git_dir;
     snapshot.extend(head);
-    snapshot.extend(
-        probe(
-            shell,
-            plan,
-            cwd,
-            &args(&["ls-files", "--stage", "-z"]),
-            false,
-        )
-        .await?,
-    );
+    // HEAD and the raw staged diff identify the proposed tree without listing
+    // unchanged index entries. Use the whole diff, including paths omitted from the summary.
     snapshot.push(0);
-    snapshot.extend(&index);
-    let fields: Vec<_> = index.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    snapshot.extend(&staged_diff);
+    let fields: Vec<_> = staged_diff
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
     if fields.len() % 2 != 0 {
         return Err("Unsupported Git index listing".into());
     }
@@ -1089,6 +1085,77 @@ mod tests {
             .unwrap();
         assert!(after.summary.contains("child"), "{}", after.summary);
         assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn one_staged_change_in_an_index_larger_than_the_probe_limit_is_reviewable() {
+        use std::io::{Seek, Write};
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("changed.txt"), "baseline").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let blob = Command::new("git")
+            .current_dir(root.path())
+            .args(["rev-parse", ":changed.txt"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let padding = "x".repeat(180);
+        let mut entries = tempfile::tempfile().unwrap();
+        for n in 0..10_000 {
+            writeln!(entries, "100644 {}\t{padding}-{n}.txt", blob.trim()).unwrap();
+        }
+        entries.rewind().unwrap();
+        let populated = Command::new("git")
+            .current_dir(root.path())
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::from(entries))
+            .output()
+            .unwrap();
+        assert!(populated.status.success(), "{:?}", populated.stderr);
+        git(
+            root.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                "baseline",
+            ],
+        );
+        std::fs::write(root.path().join("changed.txt"), "updated").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let listing = Command::new("git")
+            .current_dir(root.path())
+            .args(["ls-files", "--stage", "-z"])
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(listing.stdout.len() > LIMIT);
+
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let review = inspect(&crate::world::LocalShell, &plan, root.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            review.summary.contains("1 staged entries"),
+            "{}",
+            review.summary
+        );
+        assert!(
+            review.summary.ends_with("M \"changed.txt\""),
+            "{}",
+            review.summary
+        );
     }
 
     #[tokio::test]
