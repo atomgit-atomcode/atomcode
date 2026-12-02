@@ -307,9 +307,9 @@
   </a>
   <nav class="hdr-nav" id="hdrNav">
     <a href="index.html#surf" data-i18n="nav.features">产品</a>
-    <a href="docs/zh/index.html" data-i18n="nav.docs">文档</a>
+    <a href="docs/zh/index.html" data-doc="index" data-i18n="nav.docs">文档</a>
     <a href="skillhub/index.html" data-i18n="nav.plugins">SkillHub</a>
-    <a href="docs/zh/changelog.html" data-i18n="nav.install">更新日志</a>
+    <a href="docs/zh/changelog.html" data-doc="changelog" data-i18n="nav.install">更新日志</a>
     <a class="active" href="/referral.html" data-i18n="nav.referral">邀请推荐</a>
     <a class="nav-cp" href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener">
       <span data-i18n="nav.codingplan">Coding Plan</span>
@@ -329,9 +329,9 @@
 <!-- mobile drawer -->
 <nav class="mb-drawer" id="mbDrawer" aria-label="移动端导航" data-i18n-aria-label="mobile.nav.label">
   <a href="index.html#surf" data-i18n="nav.features">产品</a>
-  <a href="docs/zh/index.html" data-i18n="nav.docs">文档</a>
+  <a href="docs/zh/index.html" data-doc="index" data-i18n="nav.docs">文档</a>
   <a href="skillhub/index.html" data-i18n="nav.plugins">SkillHub</a>
-  <a href="docs/zh/changelog.html" data-i18n="nav.install">更新日志</a>
+  <a href="docs/zh/changelog.html" data-doc="changelog" data-i18n="nav.install">更新日志</a>
   <a class="active" href="/referral.html" data-i18n="nav.referral">邀请推荐</a>
   <a class="cp" href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener">
     <span data-i18n="nav.codingplan">Coding Plan</span>
@@ -572,6 +572,7 @@ const T = {
 function t(key) { const item = T[key]; return item ? (item[LANG] || item.zh || key) : key; }
 function applyI18n() {
   document.documentElement.lang = LANG === 'zh' ? 'zh-CN' : 'en';
+  document.querySelectorAll('[data-doc]').forEach(el => { el.href = `docs/${LANG}/${el.dataset.doc}.html`; });
   document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
   document.querySelectorAll('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); });

@@ -14,12 +14,12 @@ const ECHO: Record<string, string> = { 内核: 'Rs', 终端: '>_', '21种能力'
  * 源自设计交付包（Figma Make Version 30），在官网中做了以下适配：
  *   - 深色 / 浅色两套曝光与环境光，setTheme() 实时切换
  *   - 滚轮不缩放（避免劫持整页滚动），触屏保留竖向滚动，仅横向拖动旋转
- *   - 离屏或标签页隐藏时停止渲染；prefers-reduced-motion 下屏幕不做故障动画
+ *   - 离屏或标签页隐藏时停止渲染；prefers-reduced-motion 下按需重绘静态场景
  *   - 中英文无障碍标签 setLang()
  *   - 动效：入场组装、空闲自主回路（键帽依次按下→屏幕 ✓）、指针视差与呼吸、悬停抬起、滚动拆解 setExplode()
  * 由 build.mjs 打包为 ../assets/console3d.js（IIFE，含 three.js），页面双击即开。
  */
-type Opts = { light?: boolean; zh?: boolean };
+type Opts = { light?: boolean; zh?: boolean; onAvailabilityChange?: (available: boolean) => void };
 export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   let zh = opts.zh !== false;
   const scene = new THREE.Scene();
@@ -32,24 +32,30 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   host.appendChild(renderer.domElement);
-  const coarse = window.matchMedia('(pointer:coarse)').matches;
+  const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let still = motionPreference.matches;
+  let contextAvailable = true;
   const ariaIdle = () => zh
     ? 'AtomCode 三维机械控制台。拖动或按方向键旋转，加减号缩放，双击空白或按 R 恢复构图，点击键帽按压。'
     : 'AtomCode 3D mechanical console. Drag or use arrow keys to rotate, +/- to zoom, double-click empty space or press R to reset, click a keycap to press it.';
   renderer.domElement.setAttribute('aria-label', ariaIdle());
   renderer.domElement.setAttribute('role', 'img');
   renderer.domElement.tabIndex = 0;
-  renderer.domElement.style.touchAction = coarse ? 'pan-y' : 'none';
   renderer.domElement.style.cursor = 'grab';
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const room = new RoomEnvironment();
-  const environment = pmrem.fromScene(room, 0.04);
+  let pmrem = new THREE.PMREMGenerator(renderer);
+  function makeEnvironment() {
+    const room = new RoomEnvironment();
+    try { return pmrem.fromScene(room, 0.04); }
+    finally { room.dispose(); }
+  }
+  let environment = makeEnvironment();
   scene.environment = environment.texture;
   scene.environmentIntensity = lightingScale;
-  room.dispose();
   const camera = new THREE.PerspectiveCamera(29, host.clientWidth / host.clientHeight, 0.1, 100);
   const controls = new OrbitControls(camera, renderer.domElement);
-  controls.enableDamping = true;
+  // OrbitControls disables touch scrolling when it connects, including on hybrid devices.
+  renderer.domElement.style.touchAction = 'pan-y';
+  controls.enableDamping = !still;
   controls.dampingFactor = 0.085;
   controls.enablePan = false;
   controls.minPolarAngle = 0.14;
@@ -289,7 +295,6 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   });
   const screenStartedAt = performance.now();
   const screenInterval = 2000;
-  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let lastScreenStep = 0;
   let lastScreenPhase = 3;
   let checkUntil = -1, lastChecking = false;   // 自主回路验证通过时，屏幕亮 ✓
@@ -299,7 +304,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   function updateScreen() {
     const elapsed = performance.now() - screenStartedAt;
     const step = Math.floor(elapsed / screenInterval);
-    const phase = step > 0 && !reduceMotion.matches ? Math.min(3, Math.floor((elapsed % screenInterval) / 55)) : 3;
+    const phase = step > 0 ? Math.min(3, Math.floor((elapsed % screenInterval) / 55)) : 3;
     const t = performance.now() / 1000;
     const checking = t < checkUntil;
     const echoing = !checking && t < echoUntil ? echo : '';
@@ -423,7 +428,6 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
 
   /* ==================== 动效：组装 · 自主回路 · 视差 · 滚动拆解 ==================== */
   const modules = [ac, terminal, blue, ability, status, numbers, mit];  // 组装顺序：屏幕先落，再向外扩散
-  const still = reduceMotion.matches;
   let assembleAt = still ? -100 : Infinity;     // 第一次真正渲染时开始组装
   let explode = 0, explodeTarget = 0;           // 0=合体 1=爆炸图（随页面滚出逐渐拆开）
   const tilt = { x: 0, y: 0, tx: 0, ty: 0 };
@@ -446,12 +450,12 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   };
   const easeOutBack = (k: number) => 1 + 2.70158 * Math.pow(k - 1, 3) + 1.70158 * Math.pow(k - 1, 2);
   const fine = window.matchMedia('(hover:hover) and (pointer:fine)').matches;
-  if (fine && !still) {
-    window.addEventListener('pointermove', e => {
-      tilt.ty = (e.clientX / window.innerWidth - 0.5) * 0.24;
-      tilt.tx = (e.clientY / window.innerHeight - 0.5) * 0.1;
-    }, { passive: true });
+  function pointerTilt(e: PointerEvent) {
+    if (still) return;
+    tilt.ty = (e.clientX / window.innerWidth - 0.5) * 0.24;
+    tilt.tx = (e.clientY / window.innerHeight - 0.5) * 0.1;
   }
+  if (fine) window.addEventListener('pointermove', pointerTilt, { passive: true });
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let down = { x: 0, y: 0, time: 0 }, moved = false, lastTap = 0, touches = 0;
@@ -494,7 +498,16 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     entry.time = t;
     echo = entry.echo; echoUntil = t + hold;
   }
-  function press(entry: Key) { strike(entry, now()); clack(entry.pitch); canvas.setAttribute('aria-label', zh ? `${entry.name} 已按下。拖动旋转，双击空白恢复构图。` : `${entry.name} pressed. Drag to rotate, double-click empty space to reset.`); }
+  function press(entry: Key) {
+    if (still) {
+      repaintScreen(ctx => paintScreenLabel(ctx, entry.echo));
+      render();
+    } else {
+      strike(entry, now());
+    }
+    clack(entry.pitch);
+    canvas.setAttribute('aria-label', zh ? `${entry.name} 已按下。拖动旋转，双击空白恢复构图。` : `${entry.name} pressed. Drag to rotate, double-click empty space to reset.`);
+  }
   function pointerDown(event: PointerEvent) {
     lastUser = now(); loopIdx = loopSeq.length;
     touches++;
@@ -528,6 +541,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
       spherical.phi = THREE.MathUtils.clamp(spherical.phi + tilt, controls.minPolarAngle, controls.maxPolarAngle);
       camera.position.setFromSpherical(spherical).add(target);
     }
+    if (still) controls.update();
   }
   canvas.addEventListener('pointerdown', pointerDown);
   canvas.addEventListener('pointermove', pointerMove);
@@ -540,20 +554,23 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     camera.aspect = host.clientWidth / host.clientHeight;
     camera.updateProjectionMatrix();
     reset();
-    renderer.render(scene, camera);
+    render();
   });
   resize.observe(host);
   reset();
-  renderer.render(scene, camera);
   /* ==================== 主题 ==================== */
   // 深色底上金属更容易过曝发灰，压低曝光与环境光；浅色沿用设计稿参数
   function setTheme(light: boolean) {
     renderer.toneMappingExposure = light ? 1.05 : 0.98;
     scene.environmentIntensity = light ? lightingScale : lightingScale * 0.82;
     rim.intensity = (light ? 3 : 3.6) * lightingScale;
-    renderer.render(scene, camera);
+    render();
+  }
+  function render() {
+    if (contextAvailable) renderer.render(scene, camera);
   }
   setTheme(!!opts.light);
+  controls.addEventListener('change', () => { if (still) render(); });
   /* ==================== 渲染循环：离屏 / 隐藏时暂停 ==================== */
   let onScreen = true;
   const frame = () => {
@@ -607,9 +624,57 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     // 敲击力传到底座：整个模块轻微下沉
     dips.forEach((d, base) => { base.position.y -= d * 0.22; });
     controls.update();
-    renderer.render(scene, camera);
+    render();
   };
-  const sync = () => renderer.setAnimationLoop(onScreen && !document.hidden ? frame : null);
+  const sync = () => renderer.setAnimationLoop(contextAvailable && !still && onScreen && !document.hidden ? frame : null);
+  function changeMotion(event: MediaQueryListEvent) {
+    still = event.matches;
+    controls.enableDamping = !still;
+    if (still) {
+      assembleAt = -100;
+      explode = explodeTarget = 0;
+      tilt.x = tilt.y = tilt.tx = tilt.ty = 0;
+      loopAt = checkUntil = echoUntil = -100;
+      loopIdx = loopSeq.length;
+      for (const entry of keys) {
+        entry.time = -100;
+        entry.hover = 0;
+        entry.group.position.y = entry.rest;
+        entry.ring.visible = false;
+        (entry.led.material as THREE.MeshStandardMaterial).emissiveIntensity = 3.5;
+      }
+      modules.forEach((g, i) => { g.position.copy(homes[i]); g.rotation.z = 0; });
+      model.rotation.set(0, 0, 0);
+      model.position.y = 0;
+      stripMat.emissiveIntensity = 2.1;
+      repaintScreen(ctx => paintScreenLabel(ctx, 'Ac'));
+      lastScreenStep = -1;
+      render();
+    }
+    sync();
+  }
+  function contextLost(event: Event) {
+    event.preventDefault();
+    contextAvailable = false;
+    sync();
+    opts.onAvailabilityChange?.(false);
+  }
+  function contextRestored() {
+    try {
+      environment.dispose();
+      pmrem.dispose();
+      pmrem = new THREE.PMREMGenerator(renderer);
+      environment = makeEnvironment();
+      scene.environment = environment.texture;
+      renderer.render(scene, camera);
+      contextAvailable = true;
+      sync();
+      opts.onAvailabilityChange?.(true);
+    } catch (error) { console.warn('AtomCode 3D', error); }
+  }
+  motionPreference.addEventListener('change', changeMotion);
+  canvas.addEventListener('webglcontextlost', contextLost);
+  canvas.addEventListener('webglcontextrestored', contextRestored);
   const seen = new IntersectionObserver(entries => { onScreen = entries[0].isIntersecting; sync(); });
   seen.observe(host);
   document.addEventListener('visibilitychange', sync);
@@ -618,6 +683,10 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     renderer.setAnimationLoop(null);
     seen.disconnect();
     document.removeEventListener('visibilitychange', sync);
+    window.removeEventListener('pointermove', pointerTilt);
+    motionPreference.removeEventListener('change', changeMotion);
+    canvas.removeEventListener('webglcontextlost', contextLost);
+    canvas.removeEventListener('webglcontextrestored', contextRestored);
     resize.disconnect();
     controls.dispose();
     scene.traverse(object => {
