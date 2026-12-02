@@ -14,15 +14,21 @@ import termios
 import time
 
 
+def terminal_text(output):
+    # Terminals may wrap links in OSC 8 and reposition text with CSI.
+    plain = re.sub(rb'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]', b'', output)
+    return b' '.join(plain.split())
+
+
 def wait_text(fd, child, expected, timeout=90):
     deadline = time.monotonic() + timeout
     output = bytearray()
     while time.monotonic() < deadline and child.poll() is None:
         if select.select([fd], [], [], 0.2)[0]:
             output.extend(os.read(fd, 65536))
-            if expected.encode() in output:
+            if expected.encode() in terminal_text(output):
                 return
-    screen = re.sub(rb'\x1b\[[0-9;?<>]*[a-zA-Z]', b' ', bytes(output))
+    screen = terminal_text(output)
     raise AssertionError(f'{expected!r} did not appear: {screen[-2000:]!r}')
 
 
