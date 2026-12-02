@@ -230,7 +230,9 @@ pub fn register_coding_tools_with_vision(
     reg.register(Arc::new(
         WriteFileTool::default().with_file_diffs(sensitive.clone()),
     ));
-    reg.register(Arc::new(EditFileTool::default()));
+    reg.register(Arc::new(
+        EditFileTool::default().with_file_diffs(sensitive.clone()),
+    ));
     reg.register(Arc::new(ListDirTool::new(dirs.clone())));
     reg.register(Arc::new(OpenFileTool::default()));
     reg.register(Arc::new(git_status::GitStatusTool));

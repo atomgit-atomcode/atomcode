@@ -161,7 +161,10 @@ impl Plugin for FsToolsPlugin {
                     WriteFileTool::default()
                         .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
                 ),
-                Arc::new(EditFileTool::default()),
+                Arc::new(
+                    EditFileTool::default()
+                        .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
+                ),
                 Arc::new(ListDirTool::new((*dirs).clone())),
             ],
         )?;

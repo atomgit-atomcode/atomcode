@@ -73,7 +73,10 @@ impl Plugin for FsWorldToolsPlugin {
                 WriteFileTool::with_world(fs.clone())
                     .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
             ),
-            Arc::new(EditFileTool::with_world(fs.clone())),
+            Arc::new(
+                EditFileTool::with_world(fs.clone())
+                    .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
+            ),
             Arc::new(ListDirTool::with_world(fs.clone(), dirs.clone())),
             // Same family, same argument. Its own doc says routing through the
             // world is why it waited for `walk` — "a fenced or read-only world

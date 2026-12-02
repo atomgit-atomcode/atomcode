@@ -235,8 +235,17 @@ impl Tool for SearchReplaceTool {
         .await
         {
             Ok(Ok(edits)) => {
-                for edit in edits.iter().take(8) {
-                    ctx.progress.report_file_edit(&edit.path, &edit.before, &edit.after);
+                let sensitive = super::SensitivePaths::of(&self.dirs);
+                let mut shown = 0;
+                for edit in &edits {
+                    if shown == 8 || ctx.progress.file_edit_budget(&edit.path, "").is_none() {
+                        break;
+                    }
+                    let raw = edit.path.to_string_lossy();
+                    if sensitive.allows_file_diff(&edit.path, &raw, &ctx.working_dir, &*self.world).await {
+                        ctx.progress.report_file_edit(&edit.path, &edit.before, &edit.after);
+                        shown += 1;
+                    }
                 }
                 edits.iter()
                     .map(|edit| format!("  {} ({} replacements)", crate::pathnorm::to_display(&edit.path), edit.count))
@@ -1161,6 +1170,32 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[tokio::test]
+    async fn file_diffs_never_carry_a_sensitive_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::write(root.join("key.pem"), "foo").unwrap();
+        std::fs::write(root.join("a.txt"), "foo").unwrap();
+        let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = edits.clone();
+        let mut context = ctx(&root);
+        context.progress = context.progress.with_file_edits(Arc::new(move |edit| {
+            captured.lock().unwrap().push(edit);
+        }));
+        let r = SearchReplaceTool::default()
+            .execute(r#"{"search":"foo","replace":"bar"}"#, &context)
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("key.pem")).unwrap(),
+            "bar"
+        );
+        let edits = edits.lock().unwrap();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].path, root.join("a.txt"));
+        assert_eq!(edits[0].after, "bar");
     }
 
     #[tokio::test]

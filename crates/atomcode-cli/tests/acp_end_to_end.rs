@@ -2615,13 +2615,13 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
     let updated = "unchanged\nnew line\nfooter\n";
     std::fs::write(&file, original).unwrap();
     std::fs::write(&unread_file, original).unwrap();
-    let edit = |id: &str, before: &str| {
+    let edit = |id: &str, path: &std::path::Path, before: &str| {
         vec![
             StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
                 id: id.into(),
                 name: "edit_file".into(),
                 arguments: serde_json::json!({
-                    "file_path":file, "old_string":before, "new_string":"new line",
+                    "file_path":path, "old_string":before, "new_string":"new line",
                 })
                 .to_string(),
             }),
@@ -2645,13 +2645,15 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
         ]
     };
     let script = vec![
-        edit("applied-edit", "old line"),
+        edit("applied-edit", &file, "old line"),
         reply(),
-        edit("failed-edit", "missing line"),
+        edit("failed-edit", &file, "missing line"),
         reply(),
         write("created-file", &new_file, "first\n"),
         reply(),
         write("overwritten-file", &new_file, "second\n"),
+        reply(),
+        edit("edited-note", &new_file, "second"),
         reply(),
         write("blocked-file", &unread_file, "must not be written"),
         reply(),
@@ -2715,6 +2717,7 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
                 "try another edit",
                 "create a note",
                 "rewrite the note",
+                "edit the note",
                 "try overwriting the unread file",
             ] {
                 cx.send_request(PromptRequest::new(
@@ -2749,19 +2752,16 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
         proposal_text.contains("Before:\nold line") && proposal_text.contains("After:\nnew line"),
         "{proposal}"
     );
+    // The approval covered the write, not showing the whole credential file.
     let completed = events
         .iter()
         .find(|event| event["toolCallId"] == "applied-edit" && event["status"] == "completed")
         .unwrap();
-    let diff = completed["content"]
+    assert!(completed["content"]
         .as_array()
-        .unwrap()
-        .iter()
-        .find(|block| block["type"] == "diff")
-        .expect("actual completed file diff");
-    assert_eq!(diff["path"], file.to_str().unwrap());
-    assert_eq!(diff["oldText"], original);
-    assert_eq!(diff["newText"], updated);
+        .into_iter()
+        .flatten()
+        .all(|block| block["type"] != "diff"));
     let failed = events
         .iter()
         .find(|event| event["toolCallId"] == "failed-edit" && event["status"] == "failed")
@@ -2775,6 +2775,7 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
     for (id, before, after) in [
         ("created-file", None, "first\n"),
         ("overwritten-file", Some("first\n"), "second\n"),
+        ("edited-note", Some("second\n"), "new line\n"),
     ] {
         let completed = events
             .iter()
@@ -2785,7 +2786,7 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
             .unwrap()
             .iter()
             .find(|block| block["type"] == "diff")
-            .expect("completed write diff");
+            .expect("actual completed file diff");
         assert_eq!(diff["path"], new_file.to_str().unwrap());
         assert_eq!(
             diff.get("oldText").and_then(serde_json::Value::as_str),
@@ -2793,7 +2794,7 @@ async fn edit_permission_shows_proposal_and_successful_writes_report_diffs() {
         );
         assert_eq!(diff["newText"], after);
     }
-    assert_eq!(std::fs::read_to_string(new_file).unwrap(), "second\n");
+    assert_eq!(std::fs::read_to_string(new_file).unwrap(), "new line\n");
     let blocked: Vec<_> = events
         .iter()
         .filter(|event| event["toolCallId"] == "blocked-file")

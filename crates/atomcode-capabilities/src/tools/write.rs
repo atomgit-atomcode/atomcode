@@ -125,13 +125,8 @@ impl Tool for WriteFileTool {
         let budget = match (budget, &self.diff_sensitive_paths) {
             (Some(budget), Some(sensitive))
                 if !a.content.contains('\0')
-                    && !sensitive.path_is_sensitive(&path)
-                    && !sensitive
-                        .references_in(
-                            &json!({"file_path": a.file_path}).to_string(),
-                            &ctx.working_dir,
-                            &*self.world,
-                        )
+                    && sensitive
+                        .allows_file_diff(&path, &a.file_path, &ctx.working_dir, &*self.world)
                         .await =>
             {
                 Some(budget)
