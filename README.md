@@ -795,30 +795,7 @@ Contributions are welcome! AtomCode is in active development.
 
 ### How to Contribute
 
-1. **Fork** the repository on AtomGit
-2. **Clone** your fork locally:
-   ```bash
-   git clone https://atomgit.com/<your-username>/atomcode.git
-   cd atomcode
-   ```
-3. **Create a branch** for your change:
-   ```bash
-   git checkout -b feat/your-feature
-   # or
-   git checkout -b fix/your-bugfix
-   ```
-4. **Make your changes**, ensure the project builds and tests pass:
-   ```bash
-   cargo fmt --all -- --check
-   bash gates/compile.sh
-   cargo nextest run -p atomcode-capabilities # replace with the affected crate
-   cargo clippy
-   ```
-5. **Commit** with a clear message:
-   ```bash
-   git commit -m "feat: add xxx support"
-   ```
-6. **Push** and open a **Pull Request** against `main`
+See the [contribution guide](CONTRIBUTING.md#english) for setup and checks. Create your working branch from the latest upstream `release/vX.X.X` and open your PR against that same release branch.
 
 ### Branch Naming
 
