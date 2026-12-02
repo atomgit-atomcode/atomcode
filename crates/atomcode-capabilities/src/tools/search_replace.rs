@@ -706,6 +706,14 @@ mod tests {
         async fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, FsError> {
             self.inner.read_bytes(path).await
         }
+        async fn read_byte_range(
+            &self,
+            path: &Path,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, FsError> {
+            self.inner.read_byte_range(path, offset, length).await
+        }
         async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
             if matches!(self.fault, Fault::PauseDuringWrite) && path.ends_with("a.txt") {
                 if bytes == b"new" {

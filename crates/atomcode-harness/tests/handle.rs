@@ -198,6 +198,93 @@ async fn a_message_produces_the_turn_a_driver_expects() {
     assert!(seen.contains(&"Usage"), "{seen:?}");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawing_one_queued_turn_preserves_the_next_request() {
+    let dir = scratch("queued-turn");
+    let app = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[])).await;
+    let agents = app
+        .context()
+        .service::<atomcode_harness::seams::AgentsSvc>()
+        .unwrap();
+    let agent = agents.list().into_iter().next().unwrap();
+    let withdrawn = agent.request_turn("withdrawn".into());
+    let kept = agent.request_turn("kept".into());
+    // No yield before dropping the receipt, so both inputs are still queued.
+    drop(withdrawn);
+    assert_eq!(
+        kept.wait(Default::default()).await.unwrap(),
+        StopReason::Stopped
+    );
+    let inputs: Vec<_> = agent
+        .session()
+        .events()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            atomcode_harness::session::SessionEvent::UserMessage { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, ["kept"]);
+}
+
+#[tokio::test]
+async fn dropping_a_steer_withdraws_only_unclaimed_input() {
+    use atomcode_harness::session::SessionEvent;
+    let dir = scratch("drop-steer");
+    let script = replay(
+        r#"{ calls = [{name="write_file",args={file_path="a",content="a"}}] },
+        { calls = [{name="write_file",args={file_path="b",content="b"}}] },
+        { text="finished" }"#,
+    );
+    let app = start(tree(&dir, &script, &[])).await;
+    let mut handle = handle_of(&app);
+    let agent = app
+        .context()
+        .service::<atomcode_harness::seams::AgentsSvc>()
+        .unwrap()
+        .list()
+        .pop()
+        .unwrap();
+    handle.commands.send(message("original")).unwrap();
+    let (first, _, _) = next_request(&mut handle).await;
+    let withdrawn = agent.request_steer("withdrawn".into());
+    let claimed = agent.request_steer("folded".into());
+    drop(withdrawn);
+    let allow = |id| AgentCommand::Respond {
+        id,
+        value: serde_json::json!({"decision":"allow"}),
+    };
+    handle.commands.send(allow(first)).unwrap();
+    let (second, _, _) = next_request(&mut handle).await;
+    drop(claimed);
+    handle.commands.send(allow(second)).unwrap();
+    let events = drain_turn(&mut handle).await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnComplete {
+            reason: StopReason::Stopped,
+            ..
+        })
+    ));
+    let users: Vec<_> = agent
+        .session()
+        .events()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            SessionEvent::UserMessage { turn, text, .. } => Some((turn, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(
+        users,
+        [
+            (users[0].0, "original".into()),
+            (users[0].0, "folded".into())
+        ]
+    );
+}
+
 #[tokio::test]
 async fn tool_calls_arrive_started_then_resulted() {
     let dir = scratch("tools");

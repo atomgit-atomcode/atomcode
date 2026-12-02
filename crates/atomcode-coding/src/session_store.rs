@@ -51,7 +51,8 @@ pub struct StoredSession {
     pub status: Option<SnapshotPersistenceStatus>,
 }
 
-struct Store {
+pub(crate) struct Store {
+    last_extension: Mutex<Option<String>>,
     session: StoredSession,
     /// Set by the first write that failed. Nothing is appended after it.
     broken: AtomicBool,
@@ -60,13 +61,40 @@ struct Store {
 }
 
 struct Delegated {
+    last_extension: Option<String>,
     agent_id: atomcode_harness::agent::AgentId,
     lease: SessionLease,
     /// Set by the first write that failed, as for the session's own.
     broken: bool,
 }
 
+impl atomcode_plexus::ServiceKey for Store {
+    const NAME: &'static str = "extension-journal";
+    const MODE: atomcode_plexus::SeamMode = atomcode_plexus::SeamMode::Core;
+    const TITLE: &'static str = "Native extension fact commit acknowledgements";
+    type Face = Self;
+}
+
+fn last_extension_in(events: &[LoggedEvent]) -> Option<&String> {
+    events.iter().rev().find_map(|e| match &e.event {
+        atomcode_kernel::session::SessionEvent::ExtensionFact { fact_id, .. } => Some(fact_id),
+        _ => None,
+    })
+}
+
 impl Store {
+    pub(crate) fn confirmed(&self, session: &str, id: &str) -> bool {
+        if self.holds(session) {
+            return !self.broken.load(Ordering::SeqCst)
+                && self.last_extension.lock().unwrap().as_deref() == Some(id);
+        }
+        self.delegated
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|member| !member.broken && member.last_extension.as_deref() == Some(id))
+    }
+
     fn id(&self) -> &str {
         self.session.lease.id()
     }
@@ -131,6 +159,7 @@ impl Store {
             .insert(
                 header.id,
                 Delegated {
+                    last_extension: None,
                     agent_id: agent.id(),
                     lease,
                     broken: false,
@@ -169,6 +198,11 @@ impl Store {
             self.session
                 .store
                 .append_events(&kept.lease, events)
+                .map(|()| {
+                    if let Some(id) = last_extension_in(events) {
+                        kept.last_extension = Some(id.clone());
+                    }
+                })
                 .map_err(|error| {
                     kept.broken = true;
                     format!("session {session_id}: writing its log failed: {error}")
@@ -195,6 +229,11 @@ impl Store {
         self.session
             .store
             .append_events(&self.session.lease, events)
+            .map(|()| {
+                if let Some(id) = last_extension_in(events) {
+                    *self.last_extension.lock().unwrap() = Some(id.clone());
+                }
+            })
             .map_err(|error| {
                 self.broken.store(true, Ordering::SeqCst);
                 let message = format!("session {}: writing its log failed: {error}", self.id());
@@ -292,7 +331,11 @@ impl Plugin for SessionStorePlugin {
         &["agents"]
     }
     fn provides(&self) -> &'static [&'static str] {
-        &["session-persistence", "display-input-images"]
+        &[
+            "session-persistence",
+            "display-input-images",
+            "extension-journal",
+        ]
     }
     fn description(&self) -> &'static str {
         "append the runtime's session's committed facts to its log in the session store"
@@ -332,10 +375,14 @@ impl Plugin for SessionStorePlugin {
             },
         );
         let store = Arc::new(Store {
+            last_extension: Default::default(),
             session: self.0.clone(),
             broken: AtomicBool::new(false),
             delegated: Mutex::new(HashMap::new()),
         });
+        let _ = ctx
+            .provide::<Store>(store.clone())
+            .map_err(|e| e.to_string())?;
         let _ = ctx
             .provide::<SessionPersistenceSvc>(store.clone())
             .map_err(|e| e.to_string())?;
@@ -434,13 +481,13 @@ impl Plugin for SessionStorePlugin {
 mod lease_owner_tests {
     use super::*;
 
-    #[test]
-    fn removing_another_incarnation_cannot_release_the_current_members_lease() {
+    fn leased_sessions() -> (tempfile::TempDir, Arc<SessionManager>, Store) {
         let dir = tempfile::tempdir().unwrap();
         let dirs =
             atomcode_capabilities::ProductDirs::new(dir.path().join("state"), ".test-product");
         let manager = Arc::new(SessionManager::for_project(dir.path(), &dirs));
         let store = Store {
+            last_extension: Default::default(),
             session: StoredSession {
                 lease: manager.acquire_lease("lead").unwrap(),
                 store: manager.clone(),
@@ -450,12 +497,78 @@ mod lease_owner_tests {
             delegated: Mutex::new(HashMap::from([(
                 "lead/member".into(),
                 Delegated {
+                    last_extension: None,
                     agent_id: 2,
                     lease: manager.acquire_lease("lead~member").unwrap(),
                     broken: false,
                 },
             )])),
         };
+        (dir, manager, store)
+    }
+
+    #[test]
+    fn lead_and_member_confirm_only_facts_written_under_their_own_lease() {
+        let (_dir, manager, store) = leased_sessions();
+        let member = "lead/member";
+        let leases = store.delegated.lock().unwrap();
+        for (agent, lease) in [
+            ("lead", &store.session.lease),
+            (member, &leases[member].lease),
+        ] {
+            let mut header = SessionHeader::new(agent);
+            if agent == member {
+                header.parent = Some("lead".into());
+            }
+            let mut meta = SessionMeta::new(lease.id(), "", 0);
+            meta.owner = StorageOwner::Native;
+            meta.parent.clone_from(&header.parent);
+            manager.create_event_session(lease, &header, &meta).unwrap();
+        }
+        drop(leases);
+        let fact = |agent: &str, id: &str| LoggedEvent {
+            seq: 1,
+            at: 1,
+            event: atomcode_kernel::session::SessionEvent::ExtensionFact {
+                turn: 0,
+                ns: "dsh".into(),
+                agent: agent.into(),
+                fact_id: id.into(),
+                origin: Value::Null,
+                event_type: "test".into(),
+                data: Value::Null,
+            },
+        };
+        let lead_event = [fact("lead", "one")];
+        let member_event = [fact(member, "two")];
+        std::thread::scope(|threads| {
+            threads.spawn(|| store.append_now(&lead_event).unwrap());
+            threads.spawn(|| {
+                store
+                    .append_delegated(member, &member_event)
+                    .unwrap()
+                    .unwrap()
+            });
+        });
+        assert!(store.confirmed("lead", "one"));
+        assert!(store.confirmed(member, "two"));
+        assert!(!store.confirmed(member, "one"));
+        assert!(!store.confirmed("lead", "two"));
+        assert_eq!(manager.load_events("lead").unwrap(), lead_event);
+        assert_eq!(manager.load_events("lead~member").unwrap(), member_event);
+        store.release(&AgentChange {
+            id: 2,
+            session: member.into(),
+            parent: Some("lead".into()),
+            status: atomcode_harness::agent::AgentStatus::Idle,
+        });
+        assert!(!store.confirmed(member, "two"));
+        assert!(store.confirmed("lead", "one"));
+    }
+
+    #[test]
+    fn removing_another_incarnation_cannot_release_the_current_members_lease() {
+        let (_dir, manager, store) = leased_sessions();
         let mut removed = AgentChange {
             id: 1,
             session: "lead/member".into(),

@@ -1382,6 +1382,7 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
         {
             None
         }
+        CodingRuntimeEvent::RequestResolved { id, .. } => Some(AgentEvent::RequestWithdrawn { id }),
         CodingRuntimeEvent::Request(request) => Some(AgentEvent::Request {
             id: request.id,
             kind: request.kind,

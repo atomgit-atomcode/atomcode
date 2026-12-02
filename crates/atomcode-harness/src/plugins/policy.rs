@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use atomcode_capabilities::tools::repair_tool_args;
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolCall, ToolContext, ToolResult};
-use atomcode_plexus::{Context, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Next, Plugin, Waterfall};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -29,13 +29,13 @@ use crate::seams::{ApprovalPolicy, ApprovalSvc, Decision, ToolsSvc};
 struct RepairArgs;
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for RepairArgs {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for RepairArgs {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let repaired = repair_tool_args(&exec.call.name, &exec.call.arguments);
         if repaired != exec.call.arguments {
             exec.call.arguments = repaired;
         }
-        next.run(exec).await
+        None
     }
 }
 
@@ -52,7 +52,7 @@ impl Plugin for RepairArgsPlugin {
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
         // Prepended: no policy listener may see arguments that differ from the
         // ones the tool will actually receive.
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(RepairArgs), true);
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(Arc::new(RepairArgs), true);
         Ok(())
     }
 }
@@ -135,35 +135,35 @@ pub(super) struct ApprovalGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for ApprovalGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for ApprovalGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         // Someone upstream already settled this call — an allow rule, a
         // remembered grant. Asking again would be noise. This row asks the
         // generic "is this risky" question, so any settled answer ends it.
         if exec.authorization.settled() {
-            return next.run(exec).await;
+            return None;
         }
         let (Some(policy), Some(toolbox)) = (
             self.ctx.service::<ApprovalSvc>(),
             self.ctx.service::<ToolsSvc>(),
         ) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(tool) = toolbox.get(&exec.call.name) else {
             // Unknown tool: let the terminal produce the canonical error rather
             // than inventing a second wording for it here.
-            return next.run(exec).await;
+            return None;
         };
         match policy.decide(&exec.call, &tool).await {
-            Decision::Allow => next.run(exec).await,
+            Decision::Allow => None,
             // Short-circuit: the decision is owned here, and the model gets a
             // result it can react to instead of a silent gap in the history.
-            Decision::Deny(reason) => ToolResult {
+            Decision::Deny(reason) => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!("Refused: {reason}"),
                 is_error: true,
                 images: vec![],
-            },
+            }),
         }
     }
 }
@@ -202,8 +202,10 @@ impl Plugin for ApprovalPlugin {
                 deny: row.deny,
             }))
             .map_err(|e| e.to_string())?;
-        let _ =
-            ctx.on_waterfall::<ToolsExecute>(Arc::new(ApprovalGate { ctx: ctx.clone() }), false);
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
+            Arc::new(ApprovalGate { ctx: ctx.clone() }),
+            false,
+        );
         Ok(())
     }
 }
@@ -226,6 +228,10 @@ struct CapResult {
 
 #[async_trait]
 impl Waterfall<ToolsExecute> for CapResult {
+    fn should_wrap(&self, exec: &ToolExec) -> bool {
+        !crate::exec::is_nested_call(&exec.call.id)
+    }
+
     async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
         // Everything here happens on the way *out* — the `after` half of the old
         // middleware pair, with no second registration point.
@@ -366,24 +372,24 @@ pub struct SensitivePathGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for SensitivePathGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for SensitivePathGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         // A boundary: only the person may lift it. A rule written to stop being
         // asked about a tool does not consent to that tool reading their keys.
         if exec.authorization.by_person() {
-            return next.run(exec).await;
+            return None;
         }
         let (Some(policy), Some(toolbox)) = (
             self.ctx.service::<ApprovalSvc>(),
             self.ctx.service::<ToolsSvc>(),
         ) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(tool) = toolbox.get(&exec.call.name) else {
-            return next.run(exec).await;
+            return None;
         };
         if tool.risk(&exec.call.arguments) != RiskLevel::Safe {
-            return next.run(exec).await;
+            return None;
         }
         let scoped = crate::agent::scoped(&self.ctx);
         // `tool-fs` without an fs seam uses local disk; `tool-fs-world`
@@ -396,7 +402,7 @@ impl Waterfall<ToolsExecute> for SensitivePathGate {
             .references_in(&exec.call.arguments, &exec.working_dir, &*world)
             .await
         {
-            return next.run(exec).await;
+            return None;
         }
         let scope = self
             .sensitive
@@ -409,8 +415,8 @@ impl Waterfall<ToolsExecute> for SensitivePathGate {
             grantable: true,
         });
         match policy.decide(&exec.call, &as_risky).await {
-            Decision::Allow => next.run(exec).await,
-            Decision::Deny(reason) => ToolResult {
+            Decision::Allow => None,
+            Decision::Deny(reason) => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!(
                     "Refused: the arguments name a sensitive path (credentials, keys, `.env`) \
@@ -418,7 +424,7 @@ impl Waterfall<ToolsExecute> for SensitivePathGate {
                 ),
                 is_error: true,
                 images: vec![],
-            },
+            }),
         }
     }
 }
@@ -443,8 +449,8 @@ pub struct DelegationBounds {
 const NEVER_DELEGATED: &[&str] = &["bash", "team", "task"];
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for DelegationBounds {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for DelegationBounds {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         // Delegated: it was given a lane by whoever delegated it, or it has a
         // parent. The lane is on its own realm, so the lead never sees one.
         let scoped = crate::agent::scoped(&self.ctx);
@@ -458,13 +464,15 @@ impl Waterfall<ToolsExecute> for DelegationBounds {
             })
             .is_some_and(|agent| agent.parent().is_some());
         if lane.is_none() && !has_parent {
-            return next.run(exec).await;
+            return None;
         }
-        let refuse = |why: String| ToolResult {
-            call_id: exec.call.id.clone(),
-            content: format!("Refused: {why}"),
-            is_error: true,
-            images: vec![],
+        let refuse = |why: String| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: format!("Refused: {why}"),
+                is_error: true,
+                images: vec![],
+            })
         };
         let name = exec.call.name.as_str();
         if NEVER_DELEGATED.contains(&name) {
@@ -501,7 +509,7 @@ impl Waterfall<ToolsExecute> for DelegationBounds {
             }
             return refuse(why);
         }
-        next.run(exec).await
+        None
     }
 }
 
@@ -522,7 +530,7 @@ impl Plugin for DelegationBoundsPlugin {
         "refuse outright what a delegated agent may never do: a shell, delegating, sensitive paths, writes outside its lane"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(DelegationBounds {
                 ctx: ctx.clone(),
                 sensitive: atomcode_capabilities::tools::SensitivePaths::of(&*crate::product_dirs(
@@ -552,7 +560,7 @@ impl Plugin for SensitivePathsPlugin {
         "ask before a read-only tool touches credentials, keys or `.env` — through the approval seam"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(SensitivePathGate {
                 ctx: ctx.clone(),
                 sensitive: atomcode_capabilities::tools::SensitivePaths::of(&*crate::product_dirs(
@@ -584,8 +592,8 @@ struct OpenFileWorkspace {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for OpenFileWorkspace {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for OpenFileWorkspace {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         // Marking an already-marked call is not wrong, just work: something
         // upstream already settled it.
         if !exec.authorization.settled()
@@ -598,7 +606,7 @@ impl Waterfall<ToolsExecute> for OpenFileWorkspace {
             // workspace, so nothing here needs asking.
             exec.authorization = Authorization::Presumed;
         }
-        next.run(exec).await
+        None
     }
 }
 
@@ -636,7 +644,8 @@ impl Plugin for OpenFileWorkspacePlugin {
         ));
         // NOT prepended: this only ever *widens* (marks pre-approved), so it must
         // run after anything that may narrow or rewrite the call.
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(OpenFileWorkspace { gate }), false);
+        let _ =
+            ctx.on_before_waterfall::<ToolsExecute>(Arc::new(OpenFileWorkspace { gate }), false);
         Ok(())
     }
 }
@@ -660,6 +669,10 @@ struct OutputArtifact {
 
 #[async_trait]
 impl Waterfall<ToolsExecute> for OutputArtifact {
+    fn should_wrap(&self, exec: &ToolExec) -> bool {
+        !crate::exec::is_nested_call(&exec.call.id)
+    }
+
     async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
         // Taken before the call: `exec` is borrowed for the duration of `run`.
         let name = exec.call.name.clone();

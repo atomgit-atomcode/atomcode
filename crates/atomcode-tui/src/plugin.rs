@@ -6966,14 +6966,28 @@ impl Tui {
                 plugin,
                 marketplace,
             } => (
-                format!("{} {plugin}@{marketplace}…", t(Msg::PluginActionTrust)),
+                format!(
+                    "{} {plugin}@{marketplace}…",
+                    t(if marketplace == crate::plugins::DSH_SOURCE {
+                        Msg::DshTrustAction
+                    } else {
+                        Msg::PluginActionTrust
+                    })
+                ),
                 format!("trust:{plugin}@{marketplace}"),
             ),
             Step::Untrust {
                 plugin,
                 marketplace,
             } => (
-                format!("{} {plugin}@{marketplace}…", t(Msg::PluginActionUntrust)),
+                format!(
+                    "{} {plugin}@{marketplace}…",
+                    t(if marketplace == crate::plugins::DSH_SOURCE {
+                        Msg::DshUntrustAction
+                    } else {
+                        Msg::PluginActionUntrust
+                    })
+                ),
                 format!("untrust:{plugin}@{marketplace}"),
             ),
             Step::AddMarket { url } => (
@@ -7991,7 +8005,7 @@ impl Tui {
             // to the review page — is that question declined, not the batch.
             let n = questions.len();
             let (ask, answer) = self.host.asks.push_batch_with_id(questions);
-            self.remember_ask(ask, &payload, call);
+            self.remember_ask(id, ask, &payload, call);
             let client = self.client.clone();
             tokio::spawn(async move {
                 // Taken down — answered elsewhere, or its turn is over: nothing
@@ -8019,7 +8033,16 @@ impl Tui {
             return;
         };
         let (ask, answer) = self.host.asks.push_with_id(asked);
-        self.remember_ask(ask, &payload, call);
+        if kind == atomcode_capabilities::tools::APPROVAL_KIND
+            && payload["request_scope"] == "session"
+        {
+            self.asks_ledger
+                .lock()
+                .expect("asks poisoned")
+                .bind_request(id, ask);
+        } else {
+            self.remember_ask(id, ask, &payload, call);
+        }
         let client = self.client.clone();
         let kind = kind.to_string();
         tokio::spawn(async move {
@@ -8032,16 +8055,15 @@ impl Tui {
         });
     }
 
-    fn remember_ask(&self, ask: u64, payload: &Value, call: Option<String>) {
+    fn remember_ask(&self, id: RequestId, ask: u64, payload: &Value, call: Option<String>) {
         // The words of the (first) question: what pairs it with its `Asked`.
         let prompt = payload
             .get("question")
             .or_else(|| payload.pointer("/questions/0/question"))
             .and_then(Value::as_str);
-        self.asks_ledger
-            .lock()
-            .expect("asks poisoned")
-            .shown(ask, prompt, call);
+        let mut ledger = self.asks_ledger.lock().expect("asks poisoned");
+        ledger.shown(ask, prompt, call);
+        ledger.bind_request(id, ask);
     }
 
     /// Take down the questions that stopped waiting without this screen
@@ -8067,6 +8089,7 @@ impl Tui {
         let gone = {
             let mut ledger = self.asks_ledger.lock().expect("asks poisoned");
             match event {
+                AgentEvent::RequestWithdrawn { id } => ledger.withdrawn(*id),
                 AgentEvent::Fact(committed) => match &committed.event {
                     SessionEvent::Asked { question, .. } => {
                         ledger.asked(&committed.session, question);

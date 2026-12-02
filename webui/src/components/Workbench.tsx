@@ -1,5 +1,9 @@
+import { useDshBrowserCatalog } from './DshCardCatalog';
+import { canSplitDshPane, defaultFloatRect, dshDividerWidth } from '../lib/dshPaneLayout';
+import { randomId } from '../lib/randomId';
+import { DshPanelNavigation, DshPluginView, type PanelResource, type PanelPlacement } from './DshToolCard';
 import { lazy, Suspense } from "preact/compat";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { ApiCallError, workbenchRequest } from "../api";
 import { useSettings } from "../settings";
 import "./Workbench.css";
@@ -17,13 +21,15 @@ type Saved = {
   files: string[];
   selected: string;
   terminals: string[];
-  tab: "home" | "files" | "terminal" | "git";
+  tab: "home" | "files" | "terminal" | "git" | `plugin:${string}`;
   drafts: Record<string, WorkbenchDraft>;
   editing: string[];
   /** Open files showing their current Git diff instead of content. */
   diffing: string[];
   positions: Record<string, number>;
   width: number;
+  dshSplitPercent?: number;
+  dshLeftPane?: string;
 };
 const empty = (): Saved => ({
   path: "",
@@ -104,11 +110,19 @@ function claimRequest(owner: string, request: { sessionId: string; seq: number }
   appliedRequests.set(owner, request.seq);
   return true;
 }
+export interface PluginPanelRequest extends PanelPlacement { sessionId:string; seq:number; name:string; id:string; params?:unknown; resource?:PanelResource; digest:string; generation:string }
+
 export function Workbench({
   session,
   cwd,
   onClose,
   gitRequest,
+  pluginRequest,
+  expanded = true,
+  foreground = true,
+  onRetainedSession,
+  onPanelRequestHandled,
+  onExpand,
   fileRequest,
   readOnly = false,
   title,
@@ -116,6 +130,12 @@ export function Workbench({
   session: string;
   cwd: string;
   onClose: () => void;
+  onExpand?: () => void;
+  onPanelRequestHandled?: (seq:number) => void;
+  onRetainedSession?: (session:string,retain:boolean) => void;
+  foreground?:boolean;
+  expanded?:boolean;
+  pluginRequest?: PluginPanelRequest;
   gitRequest?: { sessionId: string; path: string; seq: number };
   fileRequest?: { sessionId: string; path: string; seq: number };
   /** A historical session being browsed: files and current Git diffs only —
@@ -131,7 +151,7 @@ export function Workbench({
   const [fullscreen, setFullscreen] = useState(false);
   const [contentMaximized, setContentMaximized] = useState(false);
   useLayoutEffect(() => {
-    if (!fullscreen && !contentMaximized) return;
+    if (!expanded || (!fullscreen && !contentMaximized)) return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
@@ -140,7 +160,7 @@ export function Workbench({
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [fullscreen, contentMaximized]);
+  }, [expanded, fullscreen, contentMaximized]);
   const [saved, rawSetSaved] = useState<Saved>(() =>
     readOnly ? readOnlyMemory.get(session) ?? empty() : load(session),
   );
@@ -175,6 +195,7 @@ export function Workbench({
   const [version, setVersion] = useState(0);
   const alive = useRef(true);
   useEffect(() => {
+    if (!expanded) return;
     const refresh = () => {
       if (document.visibilityState === "visible") setVersion(v => v + 1);
     };
@@ -186,7 +207,7 @@ export function Workbench({
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [session]);
+  }, [expanded,session]);
 
   useEffect(
     () =>
@@ -228,6 +249,7 @@ export function Workbench({
     return () => clearTimeout(timer);
   }, [saved, session]);
   useEffect(() => {
+    if (!expanded) return;
     let cancelled = false;
     if (directory.current?.session !== session || directory.current.path !== saved.path) {
       directory.current = { session, path: saved.path, loaded: false };
@@ -263,7 +285,7 @@ export function Workbench({
     return () => {
       cancelled = true;
     };
-  }, [session, saved.path, version]);
+  }, [expanded, session, saved.path, version]);
   const update = (patch: Partial<Saved>) =>
     setSaved((old) => ({ ...old, ...patch }));
   // Read-only panels claim under their own key: the same session may also
@@ -280,7 +302,12 @@ export function Workbench({
     openFile(fileRequest.path, "content");
     panel.current?.focus({ preventScroll: true });
   }, [session, fileRequest?.seq]);
+  const closeGeneration = useRef(0);
+  useLayoutEffect(() => {
+    if (!foreground) closeGeneration.current++;
+  },[foreground]);
   async function createTerminal() {
+    const generation = closeGeneration.current;
     if (busy || readOnly) return;
     setBusy(true);
     setError("");
@@ -288,7 +315,7 @@ export function Workbench({
       const result = await workbenchRequest<{ id: string }>("terminals", {
         session_id: session,
       });
-      if (!alive.current) {
+      if (!alive.current || closeGeneration.current !== generation) {
         await workbenchRequest(
           "terminals/" +
             result.id +
@@ -390,6 +417,9 @@ export function Workbench({
       )
     )
       return;
+    closeGeneration.current++;
+    setFullscreen(false);
+    setContentMaximized(false);
     onClose();
   }
   function resize(event: PointerEvent) {
@@ -427,7 +457,185 @@ export function Workbench({
     closePanel();
   }
   const terminalsAllowed = !readOnly;
-  const tab = !terminalsAllowed && saved.tab === "terminal" ? "home" : saved.tab;
+  const catalog = useDshBrowserCatalog();
+  const [refreshPanel, setRefreshPanel] = useState<(() => void) | undefined>();
+  const bindRefresh = useCallback((command:() => void) => {
+    setRefreshPanel(() => command);
+    return () => setRefreshPanel(active => active === command ? undefined : active);
+  }, []);
+  const openDshPanel = useContext(DshPanelNavigation);
+  const [splitGuide,setSplitGuide] = useState<{source:string; destination:string}>();
+  const guideElement = useRef<HTMLElement>(null);
+  const splitButton = useRef<HTMLButtonElement>(null);
+  const primaryPane = 'workbench';
+  const paneSelections = useRef(new Map<string,`plugin:${string}`>());
+  // DSH's sidebar reserves at least 20% of the available width for each pane.
+  const clampSplit = (value:number) => Math.max(20,Math.min(80,Math.round(value)));
+  const splitPercent = Number.isFinite(saved.dshSplitPercent) ? clampSplit(saved.dshSplitPercent!) : 50;
+  const splitDrag = useRef<{pointer:number; startX:number; startPercent:number; width:number} | null>(null);
+  const retained = useRef(new Set<string>());
+  // Park only presentation state. A returning session must rediscover the same
+  // plugin revision and runtime generation before its frame can use host routes.
+  const parked = useRef<NonNullable<typeof catalog>['entries']>([]);
+  const [,invalidateParked] = useState(0);
+  useLayoutEffect(() => {
+    const clear = () => { parked.current = []; retained.current.clear(); invalidateParked(n => n+1); };
+    window.addEventListener('dsh-packages-changed',clear);
+    return () => window.removeEventListener('dsh-packages-changed',clear);
+  },[]);
+  const discovered = foreground && catalog?.session === session ? catalog.entries : undefined;
+  if (discovered && !readOnly) {
+    parked.current = discovered.map(entry => {
+      const prior = parked.current.find(p => p.assets.name === entry.assets.name && p.assets.digest === entry.assets.digest &&
+        p.assets.generation === entry.assets.generation && p.assets.source === entry.assets.source);
+      if (!prior || prior.navigation === entry.navigation) return entry;
+      if (!entry.state) return prior;
+      const ids = new Set(entry.panels.map(p => p.id));
+      for (const [key,tab] of prior.navigation) if (ids.has(tab.panelId) && !entry.navigation.has(key)) entry.navigation.set(key,tab);
+      return entry;
+    });
+  } else if (!foreground) {
+    parked.current = parked.current.filter(entry => Array.from(entry.navigation.values()).some(tab => retained.current.has(tab.tabId)));
+  }
+  const panels = !readOnly ? parked.current.flatMap(entry =>
+    entry.panels.flatMap(panel => {
+      const pageKey = JSON.stringify([entry.assets.name,panel.id]);
+      const page = {panel,navigation:entry.navigation,assets:entry.assets,navKey:pageKey,key:`plugin:${pageKey}` as const};
+      const resources = Array.from(entry.navigation).flatMap(([navKey,tab]) =>
+        tab.panelId === panel.id && (tab.address !== undefined || navKey !== pageKey)
+          ? [{...page,navKey,key:`plugin:${navKey}` as const,panel:{...panel,openNew:undefined,label:tab.title ?? panel.label}}] : []);
+      return [page,...resources];
+    })) : [];
+  const nextFloatOrder = () => panels.reduce((highest,p) => Math.max(highest,p.navigation.get(p.navKey)?.floatOrder ?? 0),0)+1;
+  const [handledRequest,setHandledRequest] = useState<number>();
+  useEffect(() => {
+    if (handledRequest !== undefined) onPanelRequestHandled?.(handledRequest);
+  },[handledRequest,onPanelRequestHandled]);
+  useEffect(() => {
+    if (readOnly || !pluginRequest || !claimRequest(requestOwner,pluginRequest,session)) return;
+    setHandledRequest(pluginRequest.seq);
+    const target = panels.find(({assets,panel}) => assets.name === pluginRequest.name &&
+      assets.digest === pluginRequest.digest && assets.generation === pluginRequest.generation && panel.id === pluginRequest.id);
+    if (target) {
+      const resource = pluginRequest.resource;
+      const left = saved.dshLeftPane ?? primaryPane;
+      // DSH reveals the first copy in dock order, even if the right copy opened first.
+      const allTabs = panels.flatMap(p => {
+        const tab = p.navigation.get(p.navKey);
+        return tab ? [{p,tab,pane:tab.paneId ?? primaryPane}] : [];
+      }).sort((a,b) => Number(b.pane === left) - Number(a.pane === left));
+      const openTabs = allTabs.filter(t => !t.tab.floating);
+      const active = openTabs.find(({p}) => p.key === saved.tab);
+      if (resource?.destination) {
+        const wantsFloat = resource.destination === 'float';
+        const copies = allTabs.filter(t => t.p.assets === target.assets && t.tab.panelId === target.panel.id && t.tab.address === resource.address);
+        const dockedCopy = copies.find(t => !t.tab.floating);
+        const floatingCopy = copies.filter(t => t.tab.floating).sort((a,b) => (a.tab.floatOrder ?? 0)-(b.tab.floatOrder ?? 0))[0];
+        const copy = wantsFloat ? floatingCopy ?? dockedCopy : dockedCopy ?? floatingCopy;
+        const key = copy?.p.navKey ?? JSON.stringify([target.assets.name,target.panel.id,randomId()]);
+        const paneId = wantsFloat ? (copy?.tab.floating ? copy.pane : randomId()) :
+          (copy && !copy.tab.floating ? copy.pane : active?.pane ?? openTabs[0]?.pane ?? primaryPane);
+        const floating = wantsFloat ? copy?.tab.floating ?? defaultFloatRect(allTabs.length-openTabs.length) : undefined;
+        target.navigation.set(key,{panelId:target.panel.id,paneId,floating,floatOrder:wantsFloat ? nextFloatOrder() : undefined,address:resource.address,title:resource.title,
+          tabId:copy?.tab.tabId ?? randomId(),revision:(copy?.tab.revision ?? 0)+1,params:pluginRequest.params});
+        if (!wantsFloat) update({tab:`plugin:${key}`});
+        else if (active && active.p.key === copy?.p.key) {
+          const others = openTabs.filter(t => t.p.key !== active.p.key);
+          update({tab:(others.find(t => t.pane === active.pane) ?? others[0])?.p.key ?? 'home'});
+        } else update({});
+        return;
+      }
+      const replaced = openTabs.find(({tab}) => tab.tabId === pluginRequest.replaceTab);
+      const guide = splitGuide && openTabs.some(t => t.pane === splitGuide.source) ? splitGuide : undefined;
+      let pane = replaced?.pane ?? pluginRequest.paneId ?? guide?.destination ?? active?.pane ?? openTabs[0]?.pane ?? primaryPane;
+      const occupied = new Set(openTabs.map(t => t.pane));
+      if (guide) occupied.add(guide.destination);
+      if (!occupied.has(pane) && (occupied.size > 0 || pane !== primaryPane)) return;
+      const match = openTabs.find(t => t.p.assets === target.assets && t.tab.panelId === target.panel.id &&
+        (resource ? !resource.duplicate && t.tab.address === resource.address : !t.tab.address && t.pane === pane));
+      let leftPane = saved.dshLeftPane;
+      if (match) pane = match.pane;
+      else if (!replaced && pluginRequest.preferNewPane &&
+               canSplitDshPane(occupied,pane,panel.current?.clientWidth ?? 0)) {
+        // Native workspace views can cover a populated plugin pane. Preserve
+        // its selected tab when a command opens a new page alongside it.
+        leftPane = pane;
+        pane = randomId();
+      }
+      const key = match?.p.navKey ?? (!resource && !target.navigation.has(target.navKey) ? target.navKey :
+        JSON.stringify([target.assets.name,target.panel.id,randomId()]));
+      if (!match && replaced) replaced.p.navigation.delete(replaced.p.navKey);
+      target.navigation.set(key,{panelId:target.panel.id,paneId:pane,address:resource?.address,title:resource?.title,tabId:match?.tab.tabId ?? randomId(),revision:(match?.tab.revision ?? 0) + 1,params:pluginRequest.params});
+      if (pane === guide?.destination) setSplitGuide(undefined);
+      update({tab:`plugin:${key}`,dshLeftPane:leftPane});
+    }
+  },[session,pluginRequest?.seq]);
+  const plugin = panels.find(p => p.key === saved.tab);
+  if (expanded && plugin && !plugin.navigation.has(plugin.navKey))
+    plugin.navigation.set(plugin.navKey,{panelId:plugin.panel.id,tabId:randomId(),revision:0});
+  const paneOf = (p:typeof panels[number]) => p.navigation.get(p.navKey)?.paneId ?? primaryPane;
+  const tabOf = (p:typeof panels[number]) => p.navigation.get(p.navKey);
+  const floating = (p:typeof panels[number]) => tabOf(p)?.floating;
+  if (plugin && !floating(plugin)) paneSelections.current.set(paneOf(plugin),plugin.key);
+  const visiblePanels = new Map<string,typeof panels[number]>();
+  if (expanded && plugin) {
+    for (const p of panels) {
+      if (!p.navigation.has(p.navKey) || floating(p)) continue;
+      const pane = paneOf(p);
+      if (!visiblePanels.has(pane) || paneSelections.current.get(pane) === p.key) visiblePanels.set(pane,p);
+    }
+  }
+  const showGuide = splitGuide && visiblePanels.size === 1 && visiblePanels.has(splitGuide.source);
+  useEffect(() => {
+    if (splitGuide && !panels.some(p => p.navigation.has(p.navKey) && paneOf(p) === splitGuide.source))
+      setSplitGuide(undefined);
+  },[panels,splitGuide]);
+  const guideDestination = showGuide ? splitGuide.destination : undefined;
+  useLayoutEffect(() => {
+    if (guideDestination) guideElement.current?.focus({preventScroll:true});
+  },[guideDestination]);
+  const isVisible = (p:typeof panels[number]) => visiblePanels.get(paneOf(p)) === p;
+  const canUsePanel = (assets:typeof panels[number]['assets']) => Boolean(discovered?.some(entry => entry.assets === assets && entry.state === 'active'));
+  useLayoutEffect(() => {
+    if (!foreground || readOnly) return;
+    function move(event:Event) {
+      const {session:owner,assets,operation,id,rect} = (event as CustomEvent).detail;
+      if (owner !== session || !canUsePanel(assets)) return;
+      const target = panels.find(p => operation === 'float' ? tabOf(p)?.tabId === id : floating(p) && paneOf(p) === id);
+      if (!target || !canUsePanel(target.assets)) return;
+      const tab = tabOf(target)!;
+      const docked = panels.filter(p => p !== target && tabOf(p) && !floating(p));
+      if (operation === 'float') {
+        if (tab.floating) return;
+        target.navigation.set(target.navKey,{...tab,paneId:randomId(),floatOrder:nextFloatOrder(),floating:rect ?? defaultFloatRect(panels.filter(floating).length)});
+        const next = docked.find(p => paneOf(p) === (tab.paneId ?? primaryPane)) ?? docked[0];
+        update(target === plugin ? {tab:next?.key ?? 'home'} : {});
+      } else {
+        const landing = docked.find(p => p === plugin) ?? docked.find(p => paneOf(p) === (saved.dshLeftPane ?? primaryPane)) ?? docked[0];
+        target.navigation.set(target.navKey,{...tab,paneId:landing ? paneOf(landing) : primaryPane,floating:undefined});
+        update({tab:target.key});
+        onExpand?.();
+      }
+    }
+    window.addEventListener('dsh-move-panel',move);
+    return () => window.removeEventListener('dsh-move-panel',move);
+  });
+  const mountedPanels = panels.filter(p => {
+    const id = p.navigation.get(p.navKey)?.tabId;
+    return Boolean(floating(p)) || isVisible(p) || (id && p.panel.keepMounted && retained.current.has(id));
+  });
+  retained.current = new Set(mountedPanels.flatMap(p => {
+    const id = p.navigation.get(p.navKey)?.tabId;
+    return id && (p.panel.keepMounted || floating(p)) ? [id] : [];
+  }));
+  const floatStack = mountedPanels.filter(floating).sort((a,b) => (tabOf(a)?.floatOrder ?? 0)-(tabOf(b)?.floatOrder ?? 0));
+  const hasRetainedTabs = retained.current.size > 0;
+  useLayoutEffect(() => {
+    if (!hasRetainedTabs || !onRetainedSession) return;
+    onRetainedSession(session,true);
+    return () => onRetainedSession(session,false);
+  },[hasRetainedTabs,onRetainedSession,session]);
+  const tab = (!terminalsAllowed && saved.tab === "terminal") || (saved.tab.startsWith("plugin:") && !plugin) ? "home" : saved.tab;
   const fileMode = !saved.files.includes(saved.selected)
     ? "content"
     : !readOnly && saved.editing.includes(saved.selected)
@@ -438,6 +646,7 @@ export function Workbench({
       ref={panel}
       tabIndex={-1}
       class={"workbench" + ((fullscreen || contentMaximized) ? " workbench-fullscreen" : "") + (contentMaximized ? " workbench-content-maximized" : "") + (readOnly ? " workbench-read-only" : "")}
+      data-collapsed={!expanded || undefined}
       style={{ width: saved.width + "px" }}
       aria-label={readOnly
         ? (zh ? "只读工作区面板：" : "Read-only workspace panel: ") + (title || session)
@@ -513,10 +722,22 @@ export function Workbench({
         >
           Git
         </button>
+        {panels.map(({key,panel}) => <button key={key} class={tab === key ? 'active' : ''}
+          onClick={panel.openNew ?? (() => update({tab:key}))}>{panel.openNew ? '+ ' : ''}{panel.label}</button>)}
         <span />
+        {plugin && visiblePanels.size === 1 && !showGuide && <button ref={splitButton}
+          aria-label={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
+          title={zh ? '向右拆分插件窗格' : 'Split plugin pane to the right'}
+          onClick={() => {
+            const source = paneOf(plugin);
+            if (!canSplitDshPane(new Set(visiblePanels.keys()),source,panel.current?.clientWidth ?? 0)) return;
+            setSplitGuide({source,destination:randomId()});
+            update({dshLeftPane:source});
+          }}>◫</button>}
         <button
-          title={zh ? "刷新文件" : "Refresh files"}
-          onClick={() => setVersion((v) => v + 1)}
+          title={plugin ? (zh ? "刷新面板" : "Refresh panel") : (zh ? "刷新文件" : "Refresh files")}
+          disabled={Boolean(plugin) && !refreshPanel}
+          onClick={() => plugin ? refreshPanel?.() : setVersion((v) => v + 1)}
         >
           ↻
         </button>
@@ -533,7 +754,73 @@ export function Workbench({
           {error}
         </p>
       )}
-      {tab === "home" ? (
+      <div class="dsh-workbench-panes" data-overlay-only={!plugin || !expanded || undefined} style={{flex:1,minHeight:0,
+        '--dsh-divider-width':dshDividerWidth+'px','--dsh-pane-left':splitPercent,'--dsh-pane-right':100-splitPercent}}>
+      {(visiblePanels.size === 2 || showGuide) && <div key="split-divider" class="dsh-pane-divider" role="separator" tabIndex={0}
+        aria-label={zh ? '调整插件窗格宽度' : 'Resize plugin panes'} aria-orientation="vertical"
+        aria-valuemin={20} aria-valuemax={80} aria-valuenow={splitPercent} aria-valuetext={splitPercent+'%'}
+        onPointerDown={event => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          const divider = event.currentTarget;
+          const width = (divider.parentElement?.clientWidth ?? 0) - divider.offsetWidth;
+          if (width <= 0) return;
+          divider.focus();
+          divider.setPointerCapture(event.pointerId);
+          divider.dataset.dragging = "true";
+          splitDrag.current = {pointer:event.pointerId,startX:event.clientX,startPercent:splitPercent,width};
+        }}
+        onPointerMove={event => {
+          const drag = splitDrag.current;
+          if (!drag || drag.pointer !== event.pointerId || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          update({dshSplitPercent:clampSplit(drag.startPercent + 100*(event.clientX-drag.startX)/drag.width)});
+        }}
+        onPointerUp={event => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+        }}
+        onPointerCancel={event => {
+          const drag = splitDrag.current;
+          if (drag?.pointer === event.pointerId) update({dshSplitPercent:drag.startPercent});
+        }}
+        onLostPointerCapture={event => {
+          delete event.currentTarget.dataset.dragging;
+          splitDrag.current = null;
+        }}
+        onKeyDown={event => {
+          const values:Record<string,number> = {ArrowLeft:splitPercent-5,ArrowRight:splitPercent+5,Home:20,End:80};
+          if (typeof values[event.key] !== 'number') return;
+          event.preventDefault();
+          update({dshSplitPercent:clampSplit(values[event.key])});
+        }}
+      />}
+      {showGuide && <section ref={guideElement} tabIndex={-1} class="dsh-split-guide" aria-label={zh ? '新插件窗格' : 'New plugin pane'}>
+        <button onClick={() => {
+          setSplitGuide(undefined);
+          requestAnimationFrame(() => splitButton.current?.focus({preventScroll:true}));
+        }}>{zh ? '关闭窗格' : 'Close pane'}</button>
+        {panels.filter(p => canUsePanel(p.assets) && p.navKey === JSON.stringify([p.assets.name,p.panel.id])).map(p =>
+          <button key={p.key} onClick={() => p.panel.openNew ? p.panel.openNew() :
+            openDshPanel?.(session,p.assets,p.panel.id,undefined,{paneId:splitGuide.destination})}>{p.panel.label}</button>)}
+      </section>}
+      {mountedPanels.map(p => <DshPluginView key={p.navigation.get(p.navKey)!.tabId} kind="sidebar.right.pane.tab"
+        floatLevel={floating(p) ? floatStack.indexOf(p)+1 : undefined} onFloatRect={rect => {
+          const tab = tabOf(p);
+          if (!tab?.floating || !canUsePanel(p.assets)) return;
+          p.navigation.set(p.navKey,{...tab,floating:rect});
+          update({});
+        }}
+        paneOrder={paneOf(p) === (saved.dshLeftPane ?? primaryPane) ? 0 : 2} routesEnabled={canUsePanel(p.assets)}
+        assets={p.assets} section={p.panel} navigation={p.navigation.get(p.navKey)} expanded={expanded} visible={(Boolean(floating(p)) || isVisible(p)) && canUsePanel(p.assets)}
+        sessionId={session} fullscreen={fullscreen} onRefreshCommand={p === plugin ? bindRefresh : undefined} onClose={() => {
+          const closedPane = paneOf(p);
+          const sibling = Array.from(visiblePanels.values()).find(other => paneOf(other) !== closedPane);
+          p.navigation.delete(p.navKey);
+          if (!panels.some(other => other.navigation.has(other.navKey) && paneOf(other) === closedPane))
+            paneSelections.current.delete(closedPane);
+          const next = panels.find(other => other !== p && other.navigation.has(other.navKey) && paneOf(other) === closedPane) ?? sibling;
+          update(p === plugin ? {tab:next?.key ?? 'home'} : {});
+        }} />)}
+      </div>
+      {!expanded || plugin ? null : tab === "home" ? (
         <div class="workbench-home">
           <div class="workbench-home-heading">
             <span aria-hidden="true" class="workbench-home-symbol">⌘</span>

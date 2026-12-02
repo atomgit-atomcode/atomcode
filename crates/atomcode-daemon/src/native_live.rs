@@ -349,8 +349,21 @@ pub fn cancel() -> Result<(), HubError> {
     hub().cancel()
 }
 
-pub async fn cancel_confirmed() -> Result<(), HubError> {
-    hub().cancel_confirmed().await
+pub async fn stoppable_turn(session: &str) -> Result<Option<(LiveBinding, u64)>, HubError> {
+    hub().stoppable_turn(session).await
+}
+
+pub async fn cancel_turn(
+    session: &str,
+    binding: &str,
+    generation: u64,
+    turn: u64,
+) -> Result<(), HubError> {
+    hub().cancel_turn(session, binding, generation, turn).await
+}
+
+pub async fn cancel_confirmed(session: Option<&str>) -> Result<(), HubError> {
+    hub().cancel_confirmed(session).await
 }
 
 /// Force-tear-down the daemon's headless live runtime regardless of its phase or
@@ -1105,6 +1118,18 @@ mod tests {
             "the live hub should bind after MCP tools reach the catalog"
         );
     }
+}
+
+pub(crate) fn plugin_command_target(
+    session: &str,
+) -> Result<
+    (
+        atomcode_coding::RuntimeGeneration,
+        atomcode_coding::CodingRuntimeHandle,
+    ),
+    HubError,
+> {
+    hub().plugin_command_target(session)
 }
 
 pub async fn task_specs(

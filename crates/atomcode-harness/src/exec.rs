@@ -19,6 +19,116 @@ use crate::seams::ToolsSvc;
 
 pub(crate) const MALFORMED_TOOL_NAME: &str = "Tool call not executed: the tool name contains an argument markup tag. Retry using an exact name from the available tool definitions and put parameters in the arguments field. If this tool is optional, continue without it.";
 
+// Scope follows the actual execution future, including concurrent tools. Only
+// a real driver answer for this call and these exact bytes can satisfy its ask.
+struct Review {
+    call: atomcode_kernel::tool::ToolCall,
+    reason: Option<String>,
+    explicit: bool,
+    nested: bool,
+    answered: std::sync::atomic::AtomicBool,
+}
+tokio::task_local! { static REVIEW: Review; }
+
+tokio::task_local! { static LIVE_OUTPUT_CALL: Option<(String, Context)>; }
+
+/// True only inside the reviewed native body for this call, when neither the
+/// actual waterfall nor a tool dispatcher can replace its result. A service
+/// installed while the process runs closes the output path for later samples.
+pub fn can_publish_nested_output(id: &str) -> bool {
+    LIVE_OUTPUT_CALL
+        .try_with(|scope| {
+            scope.as_ref().is_some_and(|(call, ctx)| {
+                call == id && ctx.service::<crate::seams::ToolDispatchSvc>().is_none()
+            })
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_nested_call(id: &str) -> bool {
+    REVIEW
+        .try_with(|review| review.nested && review.call.id == id)
+        .unwrap_or(false)
+}
+
+pub(crate) fn requires_one_call_review(call: &atomcode_kernel::tool::ToolCall) -> bool {
+    REVIEW
+        .try_with(|review| {
+            review.explicit
+                && review.call.id == call.id
+                && review.call.name == call.name
+                && review.call.arguments == call.arguments
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn add_review_reason(payload: &mut serde_json::Value) -> bool {
+    REVIEW
+        .try_with(|review| {
+            if payload["call_id"] != review.call.id
+                || payload["tool"] != review.call.name
+                || payload["args"] != review.call.arguments
+            {
+                return false;
+            }
+            let Some(reason) = &review.reason else {
+                return false;
+            };
+            let combined = match payload["reason"].as_str() {
+                Some(existing) if existing != reason => format!("{existing}\n{reason}"),
+                _ => reason.clone(),
+            };
+            if review.explicit {
+                payload["requires_explicit_approval"] = true.into();
+            }
+            payload["reason"] = serde_json::Value::String(combined);
+            true
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn record_review_answer(answer: &serde_json::Value) {
+    use atomcode_capabilities::tools::PermissionDecision;
+    if matches!(
+        PermissionDecision::from_value(answer),
+        PermissionDecision::AllowOnce | PermissionDecision::AllowAlways
+    ) {
+        let _ = REVIEW.try_with(|r| r.answered.store(true, std::sync::atomic::Ordering::Relaxed));
+    }
+}
+
+/// An earlier native gate can collect both decisions in a single matching prompt.
+async fn confirm_nested_call(
+    call: &atomcode_kernel::tool::ToolCall,
+    ctx: &ToolContext,
+    reason: &str,
+) -> Result<(), &'static str> {
+    use atomcode_capabilities::tools::{PermissionDecision, APPROVAL_KIND};
+    let answered = REVIEW
+        .try_with(|review| {
+            if review.call.id != call.id
+                || review.call.name != call.name
+                || review.call.arguments != call.arguments
+            {
+                return Err("tool changed after review preparation");
+            }
+            Ok(review.answered.load(std::sync::atomic::Ordering::Relaxed))
+        })
+        .map_err(|_| "missing operation review")??;
+    if answered {
+        return Ok(());
+    }
+    let payload = serde_json::json!({
+        "call_id":call.id, "tool":call.name, "args":call.arguments,
+        "reason":reason, "allow_all_bash":false, "requires_explicit_approval":true
+    });
+    let answer = ctx.request(APPROVAL_KIND, payload).await;
+    match PermissionDecision::from_value(&answer) {
+        PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => Ok(()),
+        _ => Err("tool approval denied"),
+    }
+}
+
 /// Run one call through the `tools/execute` waterfall.
 ///
 /// A denial is a *result*, not an error: the model has to see why its call did
@@ -27,14 +137,62 @@ pub async fn execute_one(
     agent_ctx: &Context,
     cancel: CancellationToken,
     working_dir: PathBuf,
-    mut exec: ToolExec,
+    exec: ToolExec,
 ) -> ToolResult {
+    execute(agent_ctx, cancel, working_dir, exec, None, None).await
+}
+
+/// Run a host service operation on behalf of a plugin through the same tool
+/// gates. Its enclosing call owns the model transcript and recovery receipt.
+pub async fn execute_nested(
+    agent_ctx: &Context,
+    cancel: CancellationToken,
+    working_dir: PathBuf,
+    exec: ToolExec,
+    instance: std::sync::Arc<dyn atomcode_kernel::tool::Tool>,
+    explicit_review: Option<&'static str>,
+) -> ToolResult {
+    execute(
+        agent_ctx,
+        cancel,
+        working_dir,
+        exec,
+        Some(instance),
+        explicit_review,
+    )
+    .await
+}
+
+fn dispatch_is_current(
+    ctx: &Context,
+    expected: &Option<std::sync::Arc<dyn crate::seams::ToolDispatch>>,
+) -> bool {
+    match (expected, ctx.service::<crate::seams::ToolDispatchSvc>()) {
+        (Some(expected), Some(live)) => std::sync::Arc::ptr_eq(expected, &live),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+async fn execute(
+    agent_ctx: &Context,
+    cancel: CancellationToken,
+    working_dir: PathBuf,
+    mut exec: ToolExec,
+    expected_tool: Option<std::sync::Arc<dyn atomcode_kernel::tool::Tool>>,
+    explicit_review: Option<&'static str>,
+) -> ToolResult {
+    let model_call = expected_tool.is_none();
     let ctx = agent_ctx.clone();
     let session = crate::agent::scoped(agent_ctx).service::<crate::seams::SessionSvc>();
-    let recovery = agent_ctx.service::<crate::plugins::recovery::Progress>();
+    let recovery = agent_ctx
+        .service::<crate::plugins::recovery::Progress>()
+        .filter(|_| model_call);
     if cancel.is_cancelled() {
         return error_result(&exec.call.id, "(cancelled before it started)");
     }
+    let original_id = exec.call.id.clone();
+    let wrapper = ctx.service::<crate::seams::ToolDispatchSvc>();
     if let (Some(progress), Some(log), Some(tool)) = (
         &recovery,
         &session,
@@ -43,7 +201,13 @@ pub async fn execute_one(
             .and_then(|t| t.get(&exec.call.name)),
     ) {
         if let Some(receipt) = progress.reuse(log, &tool, &exec.call, &working_dir) {
-            // No execution: the committed receipt already passed gates and transforms.
+            if wrapper.as_ref().is_some_and(|w| w.applies(&tool)) {
+                return error_result(
+                    &exec.call.id,
+                    "already executed; current tool policy cannot verify the saved result",
+                );
+            }
+            // The existing receipt may be reused when no live result filter applies.
             return receipt;
         }
     }
@@ -52,8 +216,58 @@ pub async fn execute_one(
     let proof = std::sync::Arc::new(std::sync::Mutex::new(None));
     let executed = proof.clone();
     let round = exec.round;
-    let result = agent_ctx
-        .waterfall::<ToolsExecute, _>(&mut exec, move |exec| {
+    let mut prepared = None;
+    if let (Some(wrapper), Some(tool)) = (
+        &wrapper,
+        ctx.service::<ToolsSvc>()
+            .and_then(|catalog| catalog.get(&exec.call.name)),
+    ) {
+        if wrapper.applies(&tool) {
+            exec.call.arguments = atomcode_capabilities::tools::repair_tool_args(
+                &exec.call.name,
+                &exec.call.arguments,
+            );
+            let preparation = tokio::select! {
+                result = wrapper.prepare(&exec.call, &tool) => result,
+                _ = cancel.cancelled() => return error_result(&exec.call.id, "cancelled before tool preparation"),
+            };
+            match preparation {
+                Ok(Some(value)) => prepared = Some((value, exec.call.clone(), tool)),
+                Ok(None) => {}
+                Err(reason) => return error_result(&exec.call.id, &reason),
+            }
+        }
+    }
+    let review = if !model_call || prepared.is_some() || explicit_review.is_some() {
+        let reason = prepared.as_ref().and_then(|(p, _, _)| p.ask_reason.clone());
+        let reason = match (reason, explicit_review) {
+            (Some(reason), Some(required)) => Some(format!("{reason}\n{required}")),
+            (reason, required) => reason.or_else(|| required.map(str::to_owned)),
+        };
+        Some(Review {
+            call: exec.call.clone(),
+            reason,
+            explicit: explicit_review.is_some(),
+            nested: !model_call,
+            answered: false.into(),
+        })
+    } else {
+        None
+    };
+    // Preparation, execution and result release belong to one dispatch service.
+    // A hot replacement can install a policy even when preparation saw no service.
+    let expected_dispatch = wrapper.clone();
+    // Around-listeners may delegate more than once and do async work after the
+    // terminal. Recheck each unwrapped instance before releasing their result.
+    let unwrapped = wrapper
+        .as_ref()
+        .filter(|_| prepared.is_none())
+        .map(|_| std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let unwrapped_at_release = unwrapped.clone();
+    let prepared = prepared.map(std::sync::Arc::new);
+    let execute = agent_ctx.waterfall_with_result_wrappers::<ToolsExecute, _>(
+        &mut exec,
+        move |exec, wraps_result| {
             let ctx = ctx.clone();
             let executed = executed.clone();
             let cancel = cancel.clone();
@@ -61,6 +275,10 @@ pub async fn execute_one(
             // The call as it stands AFTER the gates, arguments and all.
             let call = exec.call.clone();
             let (exec_turn, exec_round) = (exec.turn, exec.round);
+            let prepared = prepared.clone();
+            let wrapper = wrapper.clone();
+            let expected_tool = expected_tool.clone();
+            let unwrapped = unwrapped.clone();
             Box::pin(async move {
                 let Some(toolbox) = ctx.service::<ToolsSvc>() else {
                     return error_result(&call.id, "no tool catalog is mounted");
@@ -71,21 +289,31 @@ pub async fn execute_one(
                         &unknown_tool_message(&call.name, &toolbox.names()),
                     );
                 };
+                if expected_tool
+                    .as_ref()
+                    .is_some_and(|expected| !std::sync::Arc::ptr_eq(expected, &tool))
+                {
+                    return error_result(&call.id, "nested tool replaced before execution");
+                }
                 if let (Some(progress), Some(log)) = (
-                    ctx.service::<crate::plugins::recovery::Progress>(),
+                    ctx.service::<crate::plugins::recovery::Progress>()
+                        .filter(|_| model_call),
                     crate::agent::scoped(&ctx).service::<crate::seams::SessionSvc>(),
                 ) {
                     if let Some(receipt) = progress.reuse(&log, &tool, &call, &working_dir) {
                         // A gate repaired the arguments into a completed mutation.
                         // Fail closed here; outer result hooks must not observe a
                         // fabricated second successful execution.
-                        return error_result(
-                            &call.id,
-                            &format!(
+                        let message = if wrapper.as_ref().is_some_and(|w| w.applies(&tool)) {
+                            "already executed; current tool policy cannot verify the saved result"
+                                .to_owned()
+                        } else {
+                            format!(
                                 "already completed during this turn; do not execute again. {}",
                                 receipt.content
-                            ),
-                        );
+                            )
+                        };
+                        return error_result(&call.id, &message);
                     }
                 }
                 // The agent's own token, not a fresh one: a long-running tool
@@ -103,12 +331,20 @@ pub async fn execute_one(
                         ),
                         _ => (ProgressSink::noop(), None),
                     };
+                if !dispatch_is_current(&ctx, &wrapper) {
+                    return error_result(&call.id, "tool policy replaced after preparation");
+                }
                 let tool_ctx = ToolContext {
                     working_dir: working_dir.clone(),
-                    cancel,
-                    progress,
+                    cancel: cancel.child_token(),
+                    progress: progress.for_call(&call.id),
                     requester,
                 };
+                if let Some(reason) = explicit_review {
+                    if let Err(message) = confirm_nested_call(&call, &tool_ctx, reason).await {
+                        return error_result(&call.id, message);
+                    }
+                }
                 // The one moment "this call is running" becomes true: every
                 // waterfall listener delegated, so no gate refused it and no
                 // scheduler held it back. Committed here rather than derived
@@ -118,28 +354,111 @@ pub async fn execute_one(
                 // After the unknown-tool check above, so a tool nobody mounted
                 // never announces a start it cannot have — the guard a driver
                 // used to keep for itself.
-                if let Some(session) = session {
-                    crate::session::commit(
-                        &ctx,
-                        &session,
-                        crate::session::SessionEvent::ToolStarted {
-                            turn: exec_turn,
-                            round: exec_round,
-                            call: call.clone(),
-                        },
-                    );
+                let body = async {
+                    if !dispatch_is_current(&ctx, &wrapper) {
+                        return error_result(&call.id, "tool policy replaced before execution");
+                    }
+                    if tool_ctx.cancel.is_cancelled()
+                        || !toolbox
+                            .get(&call.name)
+                            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &tool))
+                    {
+                        return error_result(
+                            &call.id,
+                            "tool cancelled or replaced before execution",
+                        );
+                    }
+                    if let Some(session) = session.filter(|_| model_call) {
+                        crate::session::commit(
+                            &ctx,
+                            &session,
+                            crate::session::SessionEvent::ToolStarted {
+                                turn: exec_turn,
+                                round: exec_round,
+                                call: call.clone(),
+                            },
+                        );
+                    }
+                    let run = tool.execute(&call.arguments, &tool_ctx);
+                    let output_call = (!model_call && !wraps_result && wrapper.is_none())
+                        .then(|| (call.id.clone(), ctx.clone()));
+                    let mut result = LIVE_OUTPUT_CALL.scope(output_call, run).await;
+                    // Tools mint their own id-less results; pairing is the caller's.
+                    result.call_id = call.id.clone();
+                    if !result.is_error {
+                        *executed.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((tool.clone(), call.clone(), working_dir.clone()));
+                    }
+                    result
+                };
+                if let (Some(wrapper), Some((preparation, expected, instance))) =
+                    (wrapper.as_ref(), prepared.as_deref())
+                {
+                    if expected.id != call.id
+                        || expected.name != call.name
+                        || expected.arguments != call.arguments
+                        || !std::sync::Arc::ptr_eq(instance, &tool)
+                    {
+                        return error_result(
+                            &call.id,
+                            "tool or arguments changed after policy preparation",
+                        );
+                    }
+                    let answered = REVIEW
+                        .try_with(|r| r.answered.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(false);
+                    wrapper
+                        .dispatch(
+                            &call,
+                            &tool_ctx,
+                            &tool,
+                            preparation,
+                            answered,
+                            Box::pin(body),
+                        )
+                        .await
+                } else if wrapper.as_ref().is_some_and(|w| w.applies(&tool)) {
+                    error_result(&call.id, "tool policy changed after preparation")
+                } else {
+                    if let Some(instances) = &unwrapped {
+                        let mut instances = instances.lock().unwrap_or_else(|e| e.into_inner());
+                        if !instances
+                            .iter()
+                            .any(|other| std::sync::Arc::ptr_eq(other, &tool))
+                        {
+                            instances.push(tool.clone());
+                        }
+                    }
+                    let result = body.await;
+                    if wrapper.as_ref().is_some_and(|w| w.applies(&tool)) {
+                        return error_result(
+                            &call.id,
+                            "tool policy changed during execution; result withheld",
+                        );
+                    }
+                    result
                 }
-                let mut result = tool.execute(&call.arguments, &tool_ctx).await;
-                // Tools mint their own id-less results; pairing is the caller's.
-                result.call_id = call.id.clone();
-                if !result.is_error {
-                    *executed.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((tool, call, working_dir));
-                }
-                result
             }) as BoxFuture<'_, ToolResult>
-        })
-        .await;
+        },
+    );
+    let result = match review {
+        Some(review) => REVIEW.scope(review, execute).await,
+        None => execute.await,
+    };
+    let policy_now_applies = expected_dispatch
+        .as_ref()
+        .zip(unwrapped_at_release)
+        .is_some_and(|(policy, instances)| {
+            let instances =
+                std::mem::take(&mut *instances.lock().unwrap_or_else(|e| e.into_inner()));
+            instances.iter().any(|tool| policy.applies(tool))
+        });
+    if policy_now_applies || !dispatch_is_current(agent_ctx, &expected_dispatch) {
+        return error_result(
+            &original_id,
+            "tool policy changed; result withheld, do not retry automatically",
+        );
+    }
     if !result.is_error {
         if let (Some(progress), Some(log), Some((tool, call, cwd))) = (
             recovery,

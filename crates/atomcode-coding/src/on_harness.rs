@@ -907,6 +907,15 @@ pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
             serde_json::json!({"tool_search": cfg.mcp_tool_search}),
         )
         .map_err(|e| e.to_string())?;
+    out = out.insert(
+        Entry::named("dsh-host")
+            .with(serde_json::json!({
+                "provider": cfg.provider_name,
+                "model": cfg.model,
+                "reasoningEffort": cfg.chat_options.reasoning_effort.map(|effort| effort.as_str()),
+            }))
+            .map_err(|e| e.to_string())?,
+    );
     if cfg.architecture_topology {
         out = out.enable("architecture-topology");
     }
@@ -1356,6 +1365,25 @@ pub async fn swap_provider_for(
         .and_then(|layer| layer.patch("persona-atomcode", persona_patch(app, model, config)))
         .and_then(|layer| layer.patch("tool-code-review", CodeReviewModelPatch { model }))
         .map_err(|e| restore(e.to_string()))?;
+    if let Some(entry) = app
+        .tree()
+        .entries
+        .iter()
+        .find(|entry| entry.id == "dsh-host")
+    {
+        let mut settings = entry.config.clone();
+        settings["providerInstance"] = serde_json::json!(id);
+        settings["model"] = serde_json::json!(model);
+        settings["providerAvailable"] = serde_json::json!(model != NoProvider.model_name());
+        if let Some(config) = config {
+            settings["provider"] = serde_json::json!(config.provider_name);
+            settings["reasoningEffort"] =
+                serde_json::json!(config.chat_options.reasoning_effort.map(|e| e.as_str()));
+        }
+        layer = layer
+            .patch("dsh-host", settings)
+            .map_err(|e| restore(e.to_string()))?;
+    }
     if let Some(config) = config {
         layer = layer.then(model_rows(config).map_err(&restore)?);
     }
@@ -1557,7 +1585,12 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
 /// [`CODING_DEFAULTS`] also names rows the harness provides, and the review
 /// rows it inserts (`tool-code-review`) are this crate's, not the harness's.
 pub fn catalog() -> atomcode_plexus::PluginRegistry {
+    catalog_with_dsh(crate::dsh::DshHost(None))
+}
+
+fn catalog_with_dsh(dsh: crate::dsh::DshHost) -> atomcode_plexus::PluginRegistry {
     let mut registry = atomcode_harness::plugins::catalog();
+    registry.register(Arc::new(dsh));
     for row in plugins() {
         registry.register(row);
     }
@@ -2154,7 +2187,23 @@ fn compose_hosted(
     // and every other assembly from ever mounting them.
     //
     // What IS registered here is what this crate owns: the coding discipline.
-    let mut registry = catalog();
+    let mut registry = catalog_with_dsh(crate::dsh::DshHost(
+        host.session
+            .id
+            .clone()
+            .zip(host.runtime_commands.clone())
+            .map(|(session, commands)| crate::dsh::SessionMount {
+                session,
+                commands,
+                resume: host.session.resume,
+                stored: host
+                    .session
+                    .stored
+                    .as_ref()
+                    .map(|stored| (stored.store.clone(), stored.status.clone())),
+                cwd: working_dir.to_path_buf(),
+            }),
+    ));
     registry.register(Arc::new(InjectProvider(providers.clone())));
     if let Some(control) = host.quality.clone() {
         registry.register(Arc::new(crate::quality::QualityPlugin {

@@ -67,6 +67,13 @@
 //! than let a tool ask the host — but adding them before a caller exists would be
 //! guessing at the shape of a world nobody has built.
 
+#[cfg(all(feature = "tools", any(unix, windows)))]
+mod guarded_write;
+mod versioned;
+#[cfg(feature = "dsh")]
+mod watch;
+pub use versioned::{EntryKind, FileObservation};
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -79,6 +86,10 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FsErrorKind {
+    SameTarget,
+    AlreadyExists,
+    StaleVersion,
+    Aborted,
     NotFound,
     NotAFile,
     NotADirectory,
@@ -134,6 +145,35 @@ impl std::fmt::Display for FsError {
 }
 
 impl std::error::Error for FsError {}
+
+/// Paths as requested by the caller and as resolved at policy review.
+#[derive(Clone, Copy)]
+pub struct ReviewedPath<'a> {
+    pub path: &'a Path,
+    pub canonical: &'a Path,
+}
+
+/// An active observation. Dropping the subscription closes the native watcher.
+#[async_trait]
+pub trait FileWatch: Send {
+    /// Wait for an invalidation. A burst of changes can produce one notification.
+    async fn changed(&mut self) -> Result<(), FsError>;
+}
+
+#[derive(Clone, Copy)]
+pub enum MoveDestination<'a> {
+    Create,
+    Replace(&'a str),
+    Overwrite,
+}
+
+/// A published destination is a committed effect even if source removal failed.
+#[derive(Debug)]
+pub struct MoveReceipt {
+    pub destination: FileObservation,
+    pub previous_destination: Option<String>,
+    pub source_failure: Option<FsError>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirEntry {
@@ -310,6 +350,28 @@ pub trait FileSystem: Send + Sync {
 
     async fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, FsError>;
 
+    /// Read up to `length` raw bytes starting at `offset` in a regular file.
+    /// At or past EOF the window is empty. The world enforces containment and
+    /// must bound the actual read, even if the file grows concurrently.
+    async fn read_byte_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FsError>;
+
+    /// Read the complete file, returning None if any bytes exceed the budget.
+    async fn read_bytes_bounded(
+        &self,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, FsError> {
+        let bytes = self
+            .read_byte_range(path, 0, max_bytes.saturating_add(1))
+            .await?;
+        Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+    }
+
     /// Best-effort line count for display, reading at most `max_bytes + 1` bytes.
     /// Return None when too large or unsupported. Never fall back to read_bytes:
     /// worlds without a bounded reader must skip this optional inspection.
@@ -346,6 +408,72 @@ pub trait FileSystem: Send + Sync {
 
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError>;
 
+    /// Publish fully written bytes only if the reviewed destination is still absent.
+    /// None denotes a collision. Other worlds must explicitly support this guarantee.
+    async fn create_bytes_if_absent(
+        &self,
+        _path: &Path,
+        _approved: &Path,
+        _bytes: &[u8],
+        _cancel: &CancellationToken,
+    ) -> Result<Option<FileObservation>, FsError> {
+        Err(FsError::io(
+            "This filesystem cannot publish a guarded create",
+        ))
+    }
+
+    /// Atomically publish a whole file at the reviewed target. Return its new
+    /// observation and the version it replaced (None when created).
+    async fn publish_bytes(
+        &self,
+        _path: &Path,
+        _approved: &Path,
+        _bytes: &[u8],
+        _cancel: &CancellationToken,
+    ) -> Result<(FileObservation, Option<String>), FsError> {
+        Err(FsError::io(
+            "This filesystem cannot atomically publish a file",
+        ))
+    }
+
+    /// Replace an existing regular file at the reviewed path and version.
+    async fn replace_bytes_if_version(
+        &self,
+        _path: &Path,
+        _approved: &Path,
+        _version: &str,
+        _bytes: &[u8],
+        _cancel: &CancellationToken,
+    ) -> Result<FileObservation, FsError> {
+        Err(FsError::io(
+            "This filesystem cannot publish a guarded replacement",
+        ))
+    }
+
+    /// Remove the regular file at the reviewed target, returning the removed version.
+    async fn delete_file(
+        &self,
+        _path: &Path,
+        _approved: &Path,
+        _expected: Option<&str>,
+        _cancel: &CancellationToken,
+    ) -> Result<String, FsError> {
+        Err(FsError::io("This filesystem cannot remove a reviewed file"))
+    }
+
+    /// Publish the reviewed source text (possibly edited) then remove the source.
+    async fn move_file(
+        &self,
+        _source: ReviewedPath<'_>,
+        _version: &str,
+        _destination: ReviewedPath<'_>,
+        _intent: MoveDestination<'_>,
+        _bytes: &[u8],
+        _cancel: &CancellationToken,
+    ) -> Result<MoveReceipt, FsError> {
+        Err(FsError::io("This filesystem cannot move a reviewed file"))
+    }
+
     /// Create `path` and every missing ancestor.
     ///
     /// Separate from [`write_bytes`](Self::write_bytes) (which creates parents on
@@ -365,6 +493,39 @@ pub trait FileSystem: Send + Sync {
 
     async fn info(&self, path: &Path) -> Result<FileInfo, FsError>;
 
+    /// Observe a target's type, size and opaque freshness token. Missing targets
+    /// are None. Worlds without identity metadata must decline the observation.
+    async fn versioned_info(&self, _path: &Path) -> Result<Option<FileObservation>, FsError> {
+        Err(FsError::io("This world does not provide file versions"))
+    }
+
+    /// Inspect the directory entry itself, including dangling links.
+    async fn entry_info(&self, _path: &Path) -> Result<Option<FileObservation>, FsError> {
+        Err(FsError::io("This world does not provide entry metadata"))
+    }
+
+    /// Resolve and fence the parent without dereferencing the final component.
+    async fn canonical_entry(&self, path: &Path) -> Result<PathBuf, FsError> {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            match self.canonicalize(parent).await {
+                Ok(dir) => return Ok(dir.join(name)),
+                Err(error) => {
+                    // A world may expose a root or a single file but not its parent.
+                    if self.canonicalize(path).await.as_deref() == Ok(path) {
+                        return Ok(path.to_owned());
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        self.canonicalize(path).await
+    }
+
     /// The real path, with symlinks resolved and containment applied.
     ///
     /// Required because a *gate* — a policy that decides whether a write may
@@ -372,6 +533,12 @@ pub trait FileSystem: Send + Sync {
     /// through `std::fs` while the tool it guards writes through a remote world
     /// is checking one machine and permitting another.
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf, FsError>;
+
+    /// Observe a file (including one awaiting creation) or a directory's direct entries.
+    /// The subscription is ready when this returns.
+    async fn watch(&self, _target: ReviewedPath<'_>) -> Result<Box<dyn FileWatch>, FsError> {
+        Err(FsError::io("filesystem watching unavailable in this world"))
+    }
 
     // ---- derived, overridable -------------------------------------------
 
@@ -886,6 +1053,14 @@ pub trait Process: Send + Sync {
         true
     }
 
+    /// Stop a reviewed batch and confirm that its managed process range is empty.
+    /// Drop any concurrent stream/wait future before invoking this operation.
+    async fn cancel_batch(&self) -> Result<Exit, String> {
+        self.kill().await;
+        self.wait().await?;
+        Err("process range cannot be observed by this provider".into())
+    }
+
     /// Ask the tree to stop, then make it. Where the world has a gentler
     /// signal it goes first, with a short grace — long enough for a dev server
     /// to release its port and flush its log, short enough that it still feels
@@ -959,13 +1134,6 @@ pub trait Process: Send + Sync {
         cap: Option<usize>,
         mut observe: Option<&mut (dyn for<'a> FnMut(&'a Chunk) + Send)>,
     ) -> Result<Option<CappedCollected>, String> {
-        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
-        let running_out = || async move {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
         let mut stdout = Retained::new(cap);
         let mut stderr = Retained::new(cap);
         let mut take = |chunk: Chunk| {
@@ -975,6 +1143,30 @@ pub trait Process: Send + Sync {
             match chunk {
                 Chunk::Stdout(bytes) => stdout.push(&bytes),
                 Chunk::Stderr(bytes) => stderr.push(&bytes),
+            }
+        };
+        let Some(exit) = self.stream_within(limit, &mut take).await? else {
+            return Ok(None);
+        };
+        Ok(Some(CappedCollected {
+            stdout: stdout.finish(),
+            stderr: stderr.finish(),
+            exit,
+        }))
+    }
+
+    /// Drain a running process with the same deadline and post-exit rules
+    /// as collection, letting the caller decide which output to retain.
+    async fn stream_within(
+        &self,
+        limit: Option<std::time::Duration>,
+        take: &mut (dyn FnMut(Chunk) + Send),
+    ) -> Result<Option<Exit>, String> {
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
+        let running_out = || async move {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
             }
         };
         let exit = loop {
@@ -1004,11 +1196,7 @@ pub trait Process: Send + Sync {
                 _ = running_out() => return Ok(None),
             }
         };
-        Ok(Some(CappedCollected {
-            stdout: stdout.finish(),
-            stderr: stderr.finish(),
-            exit,
-        }))
+        Ok(Some(exit))
     }
 }
 
@@ -1091,6 +1279,20 @@ pub trait Shell: Send + Sync {
         command: &str,
         options: &SpawnOptions,
     ) -> Result<Arc<dyn Process>, SpawnError>;
+
+    /// Run with a caller-supplied environment and optional finite input. The
+    /// world must not inherit ambient variables or inject interactive helpers.
+    /// Return the handle while input and output can still be in flight.
+    async fn spawn_batch(
+        &self,
+        _command: &str,
+        _options: &SpawnOptions,
+        _stdin: Option<Vec<u8>>,
+    ) -> Result<Arc<dyn Process>, SpawnError> {
+        Err(SpawnError::Unsupported(
+            "This execution world does not support batch shell input and environment".into(),
+        ))
+    }
 
     /// Turn this world's output bytes into text.
     ///
@@ -1453,6 +1655,55 @@ impl FileSystem for LocalFs {
         tokio::fs::read(&path).await.map_err(FsError::io)
     }
 
+    async fn read_byte_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let path = self.resolve(path)?;
+        let map_error = |e: std::io::Error| match e.kind() {
+            std::io::ErrorKind::NotFound => FsError::not_found(&path),
+            std::io::ErrorKind::PermissionDenied => FsError::denied(e.to_string()),
+            _ => FsError::io(e),
+        };
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        // Opening a FIFO must not wait for a writer. Check the object actually
+        // opened so a replacement between stat and open cannot evade this check.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        // Windows requires FILE_FLAG_BACKUP_SEMANTICS to open a directory for
+        // metadata and distinguish it from a permission failure.
+        #[cfg(windows)]
+        options.custom_flags(0x0200_0000);
+        let mut file = options.open(&path).await.map_err(map_error)?;
+        if !file.metadata().await.map_err(map_error)?.is_file() {
+            return Err(FsError {
+                kind: FsErrorKind::NotAFile,
+                message: format!("{} is not a regular file", path.display()),
+            });
+        }
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        if offset != 0 {
+            if offset > i64::MAX as u64 {
+                return Ok(Vec::new());
+            }
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(map_error)?;
+        }
+        let mut bytes = Vec::new();
+        file.take(length)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(map_error)?;
+        Ok(bytes)
+    }
+
     async fn count_lines_bounded(
         &self,
         path: &Path,
@@ -1468,18 +1719,7 @@ impl FileSystem for LocalFs {
     }
 
     async fn read_at(&self, path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, FsError> {
-        use tokio::io::AsyncSeekExt;
-        let path = self.resolve(path)?;
-        match tokio::fs::metadata(&path).await {
-            Ok(meta) if meta.is_dir() => return Err(FsError::not_a_file(&path)),
-            Ok(_) => {}
-            Err(_) => return Err(FsError::not_found(&path)),
-        }
-        let mut file = tokio::fs::File::open(&path).await.map_err(FsError::io)?;
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(FsError::io)?;
-        read_up_to(file, len).await
+        self.read_byte_range(path, offset, len as u64).await
     }
 
     fn supports_random_read(&self) -> bool {
@@ -1565,6 +1805,64 @@ impl FileSystem for LocalFs {
         Ok(PreviousText::Unavailable)
     }
 
+    #[cfg(all(feature = "tools", any(unix, windows)))]
+    async fn create_bytes_if_absent(
+        &self,
+        path: &Path,
+        approved: &Path,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<Option<FileObservation>, FsError> {
+        guarded_write::publish(self, path, approved, bytes, cancel).await
+    }
+
+    #[cfg(all(feature = "tools", any(unix, windows)))]
+    async fn publish_bytes(
+        &self,
+        path: &Path,
+        approved: &Path,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<(FileObservation, Option<String>), FsError> {
+        guarded_write::upsert(self, path, approved, bytes, cancel).await
+    }
+
+    #[cfg(all(feature = "tools", any(unix, windows)))]
+    async fn replace_bytes_if_version(
+        &self,
+        path: &Path,
+        approved: &Path,
+        version: &str,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<FileObservation, FsError> {
+        guarded_write::replace(self, path, approved, version, bytes, cancel).await
+    }
+
+    #[cfg(all(feature = "tools", any(unix, windows)))]
+    async fn delete_file(
+        &self,
+        path: &Path,
+        approved: &Path,
+        expected: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<String, FsError> {
+        guarded_write::delete(self, path, approved, expected, cancel).await
+    }
+
+    #[cfg(all(feature = "tools", any(unix, windows)))]
+    async fn move_file(
+        &self,
+        source: ReviewedPath<'_>,
+        version: &str,
+        destination: ReviewedPath<'_>,
+        intent: MoveDestination<'_>,
+        bytes: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<MoveReceipt, FsError> {
+        guarded_write::move_file(self, source, version, destination, intent, bytes, cancel).await
+    }
+
     async fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {
         let path = self.resolve_write(path)?;
         tokio::fs::create_dir_all(&path).await.map_err(FsError::io)
@@ -1572,20 +1870,19 @@ impl FileSystem for LocalFs {
 
     async fn list(&self, path: &Path) -> Result<Vec<DirEntry>, FsError> {
         let root = self.resolve(path)?;
-        match tokio::fs::metadata(&root).await {
-            Ok(meta) if !meta.is_dir() => {
-                return Err(FsError {
-                    kind: FsErrorKind::NotADirectory,
-                    message: format!("{} is not a directory", root.display()),
-                })
-            }
-            Ok(_) => {}
-            Err(_) => return Err(FsError::not_found(&root)),
-        }
-        let mut reader = tokio::fs::read_dir(&root).await.map_err(FsError::io)?;
+        let list_error = |error: std::io::Error| FsError {
+            kind: match error.kind() {
+                std::io::ErrorKind::NotFound => FsErrorKind::NotFound,
+                std::io::ErrorKind::NotADirectory => FsErrorKind::NotADirectory,
+                std::io::ErrorKind::PermissionDenied => FsErrorKind::Denied,
+                _ => FsErrorKind::Io,
+            },
+            message: format!("cannot list {}: {error}", root.display()),
+        };
+        let mut reader = tokio::fs::read_dir(&root).await.map_err(list_error)?;
         let mut out = Vec::new();
-        while let Ok(Some(entry)) = reader.next_entry().await {
-            let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
+        while let Some(entry) = reader.next_entry().await.map_err(list_error)? {
+            let is_dir = entry.file_type().await.map_err(list_error)?.is_dir();
             out.push(DirEntry {
                 path: entry.path(),
                 is_dir,
@@ -1593,6 +1890,14 @@ impl FileSystem for LocalFs {
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
+    }
+
+    async fn versioned_info(&self, path: &Path) -> Result<Option<FileObservation>, FsError> {
+        versioned::stat(self.resolve(path)?, true).await
+    }
+
+    async fn entry_info(&self, path: &Path) -> Result<Option<FileObservation>, FsError> {
+        versioned::stat(self.canonical_entry(path).await?, false).await
     }
 
     async fn info(&self, path: &Path) -> Result<FileInfo, FsError> {
@@ -1640,6 +1945,11 @@ impl FileSystem for LocalFs {
 
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf, FsError> {
         Self::real_path(&self.resolve(path)?)
+    }
+
+    #[cfg(feature = "dsh")]
+    async fn watch(&self, target: ReviewedPath<'_>) -> Result<Box<dyn FileWatch>, FsError> {
+        watch::subscribe(self, target).await
     }
 
     /// The walker `glob` and `grep` always used, verbatim — gitignore-aware
@@ -2573,6 +2883,22 @@ mod tests {
                 None => Err(FsError::not_found(path)),
             }
         }
+        async fn read_byte_range(
+            &self,
+            path: &Path,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, FsError> {
+            match self.0.get(path) {
+                Some(Some(bytes)) => {
+                    let start = offset.min(bytes.len() as u64) as usize;
+                    let end = offset.saturating_add(length).min(bytes.len() as u64) as usize;
+                    Ok(bytes[start..end].to_vec())
+                }
+                Some(None) => Err(FsError::not_a_file(path)),
+                None => Err(FsError::not_found(path)),
+            }
+        }
         async fn write_bytes(&self, _: &Path, _: &[u8]) -> Result<(), FsError> {
             Err(FsError::denied("frozen"))
         }
@@ -2729,6 +3055,58 @@ mod tests {
 #[cfg(test)]
 mod bounded_line_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_byte_reads_preserve_binary_windows_and_world_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::new(dir.path());
+        let path = Path::new("bytes");
+        fs.write_bytes(path, &[255, 0, 129, 13]).await.unwrap();
+        assert_eq!(fs.read_byte_range(path, 1, 2).await.unwrap(), [0, 129]);
+        assert_eq!(fs.read_byte_range(path, 3, 4).await.unwrap(), [13]);
+        assert!(fs.read_byte_range(path, 4, 1).await.unwrap().is_empty());
+        assert!(fs.read_byte_range(path, 0, 0).await.unwrap().is_empty());
+        assert_eq!(fs.read_bytes_bounded(path, 3).await.unwrap(), None);
+        assert_eq!(
+            fs.read_bytes_bounded(path, 4).await.unwrap(),
+            Some(vec![255, 0, 129, 13])
+        );
+        assert_eq!(
+            fs.read_byte_range(Path::new("."), 0, 0)
+                .await
+                .unwrap_err()
+                .kind,
+            FsErrorKind::NotAFile
+        );
+        assert!(fs
+            .read_byte_range(dir.path().parent().unwrap(), 0, 0)
+            .await
+            .unwrap_err()
+            .is_denied());
+    }
+
+    #[tokio::test]
+    async fn byte_window_reads_across_a_sparse_file_without_loading_its_prefix() {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tempfile::tempdir().unwrap();
+        let world = LocalFs::new(root.path());
+        let path = Path::new("sparse");
+        let offset = 128 * 1024 * 1024;
+        let mut file = std::fs::File::create(root.path().join(path)).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[0xff, 0xfe]).unwrap();
+        drop(file);
+        assert_eq!(
+            world.read_byte_range(path, offset - 1, 3).await.unwrap(),
+            [0, 0xff, 0xfe]
+        );
+        assert_eq!(world.read_bytes_bounded(path, 0).await.unwrap(), None);
+        world.write_bytes(path, &[]).await.unwrap();
+        assert_eq!(
+            world.read_bytes_bounded(path, 0).await.unwrap(),
+            Some(Vec::new())
+        );
+    }
 
     #[tokio::test]
     async fn bounded_lines_match_text_lines_and_reject_an_over_budget_reader() {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{PermissionRules, RuleDecision, TodoTool};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolResult};
-use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Listener, Plugin};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -345,15 +345,15 @@ struct PermissionGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for PermissionGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for PermissionGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         match self.rules.decide(
             &self.sensitive,
             &exec.call.name,
             &exec.call.arguments,
             &self.root,
         ) {
-            RuleDecision::Deny => ToolResult {
+            RuleDecision::Deny => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!(
                     "Refused: `{}` is denied by a `[permissions] deny` rule",
@@ -361,7 +361,7 @@ impl Waterfall<ToolsExecute> for PermissionGate {
                 ),
                 is_error: true,
                 images: vec![],
-            },
+            }),
             // An explicit allow settles the authorization question without
             // ending the chain: the result transformers below still run.
             //
@@ -370,9 +370,9 @@ impl Waterfall<ToolsExecute> for PermissionGate {
             // will still stop the call, which is the point of writing one.
             RuleDecision::Allow => {
                 exec.authorization = crate::events::Authorization::Presumed;
-                next.run(exec).await
+                None
             }
-            RuleDecision::NoMatch => next.run(exec).await,
+            RuleDecision::NoMatch => None,
         }
     }
 }
@@ -408,7 +408,7 @@ impl Plugin for PermissionsPlugin {
             .unwrap_or_else(|| PathBuf::from("."));
         let sensitive =
             atomcode_capabilities::tools::SensitivePaths::of(&*crate::product_dirs(ctx)?);
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(PermissionGate {
                 rules,
                 root,
@@ -433,8 +433,8 @@ struct PlanModeGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for PlanModeGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for PlanModeGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let read_only = self
             .ctx
             .service::<ToolsSvc>()
@@ -442,9 +442,9 @@ impl Waterfall<ToolsExecute> for PlanModeGate {
             .map(|tool| tool.read_only_hint())
             .unwrap_or(false);
         if read_only {
-            return next.run(exec).await;
+            return None;
         }
-        ToolResult {
+        Some(ToolResult {
             call_id: exec.call.id.clone(),
             content: format!(
                 "Refused: plan mode is active, so `{}` cannot run. Finish investigating with \
@@ -453,7 +453,7 @@ impl Waterfall<ToolsExecute> for PlanModeGate {
             ),
             is_error: true,
             images: vec![],
-        }
+        })
     }
 }
 
@@ -471,7 +471,8 @@ impl Plugin for PlanModePlugin {
         "read-only exploration: refuse every tool that can change something"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(PlanModeGate { ctx: ctx.clone() }), true);
+        let _ = ctx
+            .on_before_waterfall::<ToolsExecute>(Arc::new(PlanModeGate { ctx: ctx.clone() }), true);
         // Ahead of the persona: plan mode overrides the agent's normal
         // instructions, so it must be the first thing the model reads.
         contribute_prompt(
@@ -586,14 +587,19 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // that will be asked again anyway tells the person something untrue.
         // NOT the empty scope, which several tools already use to mean the
         // opposite: a TOOL-WIDE grant.
-        let grantable = scope != crate::seams::NEVER_GRANT;
+        let one_call = crate::exec::requires_one_call_review(call);
+        let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
         let grant = format!("{}::{scope}", tool.name());
         // The session-wide blanket comes first: a call whose group the person has
         // said "allow all" to runs without asking. `allow_all_group` is `None` for a
         // sensitive target, so the blanket can never cover the floor — those still
         // ask. The gates that rename the tool (`AsRisky`) forward the inner tool's
         // group, so one blanket covers in- and out-of-workspace commands alike.
-        let group = tool.allow_all_group(&call.arguments);
+        let group = if one_call {
+            None
+        } else {
+            tool.allow_all_group(&call.arguments)
+        };
         if let Some(g) = &group {
             if self.allow_all.lock().expect("grants poisoned").contains(g) {
                 return Decision::Allow;
@@ -635,7 +641,9 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         {
             Some(crate::seams::ANSWER_ALLOW) => Decision::Allow,
             Some(crate::seams::ANSWER_ALWAYS) => {
-                self.granted.lock().expect("grants poisoned").insert(grant);
+                if grantable {
+                    self.granted.lock().expect("grants poisoned").insert(grant);
+                }
                 Decision::Allow
             }
             // The session-wide blanket. Only reachable when the option was offered
@@ -683,7 +691,7 @@ impl Plugin for InteractiveApprovalPlugin {
                 allow_all: Mutex::new(HashSet::new()),
             }))
             .map_err(|e| e.to_string())?;
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(super::policy::ApprovalGate { ctx: ctx.clone() }),
             false,
         );

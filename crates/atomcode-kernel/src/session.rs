@@ -69,6 +69,12 @@ pub enum InjectionOrigin {
     Memory,
     /// A `<system-reminder>` style runtime note.
     Reminder,
+    /// Context appended by an extension. Its identity and source survive replay.
+    Extension {
+        namespace: String,
+        id: String,
+        source: serde_json::Value,
+    },
     /// Expanded instructions loaded by a person-invoked skill. The invocation
     /// itself is the user message; this body is model-visible implementation
     /// context and front ends must not present it as words the person typed.
@@ -145,6 +151,17 @@ pub struct RetryAttempt {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SessionEvent {
+    /// An extension-owned fact. The host stores the payload opaquely.
+    ExtensionFact {
+        turn: u64,
+        ns: String,
+        fact_id: String,
+        agent: String,
+        origin: serde_json::Value,
+        #[serde(rename = "type")]
+        event_type: String,
+        data: serde_json::Value,
+    },
     /// A person's explicit decision to retain original context. The source text
     /// remains solely in UserMessage; inactive records release it.
     ContextRetention {
@@ -494,7 +511,8 @@ impl SessionEvent {
 
     pub fn turn(&self) -> u64 {
         match self {
-            Self::ContextRetention { turn, .. }
+            Self::ExtensionFact { turn, .. }
+            | Self::ContextRetention { turn, .. }
             | Self::TurnStart { turn }
             | Self::UserMessage { turn, .. }
             | Self::StepStart { turn, .. }
@@ -618,7 +636,13 @@ impl SessionEvent {
 /// session's `tool-images` sidecar. Same fact, different place — but an older
 /// reader would see a tool result claiming pictures and no bytes, which is a
 /// loss it cannot detect, so the file is refused by version instead.
-pub const SESSION_FORMAT_VERSION: u32 = 16;
+///
+/// **17** — extension-owned facts and message origins, gated per session in the native index.
+pub const SESSION_FORMAT_VERSION: u32 = 17;
+
+/// Standard journal format with built-in tool image sidecars.
+pub const BASE_SESSION_FORMAT_VERSION: u32 = 16;
+pub const EXTENSION_FACT_FORMAT_VERSION: u32 = 17;
 
 /// One replacement a [`SessionEvent::MessagesRewritten`] makes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,7 +753,7 @@ pub struct MemberHeader {
 impl SessionHeader {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
-            version: SESSION_FORMAT_VERSION,
+            version: BASE_SESSION_FORMAT_VERSION,
             id: id.into(),
             created_at: now_ms(),
             cwd: None,
@@ -1068,6 +1092,18 @@ pub fn retained_events(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEv
         );
         session_wide || !undone.contains(&entry.event.turn())
     })
+}
+
+/// Chronological journal after conversation rewinds. An interrupted turn is
+/// still part of this history, including the fact that withdrew its inputs.
+pub fn events_after_rewinds(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {
+    let removed = taken_back(events);
+    events.iter().filter(move |item| !removed(item.seq))
+}
+
+/// Extension facts still visible after conversation rewinds, in journal order.
+pub fn visible_extension_facts(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {
+    events_after_rewinds(events).filter(|e| matches!(e.event, SessionEvent::ExtensionFact { .. }))
 }
 
 /// What undos took back: every fact from a `Rewound`'s target up to the
@@ -1422,7 +1458,9 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                     // providers already handle: Anthropic merges a consecutive
                     // user run (`merge_consecutive_user`, which names this very
                     // case), OpenAI/Ollama tolerate the adjacency.
-                    InjectionOrigin::Reminder => Message::user(text),
+                    InjectionOrigin::Reminder | InjectionOrigin::Extension { .. } => {
+                        Message::user(text)
+                    }
                     InjectionOrigin::Skill { .. } => Message::user(text),
                     // The person's own words, but to a member rather than to
                     // this agent: something the member now acts on, which the

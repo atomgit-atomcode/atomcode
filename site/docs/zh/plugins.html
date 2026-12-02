@@ -82,6 +82,22 @@
       <p class="lede">Plugin 是一组 skill / 命令 / hook 的集合,通过 git 仓库分发。一行 <code>/plugin install</code> 就能把别人写好的工作流装到 AtomCode 里,装完即用。AtomCode 的 plugin 协议与 Claude Code 兼容,CC 生态的 plugin 仓库可以直接安装运行。</p>
       <p>在系统终端安装时，可用 <code>atomcode plugin install &lt;插件名&gt;@&lt;市场名&gt;</code>，其中插件名以该市场清单中的名称为准。只输入插件名时，CLI 必须能在已注册的市场中找到唯一匹配。</p>
 
+      <h2 id="dsh-plugins">加载 DSH 插件</h2>
+      <p>使用包含 DSH 支持的 AtomCode 构建。确保启动 AtomCode 的环境能在 PATH 中找到 Node 24（24.9 或更高的 24.x 版本）和 pnpm。打开 WebUI 的<strong>设置 → DSH 插件</strong>。首次使用时可直接安装插件，AtomCode 会自动下载并校验对应版本的 DSH 运行时。如果已安装的插件提示缺少运行时，点击<strong>安装 DSH 运行时</strong>。</p>
+      <p>安装运行时若返回 HTTP 404，请用 <code>atomcode --version</code> 核对版本，并请发布方检查更新镜像中该版本目录下的 <code>dsh-runtime.tar.gz</code>。运行时下载成功后再安装所选插件。</p>
+      <ol>
+        <li>输入想使用的 npm 包名和版本，例如 <code>dsh-pet@0.4.9</code>，点击<strong>安装</strong>。从 Git 仓库安装时，在同一输入框填写 <code>git+https://主机/组织/仓库.git#完整提交SHA</code>。从仓库的提交详情复制完整的 40 位提交哈希，替换井号后的占位文字。如果安装提示 <code>Pending build approvals</code>，先核对该提交的构建脚本，再把提示中的精确键填入构建审批栏，重新点击<strong>安装</strong>。 桌宠 v0.4.9 的源码包在仓库的 <code>dsh-pet/</code> 子目录，浏览器入口由发布流程构建。macOS 上用 Node 24.22.3 从该标签安装时，插件在生成类型声明时报告 TS2322。已验证可用于选择桌宠和聊天的包是 <code>dsh-pet@0.4.9</code>；其他插件若位于子目录，可在完整提交 SHA 后追加 <code>&amp;path:/packages/插件目录</code>，以仓库根目录为起点选择目标包。</li>
+        <li>点击<strong>信任此版本</strong>，允许该包以本机用户权限运行 Node 代码。使用桌宠对话还需点击<strong>允许此版本调用模型</strong>。调用会使用会话选定的模型，可能产生费用。</li>
+        <li>在已保存的 WebUI 会话中输入 <code>/pet</code> 选择桌宠。在工作区面板打开桌宠对话，macOS 上也可在对话输入框按 <kbd>⌘⇧P</kbd> 打开。</li>
+      </ol>
+      <p>在同步聊天中，如果启用的插件注册了 DSH 的停止回复快捷键，在同一输入框或消息区连续按两次 <kbd>Esc</kbd> 即可停止当前回复。切换会话、移动焦点或出现审批时，第一次按键失效。</p>
+      <p>在命令行选择同一个插件时，依次运行</p>
+      <pre><code>atomcode plugin install dsh:dsh-pet@0.4.9
+atomcode plugin trust dsh:dsh-pet
+atomcode plugin allow-dsh-model dsh-pet
+atomcode plugin list</code></pre>
+      <p>点击<strong>撤销模型授权</strong>可收回模型权限。点击<strong>撤销信任</strong>可停止加载该版本。插件列表会显示缺失的服务和暂不支持的界面插槽。</p>
+
       <h2 id="核心概念">核心概念</h2>
       <ul>
         <li><strong>Marketplace</strong> —— 一个 git 仓库,根目录有 <code>.atomcode-plugin/marketplace.json</code> 或 <code>.claude-plugin/marketplace.json</code>,声明它包含哪些 plugin。</li>

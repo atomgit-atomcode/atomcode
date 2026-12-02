@@ -51,7 +51,16 @@ pub fn suppress_console_window_sync(_cmd: &mut std::process::Command) {}
 /// pins the machine. The job makes the whole tree reapable in one call and,
 /// via kill-on-close, guarantees nothing survives atomcode itself.
 #[cfg(target_os = "windows")]
-pub struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+pub struct JobHandle {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    cancellation: std::sync::OnceLock<Result<JobCancellation, String>>,
+}
+
+#[cfg(windows)]
+struct JobCancellation {
+    total_processes: u32,
+    members: Vec<std::os::windows::io::OwnedHandle>,
+}
 
 // The HANDLE is an opaque kernel handle; safe to move/share across the threads
 // of tokio's multithreaded runtime.
@@ -65,9 +74,172 @@ impl JobHandle {
     /// Terminate every process in the job (children and grandchildren).
     /// Idempotent — a job whose processes already exited terminates to a no-op.
     pub fn terminate(&self) -> bool {
+        self.terminate_checked().is_ok()
+    }
+
+    fn terminate_checked(&self) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
-        // Exit code 1: the tree was force-killed.
-        !self.0.is_null() && unsafe { TerminateJobObject(self.0, 1) != 0 }
+        // Exit code 1: the tree was force-killed, not a clean exit.
+        if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn accounting(
+        &self,
+    ) -> std::io::Result<
+        windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    > {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn cancellation_snapshot(&self) -> std::io::Result<JobCancellation> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
+        use windows_sys::Win32::System::JobObjects::{
+            IsProcessInJob, JobObjectBasicProcessIdList, QueryInformationJobObject,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+
+        let total_processes = self.accounting()?.TotalProcesses;
+        // The Win32 header is followed by a variable-length array of ULONG_PTR.
+        // Use pointer-sized storage to maintain its alignment.
+        let header_slots = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+            / std::mem::size_of::<usize>();
+        let mut slots = 32;
+        let member_ids = loop {
+            let len = (header_slots + slots)
+                .checked_mul(std::mem::size_of::<usize>())
+                .and_then(|bytes| u32::try_from(bytes).ok())
+                .ok_or_else(|| std::io::Error::other("shell job process list is too large"))?;
+            let mut buffer = vec![0usize; header_slots + slots];
+            let raw = buffer
+                .as_mut_ptr()
+                .cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicProcessIdList,
+                    raw.cast(),
+                    len,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    return Err(err);
+                }
+                slots *= 2;
+                continue;
+            }
+            let count = unsafe { (*raw).NumberOfProcessIdsInList } as usize;
+            let assigned = unsafe { (*raw).NumberOfAssignedProcesses } as usize;
+            if count > slots {
+                return Err(std::io::Error::other("invalid shell job process count"));
+            }
+            if count < assigned {
+                slots = assigned.max(slots * 2);
+                continue;
+            }
+            buffer.truncate(header_slots + count);
+            break buffer;
+        };
+        let members = member_ids
+            .into_iter()
+            .skip(header_slots)
+            .map(|pid| unsafe {
+                let raw = OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    u32::try_from(pid).map_err(std::io::Error::other)?,
+                );
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let handle = OwnedHandle::from_raw_handle(raw);
+                let mut in_job = 0;
+                if IsProcessInJob(handle.as_raw_handle(), self.handle, &mut in_job) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if in_job == 0 {
+                    return Err(std::io::Error::other(
+                        "shell job member changed during cancellation",
+                    ));
+                }
+                Ok(handle)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        Ok(JobCancellation {
+            total_processes,
+            members,
+        })
+    }
+
+    pub(crate) fn begin_confirmed_termination(&self) -> Result<(), String> {
+        // Keep the original observation if a timeout handler is itself cancelled
+        // after termination begins and the outer caller takes over the wait.
+        self.cancellation
+            .get_or_init(|| {
+                let snapshot = self.cancellation_snapshot();
+                self.terminate_checked().map_err(|err| err.to_string())?;
+                snapshot.map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
+    }
+
+    pub(crate) fn termination_confirmed(&self) -> Result<bool, String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let cancellation = self
+            .cancellation
+            .get()
+            .ok_or("shell job termination was not requested")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        // TerminateJobObject can remove members from accounting before their
+        // process objects are signaled. Wait for each member we observed.
+        for member in &cancellation.members {
+            match unsafe { WaitForSingleObject(member.as_raw_handle(), 0) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Ok(false),
+                _ => return Err(std::io::Error::last_os_error().to_string()),
+            }
+        }
+        let info = self.accounting().map_err(|err| err.to_string())?;
+        // A process created after enumeration may no longer be listed after
+        // termination. Its lifetime count still prevents a false confirmation.
+        if info.TotalProcesses != cancellation.total_processes {
+            return Err(
+                "shell job gained a process during cancellation; shutdown is unconfirmed".into(),
+            );
+        }
+        Ok(info.ActiveProcesses == 0)
     }
 
     /// Let what the job's root left running outlive the job: clear
@@ -87,13 +259,13 @@ impl JobHandle {
             JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         };
-        if self.0.is_null() {
+        if self.cancellation.get().is_some() {
             return;
         }
         unsafe {
             let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             SetInformationJobObject(
-                self.0,
+                self.handle,
                 JobObjectExtendedLimitInformation,
                 &info as *const _ as *const core::ffi::c_void,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -106,12 +278,72 @@ impl JobHandle {
 impl Drop for JobHandle {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
-        if !self.0.is_null() {
-            // KILL_ON_JOB_CLOSE: closing the last handle terminates whatever is
-            // still in the job — reaping the tree on cancel (the wait future is
-            // dropped) or on an atomcode crash/kill.
-            unsafe { CloseHandle(self.0) };
+        // KILL_ON_JOB_CLOSE: closing the last handle terminates whatever is
+        // still in the job, including when an atomcode crash closes the handle.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+/// Start a batch command only after its descendants are guaranteed to inherit
+/// the job. A failure drops the still-suspended, kill-on-drop child.
+#[cfg(windows)]
+pub(crate) fn spawn_batch_in_job(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, JobHandle)> {
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    let child = cmd
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .kill_on_drop(true)
+        .spawn()?;
+    let job = assign_child_to_kill_on_close_job(&child)
+        .ok_or_else(|| std::io::Error::other("could not contain suspended shell in a job"))?;
+    resume_initial_thread(
+        child
+            .id()
+            .ok_or_else(|| std::io::Error::other("missing shell PID"))?,
+    )?;
+    Ok((child, job))
+}
+
+// Stable Rust does not expose the primary thread handle. Before any program
+// code has run, find the suspended child's thread in the system snapshot.
+#[cfg(windows)]
+fn resume_initial_thread(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    unsafe {
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
         }
+        let snapshot = OwnedHandle::from_raw_handle(raw);
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
+        let mut found = Thread32First(snapshot.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let raw = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if raw.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let thread = OwnedHandle::from_raw_handle(raw);
+                return match ResumeThread(thread.as_raw_handle()) {
+                    1 => Ok(()),
+                    u32::MAX => Err(std::io::Error::last_os_error()),
+                    _ => Err(std::io::Error::other(
+                        "unexpected shell thread suspend count",
+                    )),
+                };
+            }
+            found = Thread32Next(snapshot.as_raw_handle(), &mut entry);
+        }
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -153,7 +385,10 @@ pub fn assign_child_to_kill_on_close_job(child: &tokio::process::Child) -> Optio
             CloseHandle(job);
             return None;
         }
-        Some(JobHandle(job))
+        Some(JobHandle {
+            handle: job,
+            cancellation: std::sync::OnceLock::new(),
+        })
     }
 }
 

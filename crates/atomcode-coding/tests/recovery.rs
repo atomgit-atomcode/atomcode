@@ -1318,6 +1318,17 @@ async fn streamed_app(
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn shipping_rows_continue_after_confirmed_tools_without_repeating_mutations() {
     use atomcode_kernel::stream::StreamEvent;
+    let profile = tempfile::tempdir().unwrap();
+    let dsh = format!(
+        r#"[[patch]]
+id = "product-dirs"
+config = {{ user = {:?} }}
+[[insert]]
+id = "dsh-host"
+name = "dsh-host"
+config = {{ provider = "fixture" }}"#,
+        profile.path()
+    );
     let (app, provider, count) = streamed_app(
         vec![
             completed_call("first", "count"),
@@ -1328,9 +1339,13 @@ async fn shipping_rows_continue_after_confirmed_tools_without_repeating_mutation
             completed_call("repeat", "count"),
             finished(),
         ],
-        &[],
+        &[&dsh],
     )
     .await;
+    assert!(app
+        .context()
+        .service::<atomcode_harness::seams::ToolDispatchSvc>()
+        .is_some());
     let outcome = run_turn(&app, "go").await.unwrap();
     assert_eq!(outcome.stop, StopReason::Stopped);
     assert_eq!(provider.recorded().len(), 4);

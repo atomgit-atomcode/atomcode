@@ -9618,9 +9618,13 @@ fn pick<'a>(
     typed: &str,
     verb: &str,
 ) -> Result<&'a crate::plugins::PluginRow, String> {
-    let (name, market) = match typed.split_once('@') {
-        Some((name, market)) if !name.is_empty() && !market.is_empty() => (name, Some(market)),
-        _ => (typed, None),
+    let (name, market) = if let Some(package) = typed.strip_prefix("dsh:") {
+        (package, Some(crate::plugins::DSH_SOURCE))
+    } else {
+        match typed.rsplit_once('@') {
+            Some((name, market)) if !name.is_empty() && !market.is_empty() => (name, Some(market)),
+            _ => (typed, None),
+        }
     };
     let hits: Vec<&crate::plugins::PluginRow> = rows
         .iter()
@@ -9632,7 +9636,7 @@ fn pick<'a>(
         _ => {
             let lines: Vec<String> = hits
                 .iter()
-                .map(|row| format!("  /plugin {verb} {}@{}", row.name, row.marketplace))
+                .map(|row| format!("  /plugin {verb} {}", row.id()))
                 .collect();
             Err(t(Msg::PluginAmbiguous {
                 name,
@@ -9701,6 +9705,29 @@ impl CommandSet for PluginCommands {
                 let Some(typed) = rest.first() else {
                     return Outcome::Refused(t(Msg::PluginInstallWhich).into_owned());
                 };
+                if let Some(package) = typed.strip_prefix("dsh:") {
+                    let mut registry = None;
+                    let mut builds = Vec::new();
+                    for option in rest[1..].chunks(2) {
+                        match option {
+                            [flag, value] if flag == "--registry" && registry.is_none() => {
+                                registry = Some(value.clone())
+                            }
+                            [flag, value] if flag == "--approve-build" => {
+                                builds.push(value.clone())
+                            }
+                            _ => {
+                                return Outcome::Refused(
+                                    "Expected --registry <url> or --approve-build <key>".to_owned(),
+                                )
+                            }
+                        }
+                    }
+                    return match port.dsh_install(package, scope, registry, builds).await {
+                        Ok(said) => reload_then(ctx, said).await,
+                        Err(why) => Outcome::Refused(why),
+                    };
+                }
                 let row = match pick(view.plugins(), typed, "install") {
                     Ok(row) => row,
                     Err(why) => return Outcome::Refused(why),
@@ -9806,6 +9833,12 @@ impl CommandSet for PluginCommands {
                     None => (rest, ""),
                 };
                 match action {
+                    "dsh-index" => {
+                        return match port.dsh_index(rest).await {
+                            Ok(entries) => Outcome::Said(entries),
+                            Err(why) => Outcome::Refused(why),
+                        }
+                    }
                     "list" | "" => {
                         if view.markets().is_empty() {
                             return Outcome::Said(t(Msg::MarketNoneYet).into_owned());

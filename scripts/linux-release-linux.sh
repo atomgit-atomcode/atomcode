@@ -12,6 +12,9 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
+source scripts/stage-dsh-release.sh
+stage_dsh_release "$VERSION"
+
 # Detect architecture
 ARCH="$(uname -m)"
 case "$ARCH" in
@@ -27,9 +30,6 @@ case "$ARCH" in
         echo "Unsupported architecture: ${ARCH}"
         exit 1
 esac
-
-DIST="dist/${VERSION}"
-mkdir -p "$DIST"
 
 echo "=== AtomCode Linux Release ${VERSION} ==="
 echo "Target: ${TARGET}"
@@ -92,4 +92,4 @@ echo "=== SHA256 ==="
 sha256sum *${SUFFIX}*.tar.gz | tee -a checksums.txt
 echo ""
 echo "Done. Release artifacts:"
-ls -lh *${SUFFIX}*.tar.gz
+ls -lh *${SUFFIX}*.tar.gz dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256

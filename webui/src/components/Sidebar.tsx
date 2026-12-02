@@ -1205,6 +1205,9 @@ export function Sidebar({
           <ModelGlyph />
           <span>{t('settings.menuModel')}</span>
         </button>
+        <button class="item-menu-row" onClick={() => chooseSettings('plugins')}>
+          <span>{t('plugins.title')}</span>
+        </button>
         {/* 完成通知：浏览器提醒设置，用弹窗 */}
         <button class="item-menu-row" onClick={() => chooseSettings('notifications')}>
           <BellGlyph />

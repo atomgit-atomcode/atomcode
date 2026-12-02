@@ -271,6 +271,26 @@ impl Feed {
                     feed.announce(subscription, &created);
                 }
             }));
+            let feed = self.clone();
+            let agents = registry.clone();
+            listening.push(ctx.on_emit::<crate::events::AgentCommandsChanged>(
+                move |info: &AgentInfo| {
+                    let Some(agent) = agents.get(info.id) else {
+                        return;
+                    };
+                    let sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
+                    if sessions.get(agent.session_id()).is_some_and(|s| s.open)
+                        || agent
+                            .parent()
+                            .and_then(|parent| sessions.get(parent))
+                            .is_some_and(|s| s.members.contains(agent.session_id()))
+                    {
+                        let _ = feed.events.send(AgentEvent::Described {
+                            description: Box::new(agent.describe()),
+                        });
+                    }
+                },
+            ));
             // An agent this App already had when the feed attached.
             let mut sessions = self.subscriptions.lock().expect("subscriptions poisoned");
             for agent in registry.list() {

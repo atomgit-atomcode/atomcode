@@ -11,7 +11,9 @@ use std::sync::{Arc, Weak};
 use futures::future::BoxFuture;
 
 use crate::error::{PlexusError, Result};
-use crate::event::{AsyncListener, Event, EventBus, Mode, SyncListener, Waterfall};
+use crate::event::{
+    AsyncListener, BeforeWaterfall, Event, EventBus, Mode, Stage, SyncListener, Waterfall,
+};
 use crate::fiber::{Disposable, FiberId, FiberStatus, FiberTable, ROOT_FIBER};
 use crate::plugin::PluginRegistry;
 use crate::realm::{RealmTree, ROOT_REALM};
@@ -202,7 +204,20 @@ impl Context {
         let id = self
             .root
             .events
-            .on_waterfall::<E>(listener, self.realm, prepend);
+            .on_waterfall::<E>(Stage::Around(listener), self.realm, prepend);
+        self.record_listener::<E>(id)
+    }
+
+    /// Attach a gate at the same position an around-listener would occupy.
+    pub fn on_before_waterfall<E: Event>(
+        &self,
+        listener: Arc<dyn BeforeWaterfall<E>>,
+        prepend: bool,
+    ) -> Disposable {
+        let id = self
+            .root
+            .events
+            .on_waterfall::<E>(Stage::Before(listener), self.realm, prepend);
         self.record_listener::<E>(id)
     }
 
@@ -243,6 +258,21 @@ impl Context {
     where
         E: Event,
         F: for<'b> Fn(&'b mut E::Args) -> BoxFuture<'b, E::Output> + Send + Sync,
+    {
+        self.waterfall_with_result_wrappers::<E, _>(args, |args, _| terminal(args))
+            .await
+    }
+
+    /// The terminal receives whether any listener in this dispatch can wrap its result.
+    /// Both execution and classification use the same realm-scoped listener snapshot.
+    pub async fn waterfall_with_result_wrappers<E, F>(
+        &self,
+        args: &mut E::Args,
+        terminal: F,
+    ) -> E::Output
+    where
+        E: Event,
+        F: for<'b> Fn(&'b mut E::Args, bool) -> BoxFuture<'b, E::Output> + Send + Sync,
     {
         debug_assert_eq!(E::MODE, Mode::Waterfall);
         self.root

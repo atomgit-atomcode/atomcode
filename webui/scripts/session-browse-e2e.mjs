@@ -301,7 +301,17 @@ try {
   assert.equal(await page.locator('.interaction-dock-seat textarea').inputValue(), 'Keep this answer');
   emit({type:'user_input_resolved', request_id:42});
   await page.getByText('Give your answer', {exact:true}).waitFor({state:'detached'});
+  const memberApproval = (id) => ({type:'permission_request', request_id:id, approval_id:'token-'+id,
+    session_scoped:true, tool_name:'dsh_followup', reason:'Allow member turn '+id, call_id:'member-'+id, arguments:'{}'});
+  emit(memberApproval(43));
+  emit(memberApproval(44));
+  await page.getByText('Allow member turn 43', {exact:true}).waitFor();
   emit({type:'state', running:false});
+  await page.getByText('Allow member turn 43', {exact:true}).waitFor();
+  emit({type:'permission_resolved', request_id:43});
+  await page.getByText('Allow member turn 44', {exact:true}).waitFor();
+  await page.getByRole('button', {name:'Approve', exact:true}).click();
+  await page.getByText('Allow member turn 44', {exact:true}).waitFor({state:'detached'});
   await page.getByRole('button', {name:'Continue this session', exact:true}).waitFor();
   assert.equal(await page.getByText('Historical answer', {exact:true}).count(), 1);
   await page.getByRole('button', {name:'Return to original session', exact:true}).click();
