@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>SkillHub · AtomCode 技能元素库</title>
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
 <meta name="description" content="AtomCode SkillHub：发现、搜索并安装 AtomCode 插件与 Skills。官方目录 + 社区技能，一条命令装进你的智能体。">
 <link rel="icon" type="image/svg+xml" href="../assets/atomgit-mark.svg">
 <script>
@@ -13,7 +13,7 @@
   try { saved = localStorage.getItem('atomcode_theme'); } catch (e) {}
   const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
-  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#0f120f';
 })();
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -22,9 +22,9 @@
 <style>
 /* ==================== 设计令牌（与官网 v5 同源） ==================== */
 :root{
-  --bg:#050605;--bg2:#0a0c0a;--bg3:#101310;--bg4:#151915;
+  --bg:#0f120f;--bg2:#141814;--bg3:#1a1f1a;--bg4:#20261f;
   --ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;--fg4:#71796f;
-  --ink-rgb:236,238,232;--overlay-rgb:8,10,8;--accent-rgb:198,242,78;
+  --ink-rgb:236,238,232;--overlay-rgb:15,18,15;--accent-rgb:198,242,78;
   --line:rgba(var(--ink-rgb),.075);--line2:rgba(var(--ink-rgb),.14);--line3:rgba(var(--ink-rgb),.24);
   --ph:#c6f24e;--ph2:#3fae5f;--on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
@@ -585,7 +585,7 @@ function syncTheme(){
   themeBtn.textContent=light?'☾':'☀';
   const label=light?L('切换到深色','Switch to dark'):L('切换到浅色','Switch to light');
   themeBtn.setAttribute('aria-label',label);themeBtn.title=label;
-  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#050605';
+  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#0f120f';
 }
 themeBtn.addEventListener('click',()=>{
   const light=!document.documentElement.classList.contains('light');

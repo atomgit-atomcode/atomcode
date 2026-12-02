@@ -284,7 +284,7 @@ def page_html(lang, slug, title, desc, body, minutes):
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{esc(title)} · AtomCode {u['docs']}</title>
 <meta name="description" content="{desc}">
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -379,7 +379,7 @@ def build(raw_dir=None):
 <meta http-equiv="refresh" content="0; url=./zh/index.html">
 <script>(function(){var l='zh';try{if(localStorage.getItem('atomcode_lang')==='en')l='en'}catch(e){}
 var q=new URLSearchParams(location.search).get('lang');if(q==='en'||q==='zh')l=q;location.replace('./'+l+'/index.html'+location.hash)})();</script>
-</head><body style="background:#050605;color:#a3a99f;font:14px monospace;padding:40px">Redirecting… <a style="color:#c6f24e" href="./zh/index.html">中文文档</a> / <a style="color:#c6f24e" href="./en/index.html">English docs</a></body></html>
+</head><body style="background:#0f120f;color:#a3a99f;font:14px monospace;padding:40px">Redirecting… <a style="color:#c6f24e" href="./zh/index.html">中文文档</a> / <a style="color:#c6f24e" href="./en/index.html">English docs</a></body></html>
 ''')
 
 

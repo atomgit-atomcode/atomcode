@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>AtomCode · 编程智能体元素表</title>
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
 <meta name="description" content="AtomCode：开源 AI 编程智能体。连接任意 OpenAI 兼容大模型，小步快跑、自我验证，用 Rust 构建。">
 <link rel="icon" href="assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -16,13 +16,13 @@
   try { saved = localStorage.getItem('atomcode_theme'); } catch {}
   const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
-  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#0f120f';
 })();
 </script>
 <style>
 /* ==================== 设计令牌 ==================== */
 :root{
-  --bg:#050605;--bg2:#0a0c0a;--bg3:#101310;
+  --bg:#0f120f;--bg2:#141814;--bg3:#1a1f1a;
   --ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;--fg4:#71796f;
   --line:rgba(var(--ink-rgb),.075);--line2:rgba(var(--ink-rgb),.14);--line3:rgba(var(--ink-rgb),.24);
   --ph:#c6f24e;--ph2:#3fae5f;--ph3:#1f6f8b;          /* 唯一的「光」 */
@@ -32,7 +32,7 @@
   --fr:14px;                                           /* HUD 外框内缩 */
   --pad:clamp(20px,4.4vw,72px);
   --ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1);
-  --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:8,10,8;
+  --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:15,18,15;
   --on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
   --error:#ff7a6b;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
   color-scheme:dark;
@@ -1185,6 +1185,8 @@ function bootConsole(){
   }catch(e){$('#c3Err').hidden=false;console.error('AtomCode 3D',e)}
 }
 if(document.readyState==='loading')addEventListener('DOMContentLoaded',bootConsole);else bootConsole();
+// 滚动拆解：控制台滚出视口时模块分层抬起，成爆炸图
+if(!reduce){const ex=()=>{if(!c3)return;const r=stage.getBoundingClientRect();c3.setExplode(-r.top/(r.height*.7))};addEventListener('scroll',ex,{passive:true});addEventListener('DOMContentLoaded',ex)}
 // 模型 / 集成标签轮流点亮
 const hzGroups=$$('.hz-tags').map(g=>({items:[...g.children],i:[...g.children].findIndex(li=>li.classList.contains('on'))}));
 watch(stage);
@@ -1722,7 +1724,7 @@ function renderTheme(){
   themeBtn.textContent=light?'☾':'☀';
   const label=L(light?{zh:'切换到深色',en:'Switch to dark theme'}:{zh:'切换到浅色',en:'Switch to light theme'});
   themeBtn.setAttribute('aria-label',label);themeBtn.title=label;
-  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#050605';
+  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#0f120f';
 }
 function applyTheme(light){
   document.documentElement.classList.toggle('light',light);

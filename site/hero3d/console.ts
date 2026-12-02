@@ -3,7 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-type Key = { group: THREE.Group; rest: number; time: number; led: THREE.Mesh; name: string };
+type Key = { group: THREE.Group; rest: number; time: number; led: THREE.Mesh; name: string; hover: number };
 
 /* ==================== AtomCode 首屏 3D 控制台 ====================
  * 源自设计交付包（Figma Make Version 30），在官网中做了以下适配：
@@ -11,6 +11,7 @@ type Key = { group: THREE.Group; rest: number; time: number; led: THREE.Mesh; na
  *   - 滚轮不缩放（避免劫持整页滚动），触屏保留竖向滚动，仅横向拖动旋转
  *   - 离屏或标签页隐藏时停止渲染；prefers-reduced-motion 下屏幕不做故障动画
  *   - 中英文无障碍标签 setLang()
+ *   - 动效：入场组装、空闲自主回路（键帽依次按下→屏幕 ✓）、指针视差与呼吸、悬停抬起、滚动拆解 setExplode()
  * 由 build.mjs 打包为 ../assets/console3d.js（IIFE，含 three.js），页面双击即开。
  */
 type Opts = { light?: boolean; zh?: boolean };
@@ -228,7 +229,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     if (!opaque) outline(group, w * 0.83, d * 0.83, h + 0.003, new THREE.Color(color).lerp(new THREE.Color('white'), 0.65).getStyle());
     text(group, w * 0.79, d * 0.79, h + 0.012, draw);
     const indicator = lamp ?? led(parent, x + w * 0.32, y - 0.2, d / 2 + 0.15, opaque ? '#8fff30' : '#57ddff');
-    const entry = { group, rest: group.position.y, time: -100, led: indicator, name };
+    const entry = { group, rest: group.position.y, time: -100, led: indicator, name, hover: 0 };
     keys.push(entry);
     shell.userData.key = entry;
     hitTargets.push(shell);
@@ -274,15 +275,19 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   let lastScreenStep = 0;
   let lastScreenPhase = 3;
+  let checkUntil = -1, lastChecking = false;   // 自主回路验证通过时，屏幕亮 ✓
   const symbolAt = (step: number) => step === 0 ? 'Ac' : screenSymbols[(step - 1) % screenSymbols.length];
 
   function updateScreen() {
     const elapsed = performance.now() - screenStartedAt;
     const step = Math.floor(elapsed / screenInterval);
     const phase = step > 0 && !reduceMotion.matches ? Math.min(3, Math.floor((elapsed % screenInterval) / 55)) : 3;
-    if (step === lastScreenStep && phase === lastScreenPhase) return;
+    const checking = performance.now() / 1000 < checkUntil;
+    if (step === lastScreenStep && phase === lastScreenPhase && checking === lastChecking) return;
     lastScreenStep = step;
     lastScreenPhase = phase;
+    lastChecking = checking;
+    if (checking) { repaintScreen(ctx => paintScreenLabel(ctx, '✓')); return; }
     const next = symbolAt(step);
     repaintScreen(ctx => {
       if (phase === 3) {
@@ -393,6 +398,29 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   box(numbers, 0.074, 0.045, 1.42, 1.33, 0.52, -0.1, stripMat, 0.022);
   led(numbers, 0.92, 0.38, 1.41);
   model.position.x = 0.25;
+
+  /* ==================== 动效：组装 · 自主回路 · 视差 · 滚动拆解 ==================== */
+  const modules = [ac, terminal, blue, ability, status, numbers, mit];  // 组装顺序：屏幕先落，再向外扩散
+  const still = reduceMotion.matches;
+  let assembleAt = still ? -100 : Infinity;     // 第一次真正渲染时开始组装
+  let explode = 0, explodeTarget = 0;           // 0=合体 1=爆炸图（随页面滚出逐渐拆开）
+  const tilt = { x: 0, y: 0, tx: 0, ty: 0 };
+  let lastUser = -100;                          // 用户最近一次操作；操作后 6 秒内不自动演示
+  // 自主回路：终端输入 → 内核 → 能力 → 小键盘敲入 → 屏幕亮 ✓（对应「读、改、跑、验」）
+  const loopSeq = ['终端', '内核', '21种能力', '2', '1', '0'];
+  const loopStep = 0.3;
+  let loopAt = -100, loopIdx = loopSeq.length, loopNext = 2.6;
+  let hovered: Key | undefined;
+  const homes = modules.map(g => g.position.clone());   // 各模块合体时的位置，拆解时沿中心向外散开
+  if (!still) modules.forEach((g, i) => { g.position.y = 2.8 + i * 0.35; });  // 首帧前先悬空，避免闪一下合体态
+  const easeOutBack = (k: number) => 1 + 2.70158 * Math.pow(k - 1, 3) + 1.70158 * Math.pow(k - 1, 2);
+  const fine = window.matchMedia('(hover:hover) and (pointer:fine)').matches;
+  if (fine && !still) {
+    window.addEventListener('pointermove', e => {
+      tilt.ty = (e.clientX / window.innerWidth - 0.5) * 0.24;
+      tilt.tx = (e.clientY / window.innerHeight - 0.5) * 0.1;
+    }, { passive: true });
+  }
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
   let down = { x: 0, y: 0, time: 0 }, moved = false, lastTap = 0, touches = 0;
@@ -406,13 +434,15 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   }
   function press(entry: Key) { entry.time = now(); canvas.setAttribute('aria-label', zh ? `${entry.name} 已按下。拖动旋转，双击空白恢复构图。` : `${entry.name} pressed. Drag to rotate, double-click empty space to reset.`); }
   function pointerDown(event: PointerEvent) {
+    lastUser = now(); loopIdx = loopSeq.length;
     touches++;
     down = { x: event.clientX, y: event.clientY, time: performance.now() };
     moved = touches > 1;
   }
   function pointerMove(event: PointerEvent) {
     if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) moved = true;
-    canvas.style.cursor = event.buttons ? 'grabbing' : pick(event) ? 'pointer' : 'grab';
+    hovered = event.buttons || event.pointerType !== 'mouse' ? undefined : pick(event);
+    canvas.style.cursor = event.buttons ? 'grabbing' : hovered ? 'pointer' : 'grab';
   }
   function pointerUp(event: PointerEvent) {
     touches = Math.max(0, touches - 1);
@@ -423,6 +453,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     }
   }
   function keyboard(event: KeyboardEvent) {
+    lastUser = now(); loopIdx = loopSeq.length;
     const entry = keys.find(k => k.name === event.key);
     if (entry) press(entry);
     if (event.key.toLowerCase() === 'r' || event.key === 'Home') reset();
@@ -440,6 +471,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   canvas.addEventListener('pointermove', pointerMove);
   canvas.addEventListener('pointerup', pointerUp);
   canvas.addEventListener('pointercancel', () => { touches = 0; moved = true; });
+  canvas.addEventListener('pointerleave', () => { hovered = undefined; });
   canvas.addEventListener('keydown', keyboard);
   const resize = new ResizeObserver(() => {
     renderer.setSize(host.clientWidth, host.clientHeight);
@@ -464,10 +496,39 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
   let onScreen = true;
   const frame = () => {
     const t = now();
+    if (assembleAt === Infinity) assembleAt = t + 0.15;
+    // 自主回路：空闲时按顺序按下键帽，最后屏幕亮 ✓
+    if (!still) {
+      if (loopIdx >= loopSeq.length && t >= loopNext && t - lastUser > 6 && t - assembleAt > 1.6) { loopAt = t; loopIdx = 0; }
+      while (loopIdx < loopSeq.length && t >= loopAt + loopIdx * loopStep) {
+        const entry = keys.find(k => k.name === loopSeq[loopIdx]);
+        if (entry) entry.time = t;
+        if (++loopIdx === loopSeq.length) { checkUntil = t + 0.35 + 1.4; loopNext = t + 7.5; }
+      }
+    }
     updateScreen();
+    // 组装：七个模块依次从上方落下、回弹咬合；滚动拆解：模块分层抬起
+    explode += (explodeTarget - explode) * 0.1;
+    modules.forEach((g, i) => {
+      const k = THREE.MathUtils.clamp((t - assembleAt - i * 0.1) / 0.85, 0, 1);
+      const drop = (1 - easeOutBack(k)) * (2.8 + i * 0.35);
+      const home = homes[i];
+      g.position.set(home.x * (1 + explode * 0.32), drop + explode * (0.3 + i * 0.22), home.z * (1 + explode * 0.32) + explode * 0.25);
+      g.rotation.z = (1 - k) * (i % 2 ? 0.2 : -0.2);
+    });
+    // 视差 + 呼吸浮动
+    tilt.x += (tilt.tx - tilt.x) * 0.05;
+    tilt.y += (tilt.ty - tilt.y) * 0.05;
+    model.rotation.set(tilt.x, tilt.y + explode * 0.35, 0);
+    model.position.y = still ? 0 : Math.sin(t * 0.9) * 0.05;
+    // 数据灯条：回路进行中流光
+    const looping = t - loopAt < loopSeq.length * loopStep + 0.4;
+    stripMat.emissiveIntensity = looping ? 2.1 + 3 * Math.abs(Math.sin((t - loopAt) * 9)) : 2.1;
     for (const entry of keys) {
       const elapsed = t - entry.time;
-      entry.group.position.y = entry.rest - (elapsed < 0.42 ? 0.115 * Math.pow(Math.sin(Math.PI * elapsed / 0.42), 2) : 0);
+      entry.hover += ((entry === hovered ? 1 : 0) - entry.hover) * 0.18;
+      entry.group.position.y = entry.rest + explode * 0.55 + entry.hover * 0.06
+        - (elapsed < 0.42 ? 0.115 * Math.pow(Math.sin(Math.PI * elapsed / 0.42), 2) : 0);
       (entry.led.material as THREE.MeshStandardMaterial).emissiveIntensity = elapsed < 0.65 ? 3.5 + 7 * Math.max(0, 1 - elapsed / 0.65) : 3.5;
     }
     controls.update();
@@ -497,6 +558,7 @@ export function createConsole(host: HTMLDivElement, opts: Opts = {}) {
     canvas.remove();
   };
   const setLang = (isZh: boolean) => { zh = isZh; canvas.setAttribute('aria-label', ariaIdle()); };
-  return { setTheme, setLang, reset, destroy };
+  const setExplode = (p: number) => { explodeTarget = still ? 0 : THREE.MathUtils.clamp(p, 0, 1); };
+  return { setTheme, setLang, setExplode, reset, destroy };
 }
 
