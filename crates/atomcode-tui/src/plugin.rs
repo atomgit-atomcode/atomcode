@@ -3685,6 +3685,14 @@ impl UserInterface for Tui {
                                     continue;
                                 }
                             }
+                            // Reserve the pinned header for a click on release.
+                            // It is outside the selectable transcript.
+                            if self.host.prompt_header_at(x, y).is_some() {
+                                *self.extend_on_release.lock().expect("extend poisoned") = None;
+                                self.act(Action::ClearSelection, &client);
+                                stale = true;
+                                continue;
+                            }
                             // Repeated mascot clicks are still clicks, never
                             // word/line selection over the reserved image cells.
                             let graphics = self
@@ -10098,6 +10106,14 @@ impl Tui {
                 // on top is the thing that was clicked.
                 if self.host.jump_at(x, y) {
                     m.scroll = crate::moment::ScrollPos::BOTTOM;
+                    return false;
+                }
+                if let Some(id) = self.host.prompt_header_at(x, y) {
+                    if let Some(scroll) = self.host.prompt_scroll(id, &m) {
+                        m.edge_scroll = None;
+                        crate::scrollbar::touch(&mut m);
+                        m.scroll = crate::moment::ScrollPos(scroll);
+                    }
                     return false;
                 }
                 // Inside the composer a click is a caret, not a fold. Checked
@@ -17253,6 +17269,56 @@ mod link_click_tests {
             );
         }
         (host, tui, recorded)
+    }
+
+    #[test]
+    fn clicking_the_pinned_prompt_jumps_to_its_first_transcript_row() {
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        host.set_history_layout_rows(Some(10));
+        {
+            let mut stream = host.stream.write().unwrap();
+            let mut writer = stream.writer("commands");
+            for (title, body) in [
+                ("First question", "Details of the first question"),
+                ("Second question", "Details of the second question"),
+            ] {
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::UserSaid(format!("{title}\n{body}"))),
+                );
+                writer.emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::ModelSaid(
+                        (0..60).map(|n| format!("answer {n}\n")).collect(),
+                    )),
+                );
+            }
+        }
+        for (title, body) in [
+            ("Second question", "Details of the second question"),
+            ("First question", "Details of the first question"),
+        ] {
+            let before = host.compose(SIZE);
+            let header = before.part("stream.prompt").expect("the pinned prompt");
+            assert!(header.lines[0].plain().contains(title));
+
+            tui.act(
+                Action::ClickAt(header.rect.x + 2, header.rect.y),
+                &tui.client,
+            );
+
+            let after = host.compose(SIZE);
+            assert!(after.part("stream.prompt").is_none());
+            let stream = &after.part("stream").unwrap().lines;
+            assert!(stream[0].plain().contains(title));
+            assert!(stream[1].plain().contains(body));
+            assert!(host
+                .prompt_header_at(header.rect.x + 2, header.rect.y)
+                .is_none());
+
+            // A page up from the second prompt shows the end of the first answer.
+            tui.act(Action::Scroll(-12), &tui.client);
+        }
     }
 
     /// Every cell the painted frame draws `url` on, top to bottom.

@@ -1378,6 +1378,8 @@ pub struct Hits {
     rect: Rect,
     /// One entry per row of `rect`, top to bottom.
     rows: Vec<Option<(crate::block::BlockId, &'static str)>>,
+    /// The pinned prompt and the original transcript block it points to.
+    prompt_header: Option<(Rect, BlockId)>,
     /// Where the "back to the bottom" badge was, when it was up.
     jump: Option<Rect>,
     scrollbar: Option<crate::scrollbar::Bar>,
@@ -6822,7 +6824,7 @@ impl Host {
     /// Find the prompt belonging to the first visible block, not necessarily
     /// the newest turn. The header is chrome: it never enters the event log,
     /// row index, transcript export or selectable block coordinates.
-    fn prompt_header(&self, pane: &Pane, moment: &Moment) -> Option<Line> {
+    fn prompt_header(&self, pane: &Pane, moment: &Moment) -> Option<(BlockId, Line)> {
         let rect = pane.block_rect;
         if rect.h < 4 || rect.w < 16 {
             return None;
@@ -6872,12 +6874,17 @@ impl Host {
         (0..first).rev().find_map(|i| {
             let block = stream.slots()[i].block();
             (block.kind() == "user" && !pres.is_hidden("user"))
-                .then(|| block.content.prompt_header(rect.w))
+                .then(|| {
+                    block
+                        .content
+                        .prompt_header(rect.w)
+                        .map(|line| (block.id, line))
+                })
                 .flatten()
         })
     }
 
-    fn reserve_prompt_header(&self, pane: &mut Pane, moment: &Moment) -> Option<Line> {
+    fn reserve_prompt_header(&self, pane: &mut Pane, moment: &Moment) -> Option<(BlockId, Line)> {
         let header = self.prompt_header(pane, moment)?;
         pane.block_rect.y += 1;
         pane.block_rect.h -= 1;
@@ -7236,7 +7243,11 @@ impl Host {
         let (w, h) = size;
         let mut approval = None;
         let mut frame = Frame::new(w, h);
-        self.hits.lock().expect("hits poisoned").scrollbar = None;
+        {
+            let mut hits = self.hits.lock().expect("hits poisoned");
+            hits.scrollbar = None;
+            hits.prompt_header = None;
+        }
         let mut moment = self.moment.read().expect("moment poisoned").clone();
         // This frame's bitmaps, as a snapshot. Here because `View::render` cannot
         // reach a service — the module reads `viewport.moment.rasters`, the same
@@ -7280,9 +7291,12 @@ impl Host {
                     let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
                     let header_rect =
                         Rect::new(pane.block_rect.x, pane.block_rect.y, pane.block_rect.w, 1);
-                    if let Some(header) = self.reserve_prompt_header(&mut pane, &moment) {
-                        frame.place("stream.prompt", header_rect, vec![header]);
-                    }
+                    let prompt_header =
+                        self.reserve_prompt_header(&mut pane, &moment)
+                            .map(|(id, line)| {
+                                frame.place("stream.prompt", header_rect, vec![line]);
+                                (header_rect, id)
+                            });
                     // A selection held by what it covers is drawn where that is
                     // now — this frame's window onto it.
                     if let Some(sel) = moment.stream_selection {
@@ -7307,6 +7321,7 @@ impl Host {
                     *self.hits.lock().expect("hits poisoned") = Hits {
                         rect: pane.block_rect,
                         rows: owners,
+                        prompt_header,
                         jump: None,
                         scrollbar: None,
                         field: None,
@@ -8504,6 +8519,60 @@ impl Host {
             return None;
         }
         hits.scrollbar.filter(|bar| bar.track.contains(x, y))
+    }
+
+    /// Locate the original message for the pinned header in the last frame.
+    pub(crate) fn prompt_header_at(&self, x: u16, y: u16) -> Option<BlockId> {
+        let (rect, id) = self.hits.lock().expect("hits poisoned").prompt_header?;
+        rect.contains(x, y).then_some(id)
+    }
+
+    /// Scroll offset that places the original prompt at the top of the pane.
+    pub(crate) fn prompt_scroll(&self, id: BlockId, moment: &Moment) -> Option<usize> {
+        let room = *self.last_room.lock().expect("room poisoned");
+        let caps = crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff);
+        let ctx = crate::block::RenderCtx {
+            width: room.w,
+            caps,
+        };
+        let distance = {
+            let stream = self.stream.read().expect("stream poisoned");
+            let pres = self.presentation.read().expect("presentation poisoned");
+            let slots = stream.slots();
+            let at = slots.iter().rposition(|slot| slot.block().id == id)?;
+            let index = self.row_index_window(
+                &ctx,
+                slots,
+                &pres,
+                moment.activity,
+                self.history_layout_budget(moment.scroll.0, room.h as usize),
+                true,
+            );
+            // A long reply can leave its prompt outside the measured history
+            // window. Load the older rows on the jump, without doing it on paint.
+            let index = if at < index.loaded_start {
+                drop(index);
+                self.row_index_window(&ctx, slots, &pres, moment.activity, usize::MAX, true)
+            } else {
+                index
+            };
+            index.rows[at].filter(|row| row.kind == "user" && row.rows > 0)?;
+            index.skip_from[at]
+        };
+
+        let heights = self.tail_heights(room.w, moment);
+        let at_bottom = Self::pane_geometry(room, 0, &heights);
+        let question_rows = if self.ask_panel_mounted() {
+            0
+        } else {
+            self.fallback_ask_lines(room.w, room.h as usize, moment)
+                .len()
+        };
+        Some(
+            distance
+                .saturating_add(question_rows)
+                .saturating_sub(at_bottom.block_rect.h as usize),
+        )
     }
 
     /// Whether a point is on the "back to the bottom" badge.
