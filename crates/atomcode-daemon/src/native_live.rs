@@ -894,8 +894,12 @@ pub async fn ensure_headless_runtime(
         return Err(format!("provider {provider_name:?} not found").into());
     }
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
-    let runtime_config: CodingRuntimeConfig =
-        crate::live_api::live_runtime_config(&config, &provider_name, &effective_working_dir, telemetry);
+    let runtime_config: CodingRuntimeConfig = crate::live_api::live_runtime_config(
+        &config,
+        &provider_name,
+        &effective_working_dir,
+        telemetry,
+    );
     let (session_mode, initial_snapshot) = match requested_session_id {
         Some(id) => {
             let snapshot = load_snapshot(&effective_working_dir, &id)?;
