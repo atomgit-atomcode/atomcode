@@ -1204,7 +1204,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveRetryRequest { attempt, max } => format!("正在重新请求模型（{attempt}/{max}）").into(),
         Msg::LiveWriting => "正在回复".into(),
         Msg::LiveSilentFor { secs } => format!("已 {secs} 秒没有新内容").into(),
-        Msg::LiveRunningTools { n } => format!("正在运行 {n} 个工具").into(),
+        Msg::LivePendingTools { n } => format!("待完成 {n} 个工具").into(),
         Msg::LiveElapsed { took } => format!("耗时 {took}").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),

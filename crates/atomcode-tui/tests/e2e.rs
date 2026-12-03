@@ -2858,7 +2858,7 @@ async fn esc_on_an_idle_screen_stops_nothing_and_says_nothing() {
     // And the next turn is a turn: its words are the first message of it, not a
     // steering bar for something already on its way to the model.
     s.term.type_line("hello");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     assert!(
         s.term.last().expect("a frame").part("steering").is_none(),
         "the words went into the steering panel — the screen still thought the \
@@ -2958,7 +2958,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
     let task = s.open().await;
 
     s.term.type_line("go");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     // The figures are a reading the provider reported, and they belong to the
     // turn in flight: 100 tokens of context, 20 out of this round. Waiting for
     // the reading rather than assuming it beats the tool call — the row is drawn
@@ -2970,7 +2970,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
         .and_then(|f| f.part("live").map(|p| p.lines.clone()))
         .expect("the live line is on screen while the tool runs");
     let said: String = live.iter().map(|l| l.plain()).collect();
-    assert!(said.contains("正在运行 1 个工具"), "{said}");
+    assert!(said.contains("待完成 1 个工具"), "{said}");
     assert!(
         said.contains("耗时 "),
         "and says how long it has been running: {said}"
@@ -2983,7 +2983,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
     s.quiet().await;
     let done = s.screen();
     assert!(
-        !done.contains("正在运行"),
+        !done.contains("待完成"),
         "the row goes with the turn it was about:\n{done}"
     );
     assert!(done.contains("Done."), "{done}");
@@ -3439,7 +3439,7 @@ async fn the_light_turns_green_yellow_and_red() {
     );
 
     s.term.type_line("go");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     assert!(
         s.term.title().is_some_and(|t| t.starts_with('🟡')),
         "a turn in flight is a yellow light: {:?}",
@@ -6769,7 +6769,7 @@ async fn an_error_mid_turn_does_not_take_the_working_line_away() {
         live.contains("正在等待模型")
             || live.contains("正在思考")
             || live.contains("正在回复")
-            || live.contains("正在运行"),
+            || live.contains("待完成"),
         "the turn is still running, and its own row must still say so: {live:?}"
     );
 

@@ -1954,7 +1954,7 @@ pub enum Msg<'a> {
     LiveSilentFor {
         secs: u64,
     },
-    LiveRunningTools {
+    LivePendingTools {
         n: u32,
     },
     LiveElapsed {

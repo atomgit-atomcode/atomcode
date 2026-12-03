@@ -1272,7 +1272,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveRetryRequest { attempt, max } => format!("requesting the model again ({attempt}/{max})").into(),
         Msg::LiveWriting => "writing".into(),
         Msg::LiveSilentFor { secs } => format!("nothing new for {secs}s").into(),
-        Msg::LiveRunningTools { n } => format!("running {n} tools").into(),
+        Msg::LivePendingTools { n } => format!("{n} tools pending").into(),
         Msg::LiveElapsed { took } => format!("{took} elapsed").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
