@@ -1,7 +1,10 @@
 use std::path::Path;
 
 use atomcode_capabilities::session::{ForkInfo, SessionManager, SessionMeta, StorageOwner};
-use atomcode_kernel::{message::Message, session::SessionHeader};
+use atomcode_kernel::{
+    message::{Message, SessionSnapshot},
+    session::SessionHeader,
+};
 use serde_json::{json, Value};
 
 fn list(home: &Path, cwd: &Path, args: &[&str]) -> Value {
@@ -95,16 +98,88 @@ fn json_uses_native_ids_and_filters_before_limiting() {
                 {
                     "id": "interrupted", "name": "session-interrupted",
                     "working_dir": workspace, "message_count": 0, "updated_at": 300,
-                    "fork_root_id": null, "needs_newer_version": false,
+                    "fork_root_id": null, "legacy": false, "needs_newer_version": false,
                     "working_directory_available": true
                 },
                 {
                     "id": "fork", "name": "session-fork",
                     "working_dir": workspace, "message_count": 1, "updated_at": 200,
-                    "fork_root_id": "original", "needs_newer_version": false,
+                    "fork_root_id": "original", "legacy": false, "needs_newer_version": false,
                     "working_directory_available": true
                 }
             ]
         })
     );
+}
+
+#[test]
+fn json_lists_legacy_history_without_importing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("product");
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let bucket = SessionManager::sessions_root(&home).join("0000000000000001");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let source = bucket.join("old.json");
+    let contents = serde_json::to_vec(&json!({
+        "id": "old",
+        "name": "Previous conversation",
+        "working_dir": workspace,
+        "created_at": 10,
+        "updated_at": 20,
+        "messages": [{"role": "user", "content": {"Text": "hello"}}]
+    }))
+    .unwrap();
+    std::fs::write(&source, &contents).unwrap();
+    assert_eq!(
+        list(&home, temp.path(), &["--cwd", "workspace", "--limit", "1"]),
+        json!({
+            "schema_version": 1,
+            "sessions": [{
+                "id": "old", "name": "Previous conversation",
+                "working_dir": workspace, "message_count": 1, "updated_at": 20_000,
+                "fork_root_id": null, "legacy": true, "needs_newer_version": false,
+                "working_directory_available": true
+            }]
+        })
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), contents);
+    assert_eq!(std::fs::read_dir(&bucket).unwrap().count(), 1);
+
+    let manager = SessionManager::with_root(bucket);
+    let lease = manager.acquire_lease("old").unwrap();
+    atomcode_daemon::legacy_convert::converge_session(&manager, &lease).unwrap();
+    drop(lease);
+    assert_eq!(
+        list(&home, temp.path(), &[])["sessions"][0]["legacy"],
+        false
+    );
+}
+
+#[test]
+fn json_lists_pre_event_sessions_with_metadata_and_a_transcript() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("product");
+    let bucket = SessionManager::sessions_root(&home).join("0000000000000001");
+    let manager = SessionManager::with_root(bucket);
+    let mut meta = SessionMeta::new("previous", temp.path().to_string_lossy(), 1_000);
+    meta.owner = StorageOwner::Native;
+    meta.message_count = 1;
+    manager.write_meta(&meta).unwrap();
+    manager
+        .save_snapshot(
+            "previous",
+            &SessionSnapshot::new(vec![Message::user("hello")]),
+        )
+        .unwrap();
+    std::fs::write(
+        manager.jsonl_path("previous").unwrap(),
+        b"{\"v\":1,\"session_id\":\"previous\",\"turn_id\":1,\"user\":\"hello\"}\n",
+    )
+    .unwrap();
+
+    let result = list(&home, temp.path(), &[]);
+    assert_eq!(result["sessions"][0]["id"], "previous");
+    assert_eq!(result["sessions"][0]["legacy"], false);
+    assert!(!manager.events_path("previous").unwrap().exists());
 }

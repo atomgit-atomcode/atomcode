@@ -121,8 +121,8 @@
       <p>脚本或桌面集成可以用 JSON 查找已保存的会话，再把返回的 <code>id</code> 传给 <code>atomcode resume &lt;id&gt;</code>。</p>
       <pre><code>atomcode sessions list --cwd . --json --limit 10</code></pre>
       <p>命令以只读方式列出会话，按最近更新时间倒序排列。省略 <code>--cwd</code> 会列出所有工作区，省略 <code>--limit</code> 会返回全部匹配结果。<code>--cwd</code> 匹配会话记录的工作目录本身。省略 <code>--json</code> 可查看文本列表。</p>
-      <p>JSON 包含 <code>schema_version</code>（当前为 <code>1</code>）和 <code>sessions</code> 数组。每条会话包含 <code>id</code>、<code>name</code>、<code>working_dir</code>、<code>message_count</code>、<code>updated_at</code>（Unix 时间戳，毫秒）、<code>fork_root_id</code>（原始会话为 <code>null</code>）、<code>needs_newer_version</code> 和 <code>working_directory_available</code>。分叉会话保留自己的 ID。首轮中断的会话也可出现在列表中，此时索引中的消息数可能为零。</p>
-      <p>列表排除空会话、委派子会话和仍需导入的旧格式记录。没有历史时返回空数组。目录扫描警告写入 stderr，目录本身无法读取时命令以错误状态退出。</p>
+      <p>JSON 包含 <code>schema_version</code>（当前为 <code>1</code>）和 <code>sessions</code> 数组。每条会话包含 <code>id</code>、<code>name</code>、<code>working_dir</code>、<code>message_count</code>、<code>updated_at</code>（Unix 时间戳，毫秒）、<code>fork_root_id</code>（原始会话为 <code>null</code>）、<code>legacy</code>、<code>needs_newer_version</code> 和 <code>working_directory_available</code>。分叉会话保留自己的 ID。首轮中断的会话也可出现在列表中，此时索引中的消息数可能为零。</p>
+      <p>列表也包含会话目录能识别的旧会话。<code>legacy: true</code> 表示会话仍使用旧 JSON 格式，按 ID 恢复时会执行导入。旧 <code>.jsonl</code> 转录文件需要配套的会话元数据。未命名的会话可能显示为 <code>session-&lt;id&gt;</code>。列表排除空会话和委派子会话。没有历史时返回空数组。目录扫描警告写入 stderr，目录本身无法读取时命令以错误状态退出。</p>
 
       <h3 id="tui-内切换会话">TUI 内切换会话</h3>
       <pre><code>/resume</code></pre>

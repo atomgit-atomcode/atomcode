@@ -37,6 +37,7 @@ struct SessionRow {
     message_count: usize,
     updated_at: i64,
     fork_root_id: Option<String>,
+    legacy: bool,
     needs_newer_version: bool,
     working_directory_available: bool,
 }
@@ -51,6 +52,7 @@ impl From<CatalogEntry> for SessionRow {
             message_count: entry.message_count,
             updated_at: entry.updated_at_ms,
             fork_root_id: entry.fork_root_id,
+            legacy: entry.presence == CatalogPresence::LegacyOnly,
             needs_newer_version: entry.needs_newer_version,
             working_directory_available,
         }
@@ -82,11 +84,7 @@ pub(crate) fn handle(command: SessionsCli, user_dir: &Path) -> Result<()> {
     let sessions: Vec<SessionRow> = scan
         .entries
         .into_iter()
-        .filter(|entry| {
-            entry.presence != CatalogPresence::LegacyOnly
-                && !entry.delegated()
-                && entry.has_conversation()
-        })
+        .filter(|entry| !entry.delegated() && entry.has_conversation())
         .filter(|entry| {
             cwd.as_ref().is_none_or(|cwd| {
                 entry.working_dir == *cwd
