@@ -200,17 +200,12 @@ impl View for Live {
         let frame = vp.moment.caps.spinner(vp.moment.tick);
         let sep = format!(" {} ", vp.moment.caps.g(Glyph::Separator));
 
-        let mut style = style_of(vp.moment);
         let mut head = format!("{frame} {words}");
-        if words == reasoning_status(vp.moment) {
-            if width::str_width(&head) <= w as usize {
-                style = style.underline();
-            } else {
-                head = format!("{frame} {}", t(Msg::LiveThinking));
-            }
+        if words == reasoning_status(vp.moment) && width::str_width(&head) > w as usize {
+            head = format!("{frame} {}", t(Msg::LiveThinking));
         }
         let mut used = width::str_width(&head);
-        let mut row: Vec<El> = vec![El::styled(head, style)];
+        let mut row: Vec<El> = vec![El::styled(head, style_of(vp.moment))];
 
         // The words and the clock first, then the figures — and nothing is cut
         // in half. A part that does not fit is left out whole: a timer clipped
