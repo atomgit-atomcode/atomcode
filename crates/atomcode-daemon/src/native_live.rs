@@ -476,6 +476,16 @@ pub async fn select_provider(
         .await
 }
 
+pub async fn update_reasoning_effort(
+    expected: &LiveBinding,
+    next: atomcode_coding::CodingAgentConfig,
+    fingerprint: String,
+) -> Result<(), HubError> {
+    hub_of(expected)?
+        .update_reasoning_effort(expected, next, fingerprint)
+        .await
+}
+
 pub async fn reload_provider(
     expected: &LiveBinding,
     next: atomcode_coding::CodingAgentConfig,

@@ -679,6 +679,22 @@ fn persona_patch(
     serde_json::Value::Object(config)
 }
 
+fn chat_options_patch(cfg: &crate::CodingAgentConfig, provider_effort: bool) -> ChatOptionsPatch {
+    ChatOptionsPatch {
+        provider_effort,
+        reasoning_loop_guard: cfg.chat_options.reasoning_loop_guard.clone(),
+        reasoning_effort: cfg.chat_options.reasoning_effort,
+        max_tokens: cfg.chat_options.max_tokens,
+        // A non-finite temperature is dropped HERE, on purpose and where
+        // it can be read. `nan` is legal in `config.toml` and has no JSON
+        // number to become: left alone it serializes as `null`, which the
+        // row reads as "not set" anyway — but as an accident of serde
+        // rather than a decision. Saying it here means the next person
+        // sees a rule instead of a surprise.
+        temperature: cfg.chat_options.temperature.filter(|t| t.is_finite()),
+    }
+}
+
 /// Rows whose config follows the running model — patched at mount and again on
 /// every model switch, because each one is a fact about the model.
 /// What `llm-retry` carries in `bundle::INFRA`, restated here because a swap to
@@ -712,6 +728,7 @@ struct RateLimitPatch<'a> {
 
 #[derive(serde::Serialize)]
 struct ChatOptionsPatch {
+    provider_effort: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_loop_guard: Option<atomcode_kernel::reasoning_loop::ReasoningLoopConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -732,7 +749,7 @@ struct RetryPatch {
 
 /// Rows whose config follows the running model — patched at mount and again on
 /// every model switch, because each one is a fact about the model.
-fn model_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+fn model_rows(cfg: &crate::CodingAgentConfig, provider_effort: bool) -> Result<Layer, String> {
     // Retries. An explicit upstream budget is the visible tier and wins; an
     // explicit provider budget becomes the shared total. Budgeted native calls
     // delegate adapter retries to this row, so the tiers cannot multiply.
@@ -770,21 +787,7 @@ fn model_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
             },
         )
         .map_err(|e| e.to_string())?
-        .patch(
-            "chat-options",
-            ChatOptionsPatch {
-                reasoning_loop_guard: cfg.chat_options.reasoning_loop_guard.clone(),
-                reasoning_effort: cfg.chat_options.reasoning_effort,
-                max_tokens: cfg.chat_options.max_tokens,
-                // A non-finite temperature is dropped HERE, on purpose and where
-                // it can be read. `nan` is legal in `config.toml` and has no JSON
-                // number to become: left alone it serializes as `null`, which the
-                // row reads as "not set" anyway — but as an accident of serde
-                // rather than a decision. Saying it here means the next person
-                // sees a rule instead of a surprise.
-                temperature: cfg.chat_options.temperature.filter(|t| t.is_finite()),
-            },
-        )
+        .patch("chat-options", chat_options_patch(cfg, provider_effort))
         .map_err(|e| e.to_string())?
         // Retries belong HERE rather than in `config_rows` because
         // `retry_max_attempts` is the PROVIDER's (`ProviderConfig`): a `/model`
@@ -878,13 +881,24 @@ pub fn names_sessions_with_a_model(cfg: &crate::CodingAgentConfig) -> bool {
 }
 
 pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+    config_rows_with_effort(cfg, false)
+}
+
+pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+    config_rows_with_effort(cfg, true)
+}
+
+fn config_rows_with_effort(
+    cfg: &crate::CodingAgentConfig,
+    provider_effort: bool,
+) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
     let search = cfg
         .tool_search
         .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
         .map_err(|e| e.to_string())?;
-    let mut out = model_rows(cfg)?
+    let mut out = model_rows(cfg, provider_effort)?
         .patch(
             "tool-code-review",
             serde_json::json!({"auto_review": cfg.auto_review}),
@@ -1133,7 +1147,7 @@ pub fn coding_overlay_for(
 /// so unloading `llm` leaves `agent-loop` and `ui-handle` running. That is the
 /// whole reason a model swap here does not have to rebuild anything.
 pub struct ProviderSlots {
-    slots: std::sync::RwLock<std::collections::HashMap<String, Arc<dyn LlmProvider>>>,
+    slots: std::sync::RwLock<std::collections::HashMap<String, Arc<MountedProvider>>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -1165,6 +1179,10 @@ impl ProviderSlots {
     /// once at mount and then holds the `Arc` itself, and a row retried out of
     /// `App::pending` re-reads the tree, which by then names the new id.
     pub fn insert(&self, provider: Arc<dyn LlmProvider>) -> String {
+        self.insert_mounted(Arc::new(MountedProvider::new(provider, None)))
+    }
+
+    fn insert_mounted(&self, provider: Arc<MountedProvider>) -> String {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = format!("gen-{n}");
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
@@ -1177,6 +1195,11 @@ impl ProviderSlots {
     ///
     /// Well-defined precisely because [`Self::insert`] keeps exactly one entry.
     pub fn current(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.mounted()
+            .map(|provider| provider as Arc<dyn LlmProvider>)
+    }
+
+    fn mounted(&self) -> Option<Arc<MountedProvider>> {
         self.slots
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1191,7 +1214,102 @@ impl ProviderSlots {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
+            .map(|provider| provider as Arc<dyn LlmProvider>)
     }
+}
+
+type RequestProvider = (
+    Arc<dyn LlmProvider>,
+    Option<atomcode_kernel::provider::ReasoningEffort>,
+);
+
+struct MountedProvider {
+    model: String,
+    request: std::sync::RwLock<RequestProvider>,
+}
+
+impl MountedProvider {
+    fn new(
+        provider: Arc<dyn LlmProvider>,
+        effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+    ) -> Self {
+        Self {
+            model: provider.model_name().into(),
+            request: std::sync::RwLock::new((provider, effort)),
+        }
+    }
+
+    fn snapshot(&self) -> RequestProvider {
+        self.request
+            .read()
+            .expect("mounted provider poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MountedProvider {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn context_window(&self) -> u32 {
+        self.snapshot().0.context_window()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.snapshot().0.supports_vision()
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        self.snapshot().0.effort_levels()
+    }
+
+    fn replays_reasoning(&self) -> bool {
+        self.snapshot().0.replays_reasoning()
+    }
+
+    fn bind_session_id(&self, id: &str) {
+        self.snapshot().0.bind_session_id(id);
+    }
+
+    fn request_snapshot(&self) -> Option<RequestProvider> {
+        Some(self.snapshot())
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[atomcode_kernel::message::Message],
+        tools: &[atomcode_kernel::tool::ToolDef],
+        options: &atomcode_kernel::provider::ChatOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+        atomcode_kernel::stream::ProviderError,
+    > {
+        let (provider, effort) = self.snapshot();
+        let mut options = options.clone();
+        options.reasoning_effort = options.reasoning_effort.or(effort);
+        provider.chat_stream(messages, tools, &options).await
+    }
+}
+
+pub(crate) async fn update_provider_effort(
+    app: &mut App,
+    slots: &ProviderSlots,
+    provider: Arc<dyn LlmProvider>,
+    config: &crate::CodingAgentConfig,
+) -> Result<(), String> {
+    let mounted = slots.mounted().ok_or("no mounted provider")?;
+    if mounted.model_name() != provider.model_name() {
+        return Err("effort update resolved a different model".into());
+    }
+    let layer = Layer::new()
+        .patch("chat-options", chat_options_patch(config, true))
+        .map_err(|error| error.to_string())?;
+    app.patch(&layer).await.map_err(|error| error.to_string())?;
+    *mounted.request.write().expect("mounted provider poisoned") =
+        (provider, config.chat_options.reasoning_effort);
+    Ok(())
 }
 
 /// What the host knows about models, handed to the tree at mount.
@@ -1330,8 +1448,9 @@ pub async fn swap_provider_for(
     // one provider and its own children on another — with the model NAME still
     // reading as the old one, because that comes from the config the tree
     // mounted with.
-    let previous = slots.current();
-    let id = slots.insert(next);
+    let previous = slots.mounted();
+    let effort = config.and_then(|config| config.chat_options.reasoning_effort);
+    let id = slots.insert_mounted(Arc::new(MountedProvider::new(next, effort)));
     // Three rows, one patch, and the two extras are there for the same reason:
     // `App::patch` remounts only rows whose OWN entry changed, so a row that
     // captured something from the `llm` seam keeps what it captured.
@@ -1347,7 +1466,7 @@ pub async fn swap_provider_for(
     //                     the differential fails the moment this line is gone.
     let restore = |error: String| {
         if let Some(previous) = previous.clone() {
-            slots.insert(previous);
+            slots.insert_mounted(previous);
         }
         error
     };
@@ -1357,7 +1476,7 @@ pub async fn swap_provider_for(
         .and_then(|layer| layer.patch("tool-code-review", CodeReviewModelPatch { model }))
         .map_err(|e| restore(e.to_string()))?;
     if let Some(config) = config {
-        layer = layer.then(model_rows(config).map_err(&restore)?);
+        layer = layer.then(model_rows(config, true).map_err(&restore)?);
     }
     app.patch(&layer).await.map_err(|e| restore(e.to_string()))
 }
@@ -1677,6 +1796,7 @@ pub struct HostState {
     /// person picked. `swap_provider_for` has always passed the configured name
     /// for the same reason; this is the other half of it, at mount.
     pub model: Option<String>,
+    pub(crate) reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// The provider a requested compaction's summary is written with.
     pub summary_provider: Option<SharedCompactionProviders>,
     /// The native snapshot writer a committed compaction is stored through.
@@ -1886,6 +2006,13 @@ fn compose_hosted(
         .clone()
         .unwrap_or_else(|| provider.model_name().to_string());
     let (providers, provider_id) = ProviderSlots::new(provider);
+    if let Some(mounted) = providers.mounted() {
+        mounted
+            .request
+            .write()
+            .expect("mounted provider poisoned")
+            .1 = host.reasoning_effort;
+    }
     let artifacts = artifacts_dir(working_dir, dirs);
     // The two halves of one rule. Attended: no `root`, so the fs world is not
     // fenced and a target next door reaches `tool-write-approval`, which asks.
@@ -3356,6 +3483,8 @@ pub struct ChatOptionsPlugin;
 #[derive(serde::Deserialize, Default)]
 struct ChatOptionsRow {
     #[serde(default)]
+    provider_effort: bool,
+    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     max_tokens: Option<u32>,
@@ -3410,17 +3539,18 @@ impl Plugin for ChatOptionsPlugin {
         } else {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
+        let effort = atomcode_kernel::provider::ReasoningEffort::from_config(
+            row.reasoning_effort.as_deref(),
+        );
         let options = ChatOptions {
-            reasoning_effort: atomcode_kernel::provider::ReasoningEffort::from_config(
-                row.reasoning_effort.as_deref(),
-            ),
+            reasoning_effort: if row.provider_effort { None } else { effort },
             max_tokens: row.max_tokens,
             temperature: row.temperature,
             reasoning_loop_guard: row.reasoning_loop_guard,
         };
         // Said the way it is applied: for every agent, unless something more
         // specific — a member's role — already said otherwise.
-        if let Some(level) = options.reasoning_effort {
+        if let Some(level) = effort {
             let _ = ctx.on_emit::<atomcode_harness::events::DescribeAgent>(
                 move |describing: &atomcode_harness::events::Describing| {
                     let mut description =

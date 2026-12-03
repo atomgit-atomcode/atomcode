@@ -105,6 +105,21 @@ pub struct RunningModelIdentity {
     pub model: String,
 }
 
+/// Orders model and effort selections against writes to shared host configuration. Hold
+/// this across the runtime command and the host's save or rollback.
+pub async fn lock_model_selection_update() -> tokio::sync::MutexGuard<'static, ()> {
+    static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    UPDATE.lock().await
+}
+
+/// A change accepted during a turn. A pending model keeps its effort for that
+/// model's first request, while the current turn continues on its own model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReasoningEffortTransition {
+    pub previous: Option<atomcode_kernel::provider::ReasoningEffort>,
+    pub next_turn: bool,
+}
+
 /// Runtime facts emitted by the coding engine without depending on legacy drivers.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -193,6 +208,7 @@ pub enum CodingRuntimeEvent {
         provider: String,
         effort: Option<atomcode_kernel::provider::ReasoningEffort>,
         applicable: bool,
+        transition: Option<ReasoningEffortTransition>,
     },
     ProviderUnavailable {
         reason: ProviderUnavailableReason,
@@ -2333,6 +2349,7 @@ impl CodingRuntimeHandle {
                 CodingRuntimeControl::ReassembleProvider {
                     generation,
                     next,
+                    effort_only: false,
                     done,
                 }
             }
@@ -3104,12 +3121,30 @@ impl CodingRuntimeHandle {
         &self,
         next: CodingAgentConfig,
     ) -> Result<RuntimeGeneration, RuntimeError> {
+        self.update_provider(next, false).await
+    }
+
+    /// Update the selected model's effort without replacing the running turn's
+    /// selection. The owner rejects stale provider identities.
+    pub async fn update_reasoning_effort(
+        &self,
+        next: CodingAgentConfig,
+    ) -> Result<RuntimeGeneration, RuntimeError> {
+        self.update_provider(next, true).await
+    }
+
+    async fn update_provider(
+        &self,
+        next: CodingAgentConfig,
+        effort_only: bool,
+    ) -> Result<RuntimeGeneration, RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::ReassembleProvider {
                 generation: runtime_state_generation(state),
                 next,
+                effort_only,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -4356,6 +4391,7 @@ pub enum CodingRuntimeControl {
     ReassembleProvider {
         generation: u64,
         next: CodingAgentConfig,
+        effort_only: bool,
         done: oneshot::Sender<Result<RuntimeGeneration, RuntimeError>>,
     },
     DeactivateProvider {
@@ -7524,7 +7560,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // The live agent is unchanged and no turn is in flight.
                             // Mode changes retain its generation; only the provider seam is patched.
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ProviderChanged { provider: runtime.config.provider_name.clone(), model: current_runtime_model(runtime).unwrap_or_default() });
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged { provider: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort, applicable: runtime.config.supports_reasoning_effort });
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged { provider: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort, applicable: runtime.config.supports_reasoning_effort, transition: None });
                         }
                         if before == RuntimeMode::Plan { mode_model_return = None; }
                         set_mode_flags(&runtime.parts, mode);
@@ -7949,6 +7985,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::ReassembleProvider {
                         generation: request_generation,
                         mut next,
+                        effort_only,
                         done,
                     }) => {
                         if request_generation != generation || compaction_suspended {
@@ -7959,6 +7996,36 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
+                        let mut effort_transition = None;
+                        if effort_only {
+                            if agent.is_none() || !agent_available {
+                                resources = Some(runtime);
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
+                            }
+                            if next.provider_name != runtime.config.provider_name
+                                || next.model != runtime.config.model
+                            {
+                                resources = Some(runtime);
+                                let _ = done.send(Err(RuntimeError::Busy));
+                                continue;
+                            }
+                            let previous = runtime.config.chat_options.reasoning_effort;
+                            let effort = next.chat_options.reasoning_effort;
+                            if previous == effort {
+                                resources = Some(runtime);
+                                let _ = done.send(Ok(RuntimeGeneration(generation)));
+                                continue;
+                            }
+                            next = runtime.config.clone();
+                            next.chat_options.reasoning_effort = effort;
+                            if active_turn.is_some() {
+                                effort_transition = Some(ReasoningEffortTransition {
+                                    previous,
+                                    next_turn: turn_model_before_selection.is_some(),
+                                });
+                            }
+                        }
                         // The installed hooks and their host requirement stay with these parts.
                         next.require_approval_hook = runtime.config.require_approval_hook;
                         let routing = next
@@ -8006,6 +8073,40 @@ fn spawn_runtime_owner_with_optional_agent(
                                 continue;
                             }
                         };
+
+                        if effort_only {
+                            let result = async {
+                                let (Some(app), Some(slots)) =
+                                    (runtime.harness_app.as_mut(), runtime.harness_providers.as_ref())
+                                else {
+                                    return Err(RuntimeError::Unavailable);
+                                };
+                                crate::on_harness::update_provider_effort(
+                                    app, slots, candidate_provider.clone(), &next,
+                                ).await.map_err(RuntimeError::ReconfigureFailed)?;
+                                let _ = crate::parts::wire_side_providers(
+                                    &runtime.parts, &next, &candidate_provider,
+                                );
+                                if turn_model_before_selection.is_none() {
+                                    tell_reconfigured(
+                                        &runtime, &runtime.config, &next,
+                                        observed_tokens.map(|tokens| tokens as u64),
+                                        &runtime_event_tx,
+                                    );
+                                }
+                                runtime.config = next;
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged {
+                                    provider: runtime.config.provider_name.clone(),
+                                    effort: runtime.config.chat_options.reasoning_effort,
+                                    applicable: runtime.config.supports_reasoning_effort,
+                                    transition: effort_transition,
+                                });
+                                Ok(RuntimeGeneration(generation))
+                            }.await;
+                            resources = Some(runtime);
+                            let _ = done.send(result);
+                            continue;
+                        }
 
                         // On the harness, a `/model` switch is a patch, not a
                         // rebuild.
@@ -8082,14 +8183,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let side_provider = candidate_provider.clone();
                                 if let Err(error) = crate::on_harness::swap_provider_for(
-                                    app,
-                                    slots.as_ref(),
-                                    candidate_provider,
-                                    &next.model,
-                                    Some(&next),
-                                )
-                                .await
-                                {
+                                    app, slots.as_ref(), candidate_provider, &next.model, Some(&next),
+                                ).await {
                                     // The tree is unchanged on a failed patch, so
                                     // the old provider is still behind the seam and
                                     // the session carries on with the model it had.
@@ -8208,6 +8303,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         provider,
                                         effort: reasoning_effort,
                                         applicable: reasoning_effort_applicable,
+                                        transition: None,
                                     },
                                 );
                                 let _ = runtime_event_tx.send(
@@ -8407,6 +8503,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         provider,
                                         effort: reasoning_effort,
                                         applicable: reasoning_effort_applicable,
+                                        transition: None,
                                     },
                                 );
                                 let _ = runtime_event_tx.send(
@@ -12505,6 +12602,7 @@ fn harness_host_state(
         compaction_checkpoint: parts.snapshot_hook(),
         summary_provider: Some(parts.side_provider_slot()),
         model: Some(config.model.clone()),
+        reasoning_effort: config.chat_options.reasoning_effort,
         // `from_config` is the one constructor that carries the parsed file along;
         // a runtime built from a hand-made config was configured by no file.
         config_file: config
@@ -12649,7 +12747,7 @@ fn tree_inputs(
     // the host brought, in its order and after everything else, so a host's
     // patch is the last word on any row — except the explicit model-only catalog
     // closure below, which no layer may reopen.
-    let mut extra = vec![crate::on_harness::config_rows(config)?];
+    let mut extra = vec![crate::on_harness::runtime_config_rows(config)?];
     if prepare.review_delegate.is_some() {
         extra.push(
             atomcode_plexus::Layer::new().insert(atomcode_plexus::Entry::named("review-handoff")),
@@ -19861,6 +19959,161 @@ mod tests {
         runtime.handle.shutdown().await.unwrap();
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn effort_applies_to_the_next_request_but_a_new_model_waits_for_the_next_turn() {
+        use atomcode_kernel::provider::{ChatOptions, ReasoningEffort};
+        use atomcode_kernel::stream::{ProviderError, StreamEvent};
+        use futures::{stream, StreamExt};
+
+        type Request = (String, Option<ReasoningEffort>);
+        struct Factory {
+            requests: mpsc::UnboundedSender<Request>,
+            starts: Arc<std::sync::atomic::AtomicUsize>,
+            release: [Arc<tokio::sync::Notify>; 2],
+        }
+        struct Provider {
+            model: String,
+            factory: Factory,
+        }
+        impl CodingProviderFactory for Factory {
+            fn build(
+                &self,
+                config: &CodingAgentConfig,
+                _: Option<&str>,
+            ) -> Result<Arc<dyn LlmProvider>, crate::ProviderBuildError> {
+                Ok(Arc::new(Provider {
+                    model: config.model.clone(),
+                    factory: Self {
+                        requests: self.requests.clone(),
+                        starts: self.starts.clone(),
+                        release: self.release.clone(),
+                    },
+                }))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for Provider {
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[atomcode_kernel::tool::ToolDef],
+                options: &ChatOptions,
+            ) -> Result<stream::BoxStream<'static, StreamEvent>, ProviderError> {
+                let number = self.factory.starts.fetch_add(1, Ordering::Relaxed);
+                self.factory
+                    .requests
+                    .send((self.model.clone(), options.reasoning_effort))
+                    .unwrap();
+                let release = self.factory.release.get(number).cloned();
+                Ok(Box::pin(
+                    stream::once(async move {
+                        let event = if let Some(release) = release {
+                            release.notified().await;
+                            StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                                id: format!("read-{number}"),
+                                name: "read_file".into(),
+                                arguments: format!(r#"{{"path":"note-{number}.txt"}}"#),
+                            })
+                        } else {
+                            StreamEvent::TextDelta("done".into())
+                        };
+                        stream::iter([event, StreamEvent::Done { truncated: false }])
+                    })
+                    .flatten(),
+                ))
+            }
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        for number in 0..2 {
+            std::fs::write(project.path().join(format!("note-{number}.txt")), "note").unwrap();
+        }
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let release = std::array::from_fn(|_| Arc::new(tokio::sync::Notify::new()));
+        let mut start = native_start(false);
+        start.agent.working_dir = project.path().into();
+        start.agent.chat_options.reasoning_effort = Some(ReasoningEffort::Low);
+        start.provider_factory = Arc::new(Factory {
+            requests,
+            starts: Default::default(),
+            release: release.clone(),
+        });
+        let mut next = start.agent.clone();
+        let mut runtime = CodingRuntime::start(start).await.unwrap();
+
+        runtime
+            .handle
+            .submit(UserInput::from("read two notes"))
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap(),
+            ("test".into(), Some(ReasoningEffort::Low))
+        );
+        let generation = runtime.handle.status().generation;
+        next.chat_options.reasoning_effort = None;
+        assert_eq!(
+            runtime
+                .handle
+                .update_reasoning_effort(next.clone())
+                .await
+                .unwrap(),
+            RuntimeGeneration(generation),
+        );
+        loop {
+            match runtime.events.recv().await.unwrap().event {
+                CodingRuntimeEvent::ReasoningEffortChanged {
+                    effort: None,
+                    transition: Some(change),
+                    ..
+                } => {
+                    assert_eq!(change.previous, Some(ReasoningEffort::Low));
+                    assert!(!change.next_turn);
+                    break;
+                }
+                CodingRuntimeEvent::ProviderSelectionPending { .. } => {
+                    panic!("an effort-only update must not announce a model switch");
+                }
+                _ => {}
+            }
+        }
+        release[0].notify_one();
+        assert_eq!(received.recv().await.unwrap(), ("test".into(), None));
+        assert!(runtime.handle.current_turn_model().await.unwrap().is_none());
+
+        next.model = "replacement".into();
+        next.provider_name = "replacement".into();
+        next.chat_options.reasoning_effort = Some(ReasoningEffort::High);
+        runtime
+            .handle
+            .reassemble_provider(next.clone())
+            .await
+            .unwrap();
+        next.chat_options.reasoning_effort = Some(ReasoningEffort::Medium);
+        runtime.handle.update_reasoning_effort(next).await.unwrap();
+        release[1].notify_one();
+        assert_eq!(received.recv().await.unwrap(), ("test".into(), None));
+        while !matches!(
+            runtime.events.recv().await.unwrap().event,
+            CodingRuntimeEvent::TurnFinished(_)
+        ) {}
+
+        runtime
+            .handle
+            .submit(UserInput::from("another turn"))
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap(),
+            ("replacement".into(), Some(ReasoningEffort::Medium))
+        );
+        runtime.handle.shutdown().await.unwrap();
+    }
+
     /// Stopping the loop does not stop the turn the person opened under it.
     ///
     /// The hold is this owner's bookkeeping, not work: with a turn the agent
@@ -22295,7 +22548,8 @@ type = "openai"
             CodingRuntimeEvent::ReasoningEffortChanged {
                 ref provider,
                 effort: None,
-                applicable: false
+                applicable: false,
+                transition: None,
             } if provider == "next-provider"
         ));
         assert_eq!(fourth.generation, 1);

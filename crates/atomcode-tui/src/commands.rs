@@ -2406,6 +2406,27 @@ impl CommandSet for SessionCommands {
                     Ok(control) => control,
                     Err(refused) => return refused,
                 };
+                let selection = ctx
+                    .service::<crate::plugin::ProvidersSvc>()
+                    .and_then(|port| {
+                        let rows = port.rows();
+                        if let Some(row) = rows.model(wanted) {
+                            return Some(row.id.clone());
+                        }
+                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
+                        let first = hit.next()?;
+                        hit.next().is_none().then(|| first.id.clone())
+                    });
+                if let Some(level) = level {
+                    let current = client.selection();
+                    if current.as_deref() == Some(wanted)
+                        || selection
+                            .as_ref()
+                            .is_some_and(|id| current.as_ref() == Some(id))
+                    {
+                        return self.run("effort", level, ctx).await;
+                    }
+                }
                 // 换成了说哪个:网关给模型起了显示别名,提示就用别名 ——
                 // 和选择器、状态栏同一口径;没别名的仍是原来的名字。
                 let display = ctx
@@ -2434,20 +2455,6 @@ impl CommandSet for SessionCommands {
                     Ok(_) => (t(Msg::ModelSet { wanted: &display }).into_owned(), None),
                     Err(error) => return Outcome::Refused(refusal(error)),
                 };
-                // Keep the accepted exact choice available immediately for
-                // `/model <id> <effort>`. Resolve aliases and shared wire names
-                // from the runtime as well, rather than keeping a guessed row.
-                let selection = ctx
-                    .service::<crate::plugin::ProvidersSvc>()
-                    .and_then(|port| {
-                        let rows = port.rows();
-                        if let Some(row) = rows.model(wanted) {
-                            return Some(row.id.clone());
-                        }
-                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
-                        let first = hit.next()?;
-                        hit.next().is_none().then(|| first.id.clone())
-                    });
                 // An explicit choice: an add still on its way, claimed to take
                 // the session to its model, now only saves.
                 client.revoke_auto_use();
@@ -5838,13 +5845,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // 带着 default 来的(F2 一步步切模型发的就是这一句):直接换好,强度交给
-        // 接口默认,不再停在挑强度那一层 —— 快捷键是快切,每按一下都要再选一次
-        // 是两个选择。
+        // The model is already selected. Choosing its default effort should
+        // only change effort, so the running turn retains the same selection.
+        let before = host.asked.lock().unwrap().len();
         match all.dispatch("/model glm default", &app.context()).await {
-            Outcome::Said(said) => assert!(said.contains("glm"), "{said}"),
+            Outcome::Said(said) => assert!(said.contains("default"), "{said}"),
             other => panic!("F2's line stopped on the level picker: {other:?}"),
         }
+        assert!(matches!(
+            &host.asked.lock().unwrap()[before..],
+            [HostCommand::SetReasoningEffort { level: None, .. }]
+        ));
 
         // 没声明的:还是那一句,不进挑强度那一层。
         match all.dispatch("/model plain", &app.context()).await {
@@ -5907,6 +5918,10 @@ mod tests {
 
         // 模型换过去了、强度那一步被拒:拒绝要说,「换成了」那句也得留着 ——
         // 只报拒绝,人会以为什么都没变,可会话已经在新模型上了。
+        assert!(matches!(
+            all.dispatch("/model plain", &app.context()).await,
+            Outcome::Said(_)
+        ));
         host.replies
             .lock()
             .unwrap()

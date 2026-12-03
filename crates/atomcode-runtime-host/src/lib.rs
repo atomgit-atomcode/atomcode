@@ -509,8 +509,21 @@ fn attach_inner(
                     }
                 }
                 CodingRuntimeEvent::ProviderChanged { .. }
-                | CodingRuntimeEvent::Reconfigured { .. }
-                | CodingRuntimeEvent::ReasoningEffortChanged { .. } => watched.redescribe(),
+                | CodingRuntimeEvent::Reconfigured { .. } => watched.redescribe(),
+                CodingRuntimeEvent::ReasoningEffortChanged {
+                    effort, transition, ..
+                } => {
+                    if let Some(transition) = transition {
+                        let session = watched.session.lock().expect("session poisoned").clone();
+                        watched.announce(HostEvent::ReasoningEffortPending {
+                            session,
+                            previous: transition.previous,
+                            effort,
+                            next_turn: transition.next_turn,
+                        });
+                    }
+                    watched.redescribe();
+                }
                 // How much the session may do without asking is session state,
                 // not a fact in the log — so a screen draws it from here or not
                 // at all. Pushed rather than polled, like the two above: the
@@ -2412,11 +2425,12 @@ impl HostControl for RuntimeControl {
                 self.resume_stored(session, target, true).await
             }
             HostCommand::SetReasoningEffort { session, level } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let mut next = self.handle.configuration().await.map_err(refused)?;
                 next.chat_options.reasoning_effort = level;
                 self.handle
-                    .reassemble_provider(next.clone())
+                    .update_reasoning_effort(next.clone())
                     .await
                     .map_err(refused)?;
                 let selection = next.provider_name.clone();
@@ -2655,6 +2669,7 @@ impl HostControl for RuntimeControl {
                 })
             }
             HostCommand::SwitchModel { session, model } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let Some(source) = self.host_config.clone() else {
                     return Err(HostError::Failed {

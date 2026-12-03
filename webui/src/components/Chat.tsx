@@ -2005,6 +2005,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     if (e.type === 'reasoning_effort') {
       if (providerRef.current === e.provider) {
         setReasoningEffort({ provider: e.provider, effort: e.effort });
+        if (e.transition) {
+          pushCommandNotice(t(e.transition.next_turn ? 'effort.nextTurn' : 'effort.nextRequest', {
+            previous: e.transition.previous ?? t('effort.default'),
+            effort: e.effort ?? t('effort.default'),
+          }));
+        }
       }
       return;
     }
@@ -4441,7 +4447,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             onChange={(m) => switchMode(m)}
           />
           <ModelSelector
-            busy={busy || Boolean(modeState.pendingMode)}
+            effortBlocked={(!sync && busy) || Boolean(modeState.pendingMode)}
             onError={pushCommandNotice}
             value={provider}
             runtime={sync || busy ? runtimeModel : null}

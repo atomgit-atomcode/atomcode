@@ -3064,6 +3064,35 @@ impl UserInterface for Tui {
                         stale = true;
                     }
                 }
+                Wake::Host(HostEvent::ReasoningEffortPending {
+                    session,
+                    previous,
+                    effort,
+                    next_turn,
+                }) => {
+                    let visible = {
+                        let moment = self.host.moment.read().expect("moment poisoned");
+                        moment.viewing == session || moment.lead == session
+                    };
+                    if visible {
+                        let default = t(Msg::StatusEffortDefault);
+                        let label = |level: Option<atomcode_kernel::provider::ReasoningEffort>| {
+                            level
+                                .map(|level| level.as_str())
+                                .unwrap_or(default.as_ref())
+                        };
+                        self.host.say(
+                            t(Msg::EffortPending {
+                                previous: label(previous),
+                                effort: label(effort),
+                                next_turn,
+                            })
+                            .into_owned(),
+                            false,
+                        );
+                        stale = true;
+                    }
+                }
                 Wake::Host(HostEvent::ModeChanged { session, mode }) => {
                     stale |= took_mode(&self.host.moment, &session, Some(mode));
                 }

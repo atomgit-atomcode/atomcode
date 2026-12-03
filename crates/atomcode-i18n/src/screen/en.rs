@@ -1730,6 +1730,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         )
         .into(),
         Msg::CompactAfterTurn => "Will compact once this turn ends".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("Reasoning effort {previous} → {effort} from the next turn").into()
+        } else {
+            format!("Reasoning effort {previous} → {effort} from the next model request").into()
+        },
         Msg::ModelNextTurn { model } => format!("{model} finishes this turn; new model applies next turn (Esc to switch now)").into(),
         Msg::RuntimeBusy => "Busy (a reply, a compaction or a rebuild is under way); try again shortly".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {

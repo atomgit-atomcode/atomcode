@@ -1524,6 +1524,13 @@ pub enum HostEvent {
         session: String,
         current_model: String,
     },
+    /// A new effort was accepted while a turn was running.
+    ReasoningEffortPending {
+        session: String,
+        previous: Option<atomcode_kernel::provider::ReasoningEffort>,
+        effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+        next_turn: bool,
+    },
     /// Something the person might say next, offered after a turn ended by
     /// itself.
     ///
@@ -2639,6 +2646,12 @@ mod tests {
                 session: "b".into(),
                 current_model: "running-model".into(),
             },
+            HostEvent::ReasoningEffortPending {
+                session: "b".into(),
+                previous: None,
+                effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
+                next_turn: false,
+            },
             HostEvent::Suggested {
                 session: "b".into(),
                 text: "接着把登录那条补上".into(),
@@ -2659,6 +2672,7 @@ mod tests {
                 | HostEvent::Autonomy { .. }
                 | HostEvent::ModeChanged { .. }
                 | HostEvent::ModelSelectionPending { .. }
+                | HostEvent::ReasoningEffortPending { .. }
                 | HostEvent::Suggested { .. }
                 | HostEvent::BackgroundChanged { .. }
                 | HostEvent::GoalEnded { .. }

@@ -864,6 +864,8 @@ pub(crate) enum LiveWireEvent {
         provider: String,
         effort: Option<String>,
         applicable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transition: Option<LiveEffortTransition>,
     },
     /// 审批模式切换（build / accept_edits / bypass / plan）——
     /// webui 各 tab 的「模式」pill 据此同步。
@@ -1373,10 +1375,15 @@ impl NativeLiveWireProjector {
                 provider,
                 effort,
                 applicable,
+                transition,
             }) => LiveWireEvent::ReasoningEffort {
                 provider,
                 effort: effort.map(|value| value.as_str().to_string()),
                 applicable,
+                transition: transition.map(|change| LiveEffortTransition {
+                    previous: change.previous.map(|level| level.as_str().into()),
+                    next_turn: change.next_turn,
+                }),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::SessionNameSuggested { name }) => {
                 LiveWireEvent::SessionRenamed {
@@ -1869,8 +1876,11 @@ pub(crate) async fn live_stream(
         }
     }
     for observation in join.replay {
-        if let Some(w) = projector.project(observation.event) {
-            let _ = tx.send((projector.session_id.clone(), w));
+        if let Some(mut wire) = projector.project(observation.event) {
+            if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
+                *transition = None;
+            }
+            let _ = tx.send((projector.session_id.clone(), wire));
         }
     }
     let binding_id = join.binding.id;
@@ -2467,6 +2477,7 @@ pub(crate) async fn live_provider(
     State(state): State<AppState>,
     Json(req): Json<LiveProviderReq>,
 ) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     let working_dir = { state.project.read().await.working_dir.clone() };
     let config = match Config::load(&Config::default_path()) {
         Ok(config) => config,
@@ -2692,11 +2703,17 @@ fn parse_live_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, Stri
         .ok_or_else(|| format!("invalid reasoning_effort: {value}"))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct LiveEffortTransition {
+    previous: Option<String>,
+    next_turn: bool,
+}
+
 /// POST /live/reasoning_effort — webui 设置当前模型实例的 reasoning_effort。
 ///
 /// 与 /live/provider 同源：持久化进目标 provider 的 `config.reasoning_effort`，
-/// 下一轮 turn 经 `build_turn_parts` → `create_provider` 自动生效——live 与
-/// /chat 两条路径都现读 config，故两端都会跟随。模型实例必须由配置或内置
+/// 若该实例正在 live runtime 中，则同时更新其后续模型请求。独立 /chat
+/// 在下一次提交时读到持久化配置。模型实例必须由配置或内置
 /// CodingPlan 能力声明支持；服务端同时校验取值。
 pub(crate) async fn live_reasoning_effort(
     State(state): State<AppState>,
@@ -2712,6 +2729,7 @@ pub(crate) async fn live_reasoning_effort(
                 .into_response();
         }
     };
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     let store = atomcode_config::ConfigStore::default_store();
     let requested = req.provider;
     let mut target = String::new();
@@ -2793,7 +2811,10 @@ pub(crate) async fn live_reasoning_effort(
     };
     let config = commit.snapshot.config.clone();
 
-    if let Ok(binding) = crate::native_live::binding() {
+    if let Some(binding) = crate::native_live::binding()
+        .ok()
+        .filter(|binding| binding.provider == target)
+    {
         let runtime_config = chat_runtime_config(
             &config,
             &target,
@@ -2802,7 +2823,7 @@ pub(crate) async fn live_reasoning_effort(
         );
         let reload_result = match crate::native_live::provider_fingerprint(&config, &target) {
             Ok(fingerprint) => {
-                crate::native_live::reload_provider(
+                crate::native_live::update_reasoning_effort(
                     &binding,
                     crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
                     fingerprint,

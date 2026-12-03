@@ -2615,6 +2615,11 @@ pub enum Msg<'a> {
     CompactAfterTurn,
     /// The runtime refused because it is busy (a turn, a compaction or a
     /// rebuild under way) — what the host says in place of its own words.
+    EffortPending {
+        previous: &'a str,
+        effort: &'a str,
+        next_turn: bool,
+    },
     ModelNextTurn {
         model: &'a str,
     },
