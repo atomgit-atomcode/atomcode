@@ -12,7 +12,7 @@
 use super::registry::{
     EntryKind, FailedAsset, LoadFailure, SkillRegistry, SkillRoots, TemplateDirectory,
 };
-use super::skill::{find_frontmatter_close, parse_skill_dir, parse_skill_file, Skill};
+use super::skill::{allowed_tools_with_lines, find_frontmatter_close};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -220,19 +220,7 @@ fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> Ski
         if asset.entry == EntryKind::SkillDir {
             check_resources(&asset.path, &asset.asset, &content, &mut report);
         }
-        if asset.replaced {
-            // The live index only retains winners. Still validate the tools of
-            // a displaced definition with the same parser the registry used.
-            let parsed = match asset.entry {
-                EntryKind::SkillDir => parse_skill_dir(&asset.asset, &asset.path, None),
-                EntryKind::FlatFile => parse_skill_file(&asset.path, None),
-            };
-            if let Ok(parsed) = parsed {
-                check_allowed_tools(&parsed.skill, &content, &mut report);
-            }
-        } else if let Some(skill) = registry.loaded_definition(&asset.name, asset.kind) {
-            check_allowed_tools(&skill, &content, &mut report);
-        }
+        check_allowed_tools(&asset.path, &content, &mut report);
     }
     report.sort();
     report.findings.dedup();
@@ -287,21 +275,22 @@ fn frontmatter_after_opener(content: &str) -> Option<&str> {
         .or_else(|| content.strip_prefix("---\n"))
 }
 
-fn check_allowed_tools(skill: &Skill, content: &str, report: &mut SkillCheckReport) {
-    if skill.allowed_tools.is_empty() {
+fn check_allowed_tools(path: &Path, content: &str, report: &mut SkillCheckReport) {
+    let tools = allowed_tools_with_lines(content);
+    if tools.is_empty() {
         return;
     }
     let known = known_tool_names();
-    for entry in &skill.allowed_tools {
-        let Some(name) = declared_tool_name(entry) else {
+    for (entry, line) in tools {
+        let Some(name) = declared_tool_name(&entry) else {
             continue;
         };
         if name == "*" || name.starts_with("mcp__") || known.contains(&canonical_tool(&name)) {
             continue;
         }
         report.push(SkillCheckFinding {
-            path: skill.source_path.clone(),
-            line: find_line(content, entry),
+            path: path.to_path_buf(),
+            line: Some(line),
             severity: CheckSeverity::Warning,
             code: "tool",
             message: format!(
@@ -604,13 +593,6 @@ fn normalized_resource_path(reference: &str) -> Option<String> {
     Some(reference.replace('\\', "/"))
 }
 
-fn find_line(content: &str, needle: &str) -> Option<usize> {
-    content
-        .lines()
-        .position(|line| line.contains(needle))
-        .map(|index| index + 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,6 +670,27 @@ mod tests {
         assert_eq!(finding[0].line, Some(4));
         assert!(finding[0].message.contains("made_up_tool"));
         assert_eq!(report.errors(), 0);
+    }
+
+    #[test]
+    fn tool_warnings_point_to_the_declarations_not_an_earlier_mention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.md");
+        for (declaration, expected) in [
+            ("allowed-tools: [made_up_tool]", 4),
+            ("allowed_tools:\n  # made_up_tool\n  - made_up_tool", 6),
+        ] {
+            write(
+                &path,
+                &format!(
+                    "---\nname: test\ndescription: mentions made_up_tool\n{declaration}\n---\nbody\n"
+                ),
+            );
+            let report = check_paths(&[path.clone()]);
+            let warnings = findings(&report, "tool");
+            assert_eq!(warnings.len(), 1, "{:?}", report.findings);
+            assert_eq!(warnings[0].line, Some(expected));
+        }
     }
 
     #[test]

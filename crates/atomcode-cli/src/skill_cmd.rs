@@ -72,16 +72,12 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
     let path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(atomcode_config::config::Config::default_path);
-    let extra = match path.try_exists() {
-        Ok(false) if config_path.is_none() => Vec::new(),
-        Ok(_) => match atomcode_config::config::Config::load_strict(&path) {
-            Ok(config) => config.skills.extra_dirs,
-            Err(error) => return config_failure(path, format!("{error:#}")),
-        },
-        Err(error) => return config_failure(path, error.to_string()),
+    let skills = match read_skill_config(&path, config_path.is_some()) {
+        Ok(skills) => skills,
+        Err(error) => return config_failure(path, error),
     };
     let (dirs, explicit, warnings) = atomcode_coding::parts::resolve_skill_dirs_from(
-        &extra,
+        &skills.extra_dirs,
         &project,
         &product,
         home.as_deref(),
@@ -101,6 +97,30 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
         }));
     report.sort();
     report
+}
+
+fn read_skill_config(
+    path: &Path,
+    explicit: bool,
+) -> Result<atomcode_config::config::SkillsConfig, String> {
+    // Validate only the section the checker uses, without running startup
+    // migrations or interpreting unrelated settings such as provider tables.
+    #[derive(serde::Deserialize)]
+    struct ConfigSections {
+        #[serde(default)]
+        skills: atomcode_config::config::SkillsConfig,
+    }
+
+    let source = match std::fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Default::default());
+        }
+        Err(error) => return Err(format!("cannot read config: {error}")),
+    };
+    toml::from_str::<ConfigSections>(&source)
+        .map(|config| config.skills)
+        .map_err(|error| format!("cannot parse config: {}", error.message()))
 }
 
 fn config_failure(path: PathBuf, message: String) -> SkillCheckReport {

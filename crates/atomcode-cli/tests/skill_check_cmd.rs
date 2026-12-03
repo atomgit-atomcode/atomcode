@@ -231,13 +231,38 @@ fn malformed_or_missing_config_and_unreadable_extra_roots_fail() {
         "extra.toml",
         "[skills]\nextra_dirs = [\"missing-skills\"]\n",
     );
-    for config in ["broken.toml", "missing.toml", "extra.toml"] {
+    project.write("wrong-type.toml", "[skills]\nextra_dirs = 42\n");
+    for config in [
+        "broken.toml",
+        "missing.toml",
+        "extra.toml",
+        "wrong-type.toml",
+    ] {
         let output = project.run_with_config(Some(config), &["check", "--json"]);
         assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["findings"][0]["code"], "config");
         assert_eq!(report["findings"][0]["severity"], "error");
     }
+}
+
+#[test]
+fn an_invalid_provider_does_not_prevent_skills_from_being_checked() {
+    let project = Project::new();
+    let config = "[providers.bad]\nbase_url = false\n[skills]\nextra_dirs = [\"extra\"]\n";
+    project.write("with-provider.toml", config);
+    project.write("extra/example.md", "---\nname: example\n---\nbody\n");
+    let path = project.project.join("with-provider.toml");
+    assert!(atomcode_config::config::Config::load_strict(&path).is_err());
+
+    let output =
+        project.run_with_config(Some("with-provider.toml"), &["check", "--strict", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checked"], 1);
+    assert_eq!(report["loaded"], 1);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), config);
 }
 
 #[test]

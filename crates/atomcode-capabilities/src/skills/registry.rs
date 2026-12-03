@@ -610,15 +610,6 @@ impl SkillRegistry {
         self.load_template_dir(dir, namespace, kind);
     }
 
-    pub(super) fn loaded_definition(&self, name: &str, kind: TemplateKind) -> Option<Arc<Skill>> {
-        let index = self.read();
-        match kind {
-            TemplateKind::Skill => index.skills.get(name),
-            TemplateKind::Command => index.commands.get(name),
-        }
-        .cloned()
-    }
-
     /// Register a file, bundle, or discovery root named by the offline checker.
     pub(super) fn load_check_path(&self, path: &Path) -> std::io::Result<()> {
         let metadata = std::fs::metadata(path)?;
