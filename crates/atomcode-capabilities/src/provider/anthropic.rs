@@ -24,7 +24,7 @@
 //!     `(system, messages, tools)` always serialize identically.
 
 use super::retry::{self, RetryPolicy};
-use super::MAX_TOOL_CALL_ARG_BYTES;
+use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -1224,9 +1224,11 @@ struct AnthropicSseDecoder {
     /// Largest one line (or its unterminated tail) may grow before the decoder
     /// refuses the stream. See [`MAX_SSE_LINE_BYTES`].
     max_line_bytes: usize,
-    /// Largest argument body one tool block may accumulate. See
-    /// [`MAX_TOOL_CALL_ARG_BYTES`].
+    /// Largest argument body all tool blocks may accumulate together. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
     max_tool_arg_bytes: usize,
+    /// Argument bytes taken in so far, across every tool block of the response.
+    tool_arg_bytes: usize,
 }
 
 impl AnthropicSseDecoder {
@@ -1244,7 +1246,8 @@ impl AnthropicSseDecoder {
             seen_stop: false,
             response_id_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
-            max_tool_arg_bytes: MAX_TOOL_CALL_ARG_BYTES,
+            max_tool_arg_bytes: MAX_RESPONSE_TOOL_ARG_BYTES,
+            tool_arg_bytes: 0,
         }
     }
 
@@ -1332,7 +1335,19 @@ impl AnthropicSseDecoder {
         out
     }
 
-    /// Refuse a tool block whose argument body exceeds the cap. The stream is
+    /// Count `bytes` more argument body against the response cap. Over the cap
+    /// the stream is refused and `false` returned; the caller must not retain them.
+    fn admit_tool_arg_bytes(&mut self, bytes: usize, out: &mut Vec<StreamEvent>) -> bool {
+        let total = self.tool_arg_bytes.saturating_add(bytes);
+        if total > self.max_tool_arg_bytes {
+            self.tool_arguments_too_large(out);
+            return false;
+        }
+        self.tool_arg_bytes = total;
+        true
+    }
+
+    /// Refuse a response whose argument bodies exceed the cap. The stream is
     /// terminal: the partial JSON is dropped, so no truncated call can execute.
     fn tool_arguments_too_large(&mut self, out: &mut Vec<StreamEvent>) {
         if self.done {
@@ -1350,7 +1365,7 @@ impl AnthropicSseDecoder {
         }
         out.push(StreamEvent::Error(ProviderError {
             retryable: false,
-            message: "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。".into(),
+            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
             http_status: None,
             code: Some("tool_call_arguments_too_large".into()),
             retry_after_secs: None,
@@ -1365,8 +1380,8 @@ impl AnthropicSseDecoder {
         self
     }
 
-    /// Test-only override for the per-call argument cap. See
-    /// [`MAX_TOOL_CALL_ARG_BYTES`].
+    /// Test-only override for the response argument cap. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
     #[cfg(test)]
     fn with_arg_cap(mut self, cap: usize) -> Self {
         self.max_tool_arg_bytes = cap;
@@ -1514,17 +1529,17 @@ impl AnthropicSseDecoder {
                         }
                     }
                 }
-                // A complete initial input is an argument body too; refuse one
-                // that is already over the cap before it is retained.
-                if deepseek {
-                    if let Some(input) = cb
-                        .and_then(|c| c.get("input"))
-                        .filter(|input| input.as_object().is_some_and(|obj| !obj.is_empty()))
-                    {
-                        if input.to_string().len() > self.max_tool_arg_bytes {
-                            self.tool_arguments_too_large(out);
-                            return;
-                        }
+                // A complete initial input is an argument body too; count it
+                // against the cap before it is retained.
+                let initial_input = cb
+                    .and_then(|c| c.get("input"))
+                    .filter(|input| {
+                        deepseek && input.as_object().is_some_and(|obj| !obj.is_empty())
+                    })
+                    .map(Value::to_string);
+                if let Some(input) = &initial_input {
+                    if !self.admit_tool_arg_bytes(input.len(), out) {
+                        return;
                     }
                 }
                 if let Some(b) = self.block_mut(index) {
@@ -1534,11 +1549,8 @@ impl AnthropicSseDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        if let Some(input) = cb
-                            .and_then(|c| c.get("input"))
-                            .filter(|input| input.as_object().is_some_and(|obj| !obj.is_empty()))
-                        {
-                            b.initial_input = input.to_string();
+                        if let Some(input) = initial_input {
+                            b.initial_input = input;
                         }
                     }
                     b.kind = kind;
@@ -1590,13 +1602,8 @@ impl AnthropicSseDecoder {
                             .unwrap_or("")
                             .to_string();
                         // Refuse an oversized body before copying the fragment.
-                        // The cap is per block, so parallel calls stay independent.
-                        let already = self
-                            .blocks
-                            .get(index)
-                            .map_or(0, |block| block.input_json.len());
-                        if already.saturating_add(frag.len()) > self.max_tool_arg_bytes {
-                            self.tool_arguments_too_large(out);
+                        // The cap is shared by every block of the response.
+                        if !self.admit_tool_arg_bytes(frag.len(), out) {
                             return;
                         }
                         if let Some(b) = self.block_mut(index) {
@@ -2953,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_argument_bytes_are_bounded_per_block() {
+    fn tool_argument_bytes_are_bounded_per_response() {
         let mut d = AnthropicSseDecoder::new().with_arg_cap(8);
         let mut ev = Vec::new();
         for index in 0..2 {
@@ -2978,20 +2985,16 @@ mod tests {
             )
         };
 
-        // Each block has its own budget: two parallel calls may each hold the
-        // full per-call amount.
+        // Parallel blocks share one budget: the response as a whole, not each
+        // call, is bounded by the output it may produce.
         ev.extend(d.feed(delta(0, "12345").as_bytes()));
-        ev.extend(d.feed(delta(1, "12345").as_bytes()));
+        ev.extend(d.feed(delta(1, "678").as_bytes()));
         assert!(!d.done, "{ev:?}");
         assert_eq!(d.blocks[0].input_json, "12345");
-        assert_eq!(d.blocks[1].input_json, "12345");
+        assert_eq!(d.blocks[1].input_json, "678");
 
-        // At the exact cap is still valid.
-        ev.extend(d.feed(delta(0, "678").as_bytes()));
-        assert!(!d.done, "{ev:?}");
-        assert_eq!(d.blocks[0].input_json, "12345678");
-
-        // One more byte refuses the stream and drops the partial call.
+        // One more byte in either block refuses the stream and drops the
+        // partial calls, even though neither alone is over the cap.
         ev.extend(d.feed(delta(0, "9").as_bytes()));
         assert!(d.done, "{ev:?}");
         assert!(ev.iter().any(|event| matches!(

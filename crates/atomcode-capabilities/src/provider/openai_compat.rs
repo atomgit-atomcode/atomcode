@@ -23,7 +23,7 @@ use super::reasoning::{
 };
 use super::retry::{self, RetryPolicy};
 use super::sign::{RequestSigner, RequestSigningError};
-use super::MAX_TOOL_CALL_ARG_BYTES;
+use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -2221,8 +2221,11 @@ struct SseDecoder {
     /// Largest one line (or its unterminated tail) may grow before the decoder
     /// refuses the stream. See [`MAX_SSE_LINE_BYTES`].
     max_line_bytes: usize,
-    /// Largest argument body one call may accumulate. See [`MAX_TOOL_CALL_ARG_BYTES`].
+    /// Largest argument body all calls may accumulate together. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
     max_tool_arg_bytes: usize,
+    /// Argument bytes taken in so far, across every call of the response.
+    tool_arg_bytes: usize,
     /// Per-index `(id, name, accumulated_args)` for in-flight tool calls.
     tool_calls: Vec<(String, String, String)>,
     last_usage: Option<TokenUsage>,
@@ -2257,7 +2260,8 @@ impl SseDecoder {
             stray: String::new(),
             buf: Vec::new(),
             max_line_bytes: MAX_SSE_LINE_BYTES,
-            max_tool_arg_bytes: MAX_TOOL_CALL_ARG_BYTES,
+            max_tool_arg_bytes: MAX_RESPONSE_TOOL_ARG_BYTES,
+            tool_arg_bytes: 0,
             tool_calls: Vec::new(),
             last_usage: None,
             truncated: false,
@@ -2404,7 +2408,7 @@ impl SseDecoder {
         self
     }
 
-    /// Test-only override for the per-call argument cap, so the boundary can be
+    /// Test-only override for the response argument cap, so the boundary can be
     /// exercised without allocating a production-sized (16 MiB) argument body.
     #[cfg(test)]
     fn with_arg_cap(mut self, cap: usize) -> Self {
@@ -2798,21 +2802,21 @@ impl SseDecoder {
                 self.last_tool_idx = idx;
                 // Refuse an oversized argument body before copying the fragment.
                 // The delta count limits HOW MANY fragments arrive; this bounds
-                // HOW MUCH one call may accumulate.
+                // HOW MUCH all calls of the response may accumulate together.
                 if let Some(args) = tc
                     .function
                     .as_ref()
                     .and_then(|function| function.arguments.as_ref())
                 {
-                    if self.tool_calls[idx].2.len().saturating_add(args.len())
-                        > self.max_tool_arg_bytes
-                    {
+                    let total = self.tool_arg_bytes.saturating_add(args.len());
+                    if total > self.max_tool_arg_bytes {
                         out.extend(self.fail_incomplete(
                             "tool_call_arguments_too_large",
-                            "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。",
+                            TOOL_ARGS_TOO_LARGE_MESSAGE,
                         ));
                         return;
                     }
+                    self.tool_arg_bytes = total;
                 }
                 let entry = &mut self.tool_calls[idx];
                 let mut delta_id: Option<String> = None;
@@ -6611,7 +6615,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_argument_bytes_are_bounded_per_call() {
+    fn tool_argument_bytes_are_bounded_per_response() {
         let mut decoder = SseDecoder::new().with_arg_cap(8);
         let delta = |index: usize, args: &str| {
             line(json!({"choices": [{"delta": {"tool_calls": [{
@@ -6620,20 +6624,16 @@ mod tests {
             }]}}]}))
         };
 
-        // Two calls may each use the full per-call budget: the cap is not a
-        // budget shared by all calls in the response.
+        // Parallel calls share one budget: the response as a whole, not each
+        // call, is bounded by the output it may produce. At the cap is valid.
         let mut events = decoder.feed(delta(0, "12345").as_bytes());
-        events.extend(decoder.feed(delta(1, "12345").as_bytes()));
+        events.extend(decoder.feed(delta(1, "678").as_bytes()));
         assert!(!decoder.done, "{events:?}");
         assert_eq!(decoder.tool_calls[0].2, "12345");
-        assert_eq!(decoder.tool_calls[1].2, "12345");
+        assert_eq!(decoder.tool_calls[1].2, "678");
 
-        // At the exact cap is still valid.
-        events.extend(decoder.feed(delta(0, "678").as_bytes()));
-        assert!(!decoder.done, "{events:?}");
-        assert_eq!(decoder.tool_calls[0].2, "12345678");
-
-        // One more byte refuses the stream and never flushes the partial call.
+        // One more byte in either call refuses the stream and never flushes
+        // the partial calls, even though neither alone is over the cap.
         events.extend(decoder.feed(delta(0, "9").as_bytes()));
         assert!(decoder.done, "{events:?}");
         assert!(events.iter().any(|event| matches!(
