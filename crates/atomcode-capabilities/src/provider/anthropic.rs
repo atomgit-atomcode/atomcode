@@ -24,6 +24,7 @@
 //!     `(system, messages, tools)` always serialize identically.
 
 use super::retry::{self, RetryPolicy};
+use super::MAX_TOOL_CALL_ARG_BYTES;
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -1223,6 +1224,9 @@ struct AnthropicSseDecoder {
     /// Largest one line (or its unterminated tail) may grow before the decoder
     /// refuses the stream. See [`MAX_SSE_LINE_BYTES`].
     max_line_bytes: usize,
+    /// Largest argument body one tool block may accumulate. See
+    /// [`MAX_TOOL_CALL_ARG_BYTES`].
+    max_tool_arg_bytes: usize,
 }
 
 impl AnthropicSseDecoder {
@@ -1240,6 +1244,7 @@ impl AnthropicSseDecoder {
             seen_stop: false,
             response_id_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
+            max_tool_arg_bytes: MAX_TOOL_CALL_ARG_BYTES,
         }
     }
 
@@ -1327,11 +1332,44 @@ impl AnthropicSseDecoder {
         out
     }
 
+    /// Refuse a tool block whose argument body exceeds the cap. The stream is
+    /// terminal: the partial JSON is dropped, so no truncated call can execute.
+    fn tool_arguments_too_large(&mut self, out: &mut Vec<StreamEvent>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.buf = Vec::new();
+        self.blocks.clear();
+        tracing::warn!(
+            error_origin = "tool_call_arguments_too_large",
+            "provider stream diagnostic"
+        );
+        if self.has_usage() {
+            out.push(StreamEvent::Usage(self.usage()));
+        }
+        out.push(StreamEvent::Error(ProviderError {
+            retryable: false,
+            message: "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。".into(),
+            http_status: None,
+            code: Some("tool_call_arguments_too_large".into()),
+            retry_after_secs: None,
+        }));
+    }
+
     /// Test-only override for the line cap, so the boundary can be exercised
     /// without allocating a production-sized (16 MiB) line.
     #[cfg(test)]
     fn with_line_cap(mut self, cap: usize) -> Self {
         self.max_line_bytes = cap;
+        self
+    }
+
+    /// Test-only override for the per-call argument cap. See
+    /// [`MAX_TOOL_CALL_ARG_BYTES`].
+    #[cfg(test)]
+    fn with_arg_cap(mut self, cap: usize) -> Self {
+        self.max_tool_arg_bytes = cap;
         self
     }
 
@@ -1476,6 +1514,19 @@ impl AnthropicSseDecoder {
                         }
                     }
                 }
+                // A complete initial input is an argument body too; refuse one
+                // that is already over the cap before it is retained.
+                if deepseek {
+                    if let Some(input) = cb
+                        .and_then(|c| c.get("input"))
+                        .filter(|input| input.as_object().is_some_and(|obj| !obj.is_empty()))
+                    {
+                        if input.to_string().len() > self.max_tool_arg_bytes {
+                            self.tool_arguments_too_large(out);
+                            return;
+                        }
+                    }
+                }
                 if let Some(b) = self.block_mut(index) {
                     if deepseek {
                         b.signature = cb
@@ -1538,6 +1589,16 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
+                        // Refuse an oversized body before copying the fragment.
+                        // The cap is per block, so parallel calls stay independent.
+                        let already = self
+                            .blocks
+                            .get(index)
+                            .map_or(0, |block| block.input_json.len());
+                        if already.saturating_add(frag.len()) > self.max_tool_arg_bytes {
+                            self.tool_arguments_too_large(out);
+                            return;
+                        }
                         if let Some(b) = self.block_mut(index) {
                             b.input_json.push_str(&frag);
                             // Live display fragment; the WHOLE call is emitted at stop.
@@ -2889,6 +2950,58 @@ mod tests {
             ev.last().unwrap(),
             StreamEvent::Done { truncated: false }
         ));
+    }
+
+    #[test]
+    fn tool_argument_bytes_are_bounded_per_block() {
+        let mut d = AnthropicSseDecoder::new().with_arg_cap(8);
+        let mut ev = Vec::new();
+        for index in 0..2 {
+            ev.extend(
+                d.feed(
+                    line(
+                        "content_block_start",
+                        json!({"type":"content_block_start","index":index,"content_block":{
+                            "type":"tool_use","id":format!("tu_{index}"),"name":"search","input":{}
+                        }}),
+                    )
+                    .as_bytes(),
+                ),
+            );
+        }
+        let delta = |index: usize, fragment: &str| {
+            line(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":index,"delta":{
+                    "type":"input_json_delta","partial_json":fragment
+                }}),
+            )
+        };
+
+        // Each block has its own budget: two parallel calls may each hold the
+        // full per-call amount.
+        ev.extend(d.feed(delta(0, "12345").as_bytes()));
+        ev.extend(d.feed(delta(1, "12345").as_bytes()));
+        assert!(!d.done, "{ev:?}");
+        assert_eq!(d.blocks[0].input_json, "12345");
+        assert_eq!(d.blocks[1].input_json, "12345");
+
+        // At the exact cap is still valid.
+        ev.extend(d.feed(delta(0, "678").as_bytes()));
+        assert!(!d.done, "{ev:?}");
+        assert_eq!(d.blocks[0].input_json, "12345678");
+
+        // One more byte refuses the stream and drops the partial call.
+        ev.extend(d.feed(delta(0, "9").as_bytes()));
+        assert!(d.done, "{ev:?}");
+        assert!(ev.iter().any(|event| matches!(
+            event,
+            StreamEvent::Error(error)
+                if error.code.as_deref() == Some("tool_call_arguments_too_large")
+        )));
+        assert!(!ev
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ToolCall(_) | StreamEvent::Done { .. })));
     }
 
     #[test]
