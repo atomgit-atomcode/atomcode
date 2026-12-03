@@ -118,6 +118,11 @@
       <h3 id="continue-the-last-one-from-the-cli">Continue the last one from the CLI</h3>
       <pre><code>atomcode -c        # or atomcode --continue</code></pre>
       <p>The most common case: pick up exactly where you left off yesterday.</p>
+      <p>To find a saved session from a script or desktop integration, list session metadata in JSON and use its <code>id</code> with <code>atomcode resume &lt;id&gt;</code>.</p>
+      <pre><code>atomcode sessions list --cwd . --json --limit 10</code></pre>
+      <p>The read-only command lists saved conversations newest first. Omit <code>--cwd</code> to include all workspaces and omit <code>--limit</code> to return all matches. <code>--cwd</code> matches the recorded working directory itself. Omit <code>--json</code> for a human-readable list.</p>
+      <p>JSON contains <code>schema_version</code> (currently <code>1</code>) and a <code>sessions</code> array. Each item has <code>id</code>, <code>name</code>, <code>working_dir</code>, <code>message_count</code>, <code>updated_at</code> (Unix epoch milliseconds), <code>fork_root_id</code> (<code>null</code> for an original session), <code>needs_newer_version</code>, and <code>working_directory_available</code>. Forks have their own IDs. A session interrupted during its first turn can be listed with a recorded message count of zero.</p>
+      <p>The list excludes empty conversations, delegated child sessions, and records that still require a legacy import. An empty history returns an empty array. Catalog warnings go to stderr. If the catalog itself cannot be read, the command exits with an error.</p>
 
       <h3 id="switch-sessions-inside-the-tui">Switch sessions inside the TUI</h3>
       <pre><code>/resume</code></pre>

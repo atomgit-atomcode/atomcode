@@ -22,6 +22,7 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod sessions_cmd;
 mod skill_cmd;
 mod telemetry_cmd;
 mod vision;
@@ -813,6 +814,9 @@ enum Commands {
     Logout,
     /// Show current login status
     Status,
+    /// Inspect locally saved sessions.
+    #[command(subcommand)]
+    Sessions(sessions_cmd::SessionsCli),
     /// Resume a session by id or name (launches the TUI on it). With no
     /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
     /// headless instead. Mirrors `--resume`; the exit hint prints this form.
@@ -1445,6 +1449,10 @@ async fn async_main(process_start: std::time::Instant) {
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
+                command,
+                atomcode_coding::config::product_dirs_from_env().user(),
+            )),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -4376,6 +4384,7 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
+        Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
         Commands::Status => {
             if let Some(auth) =
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
