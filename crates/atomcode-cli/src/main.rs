@@ -51,6 +51,7 @@ use atomcode_capabilities::mcp::{
     merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
     McpTokenStore, McpTransportConfig,
 };
+use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
 
 use atomcode_auth as auth;
@@ -357,7 +358,7 @@ fn close_thinking_chunk(out: &mut String, open: &mut bool) {
 /// `Cli` so `clap::Parser` accepts it without erroring after the early
 /// scan.
 fn is_dev_mode() -> bool {
-    std::env::args().skip(1).any(|a| a == "--dev")
+    std::env::args_os().skip(1).any(|a| a == "--dev")
 }
 
 /// True when the currently-running binary's filename ends in `.bak`.
@@ -384,16 +385,14 @@ fn is_running_as_backup() -> bool {
 /// This runs BEFORE clap parses the arguments, so that the i18n locale
 /// can be set in time for clap to render localised --help text.
 fn scan_argv_for_lang() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1; // skip program name
-    while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            return args.next().and_then(|value| value.into_string().ok());
         }
-        if let Some(val) = args[i].strip_prefix("--lang=") {
+        if let Some(val) = arg.to_str().and_then(|value| value.strip_prefix("--lang=")) {
             return Some(val.to_string());
         }
-        i += 1;
     }
     None
 }
@@ -472,6 +471,7 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("prompt_file", |a| {
             a.help(t(Msg::CliHelpPromptFile).into_owned())
         })
+        .mut_arg("images", |a| a.help(t(Msg::CliHelpImage).into_owned()))
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
         .mut_arg("no_telemetry", |a| {
@@ -676,6 +676,15 @@ struct Cli {
         value_hint = clap::ValueHint::FilePath
     )]
     prompt_file: Option<std::path::PathBuf>,
+
+    /// Attach a local image to a headless prompt (repeatable).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
+        requires = "headless_input"
+    )]
+    images: Vec<PathBuf>,
 
     /// Run without creating, resuming, or writing session state (headless only).
     #[arg(long, requires = "headless_input", conflicts_with = "continue_last")]
@@ -1446,6 +1455,10 @@ async fn async_main(process_start: std::time::Instant) {
     // must not create a product tree. Parse the full CLI, not an argv substring
     // that could also be a prompt or an option value.
     if let Ok(cli) = Cli::try_parse() {
+        if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
+            eprintln!("AtomCode error: --image applies to the main headless coding agent");
+            std::process::exit(2);
+        }
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
@@ -1703,8 +1716,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // Build the clap Command with i18n-injected about/help text, then parse.
     // Check if --help or -h was requested by scanning argv.
     // If so, render the i18n-localised help via our custom Command and exit.
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
         // --help renders BEFORE the authoritative Config load, so settle the
         // brand from the pre-scan (default config path + env) just for this
         // branch. The normal launch path does NOT call set_brand here — it
@@ -1722,6 +1737,18 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
 
     // No --help was passed. Parse normally to get the Cli struct.
     let cli = Cli::parse();
+    // Headless startup can fail before the runtime is built. Keep its output
+    // free of terminal restore escapes on those paths too.
+    HEADLESS_MODE.store(
+        cli.prompt.is_some() || cli.prompt_file.is_some(),
+        Ordering::Relaxed,
+    );
+    let images = cli
+        .images
+        .iter()
+        .map(|path| vision::load_headless_image(path))
+        .collect::<Result<Vec<_>>>()?;
+
     if matches!(&cli.command, Some(Commands::AcpLogin)) {
         HEADLESS_MODE.store(true, Ordering::Relaxed);
         if !atomcode_auth::gateway_crypto::signer_available() {
@@ -1776,13 +1803,6 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             .ok_or_else(|| anyhow::anyhow!("schedule store has no product directory"))?;
         std::env::set_var("ATOMCODE_HOME", home);
     }
-    // Configuration errors happen before run_headless; keep its stdout free
-    // of terminal restore escapes even when startup fails early.
-    HEADLESS_MODE.store(
-        cli.prompt.is_some() || cli.prompt_file.is_some(),
-        Ordering::Relaxed,
-    );
-
     // Scheduled execution owns its configuration error boundary: admit a run
     // first so malformed config/provider startup failures receive a terminal
     // fact instead of exiting in the generic CLI bootstrap without history.
@@ -2434,8 +2454,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         }
     }
 
-    // Default: start TUI
-
+    // Launch the main coding agent (TUI or headless).
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     // Whether someone used this machine before — asked before anything below can
     // seed or write a configuration. A fresh install is not told what changed
@@ -2881,7 +2900,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let result = match run_native_headless(
                 notifications_cfg,
                 engine_runtime,
-                prompt,
+                UserInput {
+                    text: prompt,
+                    images,
+                },
                 runtime_cfg.provider_name.clone(),
                 runtime_cfg.model.clone(),
                 verbose,
@@ -3679,7 +3701,7 @@ fn write_headless_json_event(event: &headless_json::HeadlessEvent) -> io::Result
 pub(crate) async fn run_native_headless(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: String,
+    input: UserInput,
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3693,7 +3715,7 @@ pub(crate) async fn run_native_headless(
     let (code, text, _diagnostic) = run_native_headless_detailed(
         notifications_cfg,
         runtime,
-        (prompt, None),
+        (input, None),
         provider_name,
         model_name,
         verbose,
@@ -3711,7 +3733,7 @@ pub(crate) async fn run_native_headless(
 pub(crate) async fn run_native_headless_detailed(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: (String, Option<String>),
+    (input, context): (UserInput, Option<String>),
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3723,7 +3745,7 @@ pub(crate) async fn run_native_headless_detailed(
     strict_unattended: bool,
 ) -> Result<(i32, Option<String>, Option<String>)> {
     use atomcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
-    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion, UserInput};
+    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion};
     use atomcode_kernel::event::{AgentEvent as KernelEvent, StopReason};
 
     HEADLESS_MODE.store(true, Ordering::Relaxed);
@@ -3782,10 +3804,7 @@ pub(crate) async fn run_native_headless_detailed(
         return Err(anyhow::Error::new(error));
     }
     let started = std::time::Instant::now();
-    if let Err(error) = handle
-        .submit_with_context(UserInput::from(prompt.0), prompt.1)
-        .await
-    {
+    if let Err(error) = handle.submit_with_context(input, context).await {
         if jsonl {
             let message = error.to_string();
             write_headless_json_event(&headless_json::HeadlessEvent::Error {

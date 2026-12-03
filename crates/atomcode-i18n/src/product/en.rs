@@ -1717,6 +1717,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliHelpDir => "Working directory (defaults to current directory)".into(),
         Msg::CliHelpPrompt => "Prompt to run in headless (non-interactive) mode".into(),
         Msg::CliHelpPromptFile => "Read the prompt from a file".into(),
+        Msg::CliHelpImage => "Attach a local image to a headless prompt (repeatable)".into(),
         Msg::CliHelpVerbose => "Show tool calls, token usage, and turn summary on stderr".into(),
         Msg::CliHelpDev => "Disable auto-update for this launch".into(),
         Msg::CliHelpNoTelemetry => "Disable telemetry for this invocation".into(),

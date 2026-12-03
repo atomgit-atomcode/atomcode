@@ -378,7 +378,13 @@ atomcode -p "简要说明这个仓库的 agent loop"
 
 # 从文件读取 prompt
 atomcode --prompt-file task.md
+
+# 为 -p 或 --prompt-file 附加图片
+atomcode -p "比较这两张截图" --image before.png --image after.png
 ```
+
+支持 PNG、JPEG、GIF 和 WebP，每张图片最多 20 MiB。
+相对路径以启动 AtomCode 时所在的目录为基准。
 
 在 headless 模式下，需要确认的 `bash` 会自动批准并写到 stderr；其他需要确认的工具会被拒绝。
 

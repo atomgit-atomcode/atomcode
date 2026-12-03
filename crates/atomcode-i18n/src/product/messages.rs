@@ -2175,6 +2175,7 @@ pub enum Msg<'a> {
     CliHelpDir,
     CliHelpPrompt,
     CliHelpPromptFile,
+    CliHelpImage,
     CliHelpVerbose,
     CliHelpDev,
     CliHelpNoTelemetry,

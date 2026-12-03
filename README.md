@@ -403,7 +403,13 @@ atomcode -p "Explain the agent loop in this repo"
 
 # Read prompt from file
 atomcode --prompt-file task.md
+
+# Attach images to -p or --prompt-file
+atomcode -p "Compare these screenshots" --image before.png --image after.png
 ```
+
+PNG, JPEG, GIF, and WebP images can be up to 20 MiB each.
+Relative paths are resolved from the directory where you invoke AtomCode.
 
 Run one preset after a task normally finishes with
 `atomcode -p "Implement the fix" --follow-up "Review the changes and run relevant tests"`.
