@@ -1399,6 +1399,16 @@ export async function postLiveStop(): Promise<void> {
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
 }
 
+export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
+  const resp = await apiFetch('/live/goal/start', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, condition }),
+  });
+  const body = await readJson<{ accepted?: boolean; error?: string }>(resp);
+  if (body.accepted !== true) throw new Error(body.error ?? 'Goal start rejected');
+}
+
 export async function postLiveGoalAction(sessionId: string, controlId: string, action: 'pause' | 'remove'): Promise<void> {
   const resp = await apiFetch('/live/goal/action', {
     method: 'POST',

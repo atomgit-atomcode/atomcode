@@ -98,6 +98,31 @@ async fn scheduled(
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_goal_request_for_another_generation_does_not_submit_a_turn() {
+    let factory = Arc::new(EvaluatorFactory::default());
+    let (handle, mut commands, _events, _output, _, _, _adapter) =
+        controller_test_runtime(factory).await;
+    let generation = handle.status().generation;
+
+    assert!(matches!(
+        handle
+            .start_goal_at_generation(generation + 1, "tests pass")
+            .await,
+        Err(RuntimeError::Busy)
+    ));
+    assert!(commands.try_recv().is_err());
+
+    handle
+        .start_goal_at_generation(generation, "tests pass")
+        .await
+        .unwrap();
+    assert!(matches!(
+        commands.recv().await,
+        Some(AgentCommand::SendMessage { .. })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_transient_main_failure_waits_then_finishes_the_same_foreground_operation() {
     let factory = Arc::new(EvaluatorFactory::default());
     let (handle, mut commands, events, mut output, _, _, _adapter) =

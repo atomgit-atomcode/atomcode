@@ -956,6 +956,17 @@ impl LiveViewHub {
         Self::dispatch_locked(&state, command)
     }
 
+    pub(crate) async fn start_goal(
+        &self,
+        expected: &LiveBinding,
+        condition: String,
+    ) -> Result<(), HubError> {
+        self.bound_handle_for(expected)?
+            .start_goal_at_generation(expected.generation, condition)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))
+    }
+
     pub(crate) async fn control_goal(
         &self,
         session_id: &str,

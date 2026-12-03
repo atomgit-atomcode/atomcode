@@ -427,6 +427,10 @@ pub fn dispatch(command: DriverCommand) -> Result<(), HubError> {
     hub().dispatch(command)
 }
 
+pub(crate) async fn start_goal(binding: &LiveBinding, condition: String) -> Result<(), HubError> {
+    hub_of(binding)?.start_goal(binding, condition).await
+}
+
 pub(crate) async fn control_goal(
     session_id: &str,
     control_id: uuid::Uuid,

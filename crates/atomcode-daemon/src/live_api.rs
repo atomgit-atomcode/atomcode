@@ -3070,32 +3070,45 @@ pub(crate) async fn live_goal_start(
     if condition.is_empty() {
         return Json(serde_json::json!({"accepted": false, "error": "goal condition is empty"}));
     }
-    // When the TUI owns the embedded runtime, route through its command
-    // boundary as well. The TUI keeps a presentation/input Goal state of its
-    // own; dispatching only a Runtime control would make App and TUI diverge
-    // (App enters Goal, but the next TUI submit is ordinary text).
-    if crate::native_live::embedded_binding().is_some() {
-        let command = format!("/goal {condition}");
-        let accepted = crate::native_live::send_remote_command(command);
-        return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
-    }
-    let working_dir = { state.project.read().await.working_dir.clone() };
     let sid = parse_session_id(req.session_id);
-    if let Err(error) = crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
-        state.telemetry.clone(),
-        live_current_provider(),
-        native_runtime_mode(live_current_approval_mode()),
-        sid,
-    )
-    .await
-    {
-        return Json(serde_json::json!({"accepted": false, "error": error}));
+    let binding = if let Some(binding) = crate::native_live::embedded_binding() {
+        // Keep unscoped mobile requests on the existing TUI command path.
+        // A named request must keep its generation through command execution.
+        if sid.is_none() {
+            let command = format!("/goal {condition}");
+            let accepted = crate::native_live::send_remote_command(command);
+            return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+        }
+        binding
+    } else {
+        let working_dir = { state.project.read().await.working_dir.clone() };
+        match crate::native_live::ensure_headless_runtime(
+            live_current_working_dir(&working_dir),
+            state.telemetry.clone(),
+            live_current_provider(),
+            native_runtime_mode(live_current_approval_mode()),
+            sid.clone(),
+        )
+        .await
+        {
+            Ok(join) => join.binding,
+            Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+        }
+    };
+    if sid.as_ref().is_some_and(|id| id != &binding.session_id) {
+        return Json(
+            serde_json::json!({"accepted": false, "error": "The live session has changed"}),
+        );
     }
-    let accepted =
-        crate::native_live::dispatch(atomcode_coding::DriverCommand::StartGoal(condition.into()))
-            .is_ok();
-    Json(serde_json::json!({"accepted": accepted}))
+    match crate::native_live::start_goal(&binding, condition).await {
+        Ok(()) => Json(serde_json::json!({"accepted": true})),
+        Err(crate::live_hub::HubError::RuntimeRejected(message)) => {
+            Json(serde_json::json!({"accepted": false, "error": message}))
+        }
+        Err(_) => {
+            Json(serde_json::json!({"accepted": false, "error": "The live session has changed"}))
+        }
+    }
 }
 
 /// POST /live/goal/stop —— stop the native Goal controller (not just one turn).

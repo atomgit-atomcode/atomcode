@@ -3639,12 +3639,20 @@ impl CodingRuntimeHandle {
     }
 
     pub async fn start_goal(&self, condition: impl Into<UserInput>) -> Result<(), RuntimeError> {
-        let state = self.state.load(Ordering::Acquire);
+        self.start_goal_at_generation(self.status().generation, condition)
+            .await
+    }
+
+    pub async fn start_goal_at_generation(
+        &self,
+        generation: u64,
+        condition: impl Into<UserInput>,
+    ) -> Result<(), RuntimeError> {
         let (done, result) = oneshot::channel();
         let condition = condition.into();
         self.tx
             .send(CodingRuntimeControl::StartGoal {
-                generation: runtime_state_generation(state),
+                generation,
                 condition: condition.text,
                 images: condition.images,
                 done,
