@@ -8363,6 +8363,25 @@ fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> S
     }
 }
 
+/// The public WebUI surface: health, the page/token handoff and every static
+/// or SPA response. Security headers belong to this assembly, not to a test's
+/// copy of it, so a request test that uses this function fails if the layer is
+/// ever dropped.
+pub(crate) fn public_webui_router() -> Router<AppState> {
+    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
+    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
+    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
+    Router::new()
+        // Health check
+        .route("/health", get(health))
+        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
+        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
+        // fallback serves SPA routes/assets and never carries a token.
+        .route("/", axum::routing::get(serve_webui_index))
+        .fallback(webui::serve_webui)
+        .layer(axum::middleware::from_fn(webui::security_headers))
+}
+
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -8534,18 +8553,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         cue_providers: api_cue::CueProviders::default(),
     };
 
-    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
-    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
-    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
-    let public = Router::new()
-        // Health check
-        .route("/health", get(health))
-        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
-        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
-        // fallback serves SPA routes/assets and never carries a token.
-        .route("/", axum::routing::get(serve_webui_index))
-        .fallback(webui::serve_webui)
-        .layer(axum::middleware::from_fn(webui::security_headers));
+    let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
     // enforce_token=true（自持 token、写 `daemon-<port>.json`，客户端读该文件后作为
@@ -10323,6 +10331,72 @@ mod tests {
             webui_cookie_name: auth_token::webui_cookie_name(13456),
             cue_providers: api_cue::CueProviders::default(),
         }
+    }
+
+    fn assert_browser_security_headers(response: &axum::response::Response) {
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            headers[axum::http::HeaderName::from_static("permissions-policy")],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let csp = headers[axum::http::HeaderName::from_static("content-security-policy")]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "connect-src 'self'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_public_router_carries_security_headers_on_handoff_and_fallbacks() {
+        use tower::ServiceExt;
+
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        state.webui_tokens.insert("good-token".into());
+        let app = public_webui_router().with_state(state);
+
+        let send = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // The one-time-token handoff is the most sensitive public response:
+        // it carries the session cookie and must have the same policy.
+        let response = send("/?token=good-token").await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+        assert_browser_security_headers(&response);
+
+        // JSON 404 for an unknown API path still comes through the public
+        // fallback and must not lose the headers.
+        let response = send("/api/does-not-exist").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_browser_security_headers(&response);
+
+        let response = send("/some/spa/route").await;
+        assert_browser_security_headers(&response);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

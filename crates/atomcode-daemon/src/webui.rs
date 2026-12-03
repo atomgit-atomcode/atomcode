@@ -141,46 +141,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn public_webui_responses_carry_browser_security_headers() {
-        use tower::ServiceExt;
-
-        let app = axum::Router::new()
-            .fallback(serve_webui)
-            .layer(axum::middleware::from_fn(security_headers));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/some/spa/route")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let headers = response.headers();
-        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
-        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
-        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
-        assert_eq!(
-            headers[HeaderName::from_static("permissions-policy")],
-            "camera=(), microphone=(), geolocation=()"
-        );
-        let csp = headers[HeaderName::from_static("content-security-policy")]
-            .to_str()
-            .unwrap();
-        for directive in [
-            "default-src 'self'",
-            "script-src 'self'",
-            "frame-ancestors 'none'",
-            "object-src 'none'",
-            "base-uri 'none'",
-            "connect-src 'self'",
-        ] {
-            assert!(csp.contains(directive), "missing {directive}: {csp}");
-        }
-    }
-
-    #[tokio::test]
     async fn unknown_api_paths_return_json_instead_of_spa_or_redirect() {
         for path in [
             "/api",
