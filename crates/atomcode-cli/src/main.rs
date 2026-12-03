@@ -24,6 +24,7 @@ mod review;
 mod schedule_cmd;
 mod sessions_cmd;
 mod skill_cmd;
+mod status_cmd;
 mod telemetry_cmd;
 mod vision;
 use atomcode::uninstall;
@@ -822,7 +823,11 @@ enum Commands {
     /// Logout from AtomCode
     Logout,
     /// Show current login status
-    Status,
+    Status {
+        /// Print a versioned JSON document with login and CodingPlan status.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect locally saved sessions.
     #[command(subcommand)]
     Sessions(sessions_cmd::SessionsCli),
@@ -1466,6 +1471,7 @@ async fn async_main(process_start: std::time::Instant) {
                 command,
                 atomcode_coding::config::product_dirs_from_env().user(),
             )),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -4404,7 +4410,8 @@ async fn handle_command(
             Ok(())
         }
         Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
-        Commands::Status => {
+        Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
+        Commands::Status { json: false } => {
             if let Some(auth) =
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             {

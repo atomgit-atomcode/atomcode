@@ -130,8 +130,12 @@
       <p>适合在脚本、远程服务器、容器镜像等场景一次性完成接入。CLI 子命令和 TUI <code>/login</code> 走同一套流程,输出同样的报告。<em>注:<code>atomcode codingplan</code> 仍作为隐藏别名保留,老脚本和肌肉记忆都不会因为命令折叠而失效。</em></p>
 
       <h3 id="查看状态-退出">查看状态 / 退出</h3>
-      <pre><code>atomcode status     # 或 TUI 内 /status — 包含 CodingPlan 使用量和过期时间
-atomcode logout     # 或 TUI 内 /logout — 清除 OAuth token</code></pre>
+      <pre><code>atomcode status
+atomcode status --json
+atomcode logout</code></pre>
+      <p><code>atomcode status</code> 显示本地登录信息。TUI 的 <code>/status</code> 也显示 CodingPlan 用量。脚本、桌面应用和 IDE 集成可通过 <code>atomcode status --json</code> 读取一个 JSON 对象，其中包含 <code>schema_version</code>（当前为 <code>1</code>）、<code>version</code>、<code>authenticated</code>、<code>codingplan_status</code> 和 <code>codingplan</code>。</p>
+      <p>存在套餐时，<code>codingplan</code> 包含 <code>plan</code>、<code>expires_at</code>、<code>usage_window</code>、<code>usage_windows</code> 和 <code>models</code>。主额度窗口通常是最短的可见窗口。每个窗口包含 <code>metric</code>、<code>window_hours</code>、<code>used_percent</code>、<code>resets_at</code> 和 <code>quota_exhausted</code>。模型列表为 <code>null</code> 表示未能确认可用模型。</p>
+      <p>通过 <code>codingplan_status</code> 区分有套餐（<code>available</code>）、无套餐（<code>no_plan</code>）、未登录（<code>not_authenticated</code>）、凭据失效（<code>auth_expired</code>）、凭据不可读（<code>auth_unavailable</code>）、配置不可读（<code>config_unavailable</code>）、离线（<code>offline</code>）和查询失败（<code>unavailable</code>）。查不到额度时也会输出 JSON。<code>authenticated</code> 根据本地凭据和额度查询的鉴权结果判断，凭据不可读时为 <code>null</code>。</p>
 
       <h2 id="api-key-方式">API Key 方式</h2>
       <p>如果你想使用自有的 OpenAI / Claude / DeepSeek / GLM 等密钥,有三种做法:</p>
