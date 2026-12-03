@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use atomcode_capabilities::skills::{
-    check_dirs, check_paths, CheckSeverity, SkillCheckFinding, SkillCheckReport,
+    check_paths, check_sources, CheckSeverity, SkillCheckFinding, SkillCheckReport,
 };
 use clap::Subcommand;
 
@@ -17,7 +17,7 @@ pub enum SkillCli {
     /// Validate skill files and directories, then exit.
     ///
     /// With no paths, checks the directories this runtime loads: the standard
-    /// user and project skill roots plus `[skills].extra_dirs` from the config.
+    /// user and project roots, configured extra roots, and installed plugins.
     Check {
         /// Files or directories to check instead of the configured roots.
         paths: Vec<PathBuf>,
@@ -40,8 +40,7 @@ pub fn run(command: SkillCli, config_path: Option<&Path>) -> i32 {
             strict,
         } => {
             let report = if paths.is_empty() {
-                let dirs = configured_dirs(config_path);
-                check_dirs(&dirs)
+                check_configured(config_path)
             } else {
                 check_paths(&paths)
             };
@@ -62,29 +61,59 @@ pub fn run(command: SkillCli, config_path: Option<&Path>) -> i32 {
     }
 }
 
-/// The roots the runtime would load, in the same order the runtime loads them.
-fn configured_dirs(config_path: Option<&Path>) -> Vec<PathBuf> {
+/// Resolve the same configured roots and installed plugins as runtime startup.
+fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
     let product = atomcode_coding::config::product_dirs_from_env();
-    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => return config_failure(PathBuf::from("."), error.to_string()),
+    };
     let home = dirs::home_dir();
-    let config_path = config_path
+    let path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(atomcode_config::config::Config::default_path);
-    let extra = if config_path.is_file() {
-        atomcode_config::config::Config::load(&config_path)
-            .map(|config| config.skills.extra_dirs)
-            .unwrap_or_default()
-    } else {
-        Vec::new()
+    let extra = match path.try_exists() {
+        Ok(false) if config_path.is_none() => Vec::new(),
+        Ok(_) => match atomcode_config::config::Config::load_strict(&path) {
+            Ok(config) => config.skills.extra_dirs,
+            Err(error) => return config_failure(path, format!("{error:#}")),
+        },
+        Err(error) => return config_failure(path, error.to_string()),
     };
-    atomcode_coding::parts::resolve_skill_dirs_from(
+    let (dirs, explicit, warnings) = atomcode_coding::parts::resolve_skill_dirs_from(
         &extra,
         &project,
         &product,
         home.as_deref(),
         None,
-    )
-    .0
+    );
+    let plugins =
+        atomcode_capabilities::plugin::loader::installed_plugin_skill_dirs(&product, &project);
+    let mut report = check_sources(&dirs, &explicit, &plugins);
+    report
+        .findings
+        .extend(warnings.into_iter().map(|message| SkillCheckFinding {
+            path: path.clone(),
+            line: None,
+            severity: CheckSeverity::Error,
+            code: "config",
+            message,
+        }));
+    report.sort();
+    report
+}
+
+fn config_failure(path: PathBuf, message: String) -> SkillCheckReport {
+    SkillCheckReport {
+        findings: vec![SkillCheckFinding {
+            path,
+            line: None,
+            severity: CheckSeverity::Error,
+            code: "config",
+            message,
+        }],
+        ..Default::default()
+    }
 }
 
 fn print_text(report: &SkillCheckReport) {

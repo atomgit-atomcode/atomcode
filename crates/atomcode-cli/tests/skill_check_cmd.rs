@@ -36,7 +36,15 @@ impl Project {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"))
+        self.run_with_config(None, args)
+    }
+
+    fn run_with_config(&self, config: Option<&str>, args: &[&str]) -> Output {
+        let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"));
+        if let Some(config) = config {
+            command.args(["--config", config]);
+        }
+        command
             .env("ATOMCODE_HOME", &self.home)
             .env("HOME", &self.home)
             .env("ATOMCODE_OFFLINE", "1")
@@ -181,4 +189,114 @@ fn a_flat_skill_file_is_checked_too() {
         "{}",
         stdout_of(&output)
     );
+}
+
+#[test]
+fn file_bundle_and_default_scan_report_the_same_diagnostics() {
+    let project = Project::new();
+    let bundle = ".atomcode/skills/example";
+    let file = ".atomcode/skills/example/SKILL.md";
+    for (body, expect_code, expect_line) in [
+        (
+            "---\nname: Example Skill\nauto-load: bogus\n---\nbody\n",
+            "warning",
+            3,
+        ),
+        ("---\nname: example\n", "frontmatter", 1),
+    ] {
+        project.write(file, body);
+        let mut baseline = None;
+        for path in [None, Some(bundle), Some(file)] {
+            let mut args = vec!["check", "--strict", "--json"];
+            args.extend(path);
+            let output = project.run(&args);
+            assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["findings"][0]["code"], expect_code);
+            assert_eq!(report["findings"][0]["line"], expect_line);
+            if let Some(expected) = &baseline {
+                assert_eq!(&report, expected);
+            } else {
+                baseline = Some(report);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_or_missing_config_and_unreadable_extra_roots_fail() {
+    let project = Project::new();
+    project.write("broken.toml", "[skills\n");
+    project.write(
+        "extra.toml",
+        "[skills]\nextra_dirs = [\"missing-skills\"]\n",
+    );
+    for config in ["broken.toml", "missing.toml", "extra.toml"] {
+        let output = project.run_with_config(Some(config), &["check", "--json"]);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["findings"][0]["code"], "config");
+        assert_eq!(report["findings"][0]["severity"], "error");
+    }
+}
+
+#[test]
+fn default_check_includes_installed_plugins_with_their_namespace() {
+    let project = Project::new();
+    project.write(
+        ".atomcode/skills/demo/SKILL.md",
+        "---\nname: demo\n---\nproject skill\n",
+    );
+    let plugins = project.home.join("plugins");
+    let bundle = plugins.join("installed/market/probe/skills/demo");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        plugins.join("installed_plugins.json"),
+        serde_json::json!({
+            "version": 1,
+            "plugins": {
+                "probe@market": {
+                    "marketplace": "market",
+                    "plugin": "probe",
+                    "plugin_dir": "installed/market/probe",
+                    "installed_at": "now",
+                    "scope": "user"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("SKILL.md"),
+        "---\nname: demo\n---\n[guide](references/guide.md)\n",
+    )
+    .unwrap();
+
+    let output = project.run(&["check", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checked"], 2);
+    assert_eq!(report["loaded"], 2);
+    assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["findings"][0]["code"], "resource");
+    assert_eq!(
+        report["findings"][0]["path"],
+        bundle.join("SKILL.md").to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_root_and_a_single_file_share_duplicate_detection() {
+    let project = Project::new();
+    project.write("root/demo.md", "---\nname: same\n---\nfirst\n");
+    project.write("other.md", "---\nname: same\n---\nsecond\n");
+    let output = project.run(&["check", "--strict", "--json", "root", "other.md"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["findings"][0]["code"], "override");
+    assert!(report["findings"][0]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("root/demo.md"));
 }

@@ -610,6 +610,76 @@ impl SkillRegistry {
         self.load_template_dir(dir, namespace, kind);
     }
 
+    pub(super) fn loaded_definition(&self, name: &str, kind: TemplateKind) -> Option<Arc<Skill>> {
+        let index = self.read();
+        match kind {
+            TemplateKind::Skill => index.skills.get(name),
+            TemplateKind::Command => index.commands.get(name),
+        }
+        .cloned()
+    }
+
+    /// Register a file, bundle, or discovery root named by the offline checker.
+    pub(super) fn load_check_path(&self, path: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        if metadata.is_dir() {
+            let skill_md = path.join("SKILL.md");
+            if skill_md.is_file() {
+                self.insert_parsed(
+                    parse_skill_dir(path, &skill_md, None),
+                    &skill_md,
+                    path,
+                    path,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else if let Some(failure) = entry_failure(&skill_md) {
+                self.record_failed(
+                    &skill_md,
+                    path,
+                    path,
+                    EntryKind::SkillDir,
+                    failure,
+                    failure_reason(failure),
+                );
+            } else {
+                self.load_standard_dir(path, None);
+            }
+        } else if metadata.is_file() {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            if path.file_name().is_some_and(|name| name == "SKILL.md") {
+                self.insert_parsed(
+                    parse_skill_dir(parent, path, None),
+                    path,
+                    parent,
+                    parent,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else {
+                let kind = if parent.file_name().is_some_and(|name| name == "commands") {
+                    TemplateKind::Command
+                } else {
+                    TemplateKind::Skill
+                };
+                self.insert_parsed(
+                    parse_skill_file(path, None),
+                    path,
+                    path,
+                    parent,
+                    kind,
+                    EntryKind::FlatFile,
+                );
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a skill file or directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn load_template_dir(&self, dir: &Path, namespace: Option<&str>, kind: TemplateKind) {
         self.scan_skill_dir(dir, dir, namespace, 0, kind, &mut BTreeSet::new());
     }
