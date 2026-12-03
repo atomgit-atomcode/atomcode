@@ -1937,6 +1937,7 @@ pub enum Msg<'a> {
     LiveWaitingLong,
     LiveThinking,
     LiveThinkingReceiving,
+    LiveThinkingExpanded,
     LiveRetryWait {
         secs: u64,
         attempt: u32,

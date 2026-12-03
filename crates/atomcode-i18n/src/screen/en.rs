@@ -1267,6 +1267,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveWaitingLong => "waiting for the model · Esc to stop".into(),
         Msg::LiveThinking => "thinking".into(),
         Msg::LiveThinkingReceiving => "thinking · Ctrl+O to view".into(),
+        Msg::LiveThinkingExpanded => "thinking · Ctrl+O to hide".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("request failed · retrying in {secs}s ({attempt}/{max})").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("requesting the model again ({attempt}/{max})").into(),
         Msg::LiveWriting => "writing".into(),

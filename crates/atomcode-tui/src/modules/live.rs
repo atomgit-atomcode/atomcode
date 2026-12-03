@@ -46,7 +46,7 @@ use atomcode_harness::session::SessionEvent;
 
 use crate::caps::Glyph;
 use crate::el::El;
-use crate::frame::{Line, Style};
+use crate::frame::{Line, Placed, Rect, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Moment, Viewport};
 use crate::text::compact_duration;
@@ -200,9 +200,17 @@ impl View for Live {
         let frame = vp.moment.caps.spinner(vp.moment.tick);
         let sep = format!(" {} ", vp.moment.caps.g(Glyph::Separator));
 
-        let head = format!("{frame} {words}");
+        let mut style = style_of(vp.moment);
+        let mut head = format!("{frame} {words}");
+        if words == reasoning_status(vp.moment) {
+            if width::str_width(&head) <= w as usize {
+                style = style.underline();
+            } else {
+                head = format!("{frame} {}", t(Msg::LiveThinking));
+            }
+        }
         let mut used = width::str_width(&head);
-        let mut row: Vec<El> = vec![El::styled(head, style_of(vp.moment))];
+        let mut row: Vec<El> = vec![El::styled(head, style)];
 
         // The words and the clock first, then the figures — and nothing is cut
         // in half. A part that does not fit is left out whole: a timer clipped
@@ -357,6 +365,34 @@ fn showing(state: &State, moment: &Moment) -> Option<String> {
     doing(state, moment)
 }
 
+fn reasoning_status(moment: &Moment) -> std::borrow::Cow<'static, str> {
+    t(if moment.reasoning_open {
+        Msg::LiveThinkingExpanded
+    } else {
+        Msg::LiveThinkingReceiving
+    })
+}
+
+/// The status text only, excluding its margin, figures and any blank cells.
+pub(crate) fn reasoning_toggle_rect(part: &Placed, moment: &Moment) -> Option<Rect> {
+    let spinner = moment.caps.spinner(moment.tick);
+    let head = format!("{spinner} {}", reasoning_status(moment));
+    let width = width::str_width(&head);
+    if width > part.rect.w as usize {
+        return None;
+    }
+    let row = part
+        .lines
+        .iter()
+        .position(|line| line.plain().starts_with(&head))?;
+    Some(Rect::new(
+        part.rect.x,
+        part.rect.y + row as u16,
+        width as u16,
+        1,
+    ))
+}
+
 /// Whether the turn the person stopped is closed with the dim
 /// `✻ 已中断 · 接下来做什么？` line: they stopped it themselves (Escape — not a
 /// cancel the runtime made, such as a model switch), and it is idle now, so the
@@ -447,7 +483,7 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
                     t(Msg::LiveWaitingLong)
                 }
                 Phase::Waiting => t(Msg::LiveWaiting),
-                Phase::Thinking => t(Msg::LiveThinkingReceiving),
+                Phase::Thinking => reasoning_status(moment),
                 Phase::Writing => t(Msg::LiveWriting),
                 // `max(1)`: `Tools` is only set with calls outstanding, so a
                 // zero here would be a fold that lost one — and "running 0

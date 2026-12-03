@@ -3685,9 +3685,10 @@ impl UserInterface for Tui {
                                     continue;
                                 }
                             }
-                            // Reserve the pinned header for a click on release.
-                            // It is outside the selectable transcript.
-                            if self.host.prompt_header_at(x, y).is_some() {
+                            // Reserve these controls for a click on release.
+                            if self.host.prompt_header_at(x, y).is_some()
+                                || self.host.reasoning_toggle_at(x, y)
+                            {
                                 *self.extend_on_release.lock().expect("extend poisoned") = None;
                                 self.act(Action::ClearSelection, &client);
                                 stale = true;
@@ -10107,6 +10108,10 @@ impl Tui {
                 if self.host.jump_at(x, y) {
                     m.scroll = crate::moment::ScrollPos::BOTTOM;
                     return false;
+                }
+                if self.host.reasoning_toggle_at(x, y) {
+                    drop(m);
+                    return self.act(Action::ToggleFold("reasoning"), client);
                 }
                 if let Some(id) = self.host.prompt_header_at(x, y) {
                     if let Some(scroll) = self.host.prompt_scroll(id, &m) {
@@ -17319,6 +17324,63 @@ mod link_click_tests {
             // A page up from the second prompt shows the end of the first answer.
             tui.act(Action::Scroll(-12), &tui.client);
         }
+    }
+
+    #[test]
+    fn clicking_the_live_thinking_status_toggles_streamed_reasoning() {
+        use crate::module::Mounted;
+        use crate::modules::{live, transcript};
+        use atomcode_harness::session::SessionEvent;
+
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        host.modules
+            .add_view(Arc::new(Mounted::<live::Live>::new()))
+            .unwrap();
+        host.modules
+            .add_producer(transcript::Transcript::new())
+            .unwrap();
+        host.moment.write().unwrap().activity = crate::moment::Activity::Working;
+        host.absorb(&SessionEvent::TurnStart { turn: 1 });
+        host.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "received thought".into(),
+            reasoning: true,
+        });
+
+        let click_status = |message| {
+            let frame = host.compose(SIZE);
+            let live = frame.part(live::ID).unwrap();
+            let row = live
+                .lines
+                .iter()
+                .position(|line| line.plain().contains(t(message).as_ref()))
+                .unwrap();
+            let text = live.lines[row].plain();
+            let shortcut = text.find("Ctrl+O").unwrap();
+            let x = live.rect.x + crate::width::str_width(&text[..shortcut]) as u16;
+            let y = live.rect.y + row as u16;
+            assert!(!host.reasoning_toggle_at(live.rect.right() - 1, y));
+            assert!(host.reasoning_toggle_at(x, y));
+            tui.act(Action::ClickAt(x, y), &tui.client);
+        };
+        let thought_is_visible = || {
+            host.compose(SIZE)
+                .rows()
+                .iter()
+                .any(|row| row.contains("received thought"))
+        };
+        assert!(!thought_is_visible());
+        click_status(Msg::LiveThinkingReceiving);
+        assert!(thought_is_visible());
+        click_status(Msg::LiveThinkingExpanded);
+        assert!(!thought_is_visible());
+
+        let narrow = host.compose((15, SIZE.1));
+        let live = narrow.part(live::ID).unwrap();
+        assert!(
+            (live.rect.y..live.rect.bottom()).all(|y| !host.reasoning_toggle_at(live.rect.x, y))
+        );
     }
 
     /// Every cell the painted frame draws `url` on, top to bottom.

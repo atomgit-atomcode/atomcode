@@ -1380,6 +1380,7 @@ pub struct Hits {
     rows: Vec<Option<(crate::block::BlockId, &'static str)>>,
     /// The pinned prompt and the original transcript block it points to.
     prompt_header: Option<(Rect, BlockId)>,
+    reasoning_toggle: Option<Rect>,
     /// Where the "back to the bottom" badge was, when it was up.
     jump: Option<Rect>,
     scrollbar: Option<crate::scrollbar::Bar>,
@@ -7249,6 +7250,12 @@ impl Host {
             hits.prompt_header = None;
         }
         let mut moment = self.moment.read().expect("moment poisoned").clone();
+        moment.reasoning_open = self
+            .presentation
+            .read()
+            .expect("presentation poisoned")
+            .showing("reasoning")
+            == Showing::Open;
         // This frame's bitmaps, as a snapshot. Here because `View::render` cannot
         // reach a service — the module reads `viewport.moment.rasters`, the same
         // road `members` travels. One `Arc` bump per frame: the map is rebuilt on
@@ -7322,6 +7329,7 @@ impl Host {
                         rect: pane.block_rect,
                         rows: owners,
                         prompt_header,
+                        reasoning_toggle: None,
                         jump: None,
                         scrollbar: None,
                         field: None,
@@ -7672,6 +7680,9 @@ impl Host {
             }
         }
 
+        self.hits.lock().expect("hits poisoned").reasoning_toggle = frame
+            .part(crate::modules::live::ID)
+            .and_then(|part| crate::modules::live::reasoning_toggle_rect(part, &moment));
         crate::terminal_image::animate(&mut frame, moment.mascot_started, moment.now);
 
         debug_assert!(
@@ -8525,6 +8536,14 @@ impl Host {
     pub(crate) fn prompt_header_at(&self, x: u16, y: u16) -> Option<BlockId> {
         let (rect, id) = self.hits.lock().expect("hits poisoned").prompt_header?;
         rect.contains(x, y).then_some(id)
+    }
+
+    pub(crate) fn reasoning_toggle_at(&self, x: u16, y: u16) -> bool {
+        self.hits
+            .lock()
+            .expect("hits poisoned")
+            .reasoning_toggle
+            .is_some_and(|rect| rect.contains(x, y))
     }
 
     /// Scroll offset that places the original prompt at the top of the pane.

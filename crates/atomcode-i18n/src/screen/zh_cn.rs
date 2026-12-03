@@ -1199,6 +1199,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveWaitingLong => "正在等待模型 · Esc 停止".into(),
         Msg::LiveThinking => "正在思考".into(),
         Msg::LiveThinkingReceiving => "正在思考 · Ctrl+O 查看".into(),
+        Msg::LiveThinkingExpanded => "正在思考 · Ctrl+O 收起".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("请求失败 · {secs}s 后重试（{attempt}/{max}）").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("正在重新请求模型（{attempt}/{max}）").into(),
         Msg::LiveWriting => "正在回复".into(),
