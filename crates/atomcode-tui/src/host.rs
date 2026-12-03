@@ -7248,6 +7248,7 @@ impl Host {
             let mut hits = self.hits.lock().expect("hits poisoned");
             hits.scrollbar = None;
             hits.prompt_header = None;
+            hits.jump = None;
         }
         let mut moment = self.moment.read().expect("moment poisoned").clone();
         moment.reasoning_open = self
@@ -7278,7 +7279,6 @@ impl Host {
         // Ask each module how much room it would like, then let the tree
         // decide. Requests, not seizures.
         let asked = |id: &str| -> u16 { asked_height(&modules, id, &moment, w) };
-        let mut stream_rect: Option<Rect> = None;
         for (region, rect) in pruned.layout_with(Rect::sized(w, h), &asked) {
             if rect.is_empty() {
                 continue;
@@ -7349,13 +7349,6 @@ impl Host {
                         menu: None,
                     };
                     *self.last_room.lock().expect("room poisoned") = pane_room;
-                    // The **blocks'** rect, not the pane's. The badge reports
-                    // how much conversation is out of view, so it belongs on the
-                    // conversation's bottom edge; anchored to the pane it would
-                    // sit over the tail and cover the right half of its last
-                    // row — and the tail is the one thing a reader scrolled back
-                    // is *not* looking at.
-                    stream_rect = Some(pane.block_rect);
                     frame.place("stream", pane.block_rect, lines);
                     if let Some(bar) = crate::scrollbar::Bar::new(
                         Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
@@ -7546,55 +7539,37 @@ impl Host {
             }
         }
 
-        // Held back, so the conversation has moved on below the fold. Say how
-        // far, and make saying so the way back — a person who has scrolled up
-        // should not have to know that ctrl-e or End exists.
-        //
-        // Drawn *over* the stream's last row rather than inside it, so the
-        // badge costs no line of content: later parts win the cells they cover,
-        // and only those.
-        //
-        // Not where a list rising out of the prompt (the slash menu, a `Ctrl+R`
-        // search) covers that row: it is the list's last, and walking down a
-        // list keeps the lit row there — so the badge sat on the very row being
-        // chosen, and on a terminal that repainted it whole the highlight was
-        // simply gone ("the cursor ran off the list"). Nor is its rect left in
-        // `hits` then, or a press on that row would be read as "back to the
-        // bottom". A short list that ends above the row leaves the badge be.
-        if let (Some(rect), true) = (stream_rect, moment.scroll.0 > 0) {
-            let caps = moment.caps;
+        // Reserve the right end of the composer's upper rule so the badge
+        // stays by the input as the conversation's tail panels grow or shrink.
+        if moment.scroll.0 > 0
+            && moment.secret.is_none()
+            && frame.part("stream").is_some_and(|part| part.rect.h > 0)
+            && frame.part("menu").is_none()
+            && frame.part("history-search").is_none()
+        {
             let label = crate::i18n::t(crate::i18n::Msg::MoreBelow {
-                arrow: caps.g(crate::caps::Glyph::Down),
+                arrow: moment.caps.g(crate::caps::Glyph::Down),
                 lines: moment.scroll.0,
             })
             .into_owned();
+            // Leave a cell at the terminal edge and some rule before the badge.
             let want = crate::width::str_width(&label);
-            // One cell short of the right edge, like the tip row: a badge written
-            // into the last column is one miscounted width (an ambiguous `·` on a
-            // CJK console) away from the console wrapping its tail onto the next
-            // row.
-            let margin = 1usize;
-            if rect.h > 0 && want + margin <= rect.w as usize {
-                let badge = Rect::new(
-                    rect.x + rect.w - (want + margin) as u16,
-                    rect.bottom() - 1,
-                    want as u16,
-                    1,
-                );
-                let covered = ["menu", "history-search"].iter().any(|id| {
-                    frame.part(id).is_some_and(|list| {
-                        let r = list.rect;
-                        r.y <= badge.y
-                            && badge.y < r.bottom()
-                            && r.x < badge.x + badge.w
-                            && badge.x < r.x + r.w
-                    })
-                });
-                if !covered {
-                    let style = crate::theme::bg(crate::theme::Role::PanelBg)
-                        .under(crate::theme::fg(crate::theme::Role::PanelFg));
-                    frame.place("jump-to-bottom", badge, vec![Line::styled(label, style)]);
-                    self.hits.lock().expect("hits poisoned").jump = Some(badge);
+            if let Some(input) = frame
+                .parts
+                .iter_mut()
+                .find(|part| part.owner == crate::modules::input::ID)
+            {
+                let rect = input.rect;
+                if let Some(rule) = input.lines.first_mut() {
+                    if want + 3 <= usize::from(rect.w) {
+                        let rule_width = usize::from(rect.w) - want - 1;
+                        *rule = crate::modules::input::upper_rule(&moment, rule_width);
+                        let badge = Rect::new(rect.x + rule_width as u16, rect.y, want as u16, 1);
+                        let style = crate::theme::bg(crate::theme::Role::PanelBg)
+                            .under(crate::theme::fg(crate::theme::Role::PanelFg));
+                        frame.place("jump-to-bottom", badge, vec![Line::styled(label, style)]);
+                        self.hits.lock().expect("hits poisoned").jump = Some(badge);
+                    }
                 }
             }
         }
@@ -11702,6 +11677,15 @@ mod tests {
             scrolled.part("stream").expect("the words").rect.h as usize,
             at_bottom.part("stream").expect("the words").rect.h as usize + plan_rows,
             "the rows the tail gave up are the conversation's again"
+        );
+
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(1);
+        let with_todo = h.compose(size);
+        assert!(with_todo.part("todo").is_some());
+        assert_eq!(
+            with_todo.part("jump-to-bottom").unwrap().rect.y,
+            scrolled.part("jump-to-bottom").unwrap().rect.y,
+            "the badge stays by the input as the todo panel scrolls away"
         );
     }
 
@@ -17180,8 +17164,6 @@ mod tests {
         let size = (80, 16);
         let _ = h.compose(size); // the width has to be known to measure growth
         h.moment.write().unwrap().scroll = crate::moment::ScrollPos(4);
-        // The stream's own lines, not the flattened screen: the badge sits on
-        // top of them and its count is *supposed* to move as output arrives.
         let read = |f: &crate::frame::Frame| {
             f.part("stream")
                 .unwrap()
@@ -17226,15 +17208,21 @@ mod tests {
             "nothing to say while following"
         );
 
-        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(7);
+        {
+            let mut moment = h.moment.write().unwrap();
+            moment.scroll = crate::moment::ScrollPos(7);
+            moment.title = Some("Working session".into());
+            moment.title_user_set = true;
+        }
         let frame = h.compose(size);
         let badge = frame.part("jump-to-bottom").expect("no badge");
         let text = badge.lines[0].plain();
         assert!(text.contains('7'), "it says how far behind: {text:?}");
 
-        // It sits on the stream's last row, and it is what a click there hits.
-        let stream = frame.part("stream").unwrap();
-        assert_eq!(badge.rect.bottom(), stream.rect.bottom());
+        let input = frame.part(crate::modules::input::ID).unwrap();
+        assert_eq!(badge.rect.y, input.rect.y);
+        assert_eq!(badge.rect.right() + 1, input.rect.right());
+        assert!(frame.rows()[usize::from(badge.rect.y)].contains("Working session"));
         assert!(h.jump_at(badge.rect.x, badge.rect.y));
         assert!(!h.jump_at(badge.rect.x.saturating_sub(1), badge.rect.y));
         assert!(frame.containment_violations().is_empty());

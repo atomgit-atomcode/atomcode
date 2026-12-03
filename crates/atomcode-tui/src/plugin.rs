@@ -3688,6 +3688,7 @@ impl UserInterface for Tui {
                             // Reserve these controls for a click on release.
                             if self.host.prompt_header_at(x, y).is_some()
                                 || self.host.reasoning_toggle_at(x, y)
+                                || self.host.jump_at(x, y)
                             {
                                 *self.extend_on_release.lock().expect("extend poisoned") = None;
                                 self.act(Action::ClearSelection, &client);
@@ -10103,8 +10104,7 @@ impl Tui {
             // painted. Anywhere else — the prompt, the status line, a gap — is
             // not an error, it is simply not a fold.
             Action::ClickAt(x, y) => {
-                // The badge sits on top of a row of the stream, and the thing
-                // on top is the thing that was clicked.
+                // The badge gets its click before the input rule can move the caret.
                 if self.host.jump_at(x, y) {
                     m.scroll = crate::moment::ScrollPos::BOTTOM;
                     return false;

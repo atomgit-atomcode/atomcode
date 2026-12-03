@@ -4700,9 +4700,12 @@ async fn reported_wheel_scrolls_only_the_conversation_and_arrows_recall_history(
         );
     }
     s.quiet().await;
-    assert_eq!(
-        part_text(&s, "input"),
-        input_before,
+    assert_eq!(s.term.last().unwrap().part("input").unwrap().rect, input);
+    assert!(
+        part_text(&s, "input")
+            .lines()
+            .skip(1)
+            .eq(input_before.lines().skip(1)),
         "wheel must not replace a draft with history"
     );
     assert_ne!(
@@ -11525,10 +11528,8 @@ async fn with_the_mouse_handed_back_arrows_walk_the_team_panel() {
     let _ = task.await;
 }
 
-/// Scrolled back, the "↓ 还有 N 行" badge sits on the conversation's last row
-/// — the row the slash menu's last row covers, and where the lit row stays as
-/// the arrows walk down the list. While the menu is up the badge is not drawn,
-/// so the row being chosen is never covered.
+/// The composer badge gives way to the slash picker and works again when the
+/// picker closes.
 #[tokio::test]
 async fn the_slash_menu_s_lit_row_is_not_covered_by_the_scroll_badge() {
     let dir = scratch("menu-over-badge");
@@ -11580,6 +11581,18 @@ async fn the_slash_menu_s_lit_row_is_not_covered_by_the_scroll_badge() {
         on_screen.contains(menu.lines[lit_row].plain().trim()),
         "the lit row is what the screen shows there: {on_screen:?}"
     );
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    s.quiet().await;
+    let frame = s.term.last().unwrap();
+    let badge = frame.part("jump-to-bottom").expect("badge returns").rect;
+    assert_eq!(badge.y, frame.part("input").unwrap().rect.y);
+    use atomcode_tui::surface::Click;
+    s.term.pointer(Click::Press, badge.x + 1, badge.y);
+    s.term.pointer(Click::Release, badge.x + 1, badge.y);
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    assert!(s.term.last().unwrap().part("jump-to-bottom").is_none());
 
     task.abort();
     let _ = task.await;
