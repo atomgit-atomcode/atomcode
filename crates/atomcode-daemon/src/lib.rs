@@ -8544,7 +8544,8 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
         // fallback serves SPA routes/assets and never carries a token.
         .route("/", axum::routing::get(serve_webui_index))
-        .fallback(webui::serve_webui);
+        .fallback(webui::serve_webui)
+        .layer(axum::middleware::from_fn(webui::security_headers));
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
     // enforce_token=true（自持 token、写 `daemon-<port>.json`，客户端读该文件后作为

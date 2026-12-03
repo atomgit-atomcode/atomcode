@@ -7,7 +7,9 @@
 //! 重定向到 vite dev server——后续任务实现。
 
 use axum::{
-    http::{header, StatusCode, Uri},
+    extract::Request,
+    http::{header, HeaderName, HeaderValue, StatusCode, Uri},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use rust_embed::RustEmbed;
@@ -32,6 +34,57 @@ pub const NOT_BUILT_HELP: &str = "webui assets are not embedded in this binary.\
      \n\
      \x20   cd webui && npm install && npm run build\n\
      \x20   cargo build -p atomcode\n";
+
+/// Browser policy for the embedded UI.
+///
+/// The UI is a same-origin SPA served by this process: scripts come from the
+/// bundle, styles are also written as React `style` attributes (hence
+/// `'unsafe-inline'` for style only), images may be pasted as `data:`/`blob:`
+/// or be remote avatars, and every API/SSE request stays on this origin.
+pub(crate) const WEBUI_CSP: &str = concat!(
+    "default-src 'self'; ",
+    "base-uri 'none'; ",
+    "object-src 'none'; ",
+    "frame-ancestors 'none'; ",
+    "form-action 'self'; ",
+    "script-src 'self'; ",
+    "style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data: blob: https:; ",
+    "font-src 'self' data:; ",
+    "connect-src 'self'; ",
+    "media-src 'self' blob:; ",
+    "worker-src 'self' blob:; ",
+    "manifest-src 'self'"
+);
+
+const SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("content-security-policy", WEBUI_CSP),
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    (
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    ),
+];
+
+/// Put the browser policy on every public WebUI response, including the
+/// static bundle, the SPA fallback and the `?token=` handoff.
+pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    apply_security_headers(&mut response);
+    response
+}
+
+fn apply_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+}
 
 /// 取静态资源；未命中时回退 index.html 的内容（SPA）。
 pub fn asset_or_index(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
@@ -86,6 +139,46 @@ pub async fn serve_webui(uri: Uri) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_webui_responses_carry_browser_security_headers() {
+        use tower::ServiceExt;
+
+        let app = axum::Router::new()
+            .fallback(serve_webui)
+            .layer(axum::middleware::from_fn(security_headers));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/some/spa/route")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            headers[HeaderName::from_static("permissions-policy")],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let csp = headers[HeaderName::from_static("content-security-policy")]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "connect-src 'self'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
+    }
 
     #[tokio::test]
     async fn unknown_api_paths_return_json_instead_of_spa_or_redirect() {
