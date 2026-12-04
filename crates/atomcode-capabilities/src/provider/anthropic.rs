@@ -638,6 +638,11 @@ async fn open_stream_attempts(
                         .map(parse_error_obj)
                         .unwrap_or_else(|| truncate_msg(&text));
                     let provider_code = err_obj.and_then(error_type);
+                    if code == 400 && text.trim().is_empty() {
+                        return Err(ProviderError::empty_bad_request(
+                            super::friendly_http_error(code, &detail),
+                        ));
+                    }
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
                         message: super::friendly_http_error(code, &detail),

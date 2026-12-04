@@ -1005,6 +1005,7 @@ impl PluginAgentLoop {
                     turn,
                     round: step,
                     answering_a_nudge,
+                    empty_bad_requests: 0,
                     images: Default::default(),
                 },
             );

@@ -1473,6 +1473,9 @@ async fn open_stream_attempts(
                         }
                         _ => super::friendly_http_error(code, &detail),
                     };
+                    if code == 400 && text.trim().is_empty() {
+                        return Err(ProviderError::empty_bad_request(message));
+                    }
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
                         message,
