@@ -60,7 +60,7 @@ cargo run -p atomcode-daemon -- --no-auth
 ```json
 {
   "status": "ok",
-  "version": "5.2.9",
+  "version": "5.3.0",
   "service": "atomcode-daemon"
 }
 ```
