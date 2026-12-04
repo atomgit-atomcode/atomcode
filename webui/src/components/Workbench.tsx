@@ -428,7 +428,8 @@ export function Workbench({
   }
   const terminalsAllowed = !readOnly;
   const tab = !terminalsAllowed && saved.tab === "terminal" ? "home" : saved.tab;
-  const fileMode = !saved.files.includes(saved.selected)
+  const fileSelected = saved.files.includes(saved.selected);
+  const fileMode = !fileSelected
     ? "content"
     : !readOnly && saved.editing.includes(saved.selected)
       ? "edit"
@@ -437,7 +438,7 @@ export function Workbench({
     <aside
       ref={panel}
       tabIndex={-1}
-      class={"workbench" + ((fullscreen || contentMaximized) ? " workbench-fullscreen" : "") + (contentMaximized ? " workbench-content-maximized" : "") + (readOnly ? " workbench-read-only" : "")}
+      class={"workbench" + ((fullscreen || contentMaximized) ? " workbench-fullscreen" : "") + (contentMaximized ? " workbench-content-maximized" : "") + (readOnly ? " workbench-read-only" : "") + (tab === "files" && !fileSelected ? " workbench-files-list-only" : "")}
       style={{ width: saved.width + "px" }}
       aria-label={readOnly
         ? (zh ? "只读工作区面板：" : "Read-only workspace panel: ") + (title || session)
@@ -618,7 +619,7 @@ export function Workbench({
               </div>
             ))}
           </div>
-          {saved.files.includes(saved.selected) ? (
+          {fileSelected ? (
             <>
               <div class="workbench-file-mode" role="group" aria-label={zh ? "文件视图" : "File view"}>
                   <button
@@ -702,18 +703,11 @@ export function Workbench({
               )}
             </>
           ) : (
-            <div class="workbench-empty">
-              <strong>{zh ? "浏览项目文件" : "Explore project files"}</strong>
-              <p>
-                {readOnly
-                  ? zh
-                    ? "选择文件以查看。支持文本、代码和常见图片，最大 2 MiB。"
-                    : "Select a file to view. Text, code and common images up to 2 MiB."
-                  : zh
-                    ? "选择文件以预览或编辑。支持文本、代码和常见图片，最大 2 MiB。"
-                    : "Select a file to preview or edit. Text, code and common images up to 2 MiB."}
-              </p>
-            </div>
+            <p class="workbench-empty workbench-list-hint">
+              {readOnly
+                ? zh ? "选择文件查看，最大 2 MiB。" : "Select a file to view (up to 2 MiB)."
+                : zh ? "选择文件预览或编辑，最大 2 MiB。" : "Select a file to preview or edit (up to 2 MiB)."}
+            </p>
           )}
         </>
       ) : tab === "git" ? (

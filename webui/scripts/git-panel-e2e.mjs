@@ -172,6 +172,30 @@ try {
   await toggle.click();
   const panel = page.locator(".workbench");
   await panel.waitFor();
+  // On phones, both tabs give the unselected list the available height.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const hint = panel.locator(".workbench-list-hint");
+  const expectListFirst = async (selector) => {
+    await hint.waitFor();
+    const list = await panel.locator(selector).boundingBox();
+    const tip = await hint.boundingBox();
+    const workspace = await panel.boundingBox();
+    assert.ok(list.height > workspace.height / 2, selector + " uses most of the viewport");
+    assert.ok(tip.height <= 54, selector + " has a compact hint");
+    assert.ok(tip.y >= list.y + list.height - 1, selector + " keeps the hint below the list");
+  };
+  await panel.locator("nav").getByRole("button", { name: "Files", exact: true }).click();
+  const fileTree = panel.locator(".workbench-tree");
+  const file = fileTree.getByRole("button", { name: /tracked\.txt/ });
+  await file.waitFor();
+  await expectListFirst(".workbench-tree");
+  await file.click();
+  await panel.locator(".workbench-preview").waitFor();
+  assert.equal(await hint.count(), 0);
+  assert.ok((await fileTree.boundingBox()).height < 250);
+  await panel.getByRole("button", { name: "Close tracked.txt", exact: true }).click();
+  await expectListFirst(".workbench-tree");
+
   await panel.locator("nav").getByRole("button", { name: "Git", exact: true }).click();
   await panel.locator(".workbench-git").waitFor();
 
@@ -185,6 +209,13 @@ try {
   await changesSection.locator(".git-row").filter({ hasText: "fresh.txt" }).first().waitFor();
   await changesSection.locator(".git-row").filter({ hasText: "gone.txt" }).first().waitFor();
   assert.equal(await stagedSection.locator(".git-row").filter({ hasText: "tracked.txt" }).count(), 0);
+
+  await expectListFirst(".workbench-git-list");
+  await rowIn(changesSection, "tracked.txt").locator(".git-row-main").click();
+  await panel.locator(".workbench-git-diff .workbench-diff").waitFor();
+  assert.equal(await hint.count(), 0);
+  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < 250);
+  await page.setViewportSize({ width: 1440, height: 1000 });
 
   const logsHeader = changesSection.locator("summary.git-group-head").filter({ hasText: "logs/" });
   const logRow = rowIn(changesSection, "fresh.txt");

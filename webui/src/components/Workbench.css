@@ -432,9 +432,6 @@
   min-width: 0;
   min-height: 0;
 }
-.git-diff-placeholder {
-  margin: auto;
-}
 
 /* Commit box */
 .git-commit-box {
@@ -822,15 +819,14 @@
   .workbench-diff-actions button {
     min-height: 36px;
   }
-  /* A compact, scrollable tree so the selected file gets most of the screen;
-     an empty directory shrinks to its content instead of a fixed block. */
   .workbench-tree {
     height: auto;
     min-height: 0;
-    max-height: min(18dvh, 120px);
-    flex-shrink: 0;
     resize: none;
     overscroll-behavior: contain;
+  }
+  .workbench-files-list-only .workbench-tabs:empty {
+    display: none;
   }
 }
 .workbench:focus {
@@ -951,10 +947,34 @@ html[data-theme="dark"] .workbench {
   }
   .workbench-git-list {
     width: 100%;
+    min-width: 0;
     max-width: none;
-    max-height: 46%;
     border-right: 0;
     border-bottom: 1px solid var(--app-border-subtle, rgba(128, 128, 128, 0.2));
+  }
+  .workbench-tree,
+  .workbench-git-list {
+    flex-shrink: 0;
+    max-height: min(32dvh, 220px);
+  }
+  .workbench-files-list-only .workbench-tree,
+  .workbench-git-list-only .workbench-git-list {
+    flex: 1;
+    max-height: none;
+  }
+  .workbench-git-list-only .workbench-git-diff {
+    flex: none;
+  }
+  .workbench-list-hint {
+    margin: 0;
+    padding: 8px 12px;
+    flex-shrink: 0;
+    line-height: 1.4;
+    color: var(--app-secondary-foreground, inherit);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
   }
   .git-row-actions {
     opacity: 1;
