@@ -139,6 +139,15 @@ fn services() -> Arc<dyn HostServices> {
     Arc::new(CliServices)
 }
 
+/// Submit with the runtime's turn receipt so ACP can match its terminal.
+pub(crate) async fn submit_acp_prompt(
+    runtime: &atomcode_coding::CodingRuntimeHandle,
+    id: String,
+    input: UserInput,
+) -> Result<atomcode_coding::SubmitReceipt, atomcode_coding::RuntimeError> {
+    atomcode_runtime_host::submit_frontend_message(runtime, Some(&id), input, &CliServices).await
+}
+
 /// [`atomcode_runtime_host::connect`], with this binary's services.
 pub fn connect(
     runtime: atomcode_coding::runtime::CodingRuntime,

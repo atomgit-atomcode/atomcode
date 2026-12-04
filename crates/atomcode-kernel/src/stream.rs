@@ -47,6 +47,12 @@ pub const STREAM_TRANSPORT_INTERRUPTED_CODE: &str = "stream_transport_interrupte
 /// progress, never blind replay of partial output or incomplete tool calls.
 pub const STREAM_IDLE_TIMEOUT_CODE: &str = "stream_idle_timeout";
 
+/// An HTTP 400 that came back with an empty body. A request the provider
+/// actually rejected says why; a bare 400 is a gateway answering for a backend
+/// it could not reach, or refusing a prompt over its window without saying so.
+/// It is retryable once as sent; a repeat is handled as a context overflow.
+pub const EMPTY_BAD_REQUEST_CODE: &str = "empty_bad_request";
+
 /// A streaming failure surfaced by the provider. `retryable=true` =
 /// 429/5xx/timeout (the loop MAY retry later); `false` = terminal
 /// (auth/400/bad-request). A partial request is never replayed; the kernel may
@@ -71,6 +77,21 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    /// A 400 that said nothing; see [`EMPTY_BAD_REQUEST_CODE`].
+    pub fn empty_bad_request(message: String) -> Self {
+        Self {
+            retryable: true,
+            message,
+            http_status: Some(400),
+            code: Some(EMPTY_BAD_REQUEST_CODE.to_string()),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn is_empty_bad_request(&self) -> bool {
+        self.http_status == Some(400) && self.code.as_deref() == Some(EMPTY_BAD_REQUEST_CODE)
+    }
+
     /// True iff this is a hard CONTEXT-WINDOW OVERFLOW — the assembled prompt exceeded the
     /// model's window and the provider rejected the WHOLE request (a request-open 400,
     /// surfaced as `Err` from `chat_stream`). Centralizes per-provider signatures so a

@@ -139,6 +139,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AppliesReload => "重新加载".into(),
         Msg::AppliesReprepare => "重建能力".into(),
         Msg::AppliesRestart => "重启后".into(),
+        Msg::AppliesNextWebuiStart => "下次启动 WebUI".into(),
 
         // ── 公共控件 ──
         Msg::ListEmpty => "（空）".into(),
@@ -679,6 +680,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WorkDropped { job_id } => format!("{job_id} 已丢弃 —— 已通知它那棵进程树停止").into(),
         Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 已丢弃 —— 没有信号能送到它那儿").into(),
         Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
+        Msg::WorkKept { job_id } => {
+            format!("「{job_id}」被留下了 —— 没法安全地发信号,它还在 /work 的列表里,那棵进程树可能还在跑").into()
+        }
 
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以
         // 人的口吻说出来的。要不要接着核实,由那段对话自己看上下文决定。
@@ -1195,11 +1199,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveWaitingLong => "正在等待模型 · Esc 停止".into(),
         Msg::LiveThinking => "正在思考".into(),
         Msg::LiveThinkingReceiving => "正在思考 · Ctrl+O 查看".into(),
+        Msg::LiveThinkingExpanded => "正在思考 · Ctrl+O 收起".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("请求失败 · {secs}s 后重试（{attempt}/{max}）").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("正在重新请求模型（{attempt}/{max}）").into(),
         Msg::LiveWriting => "正在回复".into(),
         Msg::LiveSilentFor { secs } => format!("已 {secs} 秒没有新内容").into(),
-        Msg::LiveRunningTools { n } => format!("正在运行 {n} 个工具").into(),
+        Msg::LivePendingTools { n } => format!("待完成 {n} 个工具").into(),
         Msg::LiveElapsed { took } => format!("耗时 {took}").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
@@ -1623,6 +1628,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("正在回复,/{command} 要等这一轮结束再用;按 Esc 可以先停下这一轮").into()
         }
         Msg::CompactAfterTurn => "这一轮结束后就压缩".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("思考强度 {previous} → {effort}，从下回合起生效").into()
+        } else {
+            format!("思考强度 {previous} → {effort}，从下一次模型请求起生效").into()
+        },
         Msg::ModelNextTurn { model } => format!("本回合仍用 {model}，下回合生效（Esc 可立即切换）").into(),
         Msg::RuntimeBusy => "正在忙(回复、压缩或重新装配进行中),稍后再试".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {

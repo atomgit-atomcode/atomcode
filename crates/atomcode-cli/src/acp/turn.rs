@@ -1,31 +1,18 @@
-//! Protocol-neutral prompt turn driver, shared by the v1 and v2 chains.
-//!
-//! The two ACP chains previously duplicated the entire turn loop
-//! (`run_prompt_turn` in `dispatch.rs` vs `run_prompt_turn_v2` in `v2.rs`):
-//! the same event-loop skeleton — session resolution, `submit`, the
-//! `$/cancel_request` watcher, approval/elicitation/unknown-request handling,
-//! todo/plan bookkeeping, `Usage` message-id advancement, auto-title, and the
-//! drain-`Error`-then-`TurnFinished` discipline — was written twice with only
-//! the wire shapes differing. This module owns that skeleton once.
-//!
-//! [`TurnWire`] is the per-protocol surface the driver needs: each chain
-//! implements it as a thin struct holding its own `cx`/session-id/responder,
-//! translating neutral kernel events to its own `session/update` wire shape.
-//! The driver is deliberately protocol-agnostic — it never mentions v1 or v2
-//! schema types, session ids, or responders.
+//! ACP session event delivery and prompt completion shared by v1 and v2.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use agent_client_protocol::{Client, ConnectionTo, RequestCancellation};
 use atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND;
-use atomcode_capabilities::tools::todo::{reduce_todos, TodoItem};
-use atomcode_kernel::event::{AgentCommand, AgentEvent, StopReason};
+use atomcode_capabilities::tools::todo::{apply_todo_action, parse_todos, TodoItem};
+use atomcode_coding::{CodingRuntimeHandle, RuntimeError, SubmitReceipt, UserInput};
+use atomcode_host_api::HostEvent;
+use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError, StopReason};
 use atomcode_kernel::message::ImageContent;
 use atomcode_kernel::tool::ToolCall;
-use tokio::sync::mpsc;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::acp::sessions::{derive_title, next_message_id, Sessions};
 
@@ -35,7 +22,32 @@ use crate::acp::sessions::{derive_title, next_message_id, Sessions};
 /// `ConnectionTo<Client>` + v1 `SessionId` + the deferred `Responder`; v2 holds
 /// the same trio in v2 types. The driver calls these methods in the shared
 /// event loop; everything chain-specific lives here.
-pub(crate) trait TurnWire {
+#[async_trait::async_trait]
+pub(crate) trait TurnWire: Send {
+    fn set_working_dir(&mut self, cwd: std::path::PathBuf);
+
+    fn request_wire(&self) -> Self;
+    fn clear_requests(&mut self) {}
+    /// Publish the protocol's session-level end update, if it uses one.
+    fn session_finished(
+        &self,
+        outcome: &Outcome,
+        msg_id: &str,
+        autonomous: bool,
+    ) -> Result<(), agent_client_protocol::Error>;
+
+    fn mode_changed(
+        &self,
+        mode: atomcode_coding::RuntimeMode,
+        catalog: &[agent_client_protocol::schema::v1::SessionConfigOption],
+    ) -> Result<(), agent_client_protocol::Error>;
+
+    /// Announce pending before starting the asynchronous permission request.
+    fn announce_approval(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<(), agent_client_protocol::Error>;
+
     /// The chain's own `session/update` value type (v1 vs v2 schema).
     type Update: Send;
 
@@ -101,6 +113,32 @@ pub(crate) trait TurnWire {
     /// `tool_call` record.
     fn on_tool_started(&mut self, call: &ToolCall) -> Option<Self::Update>;
 
+    fn notify_tool_progress(
+        &self,
+        call_id: String,
+        message: &str,
+        _shell: bool,
+        _first: bool,
+        _display_delta: (&str, bool),
+        msg_id: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let event = AgentEvent::ToolProgress {
+            call_id,
+            message: message.to_owned(),
+        };
+        if let Some(update) = self.translate(&event, msg_id) {
+            self.notify(update)?;
+        }
+        Ok(())
+    }
+
+    fn tool_result(
+        &mut self,
+        result: &atomcode_kernel::tool::ToolResult,
+        edits: Vec<atomcode_kernel::tool::ToolFileEdit>,
+        shell_output: bool,
+    ) -> Self::Update;
+
     /// Build the plan / plan_update from the session's derived todos.
     fn plan_update(&self, todos: &[TodoItem], native_id: &str) -> Self::Update;
 
@@ -118,109 +156,674 @@ pub(crate) trait TurnWire {
     /// chunk `msg_id` + idle(`other`).
     fn kernel_dead(&mut self, msg_id: &str) -> Result<(), agent_client_protocol::Error>;
 
-    /// Map the final terminal to the chain's response: v1 answers the deferred
-    /// responder with a `PromptResponse` carrying the mapped stop reason (or an
-    /// internal error when no usable stop reason exists); v2 emits a message
-    /// chunk for the last error (if any) then idle with the mapped reason.
-    ///
-    /// `Ok` is the turn's own terminal, `Err` is the loop giving up on it (the
-    /// stream ended first). Both carry a reason now: under the contract a turn
-    /// completes with a reason and nothing else — whether its record was
-    /// written is a separate fact the host pushes
-    /// (`HostEvent::PersistenceFailed`), which is why this no longer takes the
-    /// product's completion enum.
-    fn finish(
-        &mut self,
-        terminal: Result<StopReason, StopReason>,
-        last_error: Option<String>,
-        msg_id: &str,
-    ) -> Result<(), agent_client_protocol::Error>;
+    /// v1 finishes the prompt through its deferred JSON-RPC response. v2
+    /// already acknowledged the request and finishes via session updates.
+    fn respond_prompt(&mut self, _outcome: Outcome) -> Result<(), agent_client_protocol::Error> {
+        Ok(())
+    }
 }
 
-/// Drive one prompt turn against a live runtime, protocol-neutrally.
-///
-/// This is the shared skeleton the v1 and v2 chains used to duplicate. It
-/// resolves the session, submits the user input, installs the
-/// `$/cancel_request` watcher, runs the event loop (approval / elicitation /
-/// unknown kernel requests fail closed; `AgentError` is drained so its
-/// trailing `TurnComplete` cannot poison the next turn; `Usage` advances the
-/// message id and accumulates session usage), derives the auto-title, and maps
-/// the terminal through [`TurnWire::finish`]. All wire shapes — notifications,
-/// event translation, approval/elicitation round-trips, plan/title updates,
-/// and final response — are delegated to `wire`.
-/// Message shape is per-chain, so slash interception is a per-chain hook
-/// too: [`TurnWire::try_slash`] runs before the kernel submission, after the
-/// turn's message id is allocated — v1 executes its local slash command table
-/// and answers the turn itself; v2 sends slash input to the kernel and never
-/// intercepts.
-///
-/// # Error discipline
-///
-/// The `cx.send_notification` failures propagate (transport death tears the
-/// whole connection — the established rule); approval/elicitation round-trip
-/// failures never do (single-call events; fail closed and keep the turn).
+/// ACP owns prompt admission and presentation. The runtime owns execution,
+/// approvals, cancellation, and the numbered terminal for each accepted turn.
+pub(crate) struct SessionTurns {
+    runtime: CodingRuntimeHandle,
+    prompts: mpsc::UnboundedSender<Prompt>,
+    start: Mutex<Option<EventStreams>>,
+    serial: Mutex<()>,
+    closed: watch::Sender<PumpState>,
+}
+
+struct EventStreams {
+    prompts: mpsc::UnboundedReceiver<Prompt>,
+    host: mpsc::UnboundedReceiver<HostEvent>,
+    initial: VecDeque<AgentEvent>,
+    restored: bool,
+}
+
+impl SessionTurns {
+    pub(crate) fn new(
+        runtime: CodingRuntimeHandle,
+        host: mpsc::UnboundedReceiver<HostEvent>,
+        initial: VecDeque<AgentEvent>,
+        restored: bool,
+    ) -> Self {
+        let (prompts, receiver) = mpsc::unbounded_channel();
+        Self {
+            runtime,
+            prompts,
+            start: Mutex::new(Some(EventStreams {
+                prompts: receiver,
+                host,
+                initial,
+                restored,
+            })),
+            serial: Mutex::new(()),
+            closed: watch::channel(PumpState::Open).0,
+        }
+    }
+
+    pub(super) async fn runtime_mode(
+        &self,
+    ) -> Result<atomcode_coding::RuntimeMode, agent_client_protocol::Error> {
+        self.runtime.mode().await.map_err(|error| {
+            agent_client_protocol::util::internal_error(format!(
+                "cannot read runtime mode: {error}"
+            ))
+        })
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let _ = self.runtime.shutdown().await;
+        self.closed.send_replace(PumpState::Shutdown);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PumpState {
+    Open,
+    Disconnected,
+    Shutdown,
+}
+
+struct PumpClosed(watch::Sender<PumpState>);
+
+impl Drop for PumpClosed {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|state| {
+            if *state != PumpState::Open {
+                return false;
+            }
+            *state = PumpState::Disconnected;
+            true
+        });
+    }
+}
+
+enum PromptInput {
+    Message(UserInput),
+    Invoke(AgentCommand),
+}
+
+struct Prompt {
+    id: String,
+    input: PromptInput,
+    cancellation: RequestCancellation,
+    title: Option<String>,
+    done: oneshot::Sender<Outcome>,
+}
+
+pub(crate) struct Outcome {
+    pub reason: StopReason,
+    pub error: Option<String>,
+}
+
+impl Outcome {
+    fn stopped(reason: StopReason) -> Self {
+        Self {
+            reason,
+            error: None,
+        }
+    }
+
+    fn failed(error: impl ToString) -> Self {
+        Self {
+            reason: StopReason::ProviderError,
+            error: Some(error.to_string()),
+        }
+    }
+}
+
+struct WaitingPrompt {
+    id: String,
+    title: Option<String>,
+    cancellation: Option<RequestCancellation>,
+    done: oneshot::Sender<Outcome>,
+    /// The runtime's receipt may arrive after events for the turn.
+    turn: Option<u64>,
+    early_terminals: HashMap<u64, Outcome>,
+    /// Catalog commands that queue model work have no submit receipt.
+    /// Track an opening after this invocation, independently of the terminal.
+    invoked_turn: Option<u64>,
+    invoking: bool,
+    queued: bool,
+}
+
+impl WaitingPrompt {
+    fn terminal(&mut self, turn: u64, outcome: Outcome) -> Option<Outcome> {
+        if self.turn == Some(turn) {
+            return Some(outcome);
+        }
+        if self.turn.is_none() && (!self.invoking || self.invoked_turn == Some(turn)) {
+            self.early_terminals.insert(turn, outcome);
+        }
+        None
+    }
+
+    fn claim(&mut self, turn: u64) -> Option<Outcome> {
+        self.turn = Some(turn);
+        self.early_terminals.remove(&turn)
+    }
+}
+
+/// Start the sole event reader after the session is announced (including
+/// replay, on load). Both ACP generations use the same reader and receipts.
+pub(crate) async fn start_session_events<W: TurnWire + Send + 'static>(
+    cx: &ConnectionTo<Client>,
+    sessions: &Sessions,
+    sid: &str,
+    mut wire: W,
+    auto_approve: bool,
+    msg_ids: Arc<AtomicU64>,
+    elicitation_form: Arc<AtomicBool>,
+) -> Result<(), agent_client_protocol::Error> {
+    let (turns, commands, events, catalog) = {
+        let map = sessions.lock().await;
+        // The client may close the session as soon as its setup RPC resolves.
+        let Some(state) = map.get(sid) else {
+            return Ok(());
+        };
+        wire.set_working_dir(state.cwd.clone());
+        let turns = state
+            .turns
+            .as_ref()
+            .expect("registered ACP session")
+            .clone();
+        (
+            turns,
+            state.commands.clone(),
+            state.events.clone(),
+            state.catalog.clone(),
+        )
+    };
+    let Some(streams) = turns.start.lock().await.take() else {
+        return Ok(());
+    };
+    let sid = sid.to_owned();
+    let sessions = Arc::downgrade(sessions);
+    // Dropping the task on EOF also wakes any prompt still awaiting a terminal.
+    let closed = PumpClosed(turns.closed.clone());
+    cx.spawn(async move {
+        let _closed = closed;
+        let mut events = events.lock().await;
+        pump_events(
+            wire,
+            &mut events,
+            streams,
+            turns,
+            commands,
+            catalog,
+            sessions,
+            &sid,
+            auto_approve,
+            &msg_ids,
+            &elicitation_form,
+        )
+        .await
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_events<W: TurnWire + Send + 'static>(
+    mut wire: W,
+    events: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    streams: EventStreams,
+    turns: Arc<SessionTurns>,
+    commands: mpsc::UnboundedSender<AgentCommand>,
+    catalog: Arc<Mutex<Vec<atomcode_kernel::agent::CommandDescription>>>,
+    sessions: std::sync::Weak<Mutex<HashMap<String, super::sessions::SessionState>>>,
+    sid: &str,
+    auto_approve: bool,
+    msg_ids: &AtomicU64,
+    elicitation_form: &AtomicBool,
+) -> Result<(), agent_client_protocol::Error> {
+    let EventStreams {
+        mut prompts,
+        mut host,
+        mut initial,
+        restored,
+    } = streams;
+    let mut closed = turns.closed.subscribe();
+    let mut waiting: Option<WaitingPrompt> = None;
+    let mut submission = None;
+    let mut requests = tokio::task::JoinSet::new();
+    let mut last_error = None;
+    let mut persistence_failure = None;
+    let mut goal_ended = None;
+    let mut host_open = true;
+    let mut active_turn = None;
+    let mut running = false;
+    let mut msg_id = next_message_id(msg_ids);
+    let mut todo_started: HashMap<String, String> = HashMap::new();
+    let mut tool_progress: HashMap<String, String> = HashMap::new();
+    let mut shell_calls = std::collections::HashSet::new();
+    let mut file_edits: HashMap<String, Vec<atomcode_kernel::tool::ToolFileEdit>> = HashMap::new();
+
+    if restored {
+        if let Some(sessions) = sessions.upgrade() {
+            if let Some(state) = sessions.lock().await.get(sid) {
+                if let Some(title) = &state.title {
+                    wire.notify(wire.session_info_update(title))?;
+                }
+                if !state.todos.is_empty() {
+                    wire.notify(wire.plan_update(&state.todos, &state.native_id))?;
+                }
+            }
+        }
+    }
+
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = async { let _ = closed.wait_for(|state| *state != PumpState::Open).await; } => break,
+            event = host.recv(), if host_open => {
+                match event {
+                    Some(HostEvent::PersistenceFailed { message, .. }) => {
+                        persistence_failure = Some(message);
+                    }
+                    Some(HostEvent::GoalEnded { condition, met, .. }) => {
+                        goal_ended = Some(super::sessions::goal_ended_words(&condition, met));
+                    }
+                    Some(HostEvent::ModeChanged { session, mode }) => {
+                        if let Some(sessions) = sessions.upgrade() {
+                            if let Some(state) = sessions.lock().await.get_mut(sid) {
+                                let mode = super::options::mode_from_host(mode);
+                                if state.native_id == session && super::options::record_mode(state, mode) {
+                                    wire.mode_changed(mode, &state.config_options)?;
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => host_open = false,
+                }
+                None
+            }
+            result = requests.join_next(), if !requests.is_empty() => {
+                if let Some(Ok(result)) = result {
+                    result?;
+                }
+                None
+            }
+            result = async { submission.as_mut().expect("pending submission").await }, if submission.is_some() => {
+                submission = None;
+                let prompt = waiting.as_mut().expect("submission has a prompt");
+                match result {
+                    Ok(SubmitReceipt::Started { turn_id, .. } | SubmitReceipt::Steered { turn_id, .. }) => {
+                        prompt.claim(turn_id)
+                    }
+                    Ok(SubmitReceipt::NotSent { .. }) | Err(RuntimeError::Cancelled) => {
+                        Some(Outcome::stopped(StopReason::Cancelled))
+                    }
+                    Err(error) => Some(Outcome::failed(error)),
+                }
+            }
+            _ = async {
+                if let Some(cancellation) = waiting.as_ref().and_then(|prompt| prompt.cancellation.as_ref()) {
+                    cancellation.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                waiting.as_mut().expect("only active prompts can cancel").cancellation = None;
+                let _ = commands.send(AgentCommand::Cancel);
+                None
+            }
+            event = async {
+                match initial.pop_front() {
+                    Some(event) => Some(event),
+                    None => events.recv().await,
+                }
+            } => match event {
+                None => break,
+                Some(AgentEvent::TurnStarted { turn }) => {
+                    let new_turn = turn != active_turn;
+                    msg_id = next_message_id(msg_ids);
+                    last_error = None;
+                    if new_turn {
+                        active_turn = turn;
+                    }
+                    if !running {
+                        if let Some(update) = wire.running_update() {
+                            wire.notify(update)?;
+                        }
+                        running = true;
+                    }
+                    if let (Some(prompt), Some(turn), true) = (&mut waiting, turn, new_turn) {
+                        if prompt.invoking && prompt.invoked_turn.is_none() {
+                            prompt.invoked_turn = Some(turn);
+                            if prompt.queued {
+                                prompt.claim(turn)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(AgentEvent::TurnComplete { turn, reason, .. }) => {
+                    // The runtime withdraws its old requests on the terminal.
+                    if active_turn == turn {
+                        requests.abort_all();
+                        wire.clear_requests();
+                        todo_started.clear();
+                        tool_progress.clear();
+                        shell_calls.clear();
+                        file_edits.clear();
+                        active_turn = None;
+                    }
+                    if let Some(words) = goal_ended.take() {
+                        let said = AgentEvent::TextDelta(format!("\n\n{words}\n"));
+                        if let Some(update) = wire.translate(&said, &msg_id) {
+                            wire.notify(update)?;
+                        }
+                    }
+                    let error = fold_persistence_failure(last_error.take(), persistence_failure.take());
+                    let outcome = Outcome { reason, error };
+                    match (&mut waiting, turn) {
+                        (Some(prompt), Some(turn)) => prompt.terminal(turn, outcome),
+                        (None, _) if running && active_turn.is_none() => {
+                            wire.session_finished(&outcome, &msg_id, true)?;
+                            running = false;
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                Some(AgentEvent::Error { message, .. }) => {
+                    last_error = Some(message);
+                    None
+                }
+                Some(AgentEvent::Rejected { command, error }) if waiting.as_ref().is_some_and(|prompt| prompt.id == command) => {
+                    Some(match error {
+                        CommandError::NotRunning => Outcome::stopped(StopReason::Cancelled),
+                        error => Outcome::failed(format!("acp: runtime rejected prompt: {error:?}")),
+                    })
+                }
+                Some(event @ AgentEvent::Invoked { .. }) => {
+                    let AgentEvent::Invoked { id, queued, .. } = &event else { unreachable!() };
+                    if let Some(update) = wire.translate(&event, &msg_id) {
+                        wire.notify(update)?;
+                    }
+                    if let Some(prompt) = waiting.as_mut().filter(|prompt| prompt.invoking && prompt.id == *id) {
+                        if *queued {
+                            prompt.queued = true;
+                            prompt.invoked_turn.and_then(|turn| prompt.claim(turn))
+                        } else {
+                            Some(Outcome::stopped(StopReason::Stopped))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(AgentEvent::Described { description }) => {
+                    *catalog.lock().await = description.commands;
+                    None
+                }
+                Some(AgentEvent::Request { id, kind, payload }) => {
+                    if kind == "approval" || kind == REQUEST_USER_INPUT_KIND {
+                        if kind == "approval" {
+                            if let Err(error) = wire.announce_approval(&payload) {
+                                let _ = commands.send(AgentCommand::Respond {
+                                    id,
+                                    value: serde_json::json!({"decision": "deny"}),
+                                });
+                                return Err(error);
+                            }
+                        }
+                        let mut request_wire = wire.request_wire();
+                        let commands = commands.clone();
+                        let form_supported = elicitation_form.load(Ordering::Relaxed);
+                        requests.spawn(async move {
+                            if kind == "approval" {
+                                request_wire.handle_approval_request(&commands, id, payload, auto_approve).await
+                            } else {
+                                request_wire.handle_user_input_request(&commands, id, payload, form_supported).await;
+                                Ok(())
+                            }
+                        });
+                    } else {
+                        let _ = commands.send(AgentCommand::Respond {
+                            id,
+                            value: serde_json::Value::Null,
+                        });
+                    }
+                    None
+                }
+                Some(AgentEvent::ToolFileEdited { call_id, edit }) => {
+                    let edits = file_edits.entry(call_id).or_default();
+                    if edits.len() < 8 {
+                        edits.push(edit);
+                    }
+                    None
+                }
+                Some(AgentEvent::ToolProgress { call_id, message }) => {
+                    let progress = tool_progress.entry(call_id.clone()).or_default();
+                    let existing_len = progress.len();
+                    let first = existing_len == 0;
+                    let shell = shell_calls.contains(&call_id);
+                    let line_start = first || progress.ends_with('\n');
+                    let visible_bytes = MAX_TOOL_PROGRESS_BYTES.saturating_sub(existing_len);
+                    let visible_delta = &message[..message.floor_char_boundary(message.len().min(visible_bytes))];
+                    append_progress(progress, &message, !shell);
+                    wire.notify_tool_progress(call_id, progress, shell, first, (visible_delta, line_start), &msg_id)?;
+                    None
+                }
+                Some(event) => {
+                    if let Some(notice) = runtime_notice(&event) {
+                        let status_id = next_message_id(msg_ids);
+                        if let Some(update) = wire.translate(&AgentEvent::Reasoning(notice), &status_id) {
+                            wire.notify(update)?;
+                        }
+                    }
+                    let mut shell_output = false;
+                    match &event {
+                        AgentEvent::ToolStarted { call } if matches!(call.name.as_str(), "todowrite" | "todo") => {
+                            todo_started.insert(call.id.clone(), call.arguments.clone());
+                        }
+                        AgentEvent::ToolStarted { call } if matches!(call.name.as_str(), "bash" | "pwsh" | "powershell") => {
+                            shell_calls.insert(call.id.clone());
+                        }
+                        AgentEvent::ToolResult { result } => {
+                            let progress = tool_progress.remove(&result.call_id);
+                            shell_output = shell_calls.remove(&result.call_id) && progress.is_some();
+                            if let Some(args) = todo_started.remove(&result.call_id) {
+                                if !result.is_error {
+                                    if let Some(sessions) = sessions.upgrade() {
+                                        if let Some(state) = sessions.lock().await.get_mut(sid) {
+                                            if let Ok(replacement) = parse_todos(&args) {
+                                                state.todos = replacement;
+                                            } else {
+                                                apply_todo_action(&mut state.todos, &args);
+                                            }
+                                            wire.notify(wire.plan_update(&state.todos, &state.native_id))?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AgentEvent::Usage(meta) => {
+                            msg_id = next_message_id(msg_ids);
+                            if let Some(sessions) = sessions.upgrade() {
+                                if let Some(state) = sessions.lock().await.get_mut(sid) {
+                                    state.usage.0 = state.usage.0.saturating_add(u64::from(meta.tokens.prompt));
+                                    state.usage.1 = state.usage.1.saturating_add(u64::from(meta.tokens.completion));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let update = match &event {
+                        AgentEvent::ToolResult { result } => {
+                            let edits = file_edits.remove(&result.call_id).unwrap_or_default();
+                            Some(wire.tool_result(result, edits, shell_output))
+                        }
+                        AgentEvent::ToolStarted { call } => wire.on_tool_started(call).or_else(|| wire.translate(&event, &msg_id)),
+                        _ => wire.translate(&event, &msg_id),
+                    };
+                    if let Some(update) = update {
+                        wire.notify(update)?;
+                    }
+                    None
+                }
+            },
+            prompt = prompts.recv(), if waiting.is_none() => {
+                let Some(Prompt { id, input, cancellation, title, done }) = prompt else { break };
+                if cancellation.is_cancelled() {
+                    let outcome = Outcome::stopped(StopReason::Cancelled);
+                    wire.session_finished(&outcome, &msg_id, false)?;
+                    let _ = done.send(outcome);
+                    if running {
+                        if let Some(update) = wire.running_update() {
+                            wire.notify(update)?;
+                        }
+                    }
+                    continue;
+                }
+                if !running {
+                    if let Some(update) = wire.running_update() {
+                        wire.notify(update)?;
+                    }
+                    running = true;
+                }
+                let invoking = matches!(input, PromptInput::Invoke(_));
+                waiting = Some(WaitingPrompt {
+                    id: id.clone(),
+                    cancellation: Some(cancellation),
+                    title,
+                    done,
+                    turn: None,
+                    early_terminals: HashMap::new(),
+                    invoked_turn: None,
+                    invoking,
+                    queued: false,
+                });
+                match input {
+                    PromptInput::Invoke(command) => {
+                        commands.send(command).err().map(|_| Outcome::failed("acp: runtime command stream closed"))
+                    }
+                    PromptInput::Message(input) => {
+                        let runtime = turns.runtime.clone();
+                        submission = Some(Box::pin(async move {
+                            crate::host::submit_acp_prompt(&runtime, id, input).await
+                        }));
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(outcome) = outcome {
+            let prompt = waiting.take().expect("outcome belongs to a waiting prompt");
+            submission = None;
+            if let (Some(title), Some(sessions)) = (prompt.title, sessions.upgrade()) {
+                let mut map = sessions.lock().await;
+                if let Some(state) = map.get_mut(sid).filter(|state| state.title.is_none()) {
+                    state.title = Some(title.clone());
+                    let _ = wire.notify(wire.session_info_update(&title));
+                }
+            }
+            wire.session_finished(&outcome, &msg_id, false)?;
+            let _ = prompt.done.send(outcome);
+            running = active_turn.is_some();
+            if running {
+                if let Some(update) = wire.running_update() {
+                    wire.notify(update)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep a bounded tail of transient output, since ACP replaces a call's
+/// content array on each update.
+const MAX_TOOL_PROGRESS_BYTES: usize = 16 * 1024;
+
+fn append_progress(progress: &mut String, message: &str, separate: bool) {
+    if separate && !progress.is_empty() {
+        progress.push('\n');
+    }
+    let start = message.ceil_char_boundary(message.len().saturating_sub(MAX_TOOL_PROGRESS_BYTES));
+    progress.push_str(&message[start..]);
+    let overflow = progress.len().saturating_sub(MAX_TOOL_PROGRESS_BYTES);
+    if overflow > 0 {
+        progress.drain(..progress.ceil_char_boundary(overflow));
+    }
+}
+
+fn runtime_notice(event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::ProviderRetry {
+            attempt,
+            max_attempts,
+            backoff_secs,
+            ..
+        } => Some(format!(
+            "Retrying the provider in {backoff_secs}s (attempt {attempt} of {max_attempts})."
+        )),
+        AgentEvent::RateLimited {
+            auto_resuming: true,
+            secs_until_reset,
+            ..
+        } => Some(match secs_until_reset {
+            Some(seconds) => format!("Rate limited. Retrying in {seconds}s."),
+            None => "Rate limited. Waiting to retry.".into(),
+        }),
+        AgentEvent::CompactionStarted { .. } => Some("Compacting conversation context.".into()),
+        AgentEvent::Compacted {
+            committed: true, ..
+        } => Some("Conversation context compacted.".into()),
+        AgentEvent::Compacted {
+            committed: false, ..
+        } => Some("Compaction ended without changing the conversation.".into()),
+        AgentEvent::CompactionFailed { .. } => Some("Conversation compaction failed.".into()),
+        _ => None,
+    }
+}
+
+/// Serialize ACP prompt requests per session. The event reader continues to
+/// run between prompts and while a prompt waits for its own terminal.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_turn<W: TurnWire>(
     wire: &mut W,
-    cx: ConnectionTo<Client>,
     sessions: &Sessions,
     sid: &str,
     text: String,
     images: Vec<ImageContent>,
     has_attachments: bool,
-    auto_approve: bool,
-    msg_ids: &Arc<AtomicU64>,
-    elicitation_form: &AtomicBool,
+    msg_ids: &AtomicU64,
     cancellation: RequestCancellation,
 ) -> Result<(), agent_client_protocol::Error> {
-    // Take what the turn needs (clonable command sender + the events mutex
-    // Arc), then release the map lock so it is never held across the turn.
-    // The message id is allocated AFTER the lookup: an unknown-session prompt
-    // never consumes an id (v2 already ordered it this way).
-    #[allow(clippy::type_complexity)]
-    let (commands, events, catalog, native): (
-        mpsc::UnboundedSender<AgentCommand>,
-        Arc<Mutex<mpsc::UnboundedReceiver<AgentEvent>>>,
-        Arc<Mutex<Vec<atomcode_kernel::agent::CommandDescription>>>,
-        String,
-    ) = {
+    let (turns, catalog, native) = {
         let map = sessions.lock().await;
-        match map.get(sid) {
-            Some(st) => (
-                st.commands.clone(),
-                Arc::clone(&st.events),
-                Arc::clone(&st.catalog),
-                st.native_id.clone(),
+        match map
+            .get(sid)
+            .and_then(|state| state.turns.as_ref().map(|turns| (state, turns)))
+        {
+            Some((state, turns)) => (
+                turns.clone(),
+                state.catalog.clone(),
+                state.native_id.clone(),
             ),
             None => return wire.unknown_session(),
         }
     };
-    // v2 announces `running` state before submit; v1 emits nothing here.
-    if let Some(update) = wire.running_update() {
-        wire.notify(update)?;
+    let msg_id = next_message_id(msg_ids);
+    if *turns.closed.borrow() != PumpState::Open {
+        return wire.kernel_dead(&msg_id);
     }
-
-    // Each `Usage` closes one LLM output round: the next text/thought delta
-    // starts a new message (same id groups one message's chunks; a changed id
-    // opens a new one). `usage_update` carries no messageId, so advancing here
-    // is side-effect free for that event.
-    let mut msg_id = next_message_id(msg_ids);
-
-    // Local slash commands run before locking the events receiver, so command
-    // handlers are free to touch the session table, and an intercepted slash
-    // ends the turn without a kernel round-trip. Only attachment-free prompts
-    // are eligible: a prompt that carries images/resources must reach the
-    // kernel whole (a local handler would silently drop the attachments).
-    if wire.try_slash(&text, has_attachments, &msg_id).await? {
+    if !cancellation.is_cancelled() && wire.try_slash(&text, has_attachments, &msg_id).await? {
         return Ok(());
     }
+    let _serial = turns.serial.lock().await;
+    if *turns.closed.borrow() != PumpState::Open {
+        return wire.kernel_dead(&msg_id);
+    }
 
-    // A command the **agent** registered — goal, review, worktree, stopping a
-    // member. Not a prompt: it runs in the agent and answers, and only
-    // sometimes leaves the model work to do. Only commands explicitly advertising
-    // image support may receive pictures; other attachments stay ordinary input.
     let invoked = {
-        let names = catalog.lock().await.clone();
+        let names = catalog.lock().await;
         crate::acp::commands::parse_catalog_command(&text, &names)
             .filter(|(name, _)| {
                 !has_attachments
@@ -231,263 +834,45 @@ pub(crate) async fn run_turn<W: TurnWire>(
             })
             .map(|(name, args)| (name, args.to_string()))
     };
-
-    // Lock the receiver BEFORE enqueuing this turn's message: one prompt runs
-    // per session at a time, so a concurrent same-session prompt blocks here
-    // on the events mutex and cannot interleave its `SendMessage` into the
-    // kernel ahead of this turn's recv loop.
-    let mut rx = events.lock().await;
-    // The id is the receipt: the `Invoked` that carries the result names it, so
-    // a late one from an earlier command cannot be taken for this one's.
-    let invoke_id = invoked
-        .as_ref()
-        .map(|_| format!("acp-{}", next_message_id(msg_ids)));
-    let submitted = match (&invoked, &invoke_id) {
-        (Some((name, args)), Some(id)) => commands.send(AgentCommand::Invoke {
-            id: id.clone().into(),
-            // The session it acts on, the same way the screen names it: a
-            // command addresses an agent, and an empty name addresses none.
-            session: native.clone(),
-            name: name.clone(),
-            args: args.clone(),
-            images: images.clone(),
-        }),
-        _ => commands.send(AgentCommand::SendMessage {
-            text: text.clone(),
+    let id = format!("acp-{msg_id}");
+    let title = if invoked.is_none() {
+        derive_title(&text)
+    } else {
+        None
+    };
+    let input = match invoked {
+        Some((name, args)) => PromptInput::Invoke(AgentCommand::Invoke {
+            id: id.clone(),
+            session: native,
+            name,
+            args,
             images,
         }),
+        None => PromptInput::Message(UserInput { text, images }),
     };
-    if submitted.is_err() {
-        // The kernel agent is gone (panicked / cancelled / session torn down):
-        // the prompt will NEVER reach it, so answer the terminal now instead of
-        // falling into the recv loop and reporting a FALSE end_turn success.
-        // Drop the receiver so the chain's terminal (which may answer a
-        // responder synchronously) is not racing a held events lock.
-        drop(rx);
+    let (done, finished) = oneshot::channel();
+    if turns
+        .prompts
+        .send(Prompt {
+            id,
+            input,
+            cancellation,
+            title,
+            done,
+        })
+        .is_err()
+    {
         return wire.kernel_dead(&msg_id);
     }
-
-    // Protocol-level `$/cancel_request` support: the SDK flips the prompt
-    // request's cancellation marker; a watcher task reacts by cancelling the
-    // kernel turn (same effect as `session/cancel`). The kernel emits a
-    // Cancelled terminal, the loop drains it, and the chain reports its
-    // `cancelled` stop reason — never an error. The watcher exits via
-    // `done_tx` when the turn ends, so it never leaks into a later turn.
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let cancel_commands = commands.clone();
-    cx.spawn(async move {
-        tokio::select! {
-            _ = cancellation.cancelled() => {
-                let _ = cancel_commands.send(AgentCommand::Cancel);
-            }
-            _ = done_rx => {}
+    match finished.await {
+        Ok(outcome) => wire.respond_prompt(outcome),
+        Err(_) if *turns.closed.borrow() == PumpState::Shutdown => {
+            let outcome = Outcome::stopped(StopReason::Cancelled);
+            wire.session_finished(&outcome, &msg_id, false)?;
+            wire.respond_prompt(outcome)
         }
-        Ok(())
-    })?;
-
-    // The kernel ALWAYS emits a trailing `TurnComplete` after an `Error` (see
-    // kernel `finish_turn`). We must DRAIN that `TurnComplete` rather than
-    // return on the `Error` — otherwise it stays buffered in the session's
-    // events channel and poisons the NEXT prompt.
-    let mut last_error: Option<String> = None;
-    // Tool call id → (name, args) for `todowrite`/`todo`, so a completed
-    // result can fold its arguments into the session's todo history.
-    let mut todo_started: HashMap<String, (String, String)> = HashMap::new();
-
-    let terminal = loop {
-        match rx.recv().await {
-            Some(AgentEvent::Request { id, kind, payload }) if kind == "approval" => {
-                wire.handle_approval_request(&commands, id, payload, auto_approve)
-                    .await?;
-            }
-            Some(AgentEvent::Request { id, kind, payload }) if kind == REQUEST_USER_INPUT_KIND => {
-                wire.handle_user_input_request(
-                    &commands,
-                    id,
-                    payload,
-                    elicitation_form.load(Ordering::Relaxed),
-                )
-                .await;
-            }
-            Some(AgentEvent::Request { id, .. }) => {
-                // Unknown (non-approval) kernel request kind: we cannot satisfy
-                // it. Respond with null (fail-closed) so the kernel unparks and
-                // the turn cannot hang waiting for a reply we will never
-                // produce.
-                eprintln!("acp: unhandled kernel request kind; responding null");
-                let _ = commands.send(AgentCommand::Respond {
-                    id,
-                    value: serde_json::Value::Null,
-                });
-            }
-            // What the agent offers can change mid-session — a row mounted by a
-            // reload, a member that came or went. This is the only place this
-            // channel reads the stream, so it is where the catalog is kept
-            // current.
-            Some(AgentEvent::Described { description }) => {
-                *catalog.lock().await = description.commands;
-            }
-            // The command answered. Whether this exchange is over depends on
-            // what it left behind: one that only answered is done here; one
-            // that queued a message has a turn starting, and that turn's facts
-            // belong to this request rather than to the next one.
-            Some(AgentEvent::Invoked {
-                id,
-                output,
-                queued,
-                failed,
-            }) if invoke_id.as_deref() == Some(id.as_ref()) => {
-                if let Some(update) = wire.translate(
-                    &AgentEvent::Invoked {
-                        id: id.clone(),
-                        output,
-                        queued,
-                        failed,
-                    },
-                    &msg_id,
-                ) {
-                    wire.notify(update)?;
-                }
-                if !queued {
-                    break Ok(StopReason::Stopped);
-                }
-            }
-            Some(AgentEvent::TurnComplete { reason, .. }) => break Ok(reason),
-            Some(AgentEvent::Error { message, .. }) => {
-                // Do NOT break — keep looping so the trailing `TurnComplete`
-                // is consumed and cannot poison the next turn on this session.
-                last_error = Some(message);
-            }
-            Some(ev) => {
-                // Todo/plan bookkeeping before the generic translation: a
-                // completed `todowrite`/`todo` call mutates the session's
-                // derived todo state and re-emits the full plan update
-                // (clients replace the whole plan per update).
-                match &ev {
-                    AgentEvent::ToolStarted { call }
-                        if matches!(call.name.as_str(), "todowrite" | "todo") =>
-                    {
-                        todo_started
-                            .insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
-                    }
-                    AgentEvent::ToolResult { result } => {
-                        if let Some((name, args)) = todo_started.remove(&result.call_id) {
-                            if !result.is_error {
-                                let update = {
-                                    let mut map = sessions.lock().await;
-                                    match map.get_mut(sid) {
-                                        Some(state) => {
-                                            state.todo_calls.push((name, args));
-                                            let todos = reduce_todos(
-                                                state
-                                                    .todo_calls
-                                                    .iter()
-                                                    .map(|(n, a)| (n.as_str(), a.as_str())),
-                                            );
-                                            Some(wire.plan_update(&todos, &state.native_id))
-                                        }
-                                        None => None,
-                                    }
-                                };
-                                if let Some(update) = update {
-                                    wire.notify(update)?;
-                                }
-                            }
-                        }
-                    }
-                    AgentEvent::Usage(meta) => {
-                        msg_id = next_message_id(msg_ids);
-                        let mut map = sessions.lock().await;
-                        if let Some(state) = map.get_mut(sid) {
-                            // Both chains accumulate session usage here (the
-                            // v1 `/usage` text and the shared catalog both read
-                            // it; v2 previously skipped the accumulation — the
-                            // driver unifies it).
-                            state.usage.0 += u64::from(meta.tokens.prompt);
-                            state.usage.1 += u64::from(meta.tokens.completion);
-                        }
-                    }
-                    _ => {}
-                }
-                // A tool call the approval round-trip announced as `pending`
-                // transitions to `in_progress` instead of creating a duplicate
-                // record via the generic translation path.
-                if let AgentEvent::ToolStarted { call } = &ev {
-                    if let Some(update) = wire.on_tool_started(call) {
-                        wire.notify(update)?;
-                        continue;
-                    }
-                }
-                if let Some(update) = wire.translate(&ev, &msg_id) {
-                    wire.notify(update)?;
-                }
-            }
-            None => {
-                last_error =
-                    Some("acp: coding runtime event stream closed before turn terminal".into());
-                break Err(StopReason::ProviderError);
-            }
-        }
-    };
-
-    // TurnFinished is authoritative. Budget/loop fuses may emit an AgentError
-    // diagnostic immediately before their typed terminal; the chain must still
-    // map to its own typed terminal instead of misreporting an internal
-    // provider failure. Stop the `$/cancel_request` watcher now — a late
-    // cancellation must not leak into the next turn on this session.
-    let _ = done_tx.send(());
-    // Auto-title: once per session, derive a display title from the first real
-    // user prompt and broadcast it. Slash turns return before reaching here
-    // (handled in the v1 wrapper), so the text arriving here is a real user
-    // message (or an unknown `/…` that fell through to the kernel);
-    // attachment-only turns have empty text and never title the session.
-    // A command is not a prompt, so it never names the session: `/goal ship it`
-    // is what somebody asked the agent to do, not what the conversation is.
-    if let Some(title) = derive_title(&text).filter(|_| invoked.is_none()) {
-        let mut map = sessions.lock().await;
-        let announce = match map.get_mut(sid) {
-            Some(state) if state.title.is_none() => {
-                state.title = Some(title.clone());
-                Some(title)
-            }
-            _ => None,
-        };
-        drop(map);
-        if let Some(title) = announce {
-            // Best-effort: a dropped notification must not fail the turn's
-            // final response.
-            let _ = wire.notify(wire.session_info_update(&title));
-        }
+        Err(_) => wire.kernel_dead(&msg_id),
     }
-    // "The turn finished but its record did not" reaches here as a fact the
-    // host pushed, not as a variant of the terminal — the turn did finish. It
-    // is reported once and cleared, so the next turn on this session does not
-    // inherit it.
-    let persisted = {
-        let map = sessions.lock().await;
-        match map.get(sid) {
-            Some(state) => state.persistence_failure.lock().await.take(),
-            None => None,
-        }
-    };
-    let last_error = fold_persistence_failure(last_error, persisted);
-    // A goal that ended with this turn: said as the reply's own text, before
-    // the turn closes — not as `last_error`, which is how it used to arrive
-    // (on the host's error road) and how a goal met read as a failure.
-    let goal = {
-        let map = sessions.lock().await;
-        match map.get(sid) {
-            Some(state) => state.goal_ended.lock().await.take(),
-            None => None,
-        }
-    };
-    if let Some(words) = goal {
-        let said = AgentEvent::TextDelta(format!("\n\n{words}\n"));
-        if let Some(update) = wire.translate(&said, &msg_id) {
-            let _ = wire.notify(update);
-        }
-    }
-    wire.finish(terminal, last_error, &msg_id)
 }
 
 /// Fold "the turn finished but its record did not" into what the turn reports.
@@ -520,6 +905,47 @@ fn fold_persistence_failure(
 #[cfg(test)]
 mod tests {
     use super::fold_persistence_failure;
+
+    #[test]
+    fn transient_tool_output_keeps_a_utf8_tail() {
+        let mut output = String::new();
+        super::append_progress(&mut output, "starting", true);
+        super::append_progress(&mut output, "working", true);
+        assert_eq!(output, "starting\nworking");
+        super::append_progress(&mut output, &"编".repeat(10_000), false);
+        assert!(output.len() <= 16 * 1024);
+        assert!(output.ends_with("编"));
+        assert!(!output.contains("starting"));
+
+        let event = super::AgentEvent::ToolProgress {
+            call_id: "step".into(),
+            message: "first\nsecond".into(),
+        };
+        let v1 = super::super::translate::event_to_update(&event, None).unwrap();
+        let v2 = super::super::v2::event_to_update(&event, "message").unwrap();
+        for update in [
+            serde_json::to_value(v1).unwrap(),
+            serde_json::to_value(v2).unwrap(),
+        ] {
+            assert_eq!(update["sessionUpdate"], "tool_call_update");
+            assert_eq!(update["toolCallId"], "step");
+            assert_eq!(update["content"][0]["content"]["text"], "first\nsecond");
+        }
+    }
+
+    #[test]
+    fn retry_notice_contains_timing_without_provider_diagnostics() {
+        let event = super::AgentEvent::ProviderRetry {
+            attempt: 2,
+            max_attempts: 3,
+            backoff_secs: 8,
+            reason: "private provider diagnostic".into(),
+        };
+        assert_eq!(
+            super::runtime_notice(&event).as_deref(),
+            Some("Retrying the provider in 8s (attempt 2 of 3).")
+        );
+    }
 
     /// A turn that ran and a turn that was written down are two facts.
     ///

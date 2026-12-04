@@ -106,29 +106,34 @@ fn attach_if_configured(config_path: &std::path::Path) -> Result<bool, String> {
     if sharing() {
         return Ok(true);
     }
-    let config = match atomcode_config::config::Config::load(config_path) {
-        Ok(config) => config,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let (selection, _model) = resolved_selection(&config);
-    if selection.is_empty() {
-        return Ok(false);
+    let config =
+        crate::webui_relay::load_config(config_path, false).map_err(|error| error.to_string())?;
+    attach_configured(&config).map(|attachment| attachment.is_some())
+}
+
+enum Attachment {
+    AlreadyShared,
+    NewlyShared(LiveBinding),
+}
+
+fn attach_configured(
+    config: &atomcode_config::config::Config,
+) -> Result<Option<Attachment>, String> {
+    if sharing() {
+        return Ok(Some(Attachment::AlreadyShared));
     }
-    let fingerprint = atomcode_daemon::native_live::provider_fingerprint(&config, &selection)?;
-    {
+    let (selection, _model) = resolved_selection(config);
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    let fingerprint = atomcode_daemon::native_live::provider_fingerprint(config, &selection)?;
+    let binding = {
         // Publication takes the same lock. Anything already represented by the
         // captured view is rejected by the hub's sequence watermark; newer
         // events cannot fall into the gap before this binding is installed.
         let mut bound = bound().lock().expect("binding poisoned");
         if bound.is_some() {
-            return Ok(true);
+            return Ok(Some(Attachment::AlreadyShared));
         }
         // A foreground transition may have happened while configuration was
         // being read. Capture the current runtime under the handover lock.
@@ -147,7 +152,7 @@ fn attach_if_configured(config_path: &std::path::Path) -> Result<bool, String> {
             Arc::new(handle.clone()),
         )
         .map_err(|error| format!("{error:?}"))?;
-        *bound = Some(binding);
+        *bound = Some(binding.clone());
         atomcode_daemon::live_set_mode(mode);
         // Keep sink and pump registration under the binding lock too: a detach
         // must not complete and then have this attach resurrect its command sink.
@@ -165,12 +170,17 @@ fn attach_if_configured(config_path: &std::path::Path) -> Result<bool, String> {
         if let Some(old) = relay_pump().lock().expect("pump poisoned").replace(pump) {
             old.abort();
         }
-    }
-    Ok(true)
+        binding
+    };
+    Ok(Some(Attachment::NewlyShared(binding)))
 }
 
 /// 摘下来。没挂着返回 `false`——`/sync off` 要能说出「本来就没共享」。
 pub fn detach() -> Result<bool, String> {
+    detach_binding(None)
+}
+
+fn detach_binding(expected: Option<&LiveBinding>) -> Result<bool, String> {
     // Publication and attach use this same lock. Keep the local binding until
     // the hub has revoked it, so failure cannot strand a still-bound hub with
     // no event forwarding (and a permanently active turn flag).
@@ -178,6 +188,11 @@ pub fn detach() -> Result<bool, String> {
     let Some(binding) = guard.as_ref() else {
         return Ok(false);
     };
+    if expected.is_some_and(|expected| {
+        (binding.id, binding.generation) != (expected.id, expected.generation)
+    }) {
+        return Ok(false);
+    }
     atomcode_daemon::native_live::unregister_embedded_runtime(binding)
         .map_err(|error| format!("{error:?}"))?;
     *guard = None;
@@ -680,20 +695,27 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
             }
             "webui" => {
                 let setup = args == "setup";
-                let options = match webui_options(if setup { "" } else { args }) {
+                let (config, setup_warning) =
+                    match crate::webui_relay::load_config(&self.config_path, false) {
+                        Ok(config) => (config, None),
+                        Err(error) if setup => (Default::default(), Some(error.to_string())),
+                        Err(error) => return Outcome::Refused(error.to_string()),
+                    };
+                let options = match webui_options(if setup { "" } else { args }, &config.webui) {
                     Ok(options) => options,
                     Err(why) => return Outcome::Refused(why),
                 };
                 // Bind before opening the browser when a session can be shared.
                 // The standalone UI can configure providers before that point.
-                let sync = if setup {
-                    false
+                let attachment = if setup {
+                    None
                 } else {
-                    match attach_if_configured(&self.config_path) {
+                    match attach_configured(&config) {
                         Ok(attached) => attached,
                         Err(why) => return Outcome::Refused(why),
                     }
                 };
+                let sync = attachment.is_some();
                 let mut launched = crate::webui_relay::launch(
                     &options.host,
                     options.port,
@@ -702,9 +724,23 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
                     options.remote,
                 )
                 .await;
-                if !sync && launched.relay_target.is_some() {
+                if launched.relay_target.is_none() {
+                    if let Some(Attachment::NewlyShared(binding)) = attachment {
+                        if let Err(error) = detach_binding(Some(&binding)) {
+                            launched
+                                .message
+                                .push_str(&format!("\nFailed to stop session sharing: {error}"));
+                        }
+                    }
+                    return Outcome::Refused(launched.message);
+                }
+                if !sync {
                     launched.message.push('\n');
                     launched.message.push_str(&tr(SMsg::WebuiSetupStarted));
+                }
+                if let Some(warning) = setup_warning {
+                    launched.message.push('\n');
+                    launched.message.push_str(&warning);
                 }
                 let ui = ctx.require::<atomcode_harness::seams::UiSvc>().ok();
                 webui_feedback(launched, ui.as_deref())
@@ -737,12 +773,15 @@ fn webui_feedback(
 #[derive(Debug, PartialEq, Eq)]
 struct WebuiOptions {
     host: String,
-    port: Option<u16>,
+    port: atomcode_daemon::WebuiPort,
     open_browser: bool,
     remote: bool,
 }
 
-fn webui_options(args: &str) -> Result<WebuiOptions, String> {
+fn webui_options(
+    args: &str,
+    config: &atomcode_config::config::WebuiConfig,
+) -> Result<WebuiOptions, String> {
     let mut host = None;
     let mut port = None;
     let mut open_browser = true;
@@ -783,9 +822,16 @@ fn webui_options(args: &str) -> Result<WebuiOptions, String> {
         return Err(invalid(args));
     }
     open_browser &= !remote && host.is_none();
+    let host = if remote {
+        Some("127.0.0.1".into())
+    } else {
+        host
+    };
+    let (host, port) = crate::webui_relay::bind_options(config, host, port);
+    open_browser &= crate::webui_relay::is_loopback(&host);
     Ok(WebuiOptions {
         remote,
-        host: host.unwrap_or_else(|| "127.0.0.1".to_string()),
+        host,
         port,
         open_browser,
     })
@@ -828,6 +874,29 @@ mod tests {
     use atomcode_tui::command::CommandSet;
     use atomcode_tui::overlay::{Overlay, Step};
     use atomcode_tui::surface::{Key, KeyPress};
+
+    fn webui_options(args: &str) -> Result<WebuiOptions, String> {
+        super::webui_options(args, &Default::default())
+    }
+
+    #[test]
+    fn webui_reads_saved_binding_and_respects_explicit_options() {
+        use atomcode_daemon::WebuiPort;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[webui]\nhost = '0.0.0.0'\nport = 20000\n").unwrap();
+        let config = crate::webui_relay::load_config(&path, true).unwrap();
+        let options = super::webui_options("", &config.webui).unwrap();
+        assert_eq!(options.host, "0.0.0.0");
+        assert_eq!(options.port, WebuiPort::Fixed(20000));
+        assert!(!options.open_browser);
+        let options = super::webui_options("--host 127.0.0.1 --port 0", &config.webui).unwrap();
+        assert_eq!(options.host, "127.0.0.1");
+        assert_eq!(options.port, WebuiPort::Preferred(0));
+        let options = super::webui_options("remote", &config.webui).unwrap();
+        assert_eq!(options.host, "127.0.0.1");
+        assert_eq!(options.port, WebuiPort::Fixed(20000));
+    }
 
     #[tokio::test]
     async fn webui_can_start_standalone_without_a_model_selection() {
@@ -1015,7 +1084,8 @@ mod tests {
 
     #[test]
     fn webui_passes_explicit_ports_and_browser_options() {
-        assert_eq!(webui_options("").unwrap().port, None);
+        use atomcode_daemon::WebuiPort;
+        assert_eq!(webui_options("").unwrap().port, WebuiPort::Default);
         for args in [
             "--port 20001 --host 127.0.0.1 --no-open",
             "--no-open --host=127.0.0.1 --port=20001",
@@ -1024,16 +1094,25 @@ mod tests {
                 webui_options(args).unwrap(),
                 WebuiOptions {
                     host: "127.0.0.1".to_string(),
-                    port: Some(20001),
+                    port: WebuiPort::Preferred(20001),
                     open_browser: false,
                     remote: false,
                 }
             );
         }
         assert_eq!(webui_options("lan --port 20001").unwrap().host, "0.0.0.0");
-        assert_eq!(webui_options("--port=0").unwrap().port, Some(0));
-        assert_eq!(webui_options("--port 13457").unwrap().port, Some(13457));
-        assert_eq!(webui_options("--port 65535").unwrap().port, Some(65535));
+        assert_eq!(
+            webui_options("--port=0").unwrap().port,
+            WebuiPort::Preferred(0)
+        );
+        assert_eq!(
+            webui_options("--port 13457").unwrap().port,
+            WebuiPort::Preferred(13457)
+        );
+        assert_eq!(
+            webui_options("--port 65535").unwrap().port,
+            WebuiPort::Preferred(65535)
+        );
     }
 
     #[test]

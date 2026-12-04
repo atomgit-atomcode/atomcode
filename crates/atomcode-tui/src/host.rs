@@ -1378,6 +1378,9 @@ pub struct Hits {
     rect: Rect,
     /// One entry per row of `rect`, top to bottom.
     rows: Vec<Option<(crate::block::BlockId, &'static str)>>,
+    /// The pinned prompt and the original transcript block it points to.
+    prompt_header: Option<(Rect, BlockId)>,
+    reasoning_toggle: Option<Rect>,
     /// Where the "back to the bottom" badge was, when it was up.
     jump: Option<Rect>,
     scrollbar: Option<crate::scrollbar::Bar>,
@@ -3109,6 +3112,20 @@ impl Host {
             return crate::ask::Step::Stay;
         }
         sheet.key(press)
+    }
+
+    /// Decline approval request `id`, with no proof of what was drawn: declining
+    /// is never consent. [`crate::ask::Step::Stay`] once it is no longer the one
+    /// waiting.
+    pub(crate) fn decline_approval(&self, id: u64) -> crate::ask::Step {
+        match self.asks.peek() {
+            Some((waiting, asked))
+                if waiting == id && asked.iter().any(crate::ask::Asked::is_tool_approval) =>
+            {
+                crate::ask::Step::Deliver(vec![None; asked.len()])
+            }
+            _ => crate::ask::Step::Stay,
+        }
     }
 
     pub(crate) fn click_ask(
@@ -6808,7 +6825,7 @@ impl Host {
     /// Find the prompt belonging to the first visible block, not necessarily
     /// the newest turn. The header is chrome: it never enters the event log,
     /// row index, transcript export or selectable block coordinates.
-    fn prompt_header(&self, pane: &Pane, moment: &Moment) -> Option<Line> {
+    fn prompt_header(&self, pane: &Pane, moment: &Moment) -> Option<(BlockId, Line)> {
         let rect = pane.block_rect;
         if rect.h < 4 || rect.w < 16 {
             return None;
@@ -6858,12 +6875,17 @@ impl Host {
         (0..first).rev().find_map(|i| {
             let block = stream.slots()[i].block();
             (block.kind() == "user" && !pres.is_hidden("user"))
-                .then(|| block.content.prompt_header(rect.w))
+                .then(|| {
+                    block
+                        .content
+                        .prompt_header(rect.w)
+                        .map(|line| (block.id, line))
+                })
                 .flatten()
         })
     }
 
-    fn reserve_prompt_header(&self, pane: &mut Pane, moment: &Moment) -> Option<Line> {
+    fn reserve_prompt_header(&self, pane: &mut Pane, moment: &Moment) -> Option<(BlockId, Line)> {
         let header = self.prompt_header(pane, moment)?;
         pane.block_rect.y += 1;
         pane.block_rect.h -= 1;
@@ -7222,8 +7244,19 @@ impl Host {
         let (w, h) = size;
         let mut approval = None;
         let mut frame = Frame::new(w, h);
-        self.hits.lock().expect("hits poisoned").scrollbar = None;
+        {
+            let mut hits = self.hits.lock().expect("hits poisoned");
+            hits.scrollbar = None;
+            hits.prompt_header = None;
+            hits.jump = None;
+        }
         let mut moment = self.moment.read().expect("moment poisoned").clone();
+        moment.reasoning_open = self
+            .presentation
+            .read()
+            .expect("presentation poisoned")
+            .showing("reasoning")
+            == Showing::Open;
         // This frame's bitmaps, as a snapshot. Here because `View::render` cannot
         // reach a service — the module reads `viewport.moment.rasters`, the same
         // road `members` travels. One `Arc` bump per frame: the map is rebuilt on
@@ -7246,7 +7279,6 @@ impl Host {
         // Ask each module how much room it would like, then let the tree
         // decide. Requests, not seizures.
         let asked = |id: &str| -> u16 { asked_height(&modules, id, &moment, w) };
-        let mut stream_rect: Option<Rect> = None;
         for (region, rect) in pruned.layout_with(Rect::sized(w, h), &asked) {
             if rect.is_empty() {
                 continue;
@@ -7266,9 +7298,12 @@ impl Host {
                     let mut pane = Self::pane_geometry(pane_room, scroll, &heights);
                     let header_rect =
                         Rect::new(pane.block_rect.x, pane.block_rect.y, pane.block_rect.w, 1);
-                    if let Some(header) = self.reserve_prompt_header(&mut pane, &moment) {
-                        frame.place("stream.prompt", header_rect, vec![header]);
-                    }
+                    let prompt_header =
+                        self.reserve_prompt_header(&mut pane, &moment)
+                            .map(|(id, line)| {
+                                frame.place("stream.prompt", header_rect, vec![line]);
+                                (header_rect, id)
+                            });
                     // A selection held by what it covers is drawn where that is
                     // now — this frame's window onto it.
                     if let Some(sel) = moment.stream_selection {
@@ -7293,6 +7328,8 @@ impl Host {
                     *self.hits.lock().expect("hits poisoned") = Hits {
                         rect: pane.block_rect,
                         rows: owners,
+                        prompt_header,
+                        reasoning_toggle: None,
                         jump: None,
                         scrollbar: None,
                         field: None,
@@ -7312,13 +7349,6 @@ impl Host {
                         menu: None,
                     };
                     *self.last_room.lock().expect("room poisoned") = pane_room;
-                    // The **blocks'** rect, not the pane's. The badge reports
-                    // how much conversation is out of view, so it belongs on the
-                    // conversation's bottom edge; anchored to the pane it would
-                    // sit over the tail and cover the right half of its last
-                    // row — and the tail is the one thing a reader scrolled back
-                    // is *not* looking at.
-                    stream_rect = Some(pane.block_rect);
                     frame.place("stream", pane.block_rect, lines);
                     if let Some(bar) = crate::scrollbar::Bar::new(
                         Rect::new(rect.right(), pane.scroll_rect.y, 1, pane.scroll_rect.h),
@@ -7509,55 +7539,37 @@ impl Host {
             }
         }
 
-        // Held back, so the conversation has moved on below the fold. Say how
-        // far, and make saying so the way back — a person who has scrolled up
-        // should not have to know that ctrl-e or End exists.
-        //
-        // Drawn *over* the stream's last row rather than inside it, so the
-        // badge costs no line of content: later parts win the cells they cover,
-        // and only those.
-        //
-        // Not where a list rising out of the prompt (the slash menu, a `Ctrl+R`
-        // search) covers that row: it is the list's last, and walking down a
-        // list keeps the lit row there — so the badge sat on the very row being
-        // chosen, and on a terminal that repainted it whole the highlight was
-        // simply gone ("the cursor ran off the list"). Nor is its rect left in
-        // `hits` then, or a press on that row would be read as "back to the
-        // bottom". A short list that ends above the row leaves the badge be.
-        if let (Some(rect), true) = (stream_rect, moment.scroll.0 > 0) {
-            let caps = moment.caps;
+        // Reserve the right end of the composer's upper rule so the badge
+        // stays by the input as the conversation's tail panels grow or shrink.
+        if moment.scroll.0 > 0
+            && moment.secret.is_none()
+            && frame.part("stream").is_some_and(|part| part.rect.h > 0)
+            && frame.part("menu").is_none()
+            && frame.part("history-search").is_none()
+        {
             let label = crate::i18n::t(crate::i18n::Msg::MoreBelow {
-                arrow: caps.g(crate::caps::Glyph::Down),
+                arrow: moment.caps.g(crate::caps::Glyph::Down),
                 lines: moment.scroll.0,
             })
             .into_owned();
+            // Leave a cell at the terminal edge and some rule before the badge.
             let want = crate::width::str_width(&label);
-            // One cell short of the right edge, like the tip row: a badge written
-            // into the last column is one miscounted width (an ambiguous `·` on a
-            // CJK console) away from the console wrapping its tail onto the next
-            // row.
-            let margin = 1usize;
-            if rect.h > 0 && want + margin <= rect.w as usize {
-                let badge = Rect::new(
-                    rect.x + rect.w - (want + margin) as u16,
-                    rect.bottom() - 1,
-                    want as u16,
-                    1,
-                );
-                let covered = ["menu", "history-search"].iter().any(|id| {
-                    frame.part(id).is_some_and(|list| {
-                        let r = list.rect;
-                        r.y <= badge.y
-                            && badge.y < r.bottom()
-                            && r.x < badge.x + badge.w
-                            && badge.x < r.x + r.w
-                    })
-                });
-                if !covered {
-                    let style = crate::theme::bg(crate::theme::Role::PanelBg)
-                        .under(crate::theme::fg(crate::theme::Role::PanelFg));
-                    frame.place("jump-to-bottom", badge, vec![Line::styled(label, style)]);
-                    self.hits.lock().expect("hits poisoned").jump = Some(badge);
+            if let Some(input) = frame
+                .parts
+                .iter_mut()
+                .find(|part| part.owner == crate::modules::input::ID)
+            {
+                let rect = input.rect;
+                if let Some(rule) = input.lines.first_mut() {
+                    if want + 3 <= usize::from(rect.w) {
+                        let rule_width = usize::from(rect.w) - want - 1;
+                        *rule = crate::modules::input::upper_rule(&moment, rule_width);
+                        let badge = Rect::new(rect.x + rule_width as u16, rect.y, want as u16, 1);
+                        let style = crate::theme::bg(crate::theme::Role::PanelBg)
+                            .under(crate::theme::fg(crate::theme::Role::PanelFg));
+                        frame.place("jump-to-bottom", badge, vec![Line::styled(label, style)]);
+                        self.hits.lock().expect("hits poisoned").jump = Some(badge);
+                    }
                 }
             }
         }
@@ -7643,6 +7655,9 @@ impl Host {
             }
         }
 
+        self.hits.lock().expect("hits poisoned").reasoning_toggle = frame
+            .part(crate::modules::live::ID)
+            .and_then(|part| crate::modules::live::reasoning_toggle_rect(part, &moment));
         crate::terminal_image::animate(&mut frame, moment.mascot_started, moment.now);
 
         debug_assert!(
@@ -8490,6 +8505,68 @@ impl Host {
             return None;
         }
         hits.scrollbar.filter(|bar| bar.track.contains(x, y))
+    }
+
+    /// Locate the original message for the pinned header in the last frame.
+    pub(crate) fn prompt_header_at(&self, x: u16, y: u16) -> Option<BlockId> {
+        let (rect, id) = self.hits.lock().expect("hits poisoned").prompt_header?;
+        rect.contains(x, y).then_some(id)
+    }
+
+    pub(crate) fn reasoning_toggle_at(&self, x: u16, y: u16) -> bool {
+        self.hits
+            .lock()
+            .expect("hits poisoned")
+            .reasoning_toggle
+            .is_some_and(|rect| rect.contains(x, y))
+    }
+
+    /// Scroll offset that places the original prompt at the top of the pane.
+    pub(crate) fn prompt_scroll(&self, id: BlockId, moment: &Moment) -> Option<usize> {
+        let room = *self.last_room.lock().expect("room poisoned");
+        let caps = crate::block::ShapeCaps::of(&moment.caps).with_diff_wrap(!moment.clip_diff);
+        let ctx = crate::block::RenderCtx {
+            width: room.w,
+            caps,
+        };
+        let distance = {
+            let stream = self.stream.read().expect("stream poisoned");
+            let pres = self.presentation.read().expect("presentation poisoned");
+            let slots = stream.slots();
+            let at = slots.iter().rposition(|slot| slot.block().id == id)?;
+            let index = self.row_index_window(
+                &ctx,
+                slots,
+                &pres,
+                moment.activity,
+                self.history_layout_budget(moment.scroll.0, room.h as usize),
+                true,
+            );
+            // A long reply can leave its prompt outside the measured history
+            // window. Load the older rows on the jump, without doing it on paint.
+            let index = if at < index.loaded_start {
+                drop(index);
+                self.row_index_window(&ctx, slots, &pres, moment.activity, usize::MAX, true)
+            } else {
+                index
+            };
+            index.rows[at].filter(|row| row.kind == "user" && row.rows > 0)?;
+            index.skip_from[at]
+        };
+
+        let heights = self.tail_heights(room.w, moment);
+        let at_bottom = Self::pane_geometry(room, 0, &heights);
+        let question_rows = if self.ask_panel_mounted() {
+            0
+        } else {
+            self.fallback_ask_lines(room.w, room.h as usize, moment)
+                .len()
+        };
+        Some(
+            distance
+                .saturating_add(question_rows)
+                .saturating_sub(at_bottom.block_rect.h as usize),
+        )
     }
 
     /// Whether a point is on the "back to the bottom" badge.
@@ -10384,6 +10461,28 @@ mod tests {
         assert!(sheet.drafts[0].replacements.iter().all(Option::is_none));
     }
 
+    /// Declining an approval is never consent, so it does not wait on proof of
+    /// what was drawn: a key that lost its receipt can still say no.
+    #[test]
+    fn an_approval_is_declined_without_a_receipt() {
+        let h = host();
+        let approval = crate::ask::question_for(
+            "request_user_input",
+            &serde_json::json!({"header":"Question", "question":"Allow?", "mode":"single",
+                "options":[{"label":"allow", "description":"Allow once"}],
+                "authorization_required": true}),
+            &[],
+        )
+        .unwrap();
+        let (id, _receiver) = h.asks.push_with_id(approval);
+        h.sync_asking();
+        assert_eq!(h.decline_approval(id + 1), crate::ask::Step::Stay);
+        assert_eq!(
+            h.decline_approval(id),
+            crate::ask::Step::Deliver(vec![None])
+        );
+    }
+
     /// A question takes the field's rows without touching what is in it.
     ///
     /// The composer steps aside while a question is up (`asked_height`), and the
@@ -11578,6 +11677,15 @@ mod tests {
             scrolled.part("stream").expect("the words").rect.h as usize,
             at_bottom.part("stream").expect("the words").rect.h as usize + plan_rows,
             "the rows the tail gave up are the conversation's again"
+        );
+
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(1);
+        let with_todo = h.compose(size);
+        assert!(with_todo.part("todo").is_some());
+        assert_eq!(
+            with_todo.part("jump-to-bottom").unwrap().rect.y,
+            scrolled.part("jump-to-bottom").unwrap().rect.y,
+            "the badge stays by the input as the todo panel scrolls away"
         );
     }
 
@@ -17056,8 +17164,6 @@ mod tests {
         let size = (80, 16);
         let _ = h.compose(size); // the width has to be known to measure growth
         h.moment.write().unwrap().scroll = crate::moment::ScrollPos(4);
-        // The stream's own lines, not the flattened screen: the badge sits on
-        // top of them and its count is *supposed* to move as output arrives.
         let read = |f: &crate::frame::Frame| {
             f.part("stream")
                 .unwrap()
@@ -17102,15 +17208,21 @@ mod tests {
             "nothing to say while following"
         );
 
-        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(7);
+        {
+            let mut moment = h.moment.write().unwrap();
+            moment.scroll = crate::moment::ScrollPos(7);
+            moment.title = Some("Working session".into());
+            moment.title_user_set = true;
+        }
         let frame = h.compose(size);
         let badge = frame.part("jump-to-bottom").expect("no badge");
         let text = badge.lines[0].plain();
         assert!(text.contains('7'), "it says how far behind: {text:?}");
 
-        // It sits on the stream's last row, and it is what a click there hits.
-        let stream = frame.part("stream").unwrap();
-        assert_eq!(badge.rect.bottom(), stream.rect.bottom());
+        let input = frame.part(crate::modules::input::ID).unwrap();
+        assert_eq!(badge.rect.y, input.rect.y);
+        assert_eq!(badge.rect.right() + 1, input.rect.right());
+        assert!(frame.rows()[usize::from(badge.rect.y)].contains("Working session"));
         assert!(h.jump_at(badge.rect.x, badge.rect.y));
         assert!(!h.jump_at(badge.rect.x.saturating_sub(1), badge.rect.y));
         assert!(frame.containment_violations().is_empty());

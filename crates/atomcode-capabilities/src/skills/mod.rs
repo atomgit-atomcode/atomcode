@@ -23,8 +23,8 @@ pub mod use_skill;
 
 pub use catalog_hook::SkillCatalogHook;
 pub use check::{
-    check_dirs, check_explicit_dirs, check_paths, check_standard_dirs, CheckSeverity,
-    SkillCheckFinding, SkillCheckReport,
+    check_dirs, check_explicit_dirs, check_paths, check_sources, check_standard_dirs,
+    CheckSeverity, SkillCheckFinding, SkillCheckReport,
 };
 pub use registry::{
     skill_install_dirs, standard_skill_dirs, DiscoveredTemplate, EntryKind, FailedAsset,

@@ -271,7 +271,7 @@ export function WorkbenchGit({
         : text("不在仓库中", "Not a repository");
 
   return (
-    <div class="workbench-git">
+    <div class={"workbench-git" + (!selectedRow && selection?.kind !== "commit" ? " workbench-git-list-only" : "")}>
       <div class="workbench-git-toolbar">
         <button
           class="git-branch-button"
@@ -527,15 +527,9 @@ export function WorkbenchGit({
           ) : selection?.kind === "commit" ? (
             <CommitDetail zh={zh} detail={detail} error={detailError} onOpen={onOpen} />
           ) : (
-            <div class="workbench-empty git-diff-placeholder">
-              <strong>{text("选择变更查看差异", "Select a change to see its diff")}</strong>
-              <p>
-                {text(
-                  "点击左侧文件查看逐行差异；点击历史提交查看该次提交的全部改动。",
-                  "Pick a file on the left for a line-by-line diff, or a commit in History to see everything it changed.",
-                )}
-              </p>
-            </div>
+            <p class="workbench-empty workbench-list-hint">
+              {text("选择变更或提交以查看差异。", "Select a change or commit to view its diff.")}
+            </p>
           )}
         </div>
       </div>

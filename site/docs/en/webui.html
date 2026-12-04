@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Web UI · AtomCode Docs</title>
 <meta name="description" content="AtomCode's browser interface: launch with /webui, chat and manage sessions and model config in the browser, and mirror a session live across devices with /sync.">
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="Web UI · AtomCode Docs">
+<meta property="og:description" content="AtomCode's browser interface: launch with /webui, chat and manage sessions and model config in the browser, and mirror a session live across devices with /sync.">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -32,22 +38,22 @@
 <div class="dl">
   <!-- ==================== 侧栏 ==================== -->
   <aside class="ds" id="ds" aria-label="Menu">
-<div class="sg"><div class="sg-t">Overview</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Overview</div>
 <a class="sl" href="./index.html"><i>Ac</i><span>Docs home</span></a>
 </div>
-<div class="sg"><div class="sg-t">Start</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Start</div>
 <a class="sl" href="./getting-started.html"><i>Qs</i><span>Quickstart</span></a>
 <a class="sl" href="./login.html"><i>Lg</i><span>Login methods</span></a>
 <a class="sl" href="./configuration.html"><i>Cf</i><span>Configuration</span></a>
 </div>
-<div class="sg"><div class="sg-t">Usage</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">Usage</div>
 <a class="sl" href="./basic-usage.html"><i>Bu</i><span>Basic usage</span></a>
 <a class="sl" href="./slash-commands.html"><i>Sc</i><span>Slash commands</span></a>
 <a class="sl" href="./keybindings.html"><i>Kb</i><span>Keybindings</span></a>
 <a class="sl" href="./sessions.html"><i>Ud</i><span>Sessions & undo</span></a>
 <a class="sl" href="./interactive-questions.html"><i>Iq</i><span>Interactive questions</span></a>
 </div>
-<div class="sg"><div class="sg-t">Advanced</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">Advanced</div>
 <a class="sl" href="./tools.html"><i>Tl</i><span>Built-in tools</span></a>
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
@@ -59,10 +65,10 @@
 <a class="sl on" href="./webui.html" aria-current="page"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
 </div>
-<div class="sg"><div class="sg-t">Help</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
 </div>
-<div class="sg"><div class="sg-t">Releases</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Releases</div>
 <a class="sl" href="./changelog.html"><i>Cl</i><span>Changelog</span></a>
 </div>
   </aside>
@@ -70,7 +76,7 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Web UI</b><em>5 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Advanced</span><span>/</span><b>Web UI</b><em>6 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="web-ui">Web UI</h1>
       <p class="lede">Besides the terminal TUI, AtomCode ships a built-in <strong>browser interface</strong>: type <code>/webui</code> in the TUI to launch it, then chat, browse session history, add/edit/delete model providers, and upload images in the browser — and use <code>/sync</code> to mirror one session <strong>live</strong> between the terminal and the browser. It reuses this machine's login, models, and session history, so there's nothing extra to configure.</p>
@@ -116,6 +122,14 @@ atomcode webui --port 13457 --host 127.0.0.1</code></pre>
         <li>If the default port <code>13457</code> is taken (say a <code>/webui</code> is already running), the next free port is used — go by the printed link.</li>
         <li>With the webui installed as a desktop app (Chrome / Edge “Install app”), opening the app while nothing is running shows a page that says how to start it, instead of the browser's “can't reach this page”. Once started, open the newly printed link once.</li>
       </ul>
+
+      <h2 id="save-the-bind-address-and-port">Save the bind address and port</h2>
+      <p>Search for WebUI in the TUI <code>/config</code> panel, or set these values in <code>config.toml</code>:</p>
+      <pre><code>[webui]
+host = "127.0.0.1"
+port = 20000</code></pre>
+      <p>Changes take effect at the next WebUI start. Use <code>/webui stop</code> first if the TUI server is already running. Explicit options to <code>/webui</code> and <code>atomcode webui</code> override the file.</p>
+      <p>A nonzero port in the config file must be available or startup fails. Set <code>port = 0</code> for an OS-assigned port, or omit it to let WebUI look for an available port starting at <code>13457</code>. A resident service records its port at installation. Reinstall it to change that port. The IDE daemon has separate listener settings.</p>
 
       <h2 id="what-the-interface-offers">What the interface offers</h2>
       <p>The browser UI brings the terminal's capabilities into a graphical interface:</p>

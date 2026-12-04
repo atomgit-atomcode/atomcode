@@ -41,12 +41,14 @@
 //! comes back at the bottom — which is where it is read from anyway, because that
 //! is where the turn's output arrives.
 
+use std::collections::HashMap;
+
 use crate::i18n::{t, Msg};
 use atomcode_harness::session::SessionEvent;
 
 use crate::caps::Glyph;
 use crate::el::El;
-use crate::frame::{Line, Style};
+use crate::frame::{Line, Placed, Rect, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Moment, Viewport};
 use crate::text::compact_duration;
@@ -82,7 +84,7 @@ pub struct State {
     turn: Option<u64>,
     phase: Phase,
     /// Calls issued and not yet answered.
-    running: u32,
+    pending: HashMap<String, u32>,
     /// Output tokens this turn's own readings reported.
     ///
     /// Summed over provider receipts, as with the input and cache counters below.
@@ -130,15 +132,35 @@ impl View for Live {
                     Phase::Writing
                 };
             }
-            SessionEvent::AssistantMessage { tool_calls, .. } => {
+            SessionEvent::AssistantMessage {
+                turn,
+                round,
+                tool_calls,
+                ..
+            } if state.turn == Some(*turn) => {
                 if !tool_calls.is_empty() {
-                    state.running = state.running.saturating_add(tool_calls.len() as u32);
+                    state
+                        .pending
+                        .extend(tool_calls.iter().map(|call| (call.id.clone(), *round)));
                     state.phase = Phase::Tools;
                 }
             }
-            SessionEvent::ToolResultLogged { .. } => {
-                state.running = state.running.saturating_sub(1);
-                if state.running == 0 {
+            SessionEvent::ToolExecutionFinished {
+                turn,
+                round,
+                call_id,
+                ..
+            }
+            | SessionEvent::ToolResultLogged {
+                turn,
+                round,
+                call_id,
+                ..
+            } if state.turn == Some(*turn) => {
+                if state.pending.get(call_id) == Some(round) {
+                    state.pending.remove(call_id);
+                }
+                if state.pending.is_empty() && state.phase == Phase::Tools {
                     state.phase = Phase::Waiting;
                 }
             }
@@ -200,7 +222,10 @@ impl View for Live {
         let frame = vp.moment.caps.spinner(vp.moment.tick);
         let sep = format!(" {} ", vp.moment.caps.g(Glyph::Separator));
 
-        let head = format!("{frame} {words}");
+        let mut head = format!("{frame} {words}");
+        if words == reasoning_status(vp.moment) && width::str_width(&head) > w as usize {
+            head = format!("{frame} {}", t(Msg::LiveThinking));
+        }
         let mut used = width::str_width(&head);
         let mut row: Vec<El> = vec![El::styled(head, style_of(vp.moment))];
 
@@ -210,7 +235,7 @@ impl View for Live {
         // measured, so which figure fits is decided before drawing rather than
         // by the last cell of the row.
         // The figures ride in one parenthesised group after the words:
-        // `正在运行 1 个工具 （耗时 8m54s · ↑ 78.2k · ↓ 8.0k …）`. The open comes
+        // `待完成 1 个工具 （耗时 8m54s · ↑ 78.2k · ↓ 8.0k …）`. The open comes
         // before the first figure that fits, the close after the last — and the
         // close's width is reserved on every step, so a figure is never taken in
         // and then left with no room to close the group behind it.
@@ -357,6 +382,34 @@ fn showing(state: &State, moment: &Moment) -> Option<String> {
     doing(state, moment)
 }
 
+fn reasoning_status(moment: &Moment) -> std::borrow::Cow<'static, str> {
+    t(if moment.reasoning_open {
+        Msg::LiveThinkingExpanded
+    } else {
+        Msg::LiveThinkingReceiving
+    })
+}
+
+/// The status text only, excluding its margin, figures and any blank cells.
+pub(crate) fn reasoning_toggle_rect(part: &Placed, moment: &Moment) -> Option<Rect> {
+    let spinner = moment.caps.spinner(moment.tick);
+    let head = format!("{spinner} {}", reasoning_status(moment));
+    let width = width::str_width(&head);
+    if width > part.rect.w as usize {
+        return None;
+    }
+    let row = part
+        .lines
+        .iter()
+        .position(|line| line.plain().starts_with(&head))?;
+    Some(Rect::new(
+        part.rect.x,
+        part.rect.y + row as u16,
+        width as u16,
+        1,
+    ))
+}
+
 /// Whether the turn the person stopped is closed with the dim
 /// `✻ 已中断 · 接下来做什么？` line: they stopped it themselves (Escape — not a
 /// cancel the runtime made, such as a model switch), and it is idle now, so the
@@ -447,13 +500,13 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
                     t(Msg::LiveWaitingLong)
                 }
                 Phase::Waiting => t(Msg::LiveWaiting),
-                Phase::Thinking => t(Msg::LiveThinkingReceiving),
+                Phase::Thinking => reasoning_status(moment),
                 Phase::Writing => t(Msg::LiveWriting),
                 // `max(1)`: `Tools` is only set with calls outstanding, so a
                 // zero here would be a fold that lost one — and "running 0
                 // tools" is a sentence with no meaning.
-                Phase::Tools => t(Msg::LiveRunningTools {
-                    n: state.running.max(1),
+                Phase::Tools => t(Msg::LivePendingTools {
+                    n: (state.pending.len() as u32).max(1),
                 }),
             }
             .into_owned();
@@ -1233,10 +1286,20 @@ mod tests {
         Live::absorb(&mut state, &turn[4]); // prose
         assert!(working(&state, 0)[0].contains("正在回复"));
         Live::absorb(&mut state, &turn[5]); // two calls out
-        assert!(working(&state, 0)[0].contains("正在运行 2 个工具"));
-        Live::absorb(&mut state, &turn[7]); // one result back
-        assert!(working(&state, 0)[0].contains("正在运行 1 个工具"));
-        Live::absorb(&mut state, &turn[8]); // the last one back
+        assert!(working(&state, 0)[0].contains("待完成 2 个工具"));
+        Live::absorb(
+            &mut state,
+            &SessionEvent::ToolExecutionFinished {
+                turn: 1,
+                round: 1,
+                call_id: "c2".into(),
+                is_error: true,
+            },
+        );
+        assert!(working(&state, 0)[0].contains("待完成 1 个工具"));
+        Live::absorb(&mut state, &turn[8]); // the same call's durable result
+        assert!(working(&state, 0)[0].contains("待完成 1 个工具"));
+        Live::absorb(&mut state, &turn[7]); // the last one back
         assert!(
             working(&state, 0)[0].contains("正在等待模型"),
             "with the results in, what it waits on is the model"

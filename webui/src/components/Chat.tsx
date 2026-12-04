@@ -9,7 +9,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, taskSpecs } from '../api';
+import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
@@ -2005,6 +2005,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     if (e.type === 'reasoning_effort') {
       if (providerRef.current === e.provider) {
         setReasoningEffort({ provider: e.provider, effort: e.effort });
+        if (e.transition) {
+          pushCommandNotice(t(e.transition.next_turn ? 'effort.nextTurn' : 'effort.nextRequest', {
+            previous: e.transition.previous ?? t('effort.default'),
+            effort: e.effort ?? t('effort.default'),
+          }));
+        }
       }
       return;
     }
@@ -2612,6 +2618,49 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         void deliver(text, [], modeState.confirmedMode);
       },
       execServerCommand: async (command, arg) => {
+        if (command === 'goal') {
+          if (!arg || ['help', '?', '-h', '--help'].includes(arg)) {
+            pushCommandNotice(t('cmd.goal.usage'));
+            return;
+          }
+          if (!sync || !sessionId || sessionId !== liveSessionIdRef.current) {
+            pushCommandNotice(t('cmd.goal.requiresSync'));
+            return;
+          }
+          const goal = goalProgress && ['pursuing', 'paused', 'paused_at_cap'].includes(goalProgress.phase)
+            ? goalProgress : null;
+          if (['status', 'state', 'progress', '状态'].includes(arg)) {
+            pushCommandNotice(goal?.condition ? t('cmd.goal.current', { condition: goal.condition }) : t('cmd.goal.none'));
+            return;
+          }
+          if (['recheck', 'report', 'questions', '__app_arm'].includes(arg) || /^answer(?:\s|$)/.test(arg)) {
+            pushCommandNotice(t('cmd.goal.usage'));
+            return;
+          }
+          const action = arg === 'pause' ? 'pause'
+            : ['stop', 'off', 'clear', 'cancel', 'reset', 'none'].includes(arg) ? 'remove' : null;
+          const generation = sessionGenerationRef.current;
+          try {
+            if (action) {
+              if (!goal?.control_id) {
+                pushCommandNotice(t('cmd.goal.none'));
+                return;
+              }
+              await postLiveGoalAction(sessionId, goal.control_id, action);
+            } else {
+              if (busyRef.current) {
+                pushCommandNotice(t('cmd.session.busy'));
+                return;
+              }
+              await postLiveGoalStart(sessionId, arg);
+            }
+          } catch (error) {
+            if (generation === sessionGenerationRef.current) {
+              pushCommandNotice(t('cmd.goal.failed', { msg: error instanceof Error ? error.message : String(error) }));
+            }
+          }
+          return;
+        }
         if (command === 'fork') {
           if (arg.trim()) { pushCommandNotice('Usage: /fork'); return; }
           try { if (!onForkSession) throw new Error(t('cmd.fork.unavailable')); await onForkSession(); } catch (error) { pushCommandNotice(String(error)); }
@@ -2758,7 +2807,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       t,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, cwd, activeSession, provider, messages.length],
+    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
   // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
@@ -3387,9 +3436,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const images = pendingImages;
     if (!text && images.length === 0) return;
 
-    // 斜杠命令拦截：命中已知命令则执行且不作为聊天发送。带图时不拦截（命令不处理图片）。
+    const parsed = parseSlashCommand(text);
+    if (images.length > 0 && parsed?.name === 'goal') {
+      pushCommandNotice(t('cmd.goal.noImages'));
+      return;
+    }
+    // 斜杠命令拦截：命中已知命令则执行且不作为聊天发送。带图时不拦截其他命令。
     if (images.length === 0) {
-      const parsed = parseSlashCommand(text);
       if (parsed && slashCommandMap.has(parsed.name)) {
         // Preserve the existing command gate: this fix only makes ordinary
         // prompts queueable while a turn is active.
@@ -4425,7 +4478,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             onChange={(m) => switchMode(m)}
           />
           <ModelSelector
-            busy={busy || Boolean(modeState.pendingMode)}
+            effortBlocked={(!sync && busy) || Boolean(modeState.pendingMode)}
             onError={pushCommandNotice}
             value={provider}
             runtime={sync || busy ? runtimeModel : null}

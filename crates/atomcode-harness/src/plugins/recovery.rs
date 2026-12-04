@@ -536,7 +536,20 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                     self.anchor(req, through, &response);
                     return Ok(response);
                 }
-                Err(error) if error.context_overflow => {
+                // A bare 400 after the resend `llm-retry` already gave it: the
+                // likeliest cause left is a window the gateway would not name.
+                Err(mut error)
+                    if error.context_overflow
+                        || (error.is_empty_bad_request() && req.empty_bad_requests > 0) =>
+                {
+                    if !error.context_overflow {
+                        tracing::info!(
+                            turn = req.turn,
+                            round = req.round,
+                            "empty HTTP 400 after a resend; compacting as for a context overflow"
+                        );
+                        error.context_overflow = true;
+                    }
                     self.forget_anchor();
                     if attempt < self.max_attempts {
                         if let Err(why) =
