@@ -1390,10 +1390,18 @@ export async function postLiveMessage(
   };
 }
 
-export async function postLiveStop(): Promise<void> {
+/**
+ * Stop the turn this tab is watching.
+ *
+ * The session is named so the daemon stops **this** session's turn: with more
+ * than one session live, "the current one" is whichever the daemon last served,
+ * and stopping that would cancel another window's work.
+ */
+export async function postLiveStop(sessionId?: string | null): Promise<void> {
   const resp = await apiFetch('/live/stop', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
@@ -1421,10 +1429,11 @@ export async function postLiveGoalAction(sessionId: string, controlId: string, a
 
 /** Sync-mode manual compaction: dispatch a compaction against the shared live
  *  runtime. `accepted:false` means no live runtime is bound (nothing to compact). */
-export async function postLiveCompact(): Promise<{ accepted: boolean }> {
+export async function postLiveCompact(sessionId?: string): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/compact', {
     method: 'POST',
     headers: authHeaders(),
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   return { accepted: body.accepted === true };
@@ -1586,11 +1595,18 @@ export async function postLivePermission(
   toolName?: string,
   callId?: string,
   approvalId?: string,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/permission', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ decision, tool_name: toolName, call_id: callId, approval_id: approvalId }),
+    body: JSON.stringify({
+      decision,
+      tool_name: toolName,
+      call_id: callId,
+      approval_id: approvalId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   return readJson(resp);
 }
@@ -1643,11 +1659,12 @@ export type UserInputAnswer =
 
 export async function postLiveUserInput(
   body: UserInputAnswer,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
+    body: JSON.stringify(sessionId ? { ...body, session_id: sessionId } : body),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {
@@ -1703,7 +1720,7 @@ export function postUserInputAnswer(
     }
     return postChatUserInput(req.session_id, body);
   }
-  return postLiveUserInput(body);
+  return postLiveUserInput(body, req.session_id);
 }
 
 // --- Git panel (source control) ---

@@ -3667,7 +3667,28 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           pushCommandNotice(t('chat.detachedStopped'));
         }
       } else if (sync) {
-        await postLiveStop();
+        // Named, so the daemon stops **this** session's turn: with more than one
+        // session live, stopping "the current one" would cancel another
+        // window's work.
+        //
+        // The session is the one the **live stream** belongs to, not the one
+        // the canvas shows: a person can be reading another session's history
+        // while a turn runs here, and stopping the one they are reading would
+        // leave the running turn alone.
+        //
+        // So there is no fallback: the live stream's own session is the only
+        // one that can be named. `activeIdRef` follows the canvas, and the
+        // canvas may be showing another session's history entirely.
+        //
+        // The button is only on screen when there is a session to name (see
+        // `canStop`), so this is the one case that cannot happen — and if it
+        // somehow does, the daemon is told rather than the turn left running.
+        const stopId = liveSessionIdRef.current;
+        if (!stopId) {
+          pushCommandNotice(t('chat.sessionUnknownToStop'));
+          return;
+        }
+        await postLiveStop(stopId);
       }
     } catch (error) {
       if (!stillCurrent()) return;
@@ -4394,7 +4415,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
-  const canStop = busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery);
+  //
+  // In sync mode the stop has to name a session: the daemon stops **that**
+  // session's turn, and with more than one session live an unnamed stop would
+  // stop whichever the daemon served last — another window's. So while the
+  // session is still unknown, there is no stop button to press: offering one
+  // that cannot say what it would stop is worse than offering none.
+  const stopSessionId = liveSessionIdRef.current;
+  const canStop = (sync
+    ? Boolean(stopSessionId)
+    : true) &&
+    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()
@@ -4719,7 +4750,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       key={`live:${livePending.approval_id}`}
       req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, project_rule: livePending.project_rule }}
       onDone={() => setLivePending((cur) => resolvePendingAfterDecision(cur, livePending.call_id, livePending.approval_id))}
-      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id); return result.accepted; }}
+      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current); return result.accepted; }}
     />
   );
 
