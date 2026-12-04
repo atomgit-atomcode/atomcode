@@ -2003,6 +2003,8 @@ impl crate::seams::ToolDriver for HandleToolDriver {
         }
         let asker = self.asker.clone();
         let id = call_id.to_string();
+        let edit_asker = asker.clone();
+        let edit_id = id.clone();
         atomcode_kernel::tool::ProgressSink::with_source_id(
             call_id.to_string(),
             Arc::new(move |message| {
@@ -2012,6 +2014,12 @@ impl crate::seams::ToolDriver for HandleToolDriver {
                 });
             }),
         )
+        .with_file_edits(Arc::new(move |edit| {
+            edit_asker.emit(AgentEvent::ToolFileEdited {
+                call_id: edit_id.clone(),
+                edit,
+            });
+        }))
     }
 
     fn requester(&self, session: &str) -> Option<atomcode_kernel::request::Requester> {

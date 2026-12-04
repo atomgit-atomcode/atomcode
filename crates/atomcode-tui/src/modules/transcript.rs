@@ -223,7 +223,8 @@ impl Producer for Transcript {
         let Some((id, block)) = open.calls.get_mut(call_id) else {
             return false;
         };
-        if block.progress.as_deref() == Some(message) {
+        if !matches!(block.outcome, Outcome::Pending) || block.progress.as_deref() == Some(message)
+        {
             return false;
         }
         block.progress = Some(message.to_owned());
@@ -551,6 +552,20 @@ impl Producer for Transcript {
                         out.emit(at, Arc::new(ModelSaid(text.clone())));
                     }
                     None => {}
+                }
+            }
+
+            SessionEvent::ToolExecutionFinished {
+                call_id, is_error, ..
+            } => {
+                if let Some((id, block)) = open.calls.get_mut(call_id) {
+                    let outcome = if *is_error {
+                        Outcome::Failed(String::new())
+                    } else {
+                        Outcome::Ok(String::new())
+                    };
+                    *block = block.with(outcome);
+                    out.amend(*id, Arc::new(block.clone()));
                 }
             }
 
@@ -1236,6 +1251,59 @@ mod tests {
             t.absorb(&conformance::logged(i, f), &mut w);
         }
         s
+    }
+
+    #[test]
+    fn a_finished_call_changes_its_marker_before_the_batch_returns() {
+        let mut facts = vec![
+            SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 1,
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: ["slow", "fast"]
+                    .into_iter()
+                    .map(|name| atomcode_kernel::tool::ToolCall {
+                        id: name.into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    })
+                    .collect(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            },
+            SessionEvent::ToolExecutionFinished {
+                turn: 1,
+                round: 1,
+                call_id: "fast".into(),
+                is_error: false,
+            },
+        ];
+        let tool_text = |facts: &[SessionEvent]| {
+            let ctx = crate::block::RenderCtx::bare(80);
+            fold(facts)
+                .slots()
+                .iter()
+                .filter_map(|slot| slot.block().content.as_tool_call())
+                .map(|tool| crate::block::Content::reading_text(tool, &ctx))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pending = tool_text(&facts);
+        assert!(pending.contains("⋯ slow"), "{pending}");
+        assert!(pending.contains("✓ fast"), "{pending}");
+
+        facts.push(SessionEvent::ToolResultLogged {
+            turn: 1,
+            round: 1,
+            call_id: "fast".into(),
+            content: "result from the fast tool".into(),
+            is_error: false,
+            images: Vec::new(),
+        });
+        let settled = tool_text(&facts);
+        assert_eq!(settled.matches("✓ fast").count(), 1, "{settled}");
+        assert!(settled.contains("result from the fast tool"), "{settled}");
     }
 
     #[test]

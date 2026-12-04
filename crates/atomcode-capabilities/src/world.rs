@@ -285,6 +285,13 @@ pub struct SearchResult {
 
 // ---- the filesystem seam -------------------------------------------------
 
+/// Previous state observed by the same operation that wrote the new text.
+pub enum PreviousText {
+    Created,
+    Replaced(String),
+    Unavailable,
+}
+
 /// One execution world's view of files.
 ///
 /// Paths arriving here are model-supplied. **Containment is the world's job**,
@@ -504,6 +511,18 @@ pub trait FileSystem: Send + Sync {
 
     async fn write_text(&self, path: &Path, content: &str) -> Result<(), FsError> {
         self.write_bytes(path, content.as_bytes()).await
+    }
+
+    /// Write text, retaining at most `max_previous_bytes` of complete previous text
+    /// for display where supported. Writes that cannot capture it still proceed.
+    async fn write_text_with_previous(
+        &self,
+        path: &Path,
+        content: &str,
+        _max_previous_bytes: usize,
+    ) -> Result<PreviousText, FsError> {
+        self.write_text(path, content).await?;
+        Ok(PreviousText::Unavailable)
     }
 
     /// Replace the single occurrence of `old` with `new`.
@@ -929,6 +948,17 @@ pub trait Process: Send + Sync {
         limit: Option<std::time::Duration>,
         cap: Option<usize>,
     ) -> Result<Option<CappedCollected>, String> {
+        self.collect_within_capped_observing(limit, cap, None).await
+    }
+
+    /// The same collection lifecycle, with a synchronous observer for chunks
+    /// consumed during execution and the post-exit drain.
+    async fn collect_within_capped_observing(
+        &self,
+        limit: Option<std::time::Duration>,
+        cap: Option<usize>,
+        mut observe: Option<&mut (dyn for<'a> FnMut(&'a Chunk) + Send)>,
+    ) -> Result<Option<CappedCollected>, String> {
         let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
         let running_out = || async move {
             match deadline {
@@ -938,9 +968,14 @@ pub trait Process: Send + Sync {
         };
         let mut stdout = Retained::new(cap);
         let mut stderr = Retained::new(cap);
-        let mut take = |chunk: Chunk| match chunk {
-            Chunk::Stdout(bytes) => stdout.push(&bytes),
-            Chunk::Stderr(bytes) => stderr.push(&bytes),
+        let mut take = |chunk: Chunk| {
+            if let Some(observe) = observe.as_mut() {
+                observe(&chunk);
+            }
+            match chunk {
+                Chunk::Stdout(bytes) => stdout.push(&bytes),
+                Chunk::Stderr(bytes) => stderr.push(&bytes),
+            }
         };
         let exit = loop {
             tokio::select! {
@@ -1461,6 +1496,73 @@ impl FileSystem for LocalFs {
                 .map_err(FsError::io)?;
         }
         tokio::fs::write(&path, bytes).await.map_err(FsError::io)
+    }
+
+    async fn write_text_with_previous(
+        &self,
+        path: &Path,
+        content: &str,
+        max_previous_bytes: usize,
+    ) -> Result<PreviousText, FsError> {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+        let target = self.resolve_write(path)?;
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(FsError::io)?;
+        }
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .await
+        {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes())
+                    .await
+                    .map_err(FsError::io)?;
+                file.flush().await.map_err(FsError::io)?;
+                return Ok(PreviousText::Created);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(FsError::io(e)),
+        }
+        let previous = async {
+            self.resolve(path).ok()?;
+            let meta = tokio::fs::symlink_metadata(&target).await.ok()?;
+            if !meta.is_file() || meta.len() > max_previous_bytes as u64 {
+                return None;
+            }
+            let mut file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&target)
+                .await
+                .ok()?;
+            let before = read_up_to(&mut file, max_previous_bytes.saturating_add(1))
+                .await
+                .ok()?;
+            if before.len() > max_previous_bytes || before.contains(&0) {
+                return None;
+            }
+            Some((file, String::from_utf8(before).ok()?))
+        }
+        .await;
+        if let Some((mut file, before)) = previous {
+            // Use the same descriptor for the captured bytes and the overwrite.
+            file.seek(std::io::SeekFrom::Start(0))
+                .await
+                .map_err(FsError::io)?;
+            file.set_len(0).await.map_err(FsError::io)?;
+            file.write_all(content.as_bytes())
+                .await
+                .map_err(FsError::io)?;
+            file.flush().await.map_err(FsError::io)?;
+            return Ok(PreviousText::Replaced(before));
+        }
+        self.write_text(path, content).await?;
+        Ok(PreviousText::Unavailable)
     }
 
     async fn create_dir_all(&self, path: &Path) -> Result<(), FsError> {

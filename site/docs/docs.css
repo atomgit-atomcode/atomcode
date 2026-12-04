@@ -1,10 +1,11 @@
 /* ==================== AtomCode 文档 · 与官网 v5 同一套设计令牌 ==================== */
 :root{
-  --bg:#050605;--bg2:#0a0c0a;--bg3:#111411;--bg4:#161a16;
+  --bg:#0f120f;--bg2:#141814;--bg3:#1a1f1a;--bg4:#20261f;
   --ink:#eceee8;--fg2:#a8aea4;--fg3:#6b7268;--fg4:#3d433b;
   --line:rgba(236,238,232,.075);--line2:rgba(236,238,232,.14);--line3:rgba(236,238,232,.24);
   --ph:#c6f24e;--ph2:#3fae5f;--phs:rgba(198,242,78,.1);
   --info:#5aa9ea;--warn:#f2c46d;--tip:#c6f24e;--err:#ff7a6b;
+  --k-blue:#23aeff;--k-green:#83c43e;--k-pink:#e14680;   /* 首屏 3D 键帽三色 */
   --code-bg:#0b0d0b;
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --sans:Inter,-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
@@ -19,6 +20,7 @@ html.light{
   --line:rgba(16,19,15,.08);--line2:rgba(16,19,15,.14);--line3:rgba(16,19,15,.24);
   --ph:#4c7a00;--ph2:#2f8f4e;--phs:rgba(110,160,0,.1);
   --info:#1f6fb8;--warn:#a86a00;--tip:#4c7a00;--err:#c23b2b;
+  --k-blue:#0a6fb3;--k-green:#47801a;--k-pink:#c02a62;
   --code-bg:#f1f3ec;color-scheme:light;
 }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -54,11 +56,14 @@ kbd{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 
 .sg+.sg{margin-top:22px}
 .sg-t{padding:0 10px 8px;font:500 11px var(--mono);color:var(--fg3);letter-spacing:.08em;text-transform:uppercase}
 .sl{position:relative;display:flex;align-items:center;gap:10px;min-height:34px;padding:0 10px;border-radius:7px;font-size:14px;color:var(--fg2);transition:background .2s,color .2s}
-.sl i{flex:none;display:grid;place-items:center;width:24px;height:20px;border-radius:4px;border:1px solid var(--line2);font:700 9.5px var(--mono);font-style:normal;color:var(--fg3);transition:.2s}
+.sg{--sc:var(--ph)}
+/* 元素格：与官网左侧导航同一套样式，分组取主色 / 键帽三色 */
+.sl i{flex:none;display:grid;place-items:center;width:26px;height:24px;border-radius:6px;border:1px solid color-mix(in srgb,var(--sc) 38%,transparent);background:color-mix(in srgb,var(--sc) 8%,transparent);font:700 10px var(--mono);font-style:normal;color:var(--sc);transition:transform .3s var(--spring),background .2s,color .2s,box-shadow .2s}
 .sl:hover{background:var(--bg3);color:var(--ink)}
-.sl.on{background:var(--phs);color:var(--ink)}
-.sl.on i{border-color:var(--ph);color:var(--ph);box-shadow:0 0 12px color-mix(in srgb,var(--ph) 35%,transparent)}
-.sl.on::before{content:"";position:absolute;left:-20px;top:8px;bottom:8px;width:2px;background:var(--ph);box-shadow:0 0 10px var(--ph)}
+.sl:hover i{transform:rotate(-5deg);box-shadow:0 0 12px color-mix(in srgb,var(--sc) 30%,transparent)}
+.sl.on{background:color-mix(in srgb,var(--sc) 9%,transparent);color:var(--ink)}
+.sl.on i{border-color:var(--sc);background:var(--sc);color:var(--bg);box-shadow:0 0 14px color-mix(in srgb,var(--sc) 40%,transparent)}
+.sl.on::before{content:"";position:absolute;left:-20px;top:8px;bottom:8px;width:2px;background:var(--sc);box-shadow:0 0 10px var(--sc)}
 .ds-bg{display:none}
 
 /* ==================== 正文 ==================== */
@@ -111,7 +116,11 @@ kbd{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 
 /* 首页 Hero 与导览卡片（元素格风格） */
 .doc-hero{position:relative;padding:34px 30px 30px;border:1px solid var(--line2);border-radius:18px;background:var(--bg2);overflow:hidden;isolation:isolate}
 .doc-hero::before{content:"";position:absolute;right:-80px;top:-120px;width:380px;height:380px;border-radius:50%;background:radial-gradient(circle,var(--ph),var(--ph2) 40%,transparent 70%);filter:blur(70px);opacity:.25;z-index:-1}
-.doc-hero::after{content:"Ac";position:absolute;right:26px;top:18px;z-index:-1;opacity:.6;font:700 120px/1 var(--mono);letter-spacing:-.08em;color:transparent;-webkit-text-stroke:1px color-mix(in srgb,var(--ph) 35%,transparent)}
+/* 主视觉：首屏 3D 控制台的静态渲染（深浅各一张） */
+.doc-hero{padding-right:clamp(30px,30%,250px)}
+.doc-hero::after{content:"";position:absolute;right:-6px;top:50%;width:min(36%,250px);aspect-ratio:400/408;transform:translateY(-50%) rotate(-3deg);z-index:-1;background:url(../assets/hero/console-dark-sm.webp) center/contain no-repeat;filter:drop-shadow(0 18px 30px rgba(0,0,0,.35))}
+html.light .doc-hero::after{background-image:url(../assets/hero/console-light-sm.webp);filter:drop-shadow(0 14px 24px rgba(16,19,15,.12))}
+@media (max-width:640px){.doc-hero{padding-right:30px}.doc-hero::after{top:-14px;right:-30px;width:150px;transform:rotate(-6deg);opacity:.22}}
 .doc-hero .eyebrow{display:flex;align-items:center;gap:10px;font:12px var(--mono);color:var(--fg2);margin-bottom:16px}
 .doc-hero .dot{width:7px;height:7px;border-radius:50%;background:var(--ph);box-shadow:0 0 10px var(--ph)}
 .doc-hero h1{margin:0}

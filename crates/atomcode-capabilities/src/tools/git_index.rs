@@ -6,7 +6,7 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git).";
+const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,7 +479,9 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
         .filter_map(|i| root.named_child(i))
         .filter(|n| n.kind() != "comment")
         .collect();
-    let standalone = calls.len() == 1 && nodes.len() == 1 && simple_command(nodes[0]);
+    let standalone = nodes.len() == 1
+        && ((calls.len() == 1 && simple_command(nodes[0]))
+            || (calls.len() == 2 && trimmed_output(nodes[0], source)));
     // `git add <explicit paths> && git diff --cached --stat` is the shape a model reaches
     // for after staging. The inspections cannot move the index, so the review of the add
     // still describes exactly what the chain leaves staged. A commit stays standalone:
@@ -513,6 +515,52 @@ fn simple_command(node: tree_sitter::Node) -> bool {
                     "command_name" | "word" | "raw_string" | "string" | "concatenation" | "number"
                 )
             })
+}
+
+/// `<one command> [2>&1] | tail|head [-N | -n N]`. The filter only shortens what
+/// the one command prints, so a review of that command still covers the call.
+/// Models reach for this on every commit; refusing it cost a round per repository.
+fn trimmed_output(node: tree_sitter::Node, source: &str) -> bool {
+    let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or_default();
+    if node.kind() != "pipeline" {
+        return false;
+    }
+    let parts: Vec<_> = (0..node.child_count() as u32)
+        .filter_map(|i| node.child(i))
+        .collect();
+    let [first, pipe, filter] = parts.as_slice() else {
+        return false;
+    };
+    if pipe.kind() != "|" {
+        return false;
+    }
+    let first_ok = simple_command(*first)
+        || (first.kind() == "redirected_statement"
+            && first
+                .child_by_field_name("body")
+                .is_some_and(simple_command)
+            && first.named_child_count() == 2
+            && first
+                .child_by_field_name("redirect")
+                .is_some_and(|r| r.kind() == "file_redirect" && text(r) == "2>&1"));
+    if !first_ok || !simple_command(*filter) {
+        return false;
+    }
+    let words: Vec<_> = (0..filter.named_child_count() as u32)
+        .filter_map(|i| filter.named_child(i))
+        .map(text)
+        .collect();
+    let count = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(words.first().copied(), Some("tail" | "head"))
+        && match &words[1..] {
+            [] => true,
+            [n] => n
+                .strip_prefix("-n")
+                .or_else(|| n.strip_prefix('-'))
+                .is_some_and(count),
+            [flag, n] => *flag == "-n" && count(n),
+            _ => false,
+        }
 }
 
 /// Simple commands joined only by `&&` — no `;`, `||`, pipes, background jobs or subshells.
@@ -618,6 +666,13 @@ async fn probe(
             }
         }
         let exit = process.wait().await?;
+        // Git uses 129 for usage errors, including options unknown to older versions.
+        if exit.code == Some(129) && args.first().is_some_and(|arg| arg == "diff") {
+            return Err("Git rejected the staged diff inspection options. If your Git does not \
+                        support --ita-invisible-in-index, upgrade Git in this execution environment. \
+                        No staging or commit was executed."
+                .into());
+        }
         if !exit.success() && !(allow_missing && exit.code == Some(1)) {
             return Err("Git index inspection failed; no staging or commit was executed".into());
         }
@@ -651,7 +706,7 @@ fn preview_path(path: &str) -> String {
     serde_json::to_string(&short).unwrap_or_default()
 }
 
-/// Snapshot the exact staged blob IDs/modes, HEAD, and (for bulk staging) the
+/// Snapshot HEAD, staged paths with their object IDs/modes, and (for bulk staging) the
 /// candidate path list. No index mutation, refresh, diff contents or Git hooks.
 pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Option<Review>, String> {
     let mut broad = matches!(plan.operation, Operation::Commit);
@@ -755,7 +810,7 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
         true,
     )
     .await?;
-    let index = probe(
+    let staged_diff = probe(
         shell,
         plan,
         cwd,
@@ -770,27 +825,23 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
             "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
+            "--ita-invisible-in-index",
         ]),
         false,
     )
     .await?;
     let mut snapshot = inspected_git_dir;
     snapshot.extend(head);
-    snapshot.extend(
-        probe(
-            shell,
-            plan,
-            cwd,
-            &args(&["ls-files", "--stage", "-z"]),
-            false,
-        )
-        .await?,
-    );
+    // HEAD and the raw staged diff identify the proposed tree without listing
+    // unchanged index entries. Use the whole diff, including paths omitted from the summary.
     snapshot.push(0);
-    snapshot.extend(&index);
-    let fields: Vec<_> = index.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    snapshot.extend(&staged_diff);
+    let fields: Vec<_> = staged_diff
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
     if fields.len() % 2 != 0 {
-        return Err("Unsupported Git index listing".into());
+        return Err("Unsupported Git staged diff format".into());
     }
     let mut lines = Vec::new();
     let mut count = 0usize;
@@ -902,6 +953,44 @@ mod tests {
         ] {
             assert!(classify(command).is_err(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_reviewed_command_may_have_its_output_trimmed() {
+        // Refused before, once per repository, in a 100-repository session.
+        for command in [
+            "git -C repo commit -F /tmp/msg.txt 2>&1 | tail -2",
+            "git commit -m fix | tail",
+            "git commit -m fix | head -n 3",
+            "git commit -m fix 2>&1 | head -n5",
+            "git -C repo add src/a.rs 2>&1 | tail -1",
+        ] {
+            assert!(matches!(classify(command), Ok(Some(_))), "{command}");
+        }
+        for command in [
+            // Anything but a line count can do more than shorten the output.
+            "git commit -m fix | tail -f",
+            "git commit -m fix | tail -c 10",
+            "git commit -m fix | tee log",
+            "git commit -m fix | head -n 3 | tail -1",
+            "git commit -m fix 2>/dev/null | tail -2",
+            "git commit -m fix > out | tail -2",
+            "git commit -m fix |& tail -2",
+            "cd repo && git commit -m fix | tail -2",
+            "git add . && git commit -m fix | tail -2",
+            "git commit -m fix | tail -2; git status",
+            "echo x | git commit -F -",
+        ] {
+            assert!(classify(command).is_err(), "{command}");
+        }
+        // The trimmed command is still reviewed for what it stages.
+        assert!(matches!(
+            classify("git add . 2>&1 | tail -3"),
+            Ok(Some(Plan {
+                operation: Operation::Stage { broad: true, .. },
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -1092,6 +1181,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_staged_change_in_an_index_larger_than_the_probe_limit_is_reviewable() {
+        use std::io::{Seek, Write};
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("changed.txt"), "baseline").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let blob = Command::new("git")
+            .current_dir(root.path())
+            .args(["rev-parse", ":changed.txt"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let padding = "x".repeat(180);
+        let mut entries = tempfile::tempfile().unwrap();
+        for n in 0..10_000 {
+            writeln!(entries, "100644 {}\t{padding}-{n}.txt", blob.trim()).unwrap();
+        }
+        entries.rewind().unwrap();
+        let populated = Command::new("git")
+            .current_dir(root.path())
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::from(entries))
+            .output()
+            .unwrap();
+        assert!(populated.status.success(), "{:?}", populated.stderr);
+        git(
+            root.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                "baseline",
+            ],
+        );
+        std::fs::write(root.path().join("changed.txt"), "updated").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let listing = Command::new("git")
+            .current_dir(root.path())
+            .args(["ls-files", "--stage", "-z"])
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(listing.stdout.len() > LIMIT);
+
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let review = inspect(&crate::world::LocalShell, &plan, root.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            review.summary.contains("1 staged entries"),
+            "{}",
+            review.summary
+        );
+        assert!(
+            review.summary.ends_with("M \"changed.txt\""),
+            "{}",
+            review.summary
+        );
+    }
+
+    #[tokio::test]
     async fn actual_index_is_read_only_and_blob_changes_invalidate_review() {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q"]);
@@ -1172,6 +1332,7 @@ mod probe_tests {
     };
     struct FakeProcess {
         oversized: bool,
+        exit_code: Option<i32>,
         killed: AtomicBool,
     }
     #[async_trait]
@@ -1179,12 +1340,20 @@ mod probe_tests {
         async fn next_chunk(&self) -> Option<Chunk> {
             if self.oversized {
                 Some(Chunk::Stdout(vec![b'x'; LIMIT + 1]))
+            } else if self.exit_code.is_some() {
+                None
             } else {
                 std::future::pending().await
             }
         }
         async fn wait(&self) -> Result<Exit, String> {
-            std::future::pending().await
+            match self.exit_code {
+                Some(code) => Ok(Exit {
+                    code: Some(code),
+                    signal: None,
+                }),
+                None => std::future::pending().await,
+            }
         }
         async fn kill(&self) {
             self.killed.store(true, Ordering::SeqCst);
@@ -1236,10 +1405,30 @@ mod probe_tests {
         }
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn staged_diff_usage_error_suggests_upgrading_git() {
+        let shell = FakeShell(Arc::new(FakeProcess {
+            oversized: false,
+            exit_code: Some(129),
+            killed: AtomicBool::new(false),
+        }));
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let error = probe(
+            &shell,
+            &plan,
+            Path::new("/remote/repo"),
+            &args(&["diff", "--cached", "--ita-invisible-in-index"]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("upgrade Git"), "{error}");
+    }
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn remote_inspection_times_out_and_kills_without_local_fallback() {
         for oversized in [false, true] {
             let process = Arc::new(FakeProcess {
                 oversized,
+                exit_code: None,
                 killed: AtomicBool::new(false),
             });
             let plan = classify("git commit -m fix").unwrap().unwrap();

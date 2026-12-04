@@ -9,8 +9,10 @@
 //! frontmatter a second way; the checks below only inspect the parsed
 //! [`Skill`] and the source text around it.
 
-use super::registry::{FailedAsset, LoadFailure, SkillRegistry, SkillRoots};
-use super::skill::{find_frontmatter_close, parse_skill_dir, parse_skill_file, Skill};
+use super::registry::{
+    EntryKind, FailedAsset, LoadFailure, SkillRegistry, SkillRoots, TemplateDirectory,
+};
+use super::skill::{allowed_tools_with_lines, find_frontmatter_close};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,7 @@ pub struct SkillCheckFinding {
 pub struct SkillCheckReport {
     /// Assets the walk or the explicit path list considered.
     pub checked: usize,
-    /// Assets the loader accepted.
+    /// Definitions in effect after applying source precedence.
     pub loaded: usize,
     pub findings: Vec<SkillCheckFinding>,
 }
@@ -70,12 +72,6 @@ impl SkillCheckReport {
         self.findings.push(finding);
     }
 
-    fn merge(&mut self, other: SkillCheckReport) {
-        self.checked += other.checked;
-        self.loaded += other.loaded;
-        self.findings.extend(other.findings);
-    }
-
     /// Deterministic order: errors first, then warnings; path and line inside
     /// each group.
     pub fn sort(&mut self) {
@@ -88,6 +84,7 @@ impl SkillCheckReport {
                 .cmp(&severity(b))
                 .then_with(|| a.path.cmp(&b.path))
                 .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.code.cmp(b.code))
                 .then_with(|| a.message.cmp(&b.message))
         });
     }
@@ -105,42 +102,59 @@ pub fn check_standard_dirs(roots: SkillRoots<'_>) -> SkillCheckReport {
 /// Check roots the caller named. A missing root is a finding: the caller asked
 /// for it, so silence would hide a typo.
 pub fn check_explicit_dirs(dirs: &[PathBuf]) -> SkillCheckReport {
-    let mut report = SkillCheckReport::default();
-    let mut existing = Vec::new();
-    for dir in dirs {
-        if dir.is_dir() {
-            existing.push(dir.clone());
-        } else {
-            report.push(SkillCheckFinding {
-                path: dir.clone(),
-                line: None,
-                severity: CheckSeverity::Error,
-                code: "name",
-                message: "skill directory does not exist".into(),
-            });
-        }
-    }
-    report.merge(check_dirs(&existing));
-    report.sort();
-    report
+    check_sources(dirs, dirs, &[])
 }
 
 /// Check roots without reporting missing implicit directories.
 pub fn check_dirs(dirs: &[PathBuf]) -> SkillCheckReport {
-    check_registry(dirs)
+    check_sources(dirs, &[], &[])
 }
 
-fn check_registry(dirs: &[PathBuf]) -> SkillCheckReport {
-    let registry = SkillRegistry::load(dirs);
+/// Check the ordered runtime roots and the host's installed plugin roots.
+pub fn check_sources(
+    dirs: &[PathBuf],
+    explicit: &[PathBuf],
+    plugins: &[TemplateDirectory],
+) -> SkillCheckReport {
     let mut report = SkillCheckReport::default();
+    let valid = dirs
+        .iter()
+        .filter(|dir| {
+            if !explicit.contains(dir) {
+                return true;
+            }
+            match std::fs::read_dir(dir) {
+                Ok(_) => true,
+                Err(error) => {
+                    report.push(SkillCheckFinding {
+                        path: (*dir).clone(),
+                        line: None,
+                        severity: CheckSeverity::Error,
+                        code: "config",
+                        message: format!("cannot read configured skill directory: {error}"),
+                    });
+                    false
+                }
+            }
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let registry = SkillRegistry::load(&valid);
+    for (dir, namespace, kind) in plugins {
+        registry.load_template_dir(dir, Some(namespace), *kind);
+    }
+    check_registry(&registry, report)
+}
 
+fn check_registry(registry: &SkillRegistry, mut report: SkillCheckReport) -> SkillCheckReport {
     let failed = registry.failed();
     let failed_keys: BTreeSet<(PathBuf, String)> = failed
         .iter()
         .map(|asset| (asset.path.clone(), asset.reason.clone()))
         .collect();
-    report.checked += registry.discovered().len();
-    report.loaded += registry.all().len() + registry.slash_commands().len();
+    let discovered = registry.discovered();
+    report.checked = discovered.len() + failed.len();
+    report.loaded = registry.all().len() + registry.slash_commands().len();
 
     for FailedAsset {
         path,
@@ -150,6 +164,11 @@ fn check_registry(dirs: &[PathBuf]) -> SkillCheckReport {
         ..
     } in failed
     {
+        if failure == LoadFailure::Rejected {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                check_frontmatter_shape(&path, &content, &mut report);
+            }
+        }
         let (code, message) = match failure {
             LoadFailure::Rejected => ("parse", reason),
             LoadFailure::BrokenLink => ("parse", format!("symlink target is missing: {reason}")),
@@ -183,161 +202,60 @@ fn check_registry(dirs: &[PathBuf]) -> SkillCheckReport {
         });
     }
 
-    for skill in registry.all().into_iter().chain(registry.slash_commands()) {
-        check_loaded_skill(&skill, &mut report);
+    for asset in discovered {
+        let content = match std::fs::read_to_string(&asset.path) {
+            Ok(content) => content,
+            Err(error) => {
+                report.push(SkillCheckFinding {
+                    path: asset.path,
+                    line: None,
+                    severity: CheckSeverity::Error,
+                    code: "parse",
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        check_frontmatter_shape(&asset.path, &content, &mut report);
+        if asset.entry == EntryKind::SkillDir {
+            check_resources(&asset.path, &asset.asset, &content, &mut report);
+        }
+        check_allowed_tools(&asset.path, &content, &mut report);
     }
-
     report.sort();
+    report.findings.dedup();
     report
 }
 
-/// Check each path the person named. A path may be a skill file, a directory
-/// skill (`<dir>/SKILL.md`), or a directory that contains skills.
+/// Check each named file, skill bundle, or discovery root in argument order.
 pub fn check_paths(paths: &[PathBuf]) -> SkillCheckReport {
     let mut report = SkillCheckReport::default();
-    let mut names: Vec<(String, PathBuf)> = Vec::new();
-    let mut roots = Vec::new();
+    let registry = SkillRegistry::new();
     for path in paths {
-        if path.is_file() {
-            report.merge(check_file(path));
-        } else if path.is_dir() && path.join("SKILL.md").is_file() {
-            report.merge(check_skill_dir(path));
-        } else if path.is_dir() {
-            roots.push(path.clone());
-            continue;
-        } else {
+        if let Err(error) =
+            std::path::absolute(path).and_then(|path| registry.load_check_path(&path))
+        {
             report.push(SkillCheckFinding {
                 path: path.clone(),
                 line: None,
                 severity: CheckSeverity::Error,
                 code: "name",
-                message: "path does not exist".into(),
-            });
-            continue;
-        }
-        // Names of the assets that loaded, for a duplicate check across the
-        // paths given on this command line.
-        for skill in loaded_from_path(path) {
-            names.push((skill.name, skill.source_path));
-        }
-    }
-    if !roots.is_empty() {
-        report.merge(check_explicit_dirs(&roots));
-    }
-    for (index, (name, path)) in names.iter().enumerate() {
-        if let Some((_, first)) = names[..index]
-            .iter()
-            .find(|(earlier, other)| earlier == name && other != path)
-        {
-            report.push(SkillCheckFinding {
-                path: path.clone(),
-                line: None,
-                severity: CheckSeverity::Warning,
-                code: "override",
-                message: format!(
-                    "name `{name}` is also defined by {}; the later source wins",
-                    first.display()
-                ),
+                message: if error.kind() == std::io::ErrorKind::NotFound {
+                    "path does not exist".into()
+                } else {
+                    error.to_string()
+                },
             });
         }
     }
-    report.sort();
-    report
-}
-
-/// Re-parse one input path only to learn which names it registered. The check
-/// above already did the expensive work; this keeps the duplicate rule honest
-/// without a second walk of every root.
-fn loaded_from_path(path: &Path) -> Vec<Skill> {
-    if path.is_file() {
-        return parse_skill_file(path, None)
-            .map(|parsed| vec![parsed.skill])
-            .unwrap_or_default();
-    }
-    if path.is_dir() && path.join("SKILL.md").is_file() {
-        return parse_skill_dir(path, &path.join("SKILL.md"), None)
-            .map(|parsed| vec![parsed.skill])
-            .unwrap_or_default();
-    }
-    Vec::new()
-}
-
-fn check_file(path: &Path) -> SkillCheckReport {
-    let mut report = SkillCheckReport {
-        checked: 1,
-        ..Default::default()
-    };
-    let content = std::fs::read_to_string(path).ok();
-    check_frontmatter_shape(path, content.as_deref(), &mut report);
-    match parse_skill_file(path, None) {
-        Ok(parsed) => {
-            report.loaded = 1;
-            check_loaded_skill_with_content(&parsed.skill, content.as_deref(), &mut report);
-        }
-        Err(error) => report.push(SkillCheckFinding {
-            path: path.to_path_buf(),
-            line: error.line,
-            severity: CheckSeverity::Error,
-            code: "parse",
-            message: error.message,
-        }),
-    }
-    report
-}
-
-fn check_skill_dir(dir: &Path) -> SkillCheckReport {
-    let skill_md = dir.join("SKILL.md");
-    let mut report = SkillCheckReport {
-        checked: 1,
-        ..Default::default()
-    };
-    let content = std::fs::read_to_string(&skill_md).ok();
-    check_frontmatter_shape(&skill_md, content.as_deref(), &mut report);
-    match parse_skill_dir(dir, &skill_md, None) {
-        Ok(parsed) => {
-            report.loaded = 1;
-            check_loaded_skill_with_content(&parsed.skill, content.as_deref(), &mut report);
-        }
-        Err(error) => report.push(SkillCheckFinding {
-            path: skill_md,
-            line: error.line,
-            severity: CheckSeverity::Error,
-            code: "parse",
-            message: error.message,
-        }),
-    }
-    report
-}
-
-fn check_loaded_skill(skill: &Skill, report: &mut SkillCheckReport) {
-    let content = std::fs::read_to_string(&skill.source_path).ok();
-    check_loaded_skill_with_content(skill, content.as_deref(), report);
-}
-
-fn check_loaded_skill_with_content(
-    skill: &Skill,
-    content: Option<&str>,
-    report: &mut SkillCheckReport,
-) {
-    let Some(content) = content else {
-        return;
-    };
-    check_allowed_tools(skill, content, report);
-    check_resources(skill, content, report);
+    check_registry(&registry, report)
 }
 
 /// The `---` opener must have a closer. The rest of the loader deliberately
 /// accepts the whole file as a body, but for a person editing a skill that is
 /// a typo, not a choice.
-fn check_frontmatter_shape(path: &Path, content: Option<&str>, report: &mut SkillCheckReport) {
-    let Some(content) = content else {
-        return;
-    };
-    let after_open = if content.starts_with("---\r\n") {
-        &content[5..]
-    } else if content.starts_with("---\n") {
-        &content[4..]
-    } else {
+fn check_frontmatter_shape(path: &Path, content: &str, report: &mut SkillCheckReport) {
+    let Some(after_open) = frontmatter_after_opener(content) else {
         return;
     };
     if find_frontmatter_close(after_open).is_none() {
@@ -351,21 +269,28 @@ fn check_frontmatter_shape(path: &Path, content: Option<&str>, report: &mut Skil
     }
 }
 
-fn check_allowed_tools(skill: &Skill, content: &str, report: &mut SkillCheckReport) {
-    if skill.allowed_tools.is_empty() {
+fn frontmatter_after_opener(content: &str) -> Option<&str> {
+    content
+        .strip_prefix("---\r\n")
+        .or_else(|| content.strip_prefix("---\n"))
+}
+
+fn check_allowed_tools(path: &Path, content: &str, report: &mut SkillCheckReport) {
+    let tools = allowed_tools_with_lines(content);
+    if tools.is_empty() {
         return;
     }
     let known = known_tool_names();
-    for entry in &skill.allowed_tools {
-        let Some(name) = declared_tool_name(entry) else {
+    for (entry, line) in tools {
+        let Some(name) = declared_tool_name(&entry) else {
             continue;
         };
         if name == "*" || name.starts_with("mcp__") || known.contains(&canonical_tool(&name)) {
             continue;
         }
         report.push(SkillCheckFinding {
-            path: skill.source_path.clone(),
-            line: find_line(content, entry),
+            path: path.to_path_buf(),
+            line: Some(line),
             severity: CheckSeverity::Warning,
             code: "tool",
             message: format!(
@@ -486,28 +411,21 @@ enum ResourceKind {
     Inline,
 }
 
-fn check_resources(skill: &Skill, content: &str, report: &mut SkillCheckReport) {
-    // Only directory-style skills own a folder for `scripts/`, `references/`.
-    if skill.source_path.file_name().and_then(|name| name.to_str()) != Some("SKILL.md") {
-        return;
-    }
+fn check_resources(path: &Path, bundle: &Path, content: &str, report: &mut SkillCheckReport) {
     let mut seen = BTreeSet::new();
     for (line, reference, kind) in resource_references(content) {
         let Some(relative) = normalized_resource_path(&reference) else {
             continue;
         };
-        if !relative.contains('/') || relative.ends_with('/') {
-            continue;
-        }
         if !seen.insert((line, relative.clone())) {
             continue;
         }
-        let target = skill.skill_dir.join(&relative);
+        let target = bundle.join(&relative);
         if target.exists() {
             continue;
         }
         report.push(SkillCheckFinding {
-            path: skill.source_path.clone(),
+            path: path.to_path_buf(),
             line: Some(line),
             severity: match kind {
                 ResourceKind::Declared => CheckSeverity::Error,
@@ -525,16 +443,46 @@ fn resource_references(content: &str) -> Vec<(usize, String, ResourceKind)> {
     const ROOTS: &[&str] = &["references/", "scripts/", "assets/", "templates/"];
     const SKILL_DIR: &str = "${CLAUDE_SKILL_DIR}";
     let mut found = Vec::new();
-    for (index, line) in content.lines().enumerate() {
+    let body_start = frontmatter_after_opener(content)
+        .and_then(|after| {
+            find_frontmatter_close(after)
+                .map(|(end, delimiter)| content.len() - after.len() + end + delimiter)
+        })
+        .map_or(0, |offset| {
+            content[..offset]
+                .bytes()
+                .filter(|&byte| byte == b'\n')
+                .count()
+        });
+    let mut fence = None;
+    for (index, line) in content.lines().enumerate().skip(body_start) {
         let line_no = index + 1;
 
         let mut cursor = 0;
         while let Some(offset) = line[cursor..].find(SKILL_DIR) {
             let after = &line[cursor + offset + SKILL_DIR.len()..];
-            if let Some(path) = take_path_fragment(after.trim_start_matches(['/', '\\'])) {
-                found.push((line_no, path, ResourceKind::Declared));
+            if let Some(suffix) = after.strip_prefix(['/', '\\']) {
+                if let Some(path) = take_path_fragment(suffix) {
+                    found.push((line_no, path, ResourceKind::Declared));
+                }
             }
             cursor += offset + SKILL_DIR.len();
+        }
+
+        // Fence contents are literal Markdown. Explicit shell paths above
+        // remain useful inside code samples that show how to run a script.
+        if let Some((marker, len, rest)) = markdown_fence(line) {
+            match fence {
+                Some((open, width)) if marker == open && len >= width && rest.trim().is_empty() => {
+                    fence = None;
+                }
+                None => fence = Some((marker, len)),
+                _ => {}
+            }
+            continue;
+        }
+        if fence.is_some() || line.starts_with("    ") || line.starts_with('\t') {
+            continue;
         }
 
         let mut cursor = 0;
@@ -571,6 +519,23 @@ fn resource_references(content: &str) -> Vec<(usize, String, ResourceKind)> {
         }
     }
     found
+}
+
+fn markdown_fence(line: &str) -> Option<(char, usize, &str)> {
+    let indent = line.bytes().take_while(|&byte| byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let trimmed = &line[indent..];
+    let marker = trimmed.chars().next()?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let len = trimmed
+        .bytes()
+        .take_while(|&byte| byte == marker as u8)
+        .count();
+    (len >= 3).then(|| (marker, len, &trimmed[len..]))
 }
 
 /// The first path-shaped token at `text`, stopping at whitespace and the
@@ -626,13 +591,6 @@ fn normalized_resource_path(reference: &str) -> Option<String> {
         return None;
     }
     Some(reference.replace('\\', "/"))
-}
-
-fn find_line(content: &str, needle: &str) -> Option<usize> {
-    content
-        .lines()
-        .position(|line| line.contains(needle))
-        .map(|index| index + 1)
 }
 
 #[cfg(test)]
@@ -715,6 +673,27 @@ mod tests {
     }
 
     #[test]
+    fn tool_warnings_point_to_the_declarations_not_an_earlier_mention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.md");
+        for (declaration, expected) in [
+            ("allowed-tools: [made_up_tool]", 4),
+            ("allowed_tools:\n  # made_up_tool\n  - made_up_tool", 6),
+        ] {
+            write(
+                &path,
+                &format!(
+                    "---\nname: test\ndescription: mentions made_up_tool\n{declaration}\n---\nbody\n"
+                ),
+            );
+            let report = check_paths(&[path.clone()]);
+            let warnings = findings(&report, "tool");
+            assert_eq!(warnings.len(), 1, "{:?}", report.findings);
+            assert_eq!(warnings[0].line, Some(expected));
+        }
+    }
+
+    #[test]
     fn a_missing_declared_resource_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("bad");
@@ -730,6 +709,27 @@ mod tests {
         assert!(finding.iter().all(|f| f.severity == CheckSeverity::Error));
         assert_eq!(finding[0].line, Some(5));
         assert_eq!(finding[1].line, Some(6));
+    }
+
+    #[test]
+    fn markdown_examples_are_not_missing_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("example");
+        write(
+            &dir.join("SKILL.md"),
+            concat!(
+                "---\ndescription: '[guide](references/frontmatter.md)'\n---\n",
+                "````markdown\n[example](references/example.md)\n```\n````\n",
+                "~~~markdown\n[example](references/another.md)\n~~~\n",
+                "Read [the actual guide](references/guide.md).\n",
+                "```bash\nsh ${CLAUDE_SKILL_DIR}/scripts/run.sh\n```\n",
+            ),
+        );
+        let report = check_paths(&[dir]);
+        let missing = findings(&report, "resource");
+        assert_eq!(missing.len(), 2, "{:?}", report.findings);
+        assert_eq!(missing[0].line, Some(11));
+        assert_eq!(missing[1].line, Some(13));
     }
 
     #[test]

@@ -396,16 +396,11 @@ async fn usage_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
 }
 
 async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
-    use atomcode_capabilities::tools::todo::{reduce_todos, render_todos_text};
+    use atomcode_capabilities::tools::todo::render_todos_text;
     let todos = {
         let map = sessions.lock().await;
         let state = map.get(sid.0.as_ref())?;
-        reduce_todos(
-            state
-                .todo_calls
-                .iter()
-                .map(|(n, a)| (n.as_str(), a.as_str())),
-        )
+        state.todos.clone()
     };
     if todos.is_empty() {
         Some("no plan yet — ask the agent to outline steps with the todo tool.".to_string())
@@ -719,14 +714,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "n1".into(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -780,14 +774,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "n1".into(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),

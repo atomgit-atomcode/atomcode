@@ -32,7 +32,7 @@ use atomcode_harness::seams::{AgentHandleSvc, ToolsSvc};
 use atomcode_kernel::agent::AgentHandle;
 use atomcode_kernel::event::{AgentCommand, AgentEvent};
 use atomcode_kernel::stream::StreamEvent;
-use atomcode_kernel::testkit::{AlwaysStopProvider, MockProvider};
+use atomcode_kernel::testkit::{AlwaysStopProvider, MockProvider, RecordingProvider};
 use atomcode_kernel::tool::{Tool, ToolCall, ToolContext, ToolResult};
 use atomcode_plexus::{App, ConfigTree, Context, Layer, Plugin};
 use serde_json::{json, Value};
@@ -315,7 +315,28 @@ fn own_tree(dir: &Path, provider_id: &str) -> ConfigTree {
 #[tokio::test]
 async fn a_host_with_its_own_tree_serves_its_own_provider_and_swaps_it() {
     let dir = scratch("pieces");
-    let (slots, id) = ProviderSlots::new(Arc::new(AlwaysStopProvider::new("from model A")));
+    use atomcode_kernel::provider::ReasoningEffort;
+    let provider = Arc::new(RecordingProvider::new(vec![vec![
+        StreamEvent::TextDelta("from model A".into()),
+        StreamEvent::Done { truncated: false },
+    ]]));
+    let (slots, id) = ProviderSlots::new(provider.clone());
+    let mut config = atomcode_coding::CodingAgentConfig::new(
+        "key",
+        "https://example.test",
+        "model-a",
+        &dir,
+        atomcode_coding::config::product_dirs_from_env(),
+    );
+    config.chat_options.reasoning_effort = Some(ReasoningEffort::High);
+    let mut tree = own_tree(&dir, &id);
+    // This tree provides its own tools. Use the generated request-options row
+    // without requiring the product's other configuration rows.
+    let mut rows = on_harness::config_rows(&config).unwrap();
+    rows.ops
+        .retain(|op| matches!(op, atomcode_plexus::Op::Patch { id, .. } if id == "chat-options"));
+    assert_eq!(rows.ops.len(), 1);
+    tree.apply(&rows).unwrap();
 
     let mut registry = atomcode_harness::plugins::catalog();
     for row in on_harness::plugins() {
@@ -323,7 +344,7 @@ async fn a_host_with_its_own_tree_serves_its_own_provider_and_swaps_it() {
     }
     registry.register(Arc::new(InjectProvider::new(slots.clone())));
 
-    let mut app = App::new(registry, own_tree(&dir, &id));
+    let mut app = App::new(registry, tree);
     app.start()
         .await
         .expect("coding's pieces plus a host-built provider must mount");
@@ -340,6 +361,12 @@ async fn a_host_with_its_own_tree_serves_its_own_provider_and_swaps_it() {
     assert!(
         first.contains("from model A"),
         "the turn was not served by the provider the host built: {first:?}"
+    );
+
+    assert_eq!(
+        provider.recorded_options()[0].reasoning_effort,
+        Some(ReasoningEffort::High),
+        "directly assembled hosts still receive effort from chat-options"
     );
 
     swap_provider(

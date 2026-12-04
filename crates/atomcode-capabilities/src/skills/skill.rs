@@ -286,7 +286,7 @@ struct Frontmatter {
     name: Option<String>,
     display_name: Option<String>,
     description: String,
-    allowed_tools: Vec<String>,
+    allowed_tools: Vec<(String, usize)>,
     tools_error: Option<String>,
     /// One-based line of the declaration that produced `tools_error`.
     tools_error_line: Option<usize>,
@@ -440,15 +440,15 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
 
 /// Parse `---`-delimited frontmatter; returns `(Frontmatter, body)`. Absent/unclosed
 /// frontmatter → empty frontmatter + the whole content as body.
-fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
+fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
     let mut fm = Frontmatter::default();
     if !content.starts_with("---\n") && !content.starts_with("---\r\n") {
-        return (fm, content.to_string());
+        return (fm, content);
     }
     let after_open = &content[if content.starts_with("---\r\n") { 5 } else { 4 }..];
     let (close_pos, skip) = match find_frontmatter_close(after_open) {
         Some(x) => x,
-        None => return (fm, content.to_string()),
+        None => return (fm, content),
     };
     let block = &after_open[..close_pos];
     let body = &after_open[close_pos + skip..];
@@ -484,7 +484,10 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                     continue;
                 }
                 match tool_list(value) {
-                    Ok(tools) if tools.len() == 1 => fm.allowed_tools.extend(tools),
+                    Ok(tools) if tools.len() == 1 => {
+                        fm.allowed_tools
+                            .extend(tools.into_iter().map(|tool| (tool, line_no)));
+                    }
                     _ => {
                         fm.tools_error = Some(
                             "allowed-tools list entries must each name one tool or pattern".into(),
@@ -527,7 +530,9 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
             tools_seen = true;
             tools_block = without_yaml_comment(v).trim().is_empty();
             match tool_list(v) {
-                Ok(tools) => fm.allowed_tools = tools,
+                Ok(tools) => {
+                    fm.allowed_tools = tools.into_iter().map(|tool| (tool, line_no)).collect()
+                }
                 Err(error) => {
                     fm.tools_error = Some(error);
                     fm.tools_error_line = Some(line_no);
@@ -584,7 +589,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
     if let Some((literal, lines)) = desc_block {
         fm.description = block_scalar(literal, &lines);
     }
-    (fm, body.to_string())
+    (fm, body)
 }
 
 /// The value of a multi-line YAML scalar from its trimmed lines: a literal (`|`)
@@ -602,6 +607,11 @@ fn block_scalar(literal: bool, lines: &[&str]) -> String {
             .join("\n")
     };
     text.trim().to_string()
+}
+
+/// Parsed tool grants and their one-based declaration lines for offline diagnostics.
+pub(super) fn allowed_tools_with_lines(content: &str) -> Vec<(String, usize)> {
+    parse_frontmatter(content).0.allowed_tools
 }
 
 /// Locate the closing `---`. Returns `(offset_of_close_newline, bytes_to_skip)`.
@@ -833,7 +843,7 @@ fn build_skill(
     validate_skill_name(base).map_err(|error| ParseError::at(fm.name_line.unwrap_or(1), error))?;
     let name = make_name(base, namespace);
     let description = if fm.description.is_empty() {
-        first_paragraph(&template)
+        first_paragraph(template)
     } else {
         fm.description
     };
@@ -865,8 +875,8 @@ fn build_skill(
         name,
         display_name,
         description,
-        template,
-        allowed_tools: fm.allowed_tools,
+        template: template.to_owned(),
+        allowed_tools: fm.allowed_tools.into_iter().map(|(name, _)| name).collect(),
         user_invocable: fm.user_invocable,
         auto_load: fm.auto_load,
         args_requirement: fm.args_requirement,
@@ -879,6 +889,14 @@ fn build_skill(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_names(frontmatter: &Frontmatter) -> Vec<&str> {
+        frontmatter
+            .allowed_tools
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
 
     #[test]
     fn allowed_tools_preserves_lists_and_command_patterns() {
@@ -894,11 +912,11 @@ mod tests {
                 let declaration = declaration.replace("allowed-tools", key);
                 let (fm, _) = parse_frontmatter(&format!("---\n{declaration}\n---\nbody"));
                 assert!(fm.tools_error.is_none(), "{declaration}");
-                assert_eq!(fm.allowed_tools, ["Bash(pip3 *)", "read_file"]);
+                assert_eq!(tool_names(&fm), ["Bash(pip3 *)", "read_file"]);
             }
         }
         let (fm, _) = parse_frontmatter("---\nallowed-tools:\n  - Bash\n---\nbody");
-        assert_eq!(fm.allowed_tools, ["Bash"]);
+        assert_eq!(tool_names(&fm), ["Bash"]);
     }
 
     #[test]
@@ -1221,7 +1239,7 @@ mod tests {
         assert_eq!(fm.name.as_deref(), Some("my-skill"));
         assert_eq!(fm.description, "does X");
         assert_eq!(
-            fm.allowed_tools,
+            tool_names(&fm),
             vec!["read_file".to_string(), "bash".to_string()]
         );
         assert_eq!(body.trim(), "body here");
@@ -1290,7 +1308,7 @@ mod tests {
         );
         assert_eq!(fm.name.as_deref(), Some("my-skill"));
         assert_eq!(
-            fm.allowed_tools,
+            tool_names(&fm),
             vec![
                 "read_file".to_string(),
                 "bash".to_string(),

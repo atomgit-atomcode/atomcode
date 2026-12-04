@@ -16,20 +16,40 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub struct EditFileTool {
     world: Arc<dyn crate::world::FileSystem>,
+    diff_sensitive_paths: Option<super::SensitivePaths>,
 }
 
 impl Default for EditFileTool {
     fn default() -> Self {
-        Self {
-            world: Arc::new(crate::world::LocalFs::unfenced()),
-        }
+        Self::with_world(Arc::new(crate::world::LocalFs::unfenced()))
     }
 }
 
 impl EditFileTool {
     /// Route this tool's reads and writes through `world`.
     pub fn with_world(world: Arc<dyn crate::world::FileSystem>) -> Self {
-        Self { world }
+        Self {
+            world,
+            diff_sensitive_paths: None,
+        }
+    }
+
+    /// Opt in to file diffs with the host's sensitive-path policy.
+    pub fn with_file_diffs(mut self, sensitive: super::SensitivePaths) -> Self {
+        self.diff_sensitive_paths = Some(sensitive);
+        self
+    }
+
+    /// Whether this edit may report the file's whole text to a listening driver.
+    async fn reports_file_diffs(&self, path: &Path, raw: &str, ctx: &ToolContext) -> bool {
+        match &self.diff_sensitive_paths {
+            Some(sensitive) if ctx.progress.file_edit_budget(path, "").is_some() => {
+                sensitive
+                    .allows_file_diff(path, raw, &ctx.working_dir, &*self.world)
+                    .await
+            }
+            _ => false,
+        }
     }
 }
 
@@ -132,6 +152,7 @@ impl Tool for EditFileTool {
         // pre-commit check also catches external changes that happen before the check.
         let path_lock = edit_path_lock(&path);
         let _path_guard = path_lock.lock().await;
+        let file_diffs = self.reports_file_diffs(&path, &a.file_path, ctx).await;
         let raw = match self.world.read_bytes(&path).await {
             Ok(b) => b,
             Err(e) => {
@@ -208,6 +229,10 @@ impl Tool for EditFileTool {
                 {
                     return err(msg);
                 }
+                if file_diffs {
+                    ctx.progress
+                        .report_file_edit(&path, &content, &fuzzy_result);
+                }
                 let diff = build_compact_diff(&content, &fuzzy_result);
                 return ok(format!(
                     "Edited {} (fuzzy whitespace match, {fuzzy_count} replacement{})\n{}",
@@ -245,6 +270,9 @@ impl Tool for EditFileTool {
                 {
                     return err(msg);
                 }
+                if file_diffs {
+                    ctx.progress.report_file_edit(&path, &content, &ws_result);
+                }
                 let diff = build_compact_diff(&content, &ws_result);
                 return ok(format!(
                     "Edited {} (whitespace-insensitive match, {ws_count} replacement{})\n{}",
@@ -270,6 +298,10 @@ impl Tool for EditFileTool {
                     .await
                     {
                         return err(msg);
+                    }
+                    if file_diffs {
+                        ctx.progress
+                            .report_file_edit(&path, &content, &anchor_result);
                     }
                     let diff = build_compact_diff(&content, &anchor_result);
                     return ok(format!(
@@ -315,6 +347,9 @@ impl Tool for EditFileTool {
             return err(msg);
         }
         let replaced = if a.replace_all { count } else { 1 };
+        if file_diffs {
+            ctx.progress.report_file_edit(&path, &content, &updated);
+        }
         let diff = build_compact_diff(&content, &updated);
         ok(format!(
             "Edited {} ({replaced} replacement{})\n{}",
@@ -557,18 +592,7 @@ pub fn edit_line_counts(output: &str) -> Option<EditLineCounts> {
 /// context / transcript. The TUI re-parses this into a line-numbered, color-
 /// coded diff block; the model reads it as a normal unified diff.
 fn build_compact_diff(old_file: &str, new_file: &str) -> String {
-    // Bound the Myers diff with a deadline: this runs synchronously on the async
-    // executor thread over the WHOLE file, and two large, mostly-different files
-    // (e.g. replacing a minified blob) can otherwise spin for a long time and
-    // stall the event loop. On timeout `similar` returns a coarser-but-valid
-    // diff instead of hanging (same guard codex uses).
-    let mut config = similar::TextDiff::configure();
-    config.timeout(std::time::Duration::from_millis(200));
-    let full = config
-        .diff_lines(old_file, new_file)
-        .unified_diff()
-        .context_radius(3)
-        .to_string();
+    let full = unified_diff(old_file, new_file, None);
     let full = full.trim_end();
     // Split as `similar` did, so a file of lone-`\r` lines is capped by its
     // lines, not as one, and [`edit_line_counts`] reads the same lines back.
@@ -582,6 +606,19 @@ fn build_compact_diff(old_file: &str, new_file: &str) -> String {
         lines.len() - MAX_DIFF_LINES
     ));
     out
+}
+
+/// Build a unified diff, optionally with absolute or git-style path labels.
+pub fn unified_diff(old_file: &str, new_file: &str, paths: Option<(&str, &str)>) -> String {
+    let mut config = similar::TextDiff::configure();
+    config.timeout(std::time::Duration::from_millis(200));
+    let diff = config.diff_lines(old_file, new_file);
+    let mut unified = diff.unified_diff();
+    unified.context_radius(3);
+    if let Some((before, after)) = paths {
+        unified.header(before, after);
+    }
+    unified.to_string()
 }
 
 /// Number of leading whitespace **characters** in `s`. Counts Unicode
@@ -858,6 +895,44 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[tokio::test]
+    async fn file_diffs_never_carry_a_sensitive_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=old\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "old\n").unwrap();
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        let captured = edits.clone();
+        let mut context = ctx(&root);
+        context.progress = context.progress.with_file_edits(Arc::new(move |edit| {
+            captured.lock().unwrap().push(edit);
+        }));
+        let edit = |file: &str| {
+            json!({"file_path": file, "old_string": "old", "new_string": "new"}).to_string()
+        };
+
+        // Without the host's policy the tool reports nothing at all.
+        let r = EditFileTool::default()
+            .execute(&edit("notes.txt"), &context)
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(edits.lock().unwrap().is_empty());
+
+        let tool =
+            EditFileTool::default().with_file_diffs(super::super::sensitive_path::test_guard());
+        for file in [".env", "notes.txt"] {
+            std::fs::write(root.join(file), "old\n").unwrap();
+            let r = tool.execute(&edit(file), &context).await;
+            assert!(!r.is_error, "{}", r.content);
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), "new\n");
+        }
+        let edits = edits.lock().unwrap();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].path, root.join("notes.txt"));
+        assert_eq!(edits[0].before.as_deref(), Some("old\n"));
+        assert_eq!(edits[0].after, "new\n");
     }
 
     #[test]

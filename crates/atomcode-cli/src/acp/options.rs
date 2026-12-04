@@ -16,7 +16,7 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{Client, ConnectionTo, Error as AcpError};
 use atomcode_coding::RuntimeMode;
 
-use crate::acp::sessions::Sessions;
+use crate::acp::sessions::{SessionState, Sessions};
 use atomcode_host_api::HostCommand;
 
 // ── session modes / config option catalog helpers ────────────────────────────
@@ -84,16 +84,40 @@ pub fn apply_config_option(
     false
 }
 
+pub(super) fn set_config_selection(catalog: &mut [SessionConfigOption], id: &str, selection: &str) {
+    apply_config_option(
+        catalog,
+        id,
+        &SessionConfigOptionValue::value_id(selection.to_owned()),
+    );
+}
+
+pub(super) fn record_mode(state: &mut SessionState, mode: RuntimeMode) -> bool {
+    let changed = state.current_mode != mode;
+    state.current_mode = mode;
+    set_config_selection(&mut state.config_options, MODE_CONFIG_ID, mode.wire());
+    changed
+}
+
+pub(super) fn mode_from_host(mode: atomcode_host_api::Mode) -> RuntimeMode {
+    use atomcode_host_api::Mode;
+    match mode {
+        Mode::Plan => RuntimeMode::Plan,
+        Mode::Ask => RuntimeMode::Build,
+        Mode::AcceptEdits => RuntimeMode::AcceptEdits,
+        Mode::Auto => RuntimeMode::Auto,
+    }
+}
+
 // ── session/set_mode handler ─────────────────────────────────────────────────
 
-/// Switch the runtime to the wire `mode_id` and commit the new mode to the
-/// session state. Returns the applied [`RuntimeMode`]; the wire notification is
-/// the caller's job ([`apply_session_mode`]).
+/// Apply the command through the host. Live sessions publish its result
+/// from the ordered host event stream. Test hosts without a reader use the reply.
 async fn switch_runtime_mode(
     sessions: &Sessions,
     session_id: &SessionId,
     mode_id: &str,
-) -> Result<RuntimeMode, AcpError> {
+) -> Result<(RuntimeMode, bool), AcpError> {
     let mode = runtime_mode_from_id(mode_id).ok_or_else(|| {
         AcpError::invalid_params().data(format!("unknown session mode `{mode_id}`"))
     })?;
@@ -120,13 +144,12 @@ async fn switch_runtime_mode(
         .await
         .map_err(|e| AcpError::internal_error().data(format!("set mode failed: {e:?}")))?;
 
-    {
-        let mut map = sessions.lock().await;
-        if let Some(state) = map.get_mut(session_id.0.as_ref()) {
-            state.current_mode = mode;
-        }
-    }
-    Ok(mode)
+    let mut map = sessions.lock().await;
+    let needs_notification = map
+        .get_mut(session_id.0.as_ref())
+        .filter(|state| state.turns.is_none())
+        .is_some_and(|state| record_mode(state, mode));
+    Ok((mode, needs_notification))
 }
 
 /// Switch the mode and broadcast `current_mode_update`.
@@ -140,11 +163,31 @@ async fn apply_session_mode(
     session_id: &SessionId,
     mode_id: &str,
 ) -> Result<(), AcpError> {
-    let mode = switch_runtime_mode(sessions, session_id, mode_id).await?;
+    let (mode, needs_notification) = switch_runtime_mode(sessions, session_id, mode_id).await?;
+    if needs_notification {
+        let (_, catalog) =
+            super::sessions::session_options(sessions, session_id.0.as_ref()).await?;
+        notify_mode(cx, session_id, mode, &catalog)?;
+    }
+    Ok(())
+}
+
+pub(super) fn notify_mode(
+    cx: &ConnectionTo<Client>,
+    session_id: &SessionId,
+    mode: RuntimeMode,
+    catalog: &[SessionConfigOption],
+) -> Result<(), AcpError> {
     cx.send_notification(SessionNotification::new(
         session_id.clone(),
         SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode.wire())),
     ))?;
+    if !catalog.is_empty() {
+        cx.send_notification(SessionNotification::new(
+            session_id.clone(),
+            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(catalog.to_vec())),
+        ))?;
+    }
     Ok(())
 }
 
@@ -196,12 +239,13 @@ pub(super) async fn apply_session_config_option(
     sessions: &Sessions,
     req: &SetSessionConfigOptionRequest,
 ) -> Result<(Vec<SessionConfigOption>, Option<RuntimeMode>), AcpError> {
-    let (control, session, mut catalog) = {
+    let (control, session, turns, mut catalog) = {
         let map = sessions.lock().await;
         match map.get(req.session_id.0.as_ref()) {
             Some(state) => (
                 state.control.clone(),
                 state.native_id.clone(),
+                state.turns.clone(),
                 state.config_options.clone(),
             ),
             None => return Err(AcpError::invalid_params().data("unknown session")),
@@ -214,7 +258,7 @@ pub(super) async fn apply_session_config_option(
         )));
     }
 
-    let switched_mode = match req.config_id.0.as_ref() {
+    let mode_result = match req.config_id.0.as_ref() {
         // Execution mode: reuse the same validation path as `session/set_mode`
         // so both entry points stay consistent.
         MODE_CONFIG_ID => {
@@ -287,13 +331,33 @@ pub(super) async fn apply_session_config_option(
         _ => None,
     };
 
-    {
-        let mut map = sessions.lock().await;
-        if let Some(state) = map.get_mut(req.session_id.0.as_ref()) {
-            state.config_options = catalog.clone();
-        }
+    // The request can finish before the corresponding ModeChanged event is
+    // delivered. Reflect what the owner accepted in this response without
+    // writing a competing mode into the live session projection.
+    let mode = if let Some((mode, _)) = mode_result {
+        Some(mode)
+    } else if let Some(turns) = turns {
+        Some(turns.runtime_mode().await?)
+    } else {
+        None
+    };
+    let mut map = sessions.lock().await;
+    let state = map
+        .get_mut(req.session_id.0.as_ref())
+        .ok_or_else(|| AcpError::invalid_params().data("unknown session"))?;
+    if mode_result.is_none() {
+        apply_config_option(
+            &mut state.config_options,
+            req.config_id.0.as_ref(),
+            &req.value,
+        );
     }
-    Ok((catalog, switched_mode))
+    let mut catalog = state.config_options.clone();
+    if let Some(mode) = mode {
+        set_config_selection(&mut catalog, MODE_CONFIG_ID, mode.wire());
+    }
+    let notify = mode_result.and_then(|(mode, notify)| notify.then_some(mode));
+    Ok((catalog, notify))
 }
 
 /// Handle a `session/set_config_option` request.
@@ -308,15 +372,13 @@ pub async fn handle_set_session_config_option(
 ) -> Result<SetSessionConfigOptionResponse, AcpError> {
     let (catalog, switched_mode) = apply_session_config_option(sessions, req).await?;
     if let Some(mode) = switched_mode {
+        notify_mode(cx, &req.session_id, mode, &catalog)?;
+    } else if req.config_id.0.as_ref() != MODE_CONFIG_ID {
         cx.send_notification(SessionNotification::new(
             req.session_id.clone(),
-            SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(mode.wire())),
+            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(catalog.clone())),
         ))?;
     }
-    cx.send_notification(SessionNotification::new(
-        req.session_id.clone(),
-        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(catalog.clone())),
-    ))?;
     Ok(SetSessionConfigOptionResponse::new(catalog))
 }
 
@@ -422,14 +484,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -507,10 +568,8 @@ mod tests {
     }
 
     /// The protocol allows `session/set_mode` and `session/set_config_option`
-    /// at any time, including while a prompt turn is generating. A running
-    /// turn holds the session's events receiver for its whole duration — the
-    /// switches must complete without touching it (no deadlock) and must
-    /// commit state without disturbing the turn.
+    /// at any time, including while a prompt turn is generating. Switches
+    /// must complete while the session event reader owns the receiver.
     #[tokio::test]
     async fn mode_and_config_switches_complete_while_a_turn_is_running() {
         let (_ev_tx, events) = tokio::sync::mpsc::unbounded_channel();
@@ -521,14 +580,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: test_catalog(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -538,10 +596,7 @@ mod tests {
                 ("acp-1".to_string(), state),
             ])));
 
-        // A running prompt turn holds the session's events receiver for its
-        // whole duration (see `run_prompt_turn`). Hold it here across both
-        // switches to prove the switches neither deadlock on it nor corrupt
-        // turn state.
+        // Hold the receiver as the session event reader does during a turn.
         let events_guard = Arc::clone(&sessions.lock().await.get("acp-1").unwrap().events);
         let _held = events_guard.lock().await;
 
@@ -562,10 +617,8 @@ mod tests {
         assert!(switched_mode.is_none());
 
         drop(_held);
-        // Both switches reached the host, in order, while a turn held this
-        // session's events receiver — which is the point of the criterion:
-        // neither switch needs the turn's stream, so neither can deadlock
-        // behind it. They used to go to the runtime's own control channel.
+        // Both switches reached the host in order without waiting for the
+        // session's event reader.
         let asked = host.asked.lock().unwrap();
         assert!(
             matches!(
@@ -655,14 +708,13 @@ mod tests {
                         control: std::sync::Arc::new(crate::acp::sessions::SilentHost),
                         events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
                         _front_end: atomcode_coding::front_end::FrontEnd::new(),
-                        persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-                        goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+                        turns: None,
                         native_id: id.strip_prefix("acp-").unwrap_or(id).to_string(),
                         cwd: std::path::PathBuf::from(cwd),
                         current_mode: RuntimeMode::Build,
                         config_options: test_catalog(),
                         usage: (0, 0),
-                        todo_calls: Vec::new(),
+                        todos: Vec::new(),
                         title: None,
                         additional_directories: Vec::new(),
                         catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -754,14 +806,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: test_catalog(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -861,14 +912,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "test-native".to_string(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: test_catalog(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),

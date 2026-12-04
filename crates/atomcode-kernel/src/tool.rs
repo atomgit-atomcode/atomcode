@@ -107,6 +107,7 @@ pub struct ToolDef {
 #[derive(Clone)]
 pub struct ProgressSink {
     inner: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    file_edit: Option<Arc<dyn Fn(ToolFileEdit) + Send + Sync>>,
     source_id: Option<Arc<str>>,
 }
 
@@ -115,6 +116,7 @@ impl ProgressSink {
     pub fn noop() -> Self {
         Self {
             inner: None,
+            file_edit: None,
             source_id: None,
         }
     }
@@ -123,6 +125,7 @@ impl ProgressSink {
     pub fn new(f: Arc<dyn Fn(String) + Send + Sync>) -> Self {
         Self {
             inner: Some(f),
+            file_edit: None,
             source_id: None,
         }
     }
@@ -136,12 +139,57 @@ impl ProgressSink {
     ) -> Self {
         Self {
             inner: Some(f),
+            file_edit: None,
             source_id: Some(source_id.into()),
         }
     }
     pub fn source_id(&self) -> Option<&str> {
         self.source_id.as_deref()
     }
+    /// Add a receiver for bounded, confirmed file edits.
+    pub fn with_file_edits(mut self, sink: Arc<dyn Fn(ToolFileEdit) + Send + Sync>) -> Self {
+        self.file_edit = Some(sink);
+        self
+    }
+
+    pub fn file_edit_budget(&self, path: &std::path::Path, after: &str) -> Option<usize> {
+        // Never truncate to snippets: a consumer can treat these as whole-file text.
+        const MAX_BYTES: usize = 32 * 1024;
+        if !path.is_absolute() || self.file_edit.is_none() {
+            return None;
+        }
+        MAX_BYTES.checked_sub(after.len())
+    }
+
+    pub fn report_file_edit(&self, path: &std::path::Path, before: &str, after: &str) {
+        self.report_file_change(path, Some(before), after);
+    }
+
+    pub fn report_file_creation(&self, path: &std::path::Path, after: &str) {
+        self.report_file_change(path, None, after);
+    }
+
+    fn report_file_change(&self, path: &std::path::Path, before: Option<&str>, after: &str) {
+        if let Some(sink) = &self.file_edit {
+            if self
+                .file_edit_budget(path, after)
+                .is_some_and(|budget| before.unwrap_or_default().len() <= budget)
+                && before != Some(after)
+            {
+                sink(ToolFileEdit {
+                    path: path.to_owned(),
+                    before: before.map(str::to_owned),
+                    after: after.into(),
+                });
+            }
+        }
+    }
+
+    /// Whether a driver is listening.
+    pub fn is_active(&self) -> bool {
+        self.inner.is_some()
+    }
+
     /// Report incremental progress to the driver. No-op if no driver is listening.
     pub fn emit(&self, message: impl Into<String>) {
         if let Some(f) = &self.inner {
@@ -163,6 +211,16 @@ impl std::fmt::Debug for ProgressSink {
             .field("source_id", &self.source_id)
             .finish()
     }
+}
+
+/// Complete text of a file immediately before and after a verified write.
+/// Transient presentation data, carried separately from the model result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolFileEdit {
+    pub path: PathBuf,
+    /// Absent when the write created the file.
+    pub before: Option<String>,
+    pub after: String,
 }
 
 pub struct ToolContext {

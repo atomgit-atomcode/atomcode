@@ -370,7 +370,9 @@ fn normalise(event: &AgentEvent) -> Option<Step> {
         AgentEvent::ToolBatchStarted { .. } => step("ToolBatchStarted", String::new()),
         AgentEvent::ToolBatchCompleted { .. } => step("ToolBatchCompleted", String::new()),
         AgentEvent::ToolStarted { call } => step("ToolStarted", call.name.clone()),
-        AgentEvent::ToolProgress { .. } => None,
+        // Preview output and confirmed diffs are transient driver presentation.
+        // The tool outcome itself is still compared via ToolResult below.
+        AgentEvent::ToolProgress { .. } | AgentEvent::ToolFileEdited { .. } => None,
         AgentEvent::ToolResult { result } => {
             step("ToolResult", format!("error={}", result.is_error))
         }

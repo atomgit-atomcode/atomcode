@@ -2858,7 +2858,7 @@ async fn esc_on_an_idle_screen_stops_nothing_and_says_nothing() {
     // And the next turn is a turn: its words are the first message of it, not a
     // steering bar for something already on its way to the model.
     s.term.type_line("hello");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     assert!(
         s.term.last().expect("a frame").part("steering").is_none(),
         "the words went into the steering panel — the screen still thought the \
@@ -2901,6 +2901,11 @@ async fn until(s: &Session, text: &str) {
 /// Select the first choice and wait until that selection has been drawn.
 async fn allow_approval(s: &Session) {
     s.term.press(KeyPress::plain(Key::Down));
+    confirm_allow_once(s).await;
+}
+
+/// Wait until "allow once" is drawn selected, then confirm it.
+async fn confirm_allow_once(s: &Session) {
     let highlight = Some(atomcode_tui::Color::role(
         atomcode_tui::theme::Role::PanelSelBg,
     ));
@@ -2953,7 +2958,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
     let task = s.open().await;
 
     s.term.type_line("go");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     // The figures are a reading the provider reported, and they belong to the
     // turn in flight: 100 tokens of context, 20 out of this round. Waiting for
     // the reading rather than assuming it beats the tool call — the row is drawn
@@ -2965,7 +2970,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
         .and_then(|f| f.part("live").map(|p| p.lines.clone()))
         .expect("the live line is on screen while the tool runs");
     let said: String = live.iter().map(|l| l.plain()).collect();
-    assert!(said.contains("正在运行 1 个工具"), "{said}");
+    assert!(said.contains("待完成 1 个工具"), "{said}");
     assert!(
         said.contains("耗时 "),
         "and says how long it has been running: {said}"
@@ -2978,7 +2983,7 @@ async fn the_live_line_says_what_the_turn_is_doing_while_it_runs() {
     s.quiet().await;
     let done = s.screen();
     assert!(
-        !done.contains("正在运行"),
+        !done.contains("待完成"),
         "the row goes with the turn it was about:\n{done}"
     );
     assert!(done.contains("Done."), "{done}");
@@ -3076,6 +3081,33 @@ async fn a_risky_call_is_asked_about_on_screen_and_an_allow_lets_it_run() {
     assert!(
         screen.contains("→ 允许一次"),
         "the answer is on the record:\n{screen}"
+    );
+
+    task.abort();
+    let _ = task.await;
+}
+
+/// Browser terminals (ttyd, gotty) and handed-back wheels deliver even a single
+/// arrow as a burst; over an approval it is still the arrow key it was.
+#[tokio::test]
+async fn an_arrow_burst_selects_an_approval_answer() {
+    let dir = scratch("approve-burst");
+    let script = replay(
+        r#"{ text = "Writing.", calls = [ { name = "write_file", args = { file_path = "out.txt", content = "written" } } ] },
+           { text = "Done." }"#,
+    );
+    let s = start(asking(&dir, &script)).await;
+    let task = s.open().await;
+
+    s.term.type_line("write it");
+    until(&s, "esc 拒绝").await;
+    s.term.arrows(false, 1);
+    confirm_allow_once(&s).await;
+    s.quiet().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+        "written",
+        "an approval answered with arrows runs"
     );
 
     task.abort();
@@ -3407,7 +3439,7 @@ async fn the_light_turns_green_yellow_and_red() {
     );
 
     s.term.type_line("go");
-    until(&s, "正在运行 1 个工具").await;
+    until(&s, "待完成 1 个工具").await;
     assert!(
         s.term.title().is_some_and(|t| t.starts_with('🟡')),
         "a turn in flight is a yellow light: {:?}",
@@ -4668,9 +4700,12 @@ async fn reported_wheel_scrolls_only_the_conversation_and_arrows_recall_history(
         );
     }
     s.quiet().await;
-    assert_eq!(
-        part_text(&s, "input"),
-        input_before,
+    assert_eq!(s.term.last().unwrap().part("input").unwrap().rect, input);
+    assert!(
+        part_text(&s, "input")
+            .lines()
+            .skip(1)
+            .eq(input_before.lines().skip(1)),
         "wheel must not replace a draft with history"
     );
     assert_ne!(
@@ -6734,7 +6769,7 @@ async fn an_error_mid_turn_does_not_take_the_working_line_away() {
         live.contains("正在等待模型")
             || live.contains("正在思考")
             || live.contains("正在回复")
-            || live.contains("正在运行"),
+            || live.contains("待完成"),
         "the turn is still running, and its own row must still say so: {live:?}"
     );
 
@@ -11493,10 +11528,8 @@ async fn with_the_mouse_handed_back_arrows_walk_the_team_panel() {
     let _ = task.await;
 }
 
-/// Scrolled back, the "↓ 还有 N 行" badge sits on the conversation's last row
-/// — the row the slash menu's last row covers, and where the lit row stays as
-/// the arrows walk down the list. While the menu is up the badge is not drawn,
-/// so the row being chosen is never covered.
+/// The composer badge gives way to the slash picker and works again when the
+/// picker closes.
 #[tokio::test]
 async fn the_slash_menu_s_lit_row_is_not_covered_by_the_scroll_badge() {
     let dir = scratch("menu-over-badge");
@@ -11548,6 +11581,18 @@ async fn the_slash_menu_s_lit_row_is_not_covered_by_the_scroll_badge() {
         on_screen.contains(menu.lines[lit_row].plain().trim()),
         "the lit row is what the screen shows there: {on_screen:?}"
     );
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    s.quiet().await;
+    let frame = s.term.last().unwrap();
+    let badge = frame.part("jump-to-bottom").expect("badge returns").rect;
+    assert_eq!(badge.y, frame.part("input").unwrap().rect.y);
+    use atomcode_tui::surface::Click;
+    s.term.pointer(Click::Press, badge.x + 1, badge.y);
+    s.term.pointer(Click::Release, badge.x + 1, badge.y);
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    assert!(s.term.last().unwrap().part("jump-to-bottom").is_none());
 
     task.abort();
     let _ = task.await;

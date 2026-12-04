@@ -22,7 +22,9 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod sessions_cmd;
 mod skill_cmd;
+mod status_cmd;
 mod telemetry_cmd;
 mod vision;
 use atomcode::uninstall;
@@ -50,6 +52,7 @@ use atomcode_capabilities::mcp::{
     merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
     McpTokenStore, McpTransportConfig,
 };
+use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
 
 use atomcode_auth as auth;
@@ -356,7 +359,7 @@ fn close_thinking_chunk(out: &mut String, open: &mut bool) {
 /// `Cli` so `clap::Parser` accepts it without erroring after the early
 /// scan.
 fn is_dev_mode() -> bool {
-    std::env::args().skip(1).any(|a| a == "--dev")
+    std::env::args_os().skip(1).any(|a| a == "--dev")
 }
 
 /// True when the currently-running binary's filename ends in `.bak`.
@@ -383,16 +386,14 @@ fn is_running_as_backup() -> bool {
 /// This runs BEFORE clap parses the arguments, so that the i18n locale
 /// can be set in time for clap to render localised --help text.
 fn scan_argv_for_lang() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1; // skip program name
-    while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            return args.next().and_then(|value| value.into_string().ok());
         }
-        if let Some(val) = args[i].strip_prefix("--lang=") {
+        if let Some(val) = arg.to_str().and_then(|value| value.strip_prefix("--lang=")) {
             return Some(val.to_string());
         }
-        i += 1;
     }
     None
 }
@@ -471,6 +472,7 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("prompt_file", |a| {
             a.help(t(Msg::CliHelpPromptFile).into_owned())
         })
+        .mut_arg("images", |a| a.help(t(Msg::CliHelpImage).into_owned()))
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
         .mut_arg("no_telemetry", |a| {
@@ -676,6 +678,15 @@ struct Cli {
     )]
     prompt_file: Option<std::path::PathBuf>,
 
+    /// Attach a local image to a headless prompt (repeatable).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
+        requires = "headless_input"
+    )]
+    images: Vec<PathBuf>,
+
     /// Run without creating, resuming, or writing session state (headless only).
     #[arg(long, requires = "headless_input", conflicts_with = "continue_last")]
     ephemeral: bool,
@@ -812,7 +823,14 @@ enum Commands {
     /// Logout from AtomCode
     Logout,
     /// Show current login status
-    Status,
+    Status {
+        /// Print a versioned JSON document with login and CodingPlan status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect locally saved sessions.
+    #[command(subcommand)]
+    Sessions(sessions_cmd::SessionsCli),
     /// Resume a session by id or name (launches the TUI on it). With no
     /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
     /// headless instead. Mirrors `--resume`; the exit hint prints this form.
@@ -867,8 +885,8 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
         /// 绑定地址（默认 127.0.0.1；用 0.0.0.0 暴露到局域网/外网，注意仅 token 保护、无 TLS）
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        #[arg(long)]
+        host: Option<String>,
         /// 不自动打开浏览器（脚本/桌面客户端集成场景）；访问 URL 仍会打印
         #[arg(long)]
         no_open: bool,
@@ -960,6 +978,8 @@ enum Commands {
     /// the ACP client's `session/new` request.
     #[command(hide = true)]
     Acp,
+    #[command(name = "__acp-login", hide = true)]
+    AcpLogin,
 }
 
 #[derive(clap::Args)]
@@ -1440,9 +1460,18 @@ async fn async_main(process_start: std::time::Instant) {
     // must not create a product tree. Parse the full CLI, not an argv substring
     // that could also be a prompt or an option value.
     if let Ok(cli) = Cli::try_parse() {
+        if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
+            eprintln!("AtomCode error: --image applies to the main headless coding agent");
+            std::process::exit(2);
+        }
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
+                command,
+                &atomcode_coding::config::product_dirs_from_env(),
+            )),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -1693,8 +1722,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // Build the clap Command with i18n-injected about/help text, then parse.
     // Check if --help or -h was requested by scanning argv.
     // If so, render the i18n-localised help via our custom Command and exit.
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
         // --help renders BEFORE the authoritative Config load, so settle the
         // brand from the pre-scan (default config path + env) just for this
         // branch. The normal launch path does NOT call set_brand here — it
@@ -1712,6 +1743,27 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
 
     // No --help was passed. Parse normally to get the Cli struct.
     let cli = Cli::parse();
+    // Headless startup can fail before the runtime is built. Keep its output
+    // free of terminal restore escapes on those paths too.
+    HEADLESS_MODE.store(
+        cli.prompt.is_some() || cli.prompt_file.is_some(),
+        Ordering::Relaxed,
+    );
+    let images = cli
+        .images
+        .iter()
+        .map(|path| vision::load_headless_image(path))
+        .collect::<Result<Vec<_>>>()?;
+
+    if matches!(&cli.command, Some(Commands::AcpLogin)) {
+        HEADLESS_MODE.store(true, Ordering::Relaxed);
+        if !atomcode_auth::gateway_crypto::signer_available() {
+            anyhow::bail!("CodingPlan authentication is unavailable in this build");
+        }
+        let path = cli.config.unwrap_or_else(Config::default_path);
+        tokio::task::spawn_blocking(move || run_codingplan_core(&path, None, true)).await??;
+        return Ok(0);
+    }
     if matches!(
         &cli.command,
         None | Some(Commands::Resume { .. } | Commands::Acp)
@@ -1757,13 +1809,6 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             .ok_or_else(|| anyhow::anyhow!("schedule store has no product directory"))?;
         std::env::set_var("ATOMCODE_HOME", home);
     }
-    // Configuration errors happen before run_headless; keep its stdout free
-    // of terminal restore escapes even when startup fails early.
-    HEADLESS_MODE.store(
-        cli.prompt.is_some() || cli.prompt_file.is_some(),
-        Ordering::Relaxed,
-    );
-
     // Scheduled execution owns its configuration error boundary: admit a run
     // first so malformed config/provider startup failures receive a terminal
     // fact instead of exiting in the generic CLI bootstrap without history.
@@ -2028,7 +2073,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     let telemetry = telemetry.clone();
                     tokio::task::spawn_blocking(move || {
                         CurrentContext::scope_blocking(scope_ctx, || {
-                            run_codingplan_core(Some(&telemetry))
+                            run_codingplan_core(&Config::default_path(), Some(&telemetry), false)
                         })
                     })
                     .await
@@ -2183,7 +2228,12 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     eprint!("{}", atomcode_daemon::webui::NOT_BUILT_HELP);
                     return Ok(1);
                 }
-                let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+                let config =
+                    atomcode::webui_relay::load_config(&config_path_for_tel, cli.config.is_some())?;
+                let (host, port) = atomcode::webui_relay::bind_options(&config.webui, host, port);
+                let resident_host = matches!(host.as_str(), "127.0.0.1" | "localhost");
+                let loopback = atomcode::webui_relay::is_loopback(&host);
+                let resident_port = port.requested().unwrap_or(resident_port);
                 if install_service {
                     if !loopback {
                         eprintln!(
@@ -2210,7 +2260,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 // A resident server is already up: open it and leave, so this
                 // terminal can be closed. Exposing to a network is a different
                 // request and still gets a foreground server of its own.
-                if loopback {
+                if resident_host {
                     if let Some(resident) = webui_service::discover(resident_port).await {
                         eprintln!("{}", resident.open(!no_open));
                         if !local && atomcode_config::endpoints::relay_enabled() {
@@ -2328,159 +2378,66 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             Commands::Acp => {
                 // stdout is the ACP JSON-RPC channel — no banner or diagnostic output here.
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
-                // Load config the same way the TUI path does so provider/model resolution
-                // is identical (honors --provider, --model, and config.toml).
                 let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
                 let seed_source = config_seed_source(cli.seed_config.as_deref());
                 prepare_config_file(&config_path, cli.config.is_some(), seed_source.as_deref())?;
-                let mut config = if config_path.exists() {
-                    Config::load(&config_path).unwrap_or_default()
-                } else {
-                    Config::default()
-                };
-                apply_cli_runtime_overrides(
-                    &mut config,
-                    cli.provider.as_deref(),
-                    cli.model.as_deref(),
-                )?;
-                let working_dir = resolve_working_dir(cli.dir.clone());
-                let runtime_cfg = runtime_config_from(
-                    &config,
-                    &working_dir,
-                    cli.provider.as_deref(),
-                    // No telemetry injection into ACP sessions (each is independent).
-                    None,
-                    cli.dangerously_skip_permissions,
-                    // ACP sessions are interactive: approval prompts park until the
-                    // client answers (not fail-closed like headless -p).
-                    true,
+                let explicit_config = cli.config.is_some();
+                let provider = cli.provider.clone();
+                let model = cli.model.clone();
+                let auto_approve = cli.dangerously_skip_permissions;
+                let (login_path, dirs) = (
+                    config_path.clone(),
+                    atomcode_coding::config::product_dirs_from_env(),
                 );
-                // Honor `--dangerously-skip-permissions`: auto-approve kernel approval
-                // requests in the turn loop instead of round-tripping to the client.
-                let auto_approve = runtime_cfg.dangerously_skip_permissions;
-                // The factory creates and binds a distinct authenticated provider for
-                // every ACP session. Sharing one pre-built provider would pin gateway
-                // session affinity to whichever session bound it first.
-                let provider_factory = atomcode_daemon::coding_provider_factory();
-                let engine = atomcode::acp::engine::EngineConfig::from_coding_config(
-                    runtime_cfg.agent_config(),
-                );
-                // Session config option catalog (`session/set_config_option`):
-                // a `mode` select over the kernel execution modes, a
-                // `reasoning_effort` select mirroring the TUI `/effort` ladder,
-                // and a `model` select over the configured model catalog. The
-                // resolvers re-resolve a selected value into a kernel config for
-                // the live runtime's provider reload.
-                use agent_client_protocol::schema::v1::{
-                    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-                };
-                let session_config_options: Vec<SessionConfigOption> = {
-                    let mut options: Vec<SessionConfigOption> = Vec::new();
-                    // Execution mode: always available, same ids/names as the
-                    // `modes` advertised in the session setup response.
-                    let modes = atomcode::acp::options::session_modes();
-                    options.push(
-                        SessionConfigOption::select(
-                            atomcode::acp::options::MODE_CONFIG_ID,
-                            "Mode",
-                            runtime_cfg.initial_mode.wire(),
-                            modes
-                                .iter()
-                                .map(|m| {
-                                    SessionConfigSelectOption::new(
-                                        m.id.0.as_ref().to_string(),
-                                        m.name.clone(),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .category(SessionConfigOptionCategory::Mode),
-                    );
-                    // Reasoning effort: always available; the active provider
-                    // adapter decides whether the tier has an effect.
-                    let current_effort = config
-                        .effective_model_selection()
-                        .and_then(|sel| config.provider_config_for_selection(&sel))
-                        .and_then(|provider| provider.reasoning_effort.clone())
-                        .unwrap_or_else(|| "off".to_string());
-                    let effort_tiers: [(&str, &str); 3] = [
-                        ("off", "Off (API default)"),
-                        ("high", "High"),
-                        ("max", "Max"),
-                    ];
-                    options.push(
-                        SessionConfigOption::select(
-                            atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
-                            "Reasoning effort",
-                            current_effort,
-                            effort_tiers
-                                .into_iter()
-                                .map(|(value, name)| {
-                                    SessionConfigSelectOption::new(
-                                        value.to_string(),
-                                        name.to_string(),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .category(SessionConfigOptionCategory::ThoughtLevel),
-                    );
-                    // Model selector: only when a model catalog is configured.
-                    let mut ids: Vec<String> = config.logical_models().keys().cloned().collect();
-                    ids.sort();
-                    if !ids.is_empty() {
-                        let current = config
-                            .effective_model_selection()
-                            .filter(|id| ids.contains(id))
-                            .unwrap_or_else(|| ids[0].clone());
-                        options.push(
-                            SessionConfigOption::select(
-                                atomcode::acp::options::MODEL_CONFIG_ID,
-                                "Model",
-                                current,
-                                ids.into_iter()
-                                    .map(|id| SessionConfigSelectOption::new(id.clone(), id))
-                                    .collect::<Vec<_>>(),
+                let mut engine = atomcode::acp::engine::EngineConfig::from_coding_config(
+                    atomcode_coding::CodingAgentConfig::new(
+                        "",
+                        "",
+                        "",
+                        resolve_working_dir(cli.dir.clone()),
+                        dirs.clone(),
+                    ),
+                )
+                .with_session_settings(move |cwd| {
+                    let mut config = match std::fs::metadata(&config_path) {
+                        Ok(_) => Config::load(&config_path).map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid ACP configuration at {}",
+                                config_path.display()
                             )
-                            .category(SessionConfigOptionCategory::Model),
-                        );
-                    }
-                    options
-                };
-                let session_model_resolver: Option<Arc<atomcode::acp::SessionModelResolver>> =
-                    if config.logical_models().is_empty() {
-                        None
-                    } else {
-                        let base = config.clone();
-                        let provider = cli.provider.clone();
-                        let dir = working_dir.clone();
-                        let skip = cli.dangerously_skip_permissions;
-                        let resolver: Arc<atomcode::acp::SessionModelResolver> = Arc::new(
-                            move |model: &str| -> Option<atomcode_coding::CodingAgentConfig> {
-                                let mut cfg = base.clone();
-                                cfg.default_model = Some(model.to_string());
-                                let runtime = runtime_config_from(
-                                    &cfg,
-                                    &dir,
-                                    provider.as_deref(),
-                                    None,
-                                    skip,
-                                    true,
-                                );
-                                if runtime.model.is_empty() {
-                                    return None;
-                                }
-                                Some(runtime.agent_config())
-                            },
-                        );
-                        Some(resolver)
+                        })?,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound && !explicit_config =>
+                        {
+                            Config::default()
+                        }
+                        Err(error) => return Err(error.into()),
                     };
+                    apply_cli_runtime_overrides(
+                        &mut config,
+                        provider.as_deref(),
+                        model.as_deref(),
+                    )?;
+                    let onboarding =
+                        provider.is_none() && model.is_none() && config.logical_models().is_empty();
+                    let (engine, options) =
+                        acp_session_settings(config, cwd, provider.as_deref(), auto_approve);
+                    Ok((engine.with_codingplan_onboarding(onboarding), options))
+                });
+                if atomcode_auth::gateway_crypto::signer_available() {
+                    engine = engine.with_authentication(
+                        atomcode::acp::authentication::Authentication::new(
+                            std::env::current_exe()?,
+                            login_path,
+                            dirs.user().to_owned(),
+                        ),
+                    );
+                }
                 return atomcode::acp::serve_stdio(atomcode::acp::AcpServeOptions {
                     engine: Some(engine),
-                    provider_factory: Some(provider_factory),
+                    provider_factory: Some(atomcode_daemon::coding_provider_factory()),
                     auto_approve,
-                    session_config_options,
-                    session_model_resolver,
+                    ..Default::default()
                 })
                 .await
                 .map(|_| 0);
@@ -2512,8 +2469,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         }
     }
 
-    // Default: start TUI
-
+    // Launch the main coding agent (TUI or headless).
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     // Whether someone used this machine before — asked before anything below can
     // seed or write a configuration. A fresh install is not told what changed
@@ -2959,7 +2915,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let result = match run_native_headless(
                 notifications_cfg,
                 engine_runtime,
-                prompt,
+                UserInput {
+                    text: prompt,
+                    images,
+                },
                 runtime_cfg.provider_name.clone(),
                 runtime_cfg.model.clone(),
                 verbose,
@@ -3469,6 +3428,99 @@ pub(crate) fn runtime_config_from(
     runtime
 }
 
+/// Configure an ACP session and its model selector from the same configuration read.
+fn acp_session_settings(
+    config: Config,
+    cwd: &std::path::Path,
+    provider: Option<&str>,
+    auto_approve: bool,
+) -> (
+    atomcode::acp::engine::EngineConfig,
+    Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
+) {
+    let runtime_cfg = runtime_config_from(&config, cwd, provider, None, auto_approve, true);
+    use agent_client_protocol::schema::v1::{
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    };
+    let session_config_options = {
+        let mut options: Vec<SessionConfigOption> = Vec::new();
+        // Execution mode: always available, same ids/names as the
+        // `modes` advertised in the session setup response.
+        let modes = atomcode::acp::options::session_modes();
+        options.push(
+            SessionConfigOption::select(
+                atomcode::acp::options::MODE_CONFIG_ID,
+                "Mode",
+                runtime_cfg.initial_mode.wire(),
+                modes
+                    .iter()
+                    .map(|m| {
+                        SessionConfigSelectOption::new(m.id.0.as_ref().to_string(), m.name.clone())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        );
+        // Reasoning effort: always available; the active provider
+        // adapter decides whether the tier has an effect.
+        let current_effort = config
+            .effective_model_selection()
+            .and_then(|sel| config.provider_config_for_selection(&sel))
+            .and_then(|provider| provider.reasoning_effort.clone())
+            .unwrap_or_else(|| "off".to_string());
+        let effort_tiers: [(&str, &str); 3] = [
+            ("off", "Off (API default)"),
+            ("high", "High"),
+            ("max", "Max"),
+        ];
+        options.push(
+            SessionConfigOption::select(
+                atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
+                "Reasoning effort",
+                current_effort,
+                effort_tiers
+                    .into_iter()
+                    .map(|(value, name)| {
+                        SessionConfigSelectOption::new(value.to_string(), name.to_string())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+        // Model selector: only when a model catalog is configured.
+        let mut ids: Vec<String> = config.logical_models().keys().cloned().collect();
+        ids.sort();
+        if !ids.is_empty() {
+            let current = config
+                .effective_model_selection()
+                .filter(|id| ids.contains(id))
+                .unwrap_or_else(|| ids[0].clone());
+            options.push(
+                SessionConfigOption::select(
+                    atomcode::acp::options::MODEL_CONFIG_ID,
+                    "Model",
+                    current,
+                    ids.into_iter()
+                        .map(|id| SessionConfigSelectOption::new(id.clone(), id))
+                        .collect::<Vec<_>>(),
+                )
+                .category(SessionConfigOptionCategory::Model),
+            );
+        }
+        options
+    };
+    let cwd = cwd.to_owned();
+    let resolve: Arc<atomcode::acp::SessionModelResolver> = Arc::new(move |model| {
+        config.resolve_model(Some(model)).ok()?;
+        let runtime = runtime_config_from(&config, &cwd, Some(model), None, auto_approve, true);
+        (!runtime.model.is_empty()).then(|| runtime.agent_config())
+    });
+    let engine =
+        atomcode::acp::engine::EngineConfig::from_coding_config(runtime_cfg.agent_config())
+            .with_model_resolver(Some(resolve));
+    (engine, session_config_options)
+}
+
 /// Select the interactive startup mode through the same unified provider/model
 /// resolution result that will be assembled by the runtime.
 ///
@@ -3664,7 +3716,7 @@ fn write_headless_json_event(event: &headless_json::HeadlessEvent) -> io::Result
 pub(crate) async fn run_native_headless(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: String,
+    input: UserInput,
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3678,7 +3730,7 @@ pub(crate) async fn run_native_headless(
     let (code, text, _diagnostic) = run_native_headless_detailed(
         notifications_cfg,
         runtime,
-        (prompt, None),
+        (input, None),
         provider_name,
         model_name,
         verbose,
@@ -3696,7 +3748,7 @@ pub(crate) async fn run_native_headless(
 pub(crate) async fn run_native_headless_detailed(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: (String, Option<String>),
+    (input, context): (UserInput, Option<String>),
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3708,7 +3760,7 @@ pub(crate) async fn run_native_headless_detailed(
     strict_unattended: bool,
 ) -> Result<(i32, Option<String>, Option<String>)> {
     use atomcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
-    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion, UserInput};
+    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion};
     use atomcode_kernel::event::{AgentEvent as KernelEvent, StopReason};
 
     HEADLESS_MODE.store(true, Ordering::Relaxed);
@@ -3767,10 +3819,7 @@ pub(crate) async fn run_native_headless_detailed(
         return Err(anyhow::Error::new(error));
     }
     let started = std::time::Instant::now();
-    if let Err(error) = handle
-        .submit_with_context(UserInput::from(prompt.0), prompt.1)
-        .await
-    {
+    if let Err(error) = handle.submit_with_context(input, context).await {
         if jsonl {
             let message = error.to_string();
             write_headless_json_event(&headless_json::HeadlessEvent::Error {
@@ -4369,7 +4418,9 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
-        Commands::Status => {
+        Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
+        Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
+        Commands::Status { json: false } => {
             if let Some(auth) =
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             {
@@ -4552,7 +4603,7 @@ async fn handle_command(
             }
             Ok(())
         }
-        Commands::Acp => {
+        Commands::Acp | Commands::AcpLogin => {
             unreachable!("Acp is handled inline in run() before handle_command")
         }
         Commands::Completion(_) => {
@@ -5285,15 +5336,23 @@ fn run_rollback_cli() -> Result<()> {
 /// and returns the rendered human-readable report — the caller decides
 /// whether to print it to stdout or stash it for the TUI to surface.
 fn run_codingplan_core(
+    path: &std::path::Path,
     telemetry: Option<&std::sync::Arc<atomcode_telemetry::Telemetry>>,
+    require_setup: bool,
 ) -> Result<String> {
-    let path = Config::default_path();
     // Missing config is legitimate on first install — start from defaults
     // so the flow can still add AtomGit providers to a fresh config.toml.
-    let mut config = match Config::load(&path) {
+    let mut config = match Config::load(path) {
         Ok(c) => c,
+        Err(e) if require_setup && path.try_exists()? => return Err(e),
         Err(_) => Config::default(),
     };
+    if require_setup {
+        atomcode_config::config::offline::seed_offline_from_config(Some(&config));
+        if atomcode_config::config::offline::is_offline_active() {
+            anyhow::bail!("CodingPlan sign-in requires network access");
+        }
+    }
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
 
     // If the stored token is locally valid (file present, expires_in
@@ -5342,8 +5401,12 @@ fn run_codingplan_core(
         }
     }
 
-    if report.should_persist_config() {
-        let persisted = match atomcode_config::ConfigStore::new(&path).update(|latest| {
+    let should_persist = report.should_persist_config();
+    if require_setup && !should_persist {
+        anyhow::bail!("CodingPlan sign-in or model setup failed");
+    }
+    if should_persist {
+        let persisted = match atomcode_config::ConfigStore::new(path).update(|latest| {
             atomcode_codingplan::merge_successful_config(
                 latest,
                 &config,
@@ -5352,6 +5415,7 @@ fn run_codingplan_core(
             )
         }) {
             Ok(_) => true,
+            Err(e) if require_setup => return Err(e.into()),
             Err(e) => {
                 eprintln!("  ⚠ Failed to save config to {}: {:#}", path.display(), e);
                 false

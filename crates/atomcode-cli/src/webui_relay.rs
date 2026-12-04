@@ -1,6 +1,8 @@
 //! Host-owned WebUI tunnel. The daemon keeps its own authentication and runtime.
-use atomcode_daemon::{WebuiLaunch, WebuiRelayTarget};
+use atomcode_config::config::{Config, WebuiConfig};
+use atomcode_daemon::{WebuiLaunch, WebuiPort, WebuiRelayTarget};
 use atomcode_i18n::product::{t as pt, Msg as PMsg};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Mutex, OnceLock,
@@ -38,9 +40,43 @@ pub fn stop() -> bool {
     }
 }
 
+pub fn load_config(path: &Path, required: bool) -> anyhow::Result<Config> {
+    match Config::load(path) {
+        Err(error)
+            if !required
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(Config::default())
+        }
+        result => result,
+    }
+}
+
+pub fn bind_options(
+    config: &WebuiConfig,
+    host: Option<String>,
+    port: Option<u16>,
+) -> (String, WebuiPort) {
+    let host = host
+        .or_else(|| config.host.clone())
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = match (port, config.port) {
+        (Some(port), _) => WebuiPort::Preferred(port),
+        (None, Some(port)) => WebuiPort::Fixed(port),
+        (None, None) => WebuiPort::Default,
+    };
+    (host, port)
+}
+
+pub fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
 pub async fn launch(
     host: &str,
-    port: Option<u16>,
+    port: WebuiPort,
     sync: bool,
     open_browser: bool,
     remote: bool,
@@ -48,8 +84,9 @@ pub async fn launch(
     if !atomcode_config::endpoints::relay_enabled() {
         stop();
     }
-    let mut launched = atomcode_daemon::launch_webui(host, port, sync, open_browser).await;
-    if !remote && matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    let mut launched =
+        atomcode_daemon::launch_webui_with_port(host, port, sync, open_browser).await;
+    if !remote && is_loopback(host) {
         launched.qr_url = None;
     }
     if atomcode_config::endpoints::relay_enabled() {

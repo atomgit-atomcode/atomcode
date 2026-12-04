@@ -4,8 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>AtomCode · 编程智能体元素表</title>
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
 <meta name="description" content="AtomCode：开源 AI 编程智能体。连接任意 OpenAI 兼容大模型，小步快跑、自我验证，用 Rust 构建。">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="AtomCode · 终端里的 AI 编程智能体">
+<meta property="og:description" content="开源 AI 编程智能体。连接任意 OpenAI 兼容大模型，小步快跑、自我验证，用 Rust 构建。">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,23 +22,24 @@
   try { saved = localStorage.getItem('atomcode_theme'); } catch {}
   const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
-  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#0f120f';
 })();
 </script>
 <style>
 /* ==================== 设计令牌 ==================== */
 :root{
-  --bg:#050605;--bg2:#0a0c0a;--bg3:#101310;
+  --bg:#0f120f;--bg2:#141814;--bg3:#1a1f1a;
   --ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;--fg4:#71796f;
   --line:rgba(var(--ink-rgb),.075);--line2:rgba(var(--ink-rgb),.14);--line3:rgba(var(--ink-rgb),.24);
   --ph:#c6f24e;--ph2:#3fae5f;--ph3:#1f6f8b;          /* 唯一的「光」 */
-  --s-core:#c6f24e;--s-graph:#5ee08f;--s-model:#3fd0c9;--s-eco:#5aa9ea; /* 元素系列：同一段光谱 */
+  --k-blue:#23aeff;--k-green:#83c43e;--k-pink:#e14680;              /* 首屏 3D 键帽三色：全站辅色 */
+  --s-core:#c6f24e;--s-graph:var(--k-green);--s-model:var(--k-blue);--s-eco:var(--k-pink); /* 元素系列 = 主色 + 键帽三色 */
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --sans:Inter,-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
   --fr:14px;                                           /* HUD 外框内缩 */
   --pad:clamp(20px,4.4vw,72px);
   --ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1);
-  --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:8,10,8;
+  --accent-rgb:198,242,78;--ink-rgb:236,238,232;--overlay-rgb:15,18,15;
   --on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
   --error:#ff7a6b;--on-error:#050605;--removed:#ff8f80;--syntax-key:#c792ea;--syntax-type:#f2c46d;
   color-scheme:dark;
@@ -43,7 +50,8 @@
   --ink-rgb:32,39,29;--overlay-rgb:252,253,248;--accent-rgb:66,97,15;
   --line:rgba(32,39,29,.12);--line2:rgba(32,39,29,.20);--line3:rgba(32,39,29,.35);
   --ph:#42610f;--ph2:#286340;--ph3:#21617a;
-  --s-core:#42610f;--s-graph:#256b46;--s-model:#106969;--s-eco:#215b8d;
+  --k-blue:#0a6fb3;--k-green:#47801a;--k-pink:#c02a62;              /* 浅色下压暗，保证白底可读 */
+  --s-core:#42610f;--s-graph:var(--k-green);--s-model:var(--k-blue);--s-eco:var(--k-pink);
   --on-accent:#fff;--on-ink:#fff;--accent-hover:#334d09;
   --error:#a72b24;--on-error:#fff;--removed:#9b3028;--syntax-key:#7942a0;--syntax-type:#75510e;
   color-scheme:light;
@@ -76,6 +84,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .hud-tr{top:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
 .hud-bl{bottom:calc(var(--fr) + 12px);left:calc(var(--fr) + 12px);color:var(--fg3)}
 .hud-br{bottom:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
+.hud-br[hidden]{display:none}
 .pill{display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 12px;border:1px solid var(--line2);border-radius:9px;background:rgba(var(--overlay-rgb),.72);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);transition:border-color .25s,color .25s;white-space:nowrap}
 .pill:hover{border-color:var(--line3);color:var(--ink)}
 .brand{gap:10px;padding:0 12px 0 5px;color:var(--ink);font-weight:500}
@@ -119,23 +128,24 @@ section{position:relative;padding:150px var(--pad) 0}
 .sh-cell span{position:absolute;left:8px;top:6px;font:10px var(--mono);color:var(--fg3)}
 .sh-cell b{font:700 34px var(--mono);color:var(--ink);letter-spacing:-.04em}
 .eyebrow{font:12px var(--mono);color:var(--ph);letter-spacing:.06em;margin-bottom:10px}
-.sh h2{font:600 clamp(30px,4.2vw,58px)/1.06 var(--sans);color:var(--ink);letter-spacing:-.035em}
+.sh h2{font:600 clamp(30px,4.2vw,58px)/1.06 var(--sans);color:var(--ink);letter-spacing:-.035em;text-wrap:balance}
 .sh h2 .dim{color:var(--fg3)}
 .sh-meta{font:11px/1.7 var(--mono);color:var(--fg3);text-align:right;text-transform:uppercase;letter-spacing:.06em}
 .rv-pending .rv:not(.in):not(:focus-within){opacity:0;transform:translateY(18px);transition:opacity .8s var(--ease),transform .8s var(--ease)}
 .rv.in{opacity:1;transform:none}
 
 /* ==================== §01 元素卡 Hero ==================== */
-.hero{min-height:max(760px,100svh);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:center;gap:40px;padding:110px var(--pad);overflow:hidden;overflow:clip;isolation:isolate}
+.hero{min-height:max(760px,100svh);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:start;gap:40px;padding:clamp(60px,8vh,88px) var(--pad) 36px;overflow:hidden;overflow:clip;isolation:isolate}
+#surf{padding-top:clamp(48px,5vw,72px)}
 .h-floor{position:absolute;left:-20%;right:-20%;bottom:-6%;height:46%;z-index:-1;pointer-events:none;
   background-image:linear-gradient(rgba(var(--accent-rgb),.16) 1px,transparent 1px),linear-gradient(90deg,rgba(var(--accent-rgb),.16) 1px,transparent 1px);background-size:64px 64px;
   transform:perspective(520px) rotateX(64deg);transform-origin:50% 0;-webkit-mask:linear-gradient(transparent 0,#000 20%,transparent 90%);mask:linear-gradient(transparent 0,#000 20%,transparent 90%);opacity:.5}
 .h-copy{position:relative;z-index:3;max-width:640px}
-.tag{display:inline-flex;align-items:center;gap:10px;font:12px var(--mono);color:var(--fg2);margin-bottom:28px}
+.tag{display:inline-flex;align-items:center;gap:10px;font:12px var(--mono);color:var(--fg2);margin-bottom:20px}
 .tag i{width:7px;height:7px;border-radius:50%;background:var(--ph);box-shadow:0 0 10px var(--ph)}
 .hero h1{font:600 clamp(38px,4.7vw,80px)/1.04 var(--sans);letter-spacing:-.045em;color:var(--ink)}
 .hero h1 .dim{display:block;color:transparent;-webkit-text-stroke:1px rgba(var(--ink-rgb),.32)}
-.h-sub{margin:26px 0 34px;max-width:500px;font-size:17px;color:var(--fg2)}
+.h-sub{margin:20px 0 24px;max-width:500px;font-size:17px;color:var(--fg2)}
 .h-sub b{color:var(--ink);font-weight:500}.h-sub code{color:var(--ph)}
 /* 光束输入框：光标射出光，照亮 AI 补全 */
 .prompt{position:relative;display:flex;align-items:center;gap:12px;height:62px;max-width:580px;padding:0 10px 0 9px;border:1px solid var(--line2);border-radius:999px;background:rgba(255,255,255,.03);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);overflow:hidden;cursor:text;transition:border-color .3s,box-shadow .3s}
@@ -153,61 +163,51 @@ section{position:relative;padding:150px var(--pad) 0}
 .p-in{position:absolute;inset:0;width:100%;opacity:0;font-size:16px;border:0;background:none;cursor:text;z-index:3}
 @keyframes blink{50%{opacity:0}}
 /* 迷你安装条 */
-.mini-ins{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;max-width:580px;margin-top:14px;font:12.5px var(--mono)}
-.mini-ins .tabs{display:flex;gap:2px;flex:none;width:100%}
-.mini-ins .tabs button{height:32px;padding:0 9px;border-radius:7px;color:var(--fg3);transition:.2s}
-.mini-ins .tabs button.on{color:var(--ink);background:var(--bg3);box-shadow:inset 0 0 0 1px var(--line2)}
-.mini-ins code{flex:1 1 0;min-width:0;color:var(--fg2);white-space:pre-wrap;overflow-wrap:break-word;padding-left:8px;border-left:1px solid var(--line);line-height:1.55}
-.mini-ins .cp{flex:none;align-self:flex-start;height:32px;padding:0 10px;border-radius:7px;color:var(--ph)}
-.mini-ins .cp:hover{background:rgba(var(--accent-rgb),.08)}
+.mini-ins{display:grid;gap:10px;max-width:580px;margin-top:18px;font:13px var(--mono)}
+.mini-ins[hidden]{display:none}
+.mini-ins-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px 16px;flex-wrap:wrap}
+.mini-ins h2{margin:0;color:var(--ink);font:600 17px var(--sans)}
+.mini-ins-head a{color:var(--ph);text-decoration:underline;text-underline-offset:3px}
+.mini-ins .tabs{display:flex;flex-wrap:wrap;gap:4px}
+.mini-ins .tabs button{min-height:34px;padding:0 10px;border-radius:7px;color:var(--fg2)}
+.mini-ins .tabs button:hover{background:var(--bg3)}
+.mini-ins .tabs button.on{color:var(--ink);background:rgba(var(--accent-rgb),.12);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.44)}
+.mini-ins-command{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:12px;padding:10px 12px;border:1px solid var(--line2);border-radius:12px;background:var(--bg2)}
+.mini-ins code{flex:1 1 230px;min-width:0;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.mini-ins .cp{min-height:36px;padding:0 12px;border-radius:7px;background:var(--ph);color:var(--on-accent);font-weight:600}
+.mini-ins .cp:hover{background:var(--accent-hover)}
 .h-meta{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:40px;font:11.5px var(--mono);color:var(--fg3)}
 .h-meta b{color:var(--fg2);font-weight:500}
-/* 元素卡 + 原子轨道 */
-.stage{position:relative;aspect-ratio:1;width:100%;max-width:640px;justify-self:center;display:grid;place-items:center}
-.orbits{position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:1}
-.orbits ellipse{fill:none;stroke:rgba(var(--ink-rgb),.12);stroke-width:1}
-.orbits ellipse.o1{stroke-dasharray:2 6}
-.orbit-models{display:contents}
-.orbit-integrations{position:absolute;inset:auto 0 5%;z-index:3;display:flex;justify-content:center;gap:6px}
-.orbit-integrations span{padding:3px 7px;border:1px solid var(--line2);border-radius:6px;background:var(--bg2);color:var(--fg2);font:11px/1.4 var(--mono);white-space:nowrap}
-.chip{position:absolute;left:50%;top:50%;display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 11px;border:1px solid rgba(var(--ink-rgb),.16);border-radius:8px;background:rgba(16,19,16,.55);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);font:11.5px var(--mono);color:var(--ink);white-space:nowrap;transform:var(--orbit-position);opacity:var(--orbit-opacity,1);z-index:var(--orbit-layer,1);will-change:transform,opacity;pointer-events:none}
-.light .chip{background:rgba(var(--overlay-rgb),.8)}
-.chip i{width:6px;height:6px;border-radius:50%;background:var(--s-model);box-shadow:0 0 8px var(--s-model)}
-.elem-wrap{position:relative;z-index:2;width:min(400px,62%);aspect-ratio:1;perspective:900px}
-.elem-glow{position:absolute;inset:18%;border-radius:50%;background:radial-gradient(circle,var(--ph) 0,var(--ph2) 35%,var(--ph3) 62%,transparent 72%);filter:blur(48px);opacity:.75;animation:breathe 6s ease-in-out infinite;z-index:-1}
+/* 3D 机械控制台 + 模型标签（设计交付包），three.js 场景在 assets/console3d.js */
+.runner{display:grid;width:56px;margin:0 0 14px;pointer-events:none}
+.runner img{grid-area:1/1;display:block;width:100%;height:auto;animation:runner .36s steps(1,end) infinite}
+.runner img+img{opacity:0;animation-delay:-.18s}
+.light .hero .runner{border-radius:12px;background:rgba(var(--accent-rgb),.10);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.25)}
+.light .hero .runner img{filter:drop-shadow(0 1px 1px rgba(23,32,20,.7))}
+@keyframes runner{0%{opacity:1}50%{opacity:0}}
 @keyframes breathe{50%{opacity:.5;transform:scale(1.08)}}
-.elem{position:absolute;inset:0;border-radius:22px;border:1px solid rgba(var(--ink-rgb),.2);background:linear-gradient(160deg,rgba(255,255,255,.09),rgba(255,255,255,.015) 45%,rgba(255,255,255,.04));backdrop-filter:blur(22px) saturate(1.2);-webkit-backdrop-filter:blur(22px) saturate(1.2);box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 40px 90px rgba(0,0,0,.55);overflow:hidden;transition:transform .5s var(--ease);will-change:transform}
-.elem .glare{position:absolute;inset:0;background:radial-gradient(380px circle at var(--gx,30%) var(--gy,20%),rgba(255,255,255,.14),transparent 45%);pointer-events:none}
-.e-c{position:absolute;font:12px/1.35 var(--mono);color:var(--ink)}
-.e-c small{display:block;font-size:9.5px;color:rgba(var(--ink-rgb),.5);letter-spacing:.06em;text-transform:uppercase}
-.e-tl{left:22px;top:18px}.e-tl b{font:500 30px/1 var(--mono);letter-spacing:-.03em}
-.e-tr{right:22px;top:20px;text-align:right}
-.e-bl{left:22px;bottom:18px}.e-br{right:22px;bottom:18px;text-align:right}
-/* 元素卡翻牌 */
-.e-sym{position:absolute;left:50%;top:47%;transform:translate(-50%,-50%);font:700 clamp(52px,9.7vw,140px)/1 var(--mono);color:var(--ph)}
-.e-version{font-weight:500;font-variant-numeric:tabular-nums}
-.flap-board{display:inline-flex;align-items:center;justify-content:center;gap:.05em;white-space:nowrap;vertical-align:middle}
-.e-sym .flap-board{gap:.075em}
-.flap-cell{position:relative;display:inline-grid;place-items:center;width:.76em;height:1.16em;isolation:isolate;
-  border-radius:.09em;perspective:4em;box-shadow:0 .04em .12em rgba(0,0,0,.25)}
-.flap-cell::after{content:"";position:absolute;z-index:4;left:0;right:0;top:50%;height:1px;background:rgba(var(--ink-rgb),.27);pointer-events:none}
-.flap-face{position:absolute;inset:0;display:grid;place-items:center;width:100%;height:100%;border-radius:inherit;
-  background:linear-gradient(180deg,var(--bg3) 50%,var(--bg2) 50%);box-shadow:inset 0 0 0 1px var(--line2)}
-.flap-dot{width:.25em;text-align:center}
-.flap-half{position:absolute;left:0;right:0;height:50%;overflow:hidden;pointer-events:none}
-.flap-half .flap-face{height:200%;border-radius:.09em}
-.flap-upper{z-index:3;top:0;transform-origin:center bottom;animation:flap-out .48s var(--ease) var(--flap-delay) both}
-.flap-lower{bottom:0}
-.flap-lower .flap-face{top:-100%}
-.flap-old-bottom{z-index:1;animation:flap-cover .48s step-end var(--flap-delay) both}
-.flap-incoming{z-index:2;transform-origin:center top;animation:flap-in .48s var(--ease) var(--flap-delay) both}
-@keyframes flap-out{0%{transform:rotateX(0)}49%{opacity:1}50%,100%{transform:rotateX(-90deg);opacity:0}}
-@keyframes flap-in{0%,49%{transform:rotateX(90deg);opacity:0}50%{opacity:1}100%{transform:rotateX(0);opacity:1}}
-@keyframes flap-cover{0%{opacity:1}50%,100%{opacity:0}}
-.e-name{position:absolute;left:0;right:0;top:72%;text-align:center;font:500 15px var(--mono);color:var(--ink);letter-spacing:.02em}
-.elem-note{position:absolute;z-index:3;font:10.5px var(--mono);color:var(--fg3);display:flex;align-items:center;gap:8px;white-space:nowrap}
-.elem-note::before{content:"";width:26px;height:1px;background:var(--line3)}
-.en1{left:2%;top:16%}.en2{right:0;bottom:14%;flex-direction:row-reverse}
+.stage{position:relative;width:100%;max-width:720px;height:clamp(560px,72vh,780px);justify-self:center;isolation:isolate}
+/* 控制台背后的一团柔光：深色底上托住金属机身，浅色下减弱 */
+.stage::before{content:"";position:absolute;inset:20% 16% 14% 22%;z-index:-1;border-radius:50%;background:radial-gradient(circle,rgba(var(--accent-rgb),.17),rgba(var(--accent-rgb),.05) 45%,transparent 70%);filter:blur(36px);pointer-events:none}
+.light .stage::before{opacity:.55}
+.console{position:absolute;inset:8% -6% 0 16%}   /* 右移下移，避开左上的模型标签 */
+.console canvas{position:absolute;inset:0;display:block;border-radius:14px}
+.console canvas:focus-visible{outline:2px solid var(--ph);outline-offset:-3px}
+.console-fallback{position:absolute;inset:0;background:url("assets/hero/console-dark.webp") center/contain no-repeat}
+.light .console-fallback{background-image:url("assets/hero/console-light.webp")}
+.console.is-3d .console-fallback{display:none}
+.console:not(.is-3d) canvas{visibility:hidden}
+.hz-tag{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;font:12.5px/1.3 var(--mono);color:var(--fg2);white-space:nowrap}
+.hz-tag img{flex:none;width:16px;height:16px}
+:root:not(.light) .hz-tag img.mono{filter:invert(1)}
+.hz-fig,.hz-tags{position:absolute;z-index:2;pointer-events:none}
+.hz-fig{left:0;top:0;color:var(--fg3)}
+.hz-tags{margin:0;padding:0;list-style:none}
+.hz-models{left:0;top:34px;display:grid;gap:8px;justify-items:start}
+.hz-models .hz-tag{padding:6px 9px;border:1px solid transparent;border-radius:8px;transition:color .35s,border-color .35s,background-color .35s}
+.hz-models .on{color:var(--ink);border-color:rgba(var(--accent-rgb),.34);background:rgba(var(--accent-rgb),.10)}
+.hz-tools{right:0;bottom:0;display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}
+.hz-tools .hz-tag{color:var(--fg3)}
 
 /* ==================== §02 能力周期表 ==================== */
 .pt{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:28px;max-width:1360px;margin:0 auto;align-items:start}
@@ -290,13 +290,13 @@ section{position:relative;padding:150px var(--pad) 0}
 .rx-view{overflow:hidden;cursor:grab;touch-action:pan-y;-webkit-mask:linear-gradient(90deg,transparent,#000 3%,#000 90%,transparent);mask:linear-gradient(90deg,transparent,#000 3%,#000 90%,transparent)}
 .rx-view.drag{cursor:grabbing}.rx-view.drag *{user-select:none}
 .st{position:relative;flex:none;width:clamp(300px,34vw,470px);display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:18px;background:var(--bg2);overflow:hidden;isolation:isolate;transition:border-color .4s}
-.st::before{content:"";position:absolute;right:-30px;top:-50px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,var(--ph),var(--ph2) 45%,transparent 70%);filter:blur(50px);opacity:0;transition:opacity .6s;z-index:-1}
-.st.on{border-color:rgba(var(--accent-rgb),.4)}.st.on::before{opacity:.45}
+.st::before{content:"";position:absolute;right:-30px;top:-50px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,var(--kc),color-mix(in srgb,var(--kc) 40%,transparent) 45%,transparent 70%);filter:blur(50px);opacity:0;transition:opacity .6s;z-index:-1}
+.st{--kc:var(--ph)}.st.on{border-color:color-mix(in srgb,var(--kc) 45%,transparent)}.st.on::before{opacity:.45}
 .st-hd{display:flex;align-items:flex-start;justify-content:space-between;padding:20px 22px 0}
-.st-z{font:11px/1.5 var(--mono);color:var(--fg3)}.st-z b{display:block;font:500 13px var(--mono);color:var(--ph);letter-spacing:.08em}
+.st-z{font:11px/1.5 var(--mono);color:var(--fg3)}.st-z b{display:block;font:500 13px var(--mono);color:var(--kc);letter-spacing:.08em}
 .st-sym{font:700 clamp(64px,7vw,104px)/.85 var(--mono);letter-spacing:-.07em;color:var(--bg);-webkit-text-stroke:1px rgba(var(--ink-rgb),.28);transition:text-shadow .6s,-webkit-text-stroke-color .6s}
 .light .st-sym{-webkit-text-stroke-color:rgba(var(--ink-rgb),.22)}
-.st.on .st-sym{-webkit-text-stroke-color:rgba(var(--accent-rgb),.6);text-shadow:0 0 40px rgba(var(--accent-rgb),.55)}
+.st.on .st-sym{-webkit-text-stroke-color:color-mix(in srgb,var(--kc) 65%,transparent);text-shadow:0 0 40px color-mix(in srgb,var(--kc) 55%,transparent)}
 .st h3{padding:4px 22px 0;font:600 26px var(--sans);color:var(--ink);letter-spacing:-.02em}
 .st p{padding:6px 22px 0;font-size:14px;color:var(--fg2);min-height:52px}
 .st-term{margin:16px 14px 0;padding:14px 16px;flex:1;min-height:150px;border:1px solid var(--line);border-radius:11px;background:var(--bg);font:12.5px/1.8 var(--mono)}
@@ -416,7 +416,8 @@ section{position:relative;padding:150px var(--pad) 0}
 .flask-b pre::before{content:"$ ";color:var(--ph)}
 .flask-f{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px 12px 26px;border-top:1px solid var(--line);font:12px var(--mono);color:var(--fg3)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:46px;padding:0 20px;border-radius:10px;font:500 14px var(--sans);transition:background .2s,color .2s,border-color .2s;will-change:transform;white-space:nowrap}
-.btn-p{background:var(--ph);color:var(--on-accent)}.btn-p:hover{background:var(--accent-hover)}
+.btn-p{background:var(--ph);color:var(--on-accent);box-shadow:inset 0 -3px 0 rgba(0,0,0,.18)}.btn-p:hover{background:var(--accent-hover)}
+.btn:active{transform:translateY(2px)}.btn-p:active{box-shadow:inset 0 -1px 0 rgba(0,0,0,.18)}   /* 键帽式按压 */
 .btn-g{border:1px solid var(--line2);color:var(--ink)}.btn-g:hover{border-color:var(--line3)}
 .ide{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
 .ide[hidden]{display:none}
@@ -518,19 +519,29 @@ section{position:relative;padding:150px var(--pad) 0}
 .rail{position:fixed;z-index:46;top:var(--fr);bottom:var(--fr);left:var(--fr);width:calc(var(--rw) - var(--fr));display:flex;flex-direction:column;padding:16px 14px 64px;border-right:1px solid var(--line);font:12.5px var(--mono)}
 .rail .brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:500;margin-bottom:34px}
 .rail .brand em{font-style:normal;color:var(--fg3);font-size:10.5px}
-.menu{display:flex;flex-direction:column;gap:2px}
-.menu a{position:relative;display:flex;align-items:center;gap:10px;min-height:38px;padding:0 10px;border-radius:7px;color:var(--fg2);transition:background .2s,color .2s}
-.menu a i{font-style:normal;color:var(--fg4);transition:color .2s}
+/* 导航 = 一列元素格：原子序数 + 两字母符号 + 系列色，用键线串起来（不用终端式的 [1] 文字列表） */
+.menu{position:relative;display:flex;flex-direction:column;gap:4px;font-family:var(--sans)}
+.menu::before{content:"";position:absolute;left:27px;top:22px;bottom:22px;width:1px;background:linear-gradient(transparent,var(--line3) 12%,var(--line3) 88%,transparent)}
+.menu a{position:relative;display:flex;align-items:center;gap:12px;min-height:44px;padding:4px 10px 4px 9px;border-radius:10px;color:var(--fg2);font-size:13.5px;transition:background .2s,color .2s}
+.mt{position:relative;flex:none;display:grid;place-items:center;width:36px;height:36px;border:1px solid color-mix(in srgb,var(--sc) 40%,transparent);border-radius:8px;background:color-mix(in srgb,var(--sc) 9%,var(--bg));font:600 13px/1 var(--mono);letter-spacing:-.02em;color:var(--sc);transition:transform .35s var(--spring),background .25s,color .25s,box-shadow .25s}
+.mt small{position:absolute;left:4px;top:3px;font:500 8px/1 var(--mono);color:var(--fg3)}
+.mt::after{content:"";position:absolute;left:5px;right:5px;bottom:3px;height:2px;border-radius:1px;background:var(--sc);opacity:.5}
 .menu a em{margin-left:auto;font-style:normal;color:var(--fg4);font-size:11px}
-.menu a:hover{background:var(--bg3);color:var(--ink)}.menu a:hover i{color:var(--ph)}
-.menu a.on{color:var(--ink)}.menu a.on i{color:var(--ph)}
-.menu a.on::before{content:"";position:absolute;left:-14px;top:9px;bottom:9px;width:2px;background:var(--ph);box-shadow:0 0 10px var(--ph)}
+.menu a:hover{background:var(--bg3);color:var(--ink)}
+.menu a:hover .mt{transform:translateX(2px) rotate(-5deg);box-shadow:0 0 18px color-mix(in srgb,var(--sc) 35%,transparent)}
+.menu a.on{color:var(--ink)}
+.menu a.on .mt{background:var(--sc);border-color:var(--sc);color:var(--on-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--sc) 18%,transparent),0 0 22px color-mix(in srgb,var(--sc) 40%,transparent)}
+.menu a.on .mt small{color:var(--on-accent);opacity:.7}
+.menu a.on .mt::after{background:var(--on-accent);opacity:.35}
 .rail-ft{margin-top:auto;display:flex;flex-direction:column;gap:2px;padding-top:16px;border-top:1px solid var(--line)}
 .rail-ft a{display:flex;align-items:center;min-height:34px;padding:0 10px;border-radius:7px;color:var(--fg3);font-size:12px}
 .rail-ft a:hover{color:var(--ink);background:var(--bg3)}
 .rail-bg{position:fixed;inset:0;z-index:45;background:rgba(0,0,0,.55);opacity:0;visibility:hidden;transition:.3s}
 .menu-btn{width:34px;justify-content:center;padding:0;font-size:14px}
-@media (min-width:961px){.hero h1 .dim{white-space:nowrap}}
+@media (min-width:961px){
+  .hero h1 .dim{white-space:nowrap}
+  .hero .stage{margin-top:clamp(32px,5vh,56px)}
+}
 @media (min-width:1181px){
   main,footer{margin-left:var(--rw)}
   .hud-tl{display:none}
@@ -597,8 +608,8 @@ footer nav a:hover{color:var(--ph)}
   .shells{display:none}
 }
 @media (max-width:960px){
-  .hero{grid-template-columns:minmax(0,1fr);gap:10px;padding-top:96px}
-  .stage{max-width:380px}
+  .hero{grid-template-columns:minmax(0,1fr);gap:10px;padding-top:76px}
+  .stage{max-width:640px;height:clamp(420px,72vw,600px)}
   .syn{grid-template-columns:minmax(0,1fr);grid-template-areas:"controls" "route"}
 }
 @media (max-width:760px),(max-height:500px) and (orientation:landscape){
@@ -612,6 +623,7 @@ footer nav a:hover{color:var(--ph)}
   .hud-primary .pill,.rail-close,.btn,.flask-h button{-webkit-tap-highlight-color:rgba(var(--accent-rgb),.16)}
   .hud-primary .brand{gap:6px;padding:0 8px}
   section,.rx{padding-top:64px}
+  #surf{padding-top:44px}
   .sh{grid-template-columns:auto minmax(0,1fr);align-items:center;gap:12px;margin-bottom:24px}
   .sh h2{font-size:clamp(26px,6.6vw,38px);text-wrap:balance;overflow-wrap:anywhere}
   .sh-cell{width:48px;height:48px}.sh-cell b{font-size:20px}
@@ -624,21 +636,17 @@ footer nav a:hover{color:var(--ph)}
   .h-sub{margin:15px 0 20px;font-size:15px;line-height:1.65}
   .hero-actions{display:flex;flex-wrap:wrap;gap:8px}
   .hero-actions .btn{flex:0 1 auto;min-height:44px;padding:0 14px}
-  .hero .prompt,.hero .prompt-note,.hero .mini-ins,.hero .h-meta,.elem-note{display:none}
-  .stage{--label-space:80px;order:0;max-width:296px;padding-bottom:var(--label-space)}
-  .elem{border-radius:14px;box-shadow:0 16px 38px rgba(0,0,0,.30)}
-  .elem-glow{filter:blur(25px)}
-  .e-c{font-size:10px}.e-c small{font-size:8px}
-  .e-tl,.e-tr{top:10px}.e-bl,.e-br{bottom:10px}
-  .e-tl,.e-bl{left:10px}.e-tr,.e-br{right:10px}
-  .e-tl b{font-size:20px}
-  .e-sym{font-size:clamp(42px,14vw,60px)}
-  .orbits{inset:0 0 auto;height:calc(100% - var(--label-space))}
-  .orbit-models{position:absolute;inset:auto 0 28px;z-index:3;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
-  .chip{position:static;justify-content:center;height:23px;padding:0 4px;font-size:9.5px;gap:4px;transform:none;opacity:1;will-change:auto}
-  .chip i{flex:none}
-  .orbit-integrations{bottom:0}
-  .orbit-integrations span{font-size:10px}
+  .hero .prompt,.hero .prompt-note,.hero .h-meta{display:none}
+  .mini-ins{margin-top:16px}
+  .mini-ins .tabs button{padding:0 8px}
+  .runner{width:44px;margin-bottom:12px}
+  .stage{max-width:460px;height:auto;display:grid;gap:6px}
+  .console{position:relative;inset:auto;aspect-ratio:1/.9}
+  .hz-fig{display:none}
+  .hz-tags{position:static;display:flex;flex-wrap:wrap;justify-content:center}
+  .hz-models{gap:4px}
+  .hz-tag{gap:6px;font-size:12px}
+  .hz-tag img{width:15px;height:15px}
   .surf,.d-grid{grid-template-columns:minmax(0,1fr)}
   .sf:hover{transform:none}
   .sf-b{order:-1;padding:16px}
@@ -737,8 +745,7 @@ footer nav a:hover{color:var(--ph)}
 }
 /* 手机：功能性小字不低于 11px（封面里的示意代码保持原样） */
 @media (max-width:760px),(max-height:500px) and (orientation:landscape){
-  .e-c small,.det-card .k,.cell .k,.op small{font-size:11px}
-  .chip{font-size:11px}
+  .det-card .k,.cell .k,.op small{font-size:11px}
 }
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important}
@@ -748,7 +755,6 @@ footer nav a:hover{color:var(--ph)}
   .rx-rail{flex-wrap:wrap;row-gap:16px;transform:none!important}
   .rx-nav{display:none}.rx-view{-webkit-mask:none;mask:none}
   .st-term .ln,.det-term .ln{opacity:1;transform:none}
-  .flap-half{display:none}
 }
 .brand .site-mark{width:24px;height:24px;flex:none}
 .anchor-alias{position:absolute;top:0}
@@ -760,7 +766,7 @@ footer nav a:hover{color:var(--ph)}
 .compare-note{margin:10px 0;color:var(--fg3);font-size:13px}
 .prompt-note{margin-top:18px;font:11px var(--mono);color:var(--fg3)}
 .sf-b p code{color:var(--ink);font-size:.9em}
-.btn[hidden],.pill[hidden],.mini-ins .cp[hidden]{display:none}
+.btn[hidden],.pill[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -771,12 +777,12 @@ footer nav a:hover{color:var(--ph)}
   <button class="pill rail-close" id="railClose" aria-label="关闭菜单" type="button">×</button>
   <a class="brand" href="#top"><img class="site-mark" src="assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>v5.2.9</em></a>
   <nav class="menu" id="menu">
-    <a href="#surf"><i>[1]</i><span data-i="mn2">产品</span></a>
-    <a href="#table" data-act="models"><i>[2]</i><span data-i="mn3">模型</span></a>
-    <a data-doc="index" href="docs/zh/index.html"><i>[3]</i><span data-i="mn1">文档</span></a>
-    <a href="skillhub/index.html"><i>[4]</i><span data-i="mn5">SkillHub</span></a>
-    <a href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener"><i>[5]</i><span>CodingPlan</span><em>↗</em></a>
-    <a data-doc="changelog" href="docs/zh/changelog.html"><i>[6]</i><span data-i="mn6">更新日志</span></a>
+    <a href="#surf" style="--sc:var(--s-core)"><b class="mt" aria-hidden="true"><small>1</small>Pr</b><span data-i="mn2">产品</span></a>
+    <a href="#table" data-act="models" style="--sc:var(--s-model)"><b class="mt" aria-hidden="true"><small>2</small>Md</b><span data-i="mn3">模型</span></a>
+    <a data-doc="index" href="docs/zh/index.html" style="--sc:var(--s-eco)"><b class="mt" aria-hidden="true"><small>3</small>Dc</b><span data-i="mn1">文档</span></a>
+    <a href="skillhub/index.html" style="--sc:var(--s-graph)"><b class="mt" aria-hidden="true"><small>4</small>Sk</b><span data-i="mn5">SkillHub</span></a>
+    <a href="https://ai.atomgit.com/serverless-api" target="_blank" rel="noopener" style="--sc:var(--s-core)"><b class="mt" aria-hidden="true"><small>5</small>Cp</b><span>CodingPlan</span><em>↗</em></a>
+    <a data-doc="changelog" href="docs/zh/changelog.html" style="--sc:var(--s-model)"><b class="mt" aria-hidden="true"><small>6</small>Lg</b><span data-i="mn6">更新日志</span></a>
   </nav>
   <div class="rail-ft">
     <a href="https://atomgit.com/atomgit_atomcode/atomcode" target="_blank" rel="noopener">AtomGit ↗</a>
@@ -818,13 +824,11 @@ footer nav a:hover{color:var(--ph)}
 <section class="hero" id="top" tabindex="-1" data-s="top" data-n="§01">
   <div class="h-floor" aria-hidden="true"></div>
   <div class="h-copy">
+    <div class="runner" aria-hidden="true"><img src="assets/hero/runner-1.svg" width="60" height="60" alt=""><img src="assets/hero/runner-2.svg" width="60" height="60" alt=""></div>
     <p class="tag"><i></i><span data-i="tag">开源 · 多模型 · Rust 构建 · MIT</span></p>
     <h1 data-i="h1">终端里的 AI<br>编程智能体<span class="dim">每一步都自我验证</span></h1>
     <p class="h-sub" data-i="sub">读、改、跑、验，像化学反应一样<b>可控、可逆、可复现</b>。接入 OpenAI 兼容模型，用 <code>/undo</code> 回退对话，或用 <code>/rewind</code> 恢复 Git 工作区中的代码。</p>
-    <div class="hero-actions">
-      <a class="btn btn-p" href="#install" data-i="h.install">电脑安装</a>
-      <a class="btn btn-g" href="#surf" data-i="mn2">产品</a>
-    </div>
+    <div class="hero-actions"><a class="btn btn-g" href="#surf" data-i="mn2">产品</a></div>
     <p class="prompt-note" data-i="demoLabel">输入演示 · 安装后在终端运行 AtomCode</p>
     <div class="prompt" id="prompt">
       <span class="p-plus" aria-hidden="true">+</span>
@@ -833,32 +837,32 @@ footer nav a:hover{color:var(--ph)}
       <input class="p-in" id="pIn" autocomplete="off" spellcheck="false">
     </div>
     <noscript><p><a href="docs/zh/getting-started.html">安装指南 / Installation guide</a></p></noscript>
-    <div class="mini-ins">
+    <div class="mini-ins" id="miniInstall" hidden>
+      <div class="mini-ins-head"><h2 data-i="mini.title">安装 AtomCode</h2><a href="#install" data-i="mini.more">更多安装方式</a></div>
       <div class="tabs" id="miniTabs"></div>
-      <code id="miniCmd"></code>
-      <button class="cp" id="miniCp" data-i="cp">复制</button>
+      <div class="mini-ins-command">
+        <code id="miniCmd"></code>
+        <button class="cp" id="miniCp" data-i="cp2">复制命令</button>
+      </div>
     </div>
     <div class="h-meta"><span><b>8</b> <span data-i="m1">图谱工具</span></span><span><b>7+</b> <span data-i="m2">模型提供商</span></span><span><b>/undo</b> <span data-i="mUndo">回退对话</span></span><span><b>MIT</b> <span data-i="m3">开源</span></span></div>
   </div>
-  <div class="stage" id="stage">
-    <svg class="orbits" id="orbits" aria-hidden="true"></svg>
-    <div class="elem-wrap">
-      <div class="elem-glow"></div>
-      <div class="elem" id="elem">
-        <div class="e-c e-tl"><b>21</b><small data-i="e1">种能力</small></div>
-        <div class="e-sym" aria-hidden="true"><span data-flap-board>Ac</span></div>
-        <div class="e-c e-tr"><span class="e-version" data-flap-board>5.2.9</span><small data-i="e2">版本</small></div>
-        <div class="e-name">AtomCode</div>
-        <div class="e-c e-bl">[Rs] 4g⁸<small data-i="e3">内核配置</small></div>
-        <div class="e-c e-br">MIT<small data-i="e4">开源协议</small></div>
-        <i class="glare"></i>
-      </div>
+  <figure class="stage" id="stage">
+    <figcaption class="hz-tag hz-fig" data-i="en1">FIG.01 · 元素 Ac</figcaption>
+    <div class="console" id="console3d">
+      <div class="console-fallback" aria-hidden="true"></div>
     </div>
-    <div class="orbit-models" id="orbitModels"></div>
-    <div class="orbit-integrations"><span>SiliconFlow</span><span>Ollama · local</span><span>MCP</span></div>
-    <span class="elem-note en1" data-i="en1">FIG.01 · 元素 Ac</span>
-    <span class="elem-note en2" data-i="en2">多模型绕核运转</span>
-  </div>
+    <ul class="hz-tags hz-models">
+      <li class="hz-tag"><img src="assets/hero/glm.svg" width="16" height="16" alt="">GLM-5.3-Flash</li>
+      <li class="hz-tag on"><img src="assets/hero/deepseek.svg" width="16" height="16" alt="">DeepSeek-v4.1-Flash</li>
+      <li class="hz-tag"><img src="assets/hero/minimax.svg" width="16" height="16" alt="">MiniMax-M3.1-Flash</li>
+      <li class="hz-tag"><img src="assets/hero/qwen.svg" width="16" height="16" alt="">Qwen-3.8-27B</li>
+    </ul>
+    <ul class="hz-tags hz-tools">
+      <li class="hz-tag"><img class="mono" src="assets/hero/ollama.svg" width="16" height="16" alt="">Ollama</li>
+      <li class="hz-tag"><img class="mono" src="assets/hero/mcp.svg" width="16" height="16" alt="">MCP</li>
+    </ul>
+  </figure>
 </section>
 
 
@@ -1090,11 +1094,14 @@ footer nav a:hover{color:var(--ph)}
   </form>
 </dialog>
 
+<script src="assets/console3d.js" defer></script>
 <script>
 (()=>{'use strict';
 /* ==================== 工具函数 ==================== */
 const $=(s,r=document)=>r.querySelector(s),$$=(s,r=document)=>[...r.querySelectorAll(s)];
-const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const motionPreference=matchMedia('(prefers-reduced-motion: reduce)');
+let reduce=motionPreference.matches;
+motionPreference.addEventListener('change',e=>{reduce=e.matches});
 const fine=matchMedia('(hover:hover) and (pointer:fine)').matches;
 const narrow=()=>innerWidth<=760||(innerHeight<=500&&innerWidth>innerHeight);
 const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
@@ -1109,6 +1116,8 @@ const visible=new WeakMap();
 const visIO=new IntersectionObserver(es=>es.forEach(e=>{visible.set(e.target,e.isIntersecting);e.target.classList.toggle('off',!e.isIntersecting)}));
 const watch=el=>visIO.observe(el);
 const isVis=el=>visible.get(el)!==false&&!document.hidden;
+const installHud=$('.hud-br');
+new IntersectionObserver(([entry])=>{installHud.hidden=entry.isIntersecting}).observe($('footer'));
 let toastT;
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('on'),1900)}
 const copyDialog=$('#copyDialog'),copyText=$('#copyText');
@@ -1168,6 +1177,7 @@ const REPO='https://atomgit.com/atomgit_atomcode/atomcode';
 /* ==================== 英文文案（中文直接取自 HTML） ==================== */
 const T={
  'hud.cmd':'Commands',cp:'Copy',cp2:'Copy command',
+ 'mini.title':'Install AtomCode','mini.more':'More install options',
  s1:'01 Element',s2:'02 Surfaces',s3:'03 Table',s4:'04 Reaction',s5:'05 Workflow',s6:'06 Synthesis',s7:'07 Docs','hud.doc':'Docs',mn1:'Docs',mn2:'Product',mn3:'Models',mn5:'SkillHub',mn6:'Changelog','u.esc':'esc interrupt','u.ph':'Ask anything, / for commands, @ for context…','u.loc':'Local','u.gh':';  // Ac: prefix fixed ✓',
  'u.eb':'§02 · Surfaces','u.h':'One core<span class="dim">, four surfaces</span>','u.t0':'fix the login callback 404',
  'u.n1':'Terminal TUI','u.d1':'A terminal UI for your shell, editor terminal, or remote server.','u.a1':'Install AtomCode','u.l1':'Download packages →',
@@ -1180,11 +1190,10 @@ const T={
  tag:'Open source · Multi-model · Built in Rust · MIT',
  h1:'The AI coding<br>agent in your terminal<span class="dim">that verifies every step</span>',
  sub:'Read, edit, run, verify. Connect an OpenAI-compatible model, use <code>/undo</code> to roll back conversation, or <code>/rewind</code> to restore code in a Git workspace.',
- 'h.install':'Install on desktop',
  demoLabel:'Input preview · Install AtomCode to run it in your terminal',
  mUndo:'roll back conversation',copyClose:'Close',
  m1:'graph tools',m2:'providers',m3:'open source',
- e1:'capabilities',e2:'version',e3:'core config',e4:'license',en1:'FIG.01 · element Ac',en2:'models orbit one core',
+ en1:'FIG.01 · element Ac',
  't.eb':'§03 · Periodic table of capabilities','t.h':'21 elements<span class="dim"> make one coding agent</span>',
  't.hd':'Hover or use arrow keys to explore','t.hp':'Click to lock · live demo on the right · ⌘K to jump by symbol',
  d1:'Series',d2:'Period · Group',
@@ -1206,118 +1215,30 @@ const MLIST=[
   'Deepseek-v4.1-Flash',
   'Minimax-M3.1-Flash',
 ];
-const ORB=[{r:.44,k:.61,phi:-20,sp:.00016},{r:.40,k:.42,phi:28,sp:-.00021},{r:.5,k:.16,phi:4,sp:.00012}];
-const stage=$('#stage'),orbSvg=$('#orbits'),orbitModels=$('#orbitModels');
-const chips=MLIST.map((n,i)=>{const c=document.createElement('span');c.className='chip';c.innerHTML=`<i></i>${esc(n)}`;orbitModels.append(c);return {el:c,a:i*2*Math.PI/MLIST.length}});
-let SW=0,CH=0;
-function layoutOrb(){
-  SW=stage.clientWidth;CH=$('.elem-wrap').offsetWidth/2;const c=SW/2;
-  orbSvg.setAttribute('viewBox',`0 0 ${SW} ${SW}`);
-  orbSvg.innerHTML=ORB.map((o,i)=>`<ellipse class="o${i}" cx="${c}" cy="${c}" rx="${o.r*SW}" ry="${o.r*SW*o.k}" transform="rotate(${o.phi} ${c} ${c})"/>`).join('');
+/* ==================== §01 3D 机械控制台 ==================== */
+// three.js 场景由 assets/console3d.js（defer）提供，DOMContentLoaded 时它已执行完
+const stage=$('#stage');
+let c3=null;
+function bootConsole(){
+  if(c3)return;
+  const host=$('#console3d');
+  try{
+    if(!window.AtomConsole)throw new Error('console3d.js 未加载');
+    c3=AtomConsole.create(host,{light:document.documentElement.classList.contains('light'),zh:lang==='zh',
+      onAvailabilityChange:available=>host.classList.toggle('is-3d',available)});
+    host.classList.add('is-3d');
+  }catch(e){console.warn('AtomCode 3D',e)}
 }
-function orbFrame(now){
-  if(narrow())return;
-  chips.forEach(ch=>{
-    const o=ORB[0],a=ch.a+now*o.sp,R=o.r*SW;
-    const x0=Math.cos(a)*R,y0=Math.sin(a)*R*o.k,ph=o.phi*Math.PI/180;
-    const x=x0*Math.cos(ph)-y0*Math.sin(ph),y=x0*Math.sin(ph)+y0*Math.cos(ph);
-    const d=(Math.sin(a)+1)/2;                     // 0=远（在卡片后）1=近（在卡片前）
-    ch.el.style.setProperty('--orbit-position',`translate(-50%,-50%) translate(${x.toFixed(1)}px,${y.toFixed(1)}px) scale(${(.78+d*.32).toFixed(3)})`);
-    // 在卡片前方穿过时淡成虚影，不遮挡 Ac 字样
-    const over=Math.sin(a)>0&&Math.abs(x)<CH*.72&&Math.abs(y)<CH*.55;
-    ch.el.style.setProperty('--orbit-opacity',over?'.12':(.3+d*.7).toFixed(2));
-    ch.el.style.setProperty('--orbit-layer',Math.sin(a)>0?3:1);
-  });
-}
+if(document.readyState==='loading')addEventListener('DOMContentLoaded',bootConsole);else bootConsole();
+// 滚动拆解：控制台滚出视口时模块分层抬起，成爆炸图
+const updateExplode=()=>{if(reduce||!c3)return;const r=stage.getBoundingClientRect();c3.setExplode(-r.top/(r.height*.7))};
+addEventListener('scroll',updateExplode,{passive:true});
+addEventListener('DOMContentLoaded',updateExplode);
+// 模型标签轮流点亮
+const heroModels=$$('.hz-models li');
+let activeHeroModel=heroModels.findIndex(li=>li.classList.contains('on'));
 watch(stage);
-// 3D 倾斜 + 高光
-const elem=$('#elem');
-if(fine&&!reduce){
-  const hero=$('#top');
-  track(hero,e=>{const r=elem.getBoundingClientRect(),x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height;
-    elem.style.transform=`rotateX(${clamp((.5-y)*14,-14,14).toFixed(2)}deg) rotateY(${clamp((x-.5)*16,-16,16).toFixed(2)}deg)`;
-    elem.style.setProperty('--gx',(x*100).toFixed(1)+'%');elem.style.setProperty('--gy',(y*100).toFixed(1)+'%')});
-  hero.addEventListener('pointerleave',()=>elem.style.transform='');
-}
-
-/* ==================== §01 元素翻牌 ==================== */
-function mountFlapBoards(card){
-  const tiles=[];
-  // 主符号先入位，版本号随后翻定。
-  $$('[data-flap-board]',card).forEach((board,row)=>{
-    const value=board.textContent.trim();
-    board.setAttribute('role','img');
-    board.setAttribute('aria-label',value);
-    board.classList.add('flap-board');
-    board.replaceChildren(...Array.from(value,(glyph,index)=>{
-      const cell=document.createElement('span');
-      cell.setAttribute('aria-hidden','true');
-      if(glyph==='.'){
-        cell.className='flap-dot';
-        cell.textContent=glyph;
-        return cell;
-      }
-      cell.className='flap-cell';
-      const face=document.createElement('span');
-      face.className='flap-face';
-      face.textContent=glyph;
-      cell.append(face);
-      const previous=row===0?'Rs'[index]:/^[0-9]$/.test(glyph)?String((Number(glyph)+9)%10):glyph;
-      if(previous&&previous!==glyph){
-        cell.style.setProperty('--flap-delay',(row*240+index*78)+'ms');
-        tiles.push({cell,face,previous});
-      }
-      return cell;
-    }));
-  });
-
-  const motion=matchMedia('(prefers-reduced-motion: reduce)');
-  let timer=null,inView=false;
-  const active=()=>inView&&!document.hidden&&!motion.matches;
-  const settleBoards=()=>$$('.flap-half',card).forEach(panel=>panel.remove());
-  function play(){
-    settleBoards();
-    for(const {cell,face,previous} of tiles){
-      const half=(className,text)=>{
-        const panel=document.createElement('span');
-        panel.className='flap-half '+className;
-        const surface=face.cloneNode();
-        surface.textContent=text;
-        panel.append(surface);
-        return panel;
-      };
-      const outgoing=half('flap-upper',previous);
-      const oldBottom=half('flap-lower flap-old-bottom',previous);
-      const incoming=half('flap-lower flap-incoming',face.textContent);
-      const settle=()=>{outgoing.remove();oldBottom.remove();incoming.remove()};
-      incoming.addEventListener('animationend',settle,{once:true});
-      incoming.addEventListener('animationcancel',settle,{once:true});
-      cell.append(outgoing,oldBottom,incoming);
-    }
-  }
-  function tick(){
-    timer=null;
-    if(!active())return;
-    play();
-    timer=setTimeout(tick,8000);
-  }
-  function sync(){
-    if(active()){
-      if(timer===null)tick();
-    }else{
-      clearTimeout(timer);
-      timer=null;
-      settleBoards();
-    }
-  }
-  new IntersectionObserver(([entry])=>{
-    inView=entry.isIntersecting&&entry.intersectionRatio>=.4;
-    sync();
-  },{threshold:.4}).observe(card);
-  document.addEventListener('visibilitychange',sync);
-  motion.addEventListener?.('change',sync);
-}
-mountFlapBoards(elem);
+setInterval(()=>{if(reduce||!isVis(stage))return;heroModels[activeHeroModel].classList.remove('on');activeHeroModel=(activeHeroModel+1)%heroModels.length;heroModels[activeHeroModel].classList.add('on')},2000);
 
 /* ==================== §01 光束输入框 ==================== */
 const PDEMO=[
@@ -1368,21 +1289,22 @@ pIn.addEventListener('keydown',e=>{
 /* ==================== 安装选择（Hero / HUD / §05 共享） ==================== */
 const platform=navigator.userAgentData?.platform||navigator.platform;
 const defaultInstall=/^Win/i.test(platform)?3:0;
-let sel=defaultInstall;
+const quickInstall=INSTALL.slice(0,4);
+let sel=defaultInstall,miniSel=sel;
 const downloadRow=$('#downloadRow');
 downloadRow.innerHTML=DOWNLOADS.map(([name,arch,ext])=>`<a href="${esc(binaryUrl(arch,ext))}"><span>${esc(name)}<small>${arch}</small></span><em>↓</em></a>`).join('');
-function pick(i){sel=i;renderInstall()}
+function pick(i){sel=i;if(i<quickInstall.length)miniSel=i;renderInstall()}
 function renderInstall(){
   const m=INSTALL[sel];
   downloadRow.hidden=!m.binary;
   $('#synCp').hidden=m.binary;
   $('#synCmd').closest('.flask-b').hidden=m.binary;
-  $('#miniCp').hidden=m.binary;
   $('#hudCopy').hidden=m.binary;
   const downloadLabel=lang==='zh'?'选择平台下载':'Choose a platform to download';
-  $('#miniTabs').innerHTML=INSTALL.slice(0,4).map((x,i)=>`<button data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
+  $('#miniTabs').innerHTML=quickInstall.map((x,i)=>`<button aria-pressed="${i===miniSel}" data-k="${i}" class="${i===miniSel?'on':''}">${esc(L(x.k))}</button>`).join('');
   /* 折行断点放在 / 之后：URL 不在单词中间断开；复制仍走 INSTALL[sel].cmd，不受 wbr 影响 */
-  $('#miniCmd').innerHTML=esc(m.binary?downloadLabel:m.cmd.split('\n')[0]).replace(/\//g,'/<wbr>');
+  $('#miniCmd').innerHTML=esc(quickInstall[miniSel].cmd).replace(/\//g,'/<wbr>');
+  $('#miniInstall').hidden=false;
   $('#synTabs').innerHTML=INSTALL.map((x,i)=>`<button aria-pressed="${i===sel}" data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
   $('#synCmd').textContent=m.cmd;$('#synNote').textContent=L(m.note);
   $('#hudCmd').textContent=m.binary?downloadLabel:'$ '+m.cmd.split('\n')[0];
@@ -1404,10 +1326,11 @@ $('[data-downloads]').addEventListener('click',()=>{
   pick(INSTALL.findIndex(method=>method.binary));
   downloadRow.focus({preventScroll:true});
 });
-$$('.sf-act a[href="#install"],.hero-actions a[href="#install"]').forEach(link=>link.addEventListener('click',()=>{
+$$('.sf-act a[href="#install"]').forEach(link=>link.addEventListener('click',()=>{
   pick(defaultInstall);$('#install').focus({preventScroll:true});
 }));
-$('#miniCp').onclick=$('#synCp').onclick=$('#hudCopy').onclick=()=>copy(INSTALL[sel].cmd);
+$('#miniCp').onclick=()=>copy(quickInstall[miniSel].cmd);
+$('#synCp').onclick=$('#hudCopy').onclick=()=>copy(INSTALL[sel].cmd);
 $('#vsBtn').onclick=()=>copy(VSCODE);
 
 /* ==================== §02 元素数据（21 种能力） ==================== */
@@ -1521,7 +1444,7 @@ enLit.style.strokeDasharray=enLen;
 let stEls=[],opEls=[];
 function buildRx(){
   const zh=lang==='zh';
-  rail.innerHTML=STEPS.map((s,i)=>`<article class="st">
+  rail.innerHTML=STEPS.map((s,i)=>`<article class="st" style="--kc:${['var(--k-blue)','var(--k-pink)','var(--k-green)','var(--ph)'][i]}">
     <div class="st-hd"><span class="st-z">${String(i+1).padStart(2,'0')} / 04<b>${s.w}</b></span><span class="st-sym" aria-hidden="true">${s.s}</span></div>
     <h3>${esc(L(s.t))}</h3><p>${esc(L(s.d))}</p>
     <div class="st-term">${s.l.map(([c,t])=>`<div class="ln ${c}">${esc(L(t))}</div>`).join('')}</div>
@@ -1911,11 +1834,12 @@ function renderTheme(){
   themeBtn.textContent=light?'☾':'☀';
   const label=L(light?{zh:'切换到深色',en:'Switch to dark theme'}:{zh:'切换到浅色',en:'Switch to light theme'});
   themeBtn.setAttribute('aria-label',label);themeBtn.title=label;
-  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#050605';
+  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#0f120f';
 }
 function applyTheme(light){
   document.documentElement.classList.toggle('light',light);
   renderTheme();buildCovers();
+  if(c3)c3.setTheme(light);
 }
 themeBtn.onclick=()=>{
   const light=!document.documentElement.classList.contains('light');
@@ -1927,6 +1851,7 @@ function applyLang(){
   document.documentElement.lang=zh?'zh-CN':'en';
   $$('[data-i]:not(.pal-list li)').forEach(el=>{const k=el.dataset.i;el.innerHTML=zh?ZH[k]:(T[k]??ZH[k])});
   $('#langBtn').textContent=zh?'EN':'中';
+  if(c3)c3.setLang(zh);
   $('#langBtn').setAttribute('aria-label',zh?'Switch to English':'切换到中文');
   pal.setAttribute('aria-label',zh?'命令面板':'Command palette');
   palIn.setAttribute('aria-label',zh?'搜索命令':'Search commands');
@@ -1966,7 +1891,7 @@ function onScroll(){
   });
 }
 addEventListener('scroll',onScroll,{passive:true});
-let rzT;addEventListener('resize',()=>{clearTimeout(rzT);rzT=setTimeout(()=>{layoutOrb();if(reduce)orbFrame(0);rxLayout();rxScroll();buildCovers();wmLayout()},120)});
+let rzT;addEventListener('resize',()=>{clearTimeout(rzT);rzT=setTimeout(()=>{rxLayout();rxScroll();buildCovers();wmLayout()},120)});
 
 /* ==================== 入场 / 磁吸 / 手电筒 / 光标 ==================== */
 const rvIO=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');rvIO.unobserve(e.target)}}),{rootMargin:'0px 0px -8% 0px'});
@@ -2023,10 +1948,9 @@ else{(function wmLoop(t){if(isVis(wmWrap))wmFrame(t);requestAnimationFrame(wmLoo
 if(document.fonts)document.fonts.ready.then(wmLayout);
 
 /* ==================== 启动 ==================== */
-layoutOrb();applyLang();buildCovers();tuiNext();
+applyLang();buildCovers();tuiNext();
 if(document.fonts)document.fonts.ready.then(buildWord);
 
-if(reduce)orbFrame(0);else(function loop(now){if(isVis(stage))orbFrame(now);requestAnimationFrame(loop)})(0);
 })();
 </script>
 </body>

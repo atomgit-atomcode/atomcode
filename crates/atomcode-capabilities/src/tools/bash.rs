@@ -5,9 +5,8 @@
 //! flags it (a faithful port of the production destructive-command classifier —
 //! privilege escalation, recursive force deletes, `find -delete`, `dd`, fork bombs,
 //! destructive git, remote-script-piped-to-shell, …); everything else is `Safe`.
-//! Dropped vs production: streamed stdout (no event channel in the neutral context),
-//! first-error-signature capture, telemetry, and the setsid/process-group reaping
-//! (the neutral version kills the direct child via `kill_on_drop`).
+//! Foreground output is captured for the tool result and previewed through
+//! the executing call's progress sink when a driver is listening.
 
 use super::bash_workspace_gate::scan_redirect_writes;
 use super::sensitive_path::SensitivePaths;
@@ -423,10 +422,7 @@ impl Tool for BashTool {
             // The limit is on the command running, not on reading what it left
             // behind: a timeout landing in the post-exit drain would kill what the
             // command had just started and call a finished command a timeout.
-            res = process.collect_within_capped(
-                Some(dur),
-                Some(MAX_CAPTURED_BYTES),
-            ) => match res {
+            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress) => match res {
                 Ok(Some(collected)) => {
                     let stdout = self.world.decode_capture(collected.stdout);
                     let stderr = self.world.decode_capture(collected.stderr);
@@ -472,6 +468,109 @@ impl Tool for BashTool {
             }
             None => result,
         }
+    }
+}
+
+async fn collect_with_live_output(
+    process: &dyn crate::world::Process,
+    limit: Duration,
+    progress: &atomcode_kernel::tool::ProgressSink,
+) -> Result<Option<crate::world::CappedCollected>, String> {
+    use crate::world::Chunk;
+
+    if !progress.is_active() {
+        return process
+            .collect_within_capped(Some(limit), Some(MAX_CAPTURED_BYTES))
+            .await;
+    }
+
+    let mut stdout = LivePipe::default();
+    let mut stderr = LivePipe::default();
+    let mut remaining = 128;
+    let mut emit = |mut text: String| {
+        if !text.is_empty() && remaining > 0 {
+            const MAX_CHUNK_BYTES: usize = 16 * 1024;
+            if text.len() > MAX_CHUNK_BYTES {
+                text.truncate(text.floor_char_boundary(MAX_CHUNK_BYTES));
+                text.push_str("\n[Live output chunk truncated]\n");
+            }
+            remaining -= 1;
+            progress.emit(text);
+            if remaining == 0 {
+                progress.emit("\n[Live output limit reached]\n");
+            }
+        }
+    };
+    let result = process
+        .collect_within_capped_observing(
+            Some(limit),
+            Some(MAX_CAPTURED_BYTES),
+            Some(&mut |chunk: &Chunk| match chunk {
+                Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
+                Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+            }),
+        )
+        .await;
+    emit(stdout.push(&[], true, false));
+    emit(stderr.push(&[], true, true));
+    result
+}
+
+#[derive(Clone, Copy, Default)]
+enum LiveEscape {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+    ControlString,
+    StringEsc,
+}
+
+struct LivePipe {
+    pending: Vec<u8>,
+    escape: LiveEscape,
+    line_start: bool,
+}
+
+impl Default for LivePipe {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            escape: LiveEscape::Text,
+            line_start: true,
+        }
+    }
+}
+
+impl LivePipe {
+    fn push(&mut self, bytes: &[u8], eof: bool, stderr: bool) -> String {
+        let Some(text) = decode_stream_chunk(&mut self.pending, bytes, eof) else {
+            return String::new();
+        };
+        let mut visible = String::new();
+        for ch in text.chars() {
+            use LiveEscape::*;
+            self.escape = match (self.escape, ch) {
+                (Text, '\x1b') => Esc,
+                (Text, '\u{009b}') | (Esc, '[') => Csi,
+                (Text, '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}')
+                | (Esc, 'P' | 'X' | ']' | '^' | '_') => ControlString,
+                (Esc, _) | (Csi, '\x40'..='\x7e') => Text,
+                (ControlString | StringEsc, '\x07' | '\u{009c}') | (StringEsc, '\\') => Text,
+                (ControlString | StringEsc, '\x1b') => StringEsc,
+                (StringEsc, _) => ControlString,
+                (Text, ch) if !ch.is_control() || matches!(ch, '\n' | '\t') => {
+                    if self.line_start && stderr && ch != '\n' {
+                        visible.push_str("[stderr] ");
+                    }
+                    self.line_start = ch == '\n';
+                    visible.push(ch);
+                    Text
+                }
+                (state, _) => state,
+            };
+        }
+        visible
     }
 }
 
@@ -4212,6 +4311,22 @@ fn apply_askpass_env_sets_sudo_ssh_vars() {
 mod tests {
     use super::*;
     use atomcode_kernel::tool::ToolContext;
+
+    #[test]
+    fn live_pipe_strips_split_control_sequences_and_preserves_partial_text() {
+        let mut pipe = super::LivePipe::default();
+        assert_eq!(pipe.push(b"first \x1b]52;private", false, false), "first ");
+        assert_eq!(pipe.push(b" payload\x1b", false, false), "");
+        assert_eq!(pipe.push(b"\\\x1b[31msecond", false, false), "second");
+        assert_eq!(pipe.push(b" half\x1b[0m\n", false, false), " half\n");
+
+        let mut stderr = super::LivePipe::default();
+        assert_eq!(stderr.push(b"par", false, true), "[stderr] par");
+        assert_eq!(
+            stderr.push(b"tial\nnext\n", false, true),
+            "tial\n[stderr] next\n"
+        );
+    }
 
     #[test]
     fn capped_utf16_keeps_the_text_and_reports_the_gap() {

@@ -599,6 +599,7 @@ pub mod tui_front {
                             pt(PMsg::AppliesCapabilityReprepare).into_owned()
                         }
                         ApplyPolicy::NextStartup => pt(PMsg::AppliesNextStartup).into_owned(),
+                        ApplyPolicy::NextWebuiStart => pt(PMsg::AppliesNextWebuiStart).into_owned(),
                     },
                 })
                 .collect()

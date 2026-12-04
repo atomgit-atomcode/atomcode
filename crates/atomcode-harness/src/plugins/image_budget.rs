@@ -493,6 +493,7 @@ mod tests {
             turn: 1,
             round: 1,
             answering_a_nudge: false,
+            empty_bad_requests: 0,
             images: Default::default(),
         }
     }

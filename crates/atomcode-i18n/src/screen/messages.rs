@@ -168,6 +168,7 @@ pub enum Msg<'a> {
     AppliesReload,
     AppliesReprepare,
     AppliesRestart,
+    AppliesNextWebuiStart,
 
     // ── shared widgets (`widget.rs`) ──
     ListEmpty,
@@ -1026,6 +1027,14 @@ pub enum Msg<'a> {
     },
     /// 没有那个任务。
     WorkNoSuchJob {
+        job_id: &'a str,
+    },
+    /// 任务被留下了:宿主没法安全地发信号,条目留在 `/work` 的列表里,还能看。
+    ///
+    /// **说树也许还在跑** —— 这正是它被留下的原因:信号送不进去,就没法确认
+    /// 那棵树已经停下,端口和文件也许还占着。只说「还在列表里」会让人以为这
+    /// 只是一次无害的拒绝。
+    WorkKept {
         job_id: &'a str,
     },
     /// 停下那行的账前头那两个字:让钟点有个落处(`停下 09:37`)。没有它,`✻ 09:37`
@@ -1929,6 +1938,7 @@ pub enum Msg<'a> {
     LiveWaitingLong,
     LiveThinking,
     LiveThinkingReceiving,
+    LiveThinkingExpanded,
     LiveRetryWait {
         secs: u64,
         attempt: u32,
@@ -1945,7 +1955,7 @@ pub enum Msg<'a> {
     LiveSilentFor {
         secs: u64,
     },
-    LiveRunningTools {
+    LivePendingTools {
         n: u32,
     },
     LiveElapsed {
@@ -2606,6 +2616,11 @@ pub enum Msg<'a> {
     CompactAfterTurn,
     /// The runtime refused because it is busy (a turn, a compaction or a
     /// rebuild under way) — what the host says in place of its own words.
+    EffortPending {
+        previous: &'a str,
+        effort: &'a str,
+        next_turn: bool,
+    },
     ModelNextTurn {
         model: &'a str,
     },

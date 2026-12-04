@@ -14,6 +14,7 @@ const models = [
 let catalogueRequests = 0;
 let writes = 0;
 let fail = false;
+let running = false;
 const effortWrites = [];
 const streams = new Set();
 const server = createServer(async (req, res) => {
@@ -31,7 +32,15 @@ const server = createServer(async (req, res) => {
     let raw = ''; for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw); effortWrites.push(body);
     if (fail) { res.statusCode = 409; return json({ error: 'busy', active_turn: true }); }
-    models.find(model=>model.provider===body.provider).reasoning_effort = body.reasoning_effort;
+    const model = models.find(model => model.provider === body.provider);
+    const previous = model.reasoning_effort;
+    model.reasoning_effort = body.reasoning_effort;
+    if (running) {
+      for (const stream of streams) stream.write(`data: ${JSON.stringify({
+        type: 'reasoning_effort', provider: body.provider, effort: body.reasoning_effort,
+        applicable: true, transition: { previous, next_turn: false },
+      })}\n\n`);
+    }
     return json({ ok: true });
   }
   if (path === '/live/provider') return json({ok:true});
@@ -178,6 +187,16 @@ try {
     await slider.press('ArrowRight');
     await page.waitForFunction(() => document.querySelector('.model-effort-summary')?.textContent === 'minimal');
     assert.equal(effortWrites.at(-1).reasoning_effort, 'minimal', 'new server-declared levels preserve their order');
+    if (!mobile) {
+      running = true;
+      for (const stream of streams) stream.write('data: {"type":"state","running":true}\n\n');
+      await page.locator('.input-box.is-running').waitFor();
+      if (!await slider.count()) { await openSelector(); await slider.waitFor(); }
+      await page.locator('.model-effort-stops button').filter({hasText: /^High$/}).click();
+      await page.getByText('Reasoning effort minimal → high from the next model request', { exact: true }).waitFor();
+      assert.equal(await page.locator('.model-next-turn-badge').count(), 0);
+      running = false;
+    }
     models[0].effort_levels = ['low', 'high'];
     await context.close();
   }

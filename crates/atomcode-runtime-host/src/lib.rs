@@ -245,7 +245,8 @@ pub struct Identity {
 /// options.
 ///
 /// Takes the runtime whole: its event stream has one reader, and from here on
-/// that reader is this connection.
+/// that reader is this connection. It projects runtime turn numbers for
+/// callers correlating completion with a runtime submit receipt.
 pub fn connect(
     runtime: CodingRuntime,
     front_end: Arc<FrontEnd>,
@@ -253,7 +254,15 @@ pub fn connect(
     host_config: Option<Arc<dyn HostConfig>>,
     services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, false, services)?;
+    let (connection, control) = attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        false,
+        true,
+        services,
+    )?;
     // 共享(`/webui` / `/sync` / `/app`)要的是这个 runtime 的句柄,而句柄不在
     // 宿主契约里——它是产品的东西。接上时交给那一层,它自己判断现在共享没有。
     control.services.remember_live(control.clone());
@@ -290,6 +299,26 @@ pub fn attach(
     host_config: Option<Arc<dyn HostConfig>>,
     // The screen asks `Readiness` as it starts (see [`connect_screen`]).
     asks_readiness: bool,
+    services: Arc<dyn HostServices>,
+) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
+    attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        asks_readiness,
+        false,
+        services,
+    )
+}
+
+fn attach_inner(
+    runtime: CodingRuntime,
+    front_end: Arc<FrontEnd>,
+    config: CodingAgentConfig,
+    host_config: Option<Arc<dyn HostConfig>>,
+    asks_readiness: bool,
+    runtime_turns: bool,
     services: Arc<dyn HostServices>,
 ) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
     let events = front_end
@@ -442,10 +471,28 @@ pub fn attach(
                     }
                     // The turn's own completion still goes through the one
                     // mapping, because the turn did complete.
-                    if let Some(event) = translate(CodingRuntimeEvent::TurnFinished(completion)) {
-                        if out.send(event).is_err() {
-                            break;
+                    let (turn_id, reason) = match completion {
+                        TurnCompletion::Completed {
+                            turn_id, reason, ..
                         }
+                        | TurnCompletion::SnapshotUnavailable {
+                            turn_id, reason, ..
+                        } => (turn_id, reason),
+                    };
+                    if out
+                        .send(AgentEvent::TurnComplete {
+                            turn: runtime_turns.then_some(turn_id),
+                            reason,
+                            provider_failure: None,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) if !runtime_turns => {
+                    if out.send(AgentEvent::TurnStarted { turn: None }).is_err() {
+                        break;
                     }
                 }
                 CodingRuntimeEvent::ProviderUnavailable { reason, forced } => {
@@ -462,8 +509,21 @@ pub fn attach(
                     }
                 }
                 CodingRuntimeEvent::ProviderChanged { .. }
-                | CodingRuntimeEvent::Reconfigured { .. }
-                | CodingRuntimeEvent::ReasoningEffortChanged { .. } => watched.redescribe(),
+                | CodingRuntimeEvent::Reconfigured { .. } => watched.redescribe(),
+                CodingRuntimeEvent::ReasoningEffortChanged {
+                    effort, transition, ..
+                } => {
+                    if let Some(transition) = transition {
+                        let session = watched.session.lock().expect("session poisoned").clone();
+                        watched.announce(HostEvent::ReasoningEffortPending {
+                            session,
+                            previous: transition.previous,
+                            effort,
+                            next_turn: transition.next_turn,
+                        });
+                    }
+                    watched.redescribe();
+                }
                 // How much the session may do without asking is session state,
                 // not a fact in the log — so a screen draws it from here or not
                 // at all. Pushed rather than polled, like the two above: the
@@ -902,6 +962,21 @@ async fn submit_named(
     }
 }
 
+/// Forward a prompt and return the same runtime receipt used to identify its terminal.
+pub async fn submit_frontend_message(
+    handle: &CodingRuntimeHandle,
+    receipt: Option<&CommandId>,
+    input: UserInput,
+    services: &dyn HostServices,
+) -> Result<atomcode_coding::SubmitReceipt, RuntimeError> {
+    let result = submit_named(handle, receipt, input.clone()).await?;
+    // Only echo input that reached the agent, including when a picture was recognized.
+    if !matches!(result, atomcode_coding::SubmitReceipt::NotSent { .. }) {
+        services.echo_local_input(&input);
+    }
+    Ok(result)
+}
+
 async fn run(
     handle: &CodingRuntimeHandle,
     front: &FrontEnd,
@@ -926,19 +1001,14 @@ async fn run(
     match command {
         AgentCommand::SendMessage { text, images } => {
             let input = UserInput { text, images };
-            match submit_named(handle, receipt, input.clone()).await {
+            match submit_frontend_message(handle, receipt, input, services.as_ref()).await {
                 // 收下了,但这条消息一步都没进 agent(识图途中被停)。回执的终态就答
                 // 在调用方这一趟:拿着回执的驱动器等的是它,而不是一个永远不会来
                 // 认领这条消息的回合。不回显 —— 没送出去的话不该出现在别人的屏上。
                 Ok(atomcode_coding::SubmitReceipt::NotSent { .. }) => {
                     Err((CommandError::NotRunning, None))
                 }
-                // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
-                // 那边就只见回答不见问题。提交成功才回显。
-                Ok(_) => {
-                    services.echo_local_input(&input);
-                    Ok(None)
-                }
+                Ok(_) => Ok(None),
                 Err(error) => Err(refused(error)),
             }
         }
@@ -1330,17 +1400,6 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
             kind: request.kind,
             payload: request.payload,
         }),
-        CodingRuntimeEvent::TurnFinished(completion) => {
-            let reason = match completion {
-                TurnCompletion::Completed { reason, .. }
-                | TurnCompletion::SnapshotUnavailable { reason, .. } => reason,
-            };
-            Some(AgentEvent::TurnComplete {
-                turn: None,
-                reason,
-                provider_failure: None,
-            })
-        }
         CodingRuntimeEvent::CompactionStarted { trigger } => {
             Some(AgentEvent::CompactionStarted { trigger })
         }
@@ -2363,11 +2422,12 @@ impl HostControl for RuntimeControl {
                 self.resume_stored(session, target, true).await
             }
             HostCommand::SetReasoningEffort { session, level } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let mut next = self.handle.configuration().await.map_err(refused)?;
                 next.chat_options.reasoning_effort = level;
                 self.handle
-                    .reassemble_provider(next.clone())
+                    .update_reasoning_effort(next.clone())
                     .await
                     .map_err(refused)?;
                 let selection = next.provider_name.clone();
@@ -2606,6 +2666,7 @@ impl HostControl for RuntimeControl {
                 })
             }
             HostCommand::SwitchModel { session, model } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let Some(source) = self.host_config.clone() else {
                     return Err(HostError::Failed {
@@ -3443,20 +3504,10 @@ impl HostControl for RuntimeControl {
                     None => Err(HostError::NotFound),
                 }
             }
-            HostCommand::DropBackgroundJob { job_id } => {
-                match drop_job(&job_id).await {
-                    Some(DropOutcome::Dropped) => Ok(HostReply::BackgroundJobDropped {
-                        job_id,
-                        signalled: true,
-                    }),
-                    Some(DropOutcome::Unreachable) => Err(HostError::Failed {
-                        message: format!(
-                            "Could not safely signal {job_id}. The task was kept because descendants may still be running."
-                        ),
-                    }),
-                    None => Err(HostError::NotFound),
-                }
-            }
+            HostCommand::DropBackgroundJob { job_id } => match drop_job(&job_id).await {
+                Some(outcome) => drop_reply(job_id, outcome),
+                None => Err(HostError::NotFound),
+            },
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3936,9 +3987,54 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
     }
 }
 
+/// What a drop of a background job reports.
+///
+/// **The fact, not a sentence.** When the host could not signal the tree
+/// safely, the job stays in the table — and a `Failed` with an English
+/// message in it would reach a Chinese screen as English. The fact itself is
+/// what a front end needs, so that it can say this in its own language.
+///
+/// A function rather than an inline match: the direction of that mapping *is*
+/// the contract, and a mapping nobody can call is a mapping nobody can check.
+fn drop_reply(job_id: String, outcome: DropOutcome) -> Result<HostReply, HostError> {
+    match outcome {
+        DropOutcome::Dropped => Ok(HostReply::BackgroundJobDropped {
+            job_id,
+            signalled: true,
+        }),
+        DropOutcome::Unreachable => Err(HostError::BackgroundJobKept { job_id }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job the host could not safely signal is **kept**, and the report says
+    /// so as a fact.
+    ///
+    /// **The production side of the contract, pinned.** The front end's tests
+    /// hand the error to it, so they only pin the consumer; if this mapping
+    /// went back to a `Failed` with an English sentence in it, every one of
+    /// them would still pass while a Chinese screen showed English again.
+    #[test]
+    fn a_job_that_could_not_be_signalled_is_reported_as_kept() {
+        assert_eq!(
+            drop_reply("bg-4".into(), DropOutcome::Unreachable),
+            Err(HostError::BackgroundJobKept {
+                job_id: "bg-4".into()
+            }),
+            "the fact is in the contract, so any front end can say it"
+        );
+        assert_eq!(
+            drop_reply("bg-5".into(), DropOutcome::Dropped),
+            Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-5".into(),
+                signalled: true,
+            }),
+            "and a job that was signalled says so"
+        );
+    }
 
     /// The three states the table can be in, each said in the contract's own
     /// words.

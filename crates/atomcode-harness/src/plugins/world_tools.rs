@@ -69,8 +69,14 @@ impl Plugin for FsWorldToolsPlugin {
         // `fs` seam was built to make.
         let tools: Vec<Arc<dyn Tool>> = vec![
             Arc::new(ReadFileTool::with_world(row.vision, fs.clone())),
-            Arc::new(WriteFileTool::with_world(fs.clone())),
-            Arc::new(EditFileTool::with_world(fs.clone())),
+            Arc::new(
+                WriteFileTool::with_world(fs.clone())
+                    .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
+            ),
+            Arc::new(
+                EditFileTool::with_world(fs.clone())
+                    .with_file_diffs(atomcode_capabilities::tools::SensitivePaths::of(&dirs)),
+            ),
             Arc::new(ListDirTool::with_world(fs.clone(), dirs.clone())),
             // Same family, same argument. Its own doc says routing through the
             // world is why it waited for `walk` — "a fenced or read-only world

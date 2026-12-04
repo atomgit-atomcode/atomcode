@@ -956,6 +956,17 @@ impl LiveViewHub {
         Self::dispatch_locked(&state, command)
     }
 
+    pub(crate) async fn start_goal(
+        &self,
+        expected: &LiveBinding,
+        condition: String,
+    ) -> Result<(), HubError> {
+        self.bound_handle_for(expected)?
+            .start_goal_at_generation(expected.generation, condition)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))
+    }
+
     pub(crate) async fn control_goal(
         &self,
         session_id: &str,
@@ -1132,6 +1143,21 @@ impl LiveViewHub {
             Some((provider, provider_fingerprint)),
         )?;
         Ok(generation)
+    }
+
+    pub async fn update_reasoning_effort(
+        &self,
+        expected: &LiveBinding,
+        next: atomcode_coding::CodingAgentConfig,
+        fingerprint: String,
+    ) -> Result<(), HubError> {
+        let handle = self.bound_handle_for(expected)?;
+        let provider = next.provider_name.clone();
+        let generation = handle
+            .update_reasoning_effort(next)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))?;
+        self.commit_reconfigure_generation(expected, generation, Some((provider, fingerprint)))
     }
 
     pub async fn resume_session_with_lease(
@@ -4385,6 +4411,7 @@ mod tests {
                     provider: "provider-a".into(),
                     effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
                     applicable: true,
+                    transition: None,
                 },
             },
         )
@@ -4398,7 +4425,8 @@ mod tests {
             LiveViewEvent::Runtime(CodingRuntimeEvent::ReasoningEffortChanged {
                 ref provider,
                 effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
-                applicable: true
+                applicable: true,
+                transition: None,
             }) if provider == "provider-a"
         ));
     }

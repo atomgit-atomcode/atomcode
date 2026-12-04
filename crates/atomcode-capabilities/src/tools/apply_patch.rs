@@ -450,6 +450,14 @@ impl ApplyPatchTool {
                 return Err(json!({"status":"failed","file":target.path,"error":error,"restored_or_unchanged":restored,"uncertain":uncertain,"not_attempted":record.targets[i+1..].iter().map(|t| &t.path).collect::<Vec<_>>(),"retry":"verify current states first; never blindly reapply"}).to_string());
             }
         }
+        for (target, path) in record.targets.iter().zip(&paths).take(8) {
+            if let (Ok(before), Ok(after)) = (
+                std::str::from_utf8(&target.before),
+                std::str::from_utf8(&target.after),
+            ) {
+                ctx.progress.report_file_edit(path, before, after);
+            }
+        }
         Ok(json!({"status":"applied","file_paths":args.file_paths,"patch_sha256":format!("{:x}",Sha256::digest(&record.patch))}).to_string())
     }
 }

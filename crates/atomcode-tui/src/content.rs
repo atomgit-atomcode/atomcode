@@ -1333,7 +1333,7 @@ impl Content for ToolImage {
 }
 
 /// A tool call and, once it lands, its result. One block, two facts.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ToolCallBlock {
     pub call_id: String,
     pub name: String,

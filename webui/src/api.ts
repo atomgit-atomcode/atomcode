@@ -1291,7 +1291,7 @@ export type LiveWireEvent =
   | { type: 'provider'; provider: string; model?: string | null }
   | { type: 'provider_selection_pending'; current: {provider:string;model:string}|null }
   | { type: 'model'; model: string | null }
-  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean }
+  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
   | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
   | { type: 'text'; content: string }
@@ -1397,6 +1397,16 @@ export async function postLiveStop(): Promise<void> {
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
+}
+
+export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
+  const resp = await apiFetch('/live/goal/start', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, condition }),
+  });
+  const body = await readJson<{ accepted?: boolean; error?: string }>(resp);
+  if (body.accepted !== true) throw new Error(body.error ?? 'Goal start rejected');
 }
 
 export async function postLiveGoalAction(sessionId: string, controlId: string, action: 'pause' | 'remove'): Promise<void> {

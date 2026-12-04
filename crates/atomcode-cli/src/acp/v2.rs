@@ -13,8 +13,7 @@
 //! config-option catalog, and message-id counter with the v1 chain, and
 //! reuses the v1 `elicitation/create` types directly because the draft v2
 //! elicitation wire format is currently identical to v1 (pinned by
-//! `v1_elicitation_wire_deserializes_into_v2_shape`). Not emitted: the v2
-//! display-only terminal surface (`terminal_update`/`terminal_output_chunk`).
+//! `v1_elicitation_wire_deserializes_into_v2_shape`).
 
 use atomcode_kernel::event::AgentCommand;
 use std::sync::atomic::AtomicU64;
@@ -28,16 +27,16 @@ use agent_client_protocol::schema::v2::{
     DeleteSessionRequest, DeleteSessionResponse, IdleStateUpdate, ImageContent as V2ImageContent,
     Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, McpCapabilities, McpHttpCapabilities, McpServer, MediaType, MessageId,
-    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptImageCapabilities,
-    PromptRequest, PromptResponse, ResumeSessionRequest, ResumeSessionResponse, RunningStateUpdate,
-    SessionAdditionalDirectoriesCapabilities, SessionCapabilities, SessionConfigBoolean,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelect, SessionConfigSelectGroup, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionDeleteCapabilities, SessionId, SessionInfo,
-    SessionInfoUpdate, SessionListCursor, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StateUpdate, StopReason, TextContent, ToolCallContent,
-    ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind, UpdateSessionNotification, UsageUpdate,
-    UserMessage,
+    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptEmbeddedContextCapabilities,
+    PromptImageCapabilities, PromptRequest, PromptResponse, ResumeSessionRequest,
+    ResumeSessionResponse, RunningStateUpdate, SessionAdditionalDirectoriesCapabilities,
+    SessionCapabilities, SessionConfigBoolean, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelect,
+    SessionConfigSelectGroup, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionDeleteCapabilities, SessionId, SessionInfo, SessionInfoUpdate, SessionListCursor,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
+    StopReason, TextContent, ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolKind,
+    UpdateSessionNotification, UsageUpdate, UserMessage,
 };
 use agent_client_protocol::{
     Agent, Client, ConnectTo, ConnectionTo, Dispatch, Handled, RequestCancellation,
@@ -68,13 +67,17 @@ fn implementation_info() -> Implementation {
 }
 
 /// v2 capabilities: the baseline session surface (new/list/resume/close/prompt/
-/// cancel/update) plus prompt image support, `session/delete`,
+/// cancel/update) plus prompt image and embedded-context support, `session/delete`,
 /// `additionalDirectories` on session lifecycle requests, and MCP `http`
 /// transport.
 fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new().session(
         SessionCapabilities::new()
-            .prompt(PromptCapabilities::new().image(PromptImageCapabilities::new()))
+            .prompt(
+                PromptCapabilities::new()
+                    .image(PromptImageCapabilities::new())
+                    .embedded_context(PromptEmbeddedContextCapabilities::new()),
+            )
             .delete(SessionDeleteCapabilities::new())
             .additional_directories(SessionAdditionalDirectoriesCapabilities::new())
             .mcp(McpCapabilities::new().http(McpHttpCapabilities::new())),
@@ -219,34 +222,41 @@ fn v2_stop_reason(r: KernelStop) -> StopReason {
     }
 }
 
-fn tool_kind(name: &str) -> ToolKind {
-    let n = name.to_ascii_lowercase();
-    if n.contains("read") || n.contains("cat") {
-        ToolKind::Read
-    } else if n.contains("edit")
-        || n.contains("write")
-        || n.contains("replace")
-        || n.contains("apply")
-    {
-        ToolKind::Edit
-    } else if n.contains("delete") || n.contains("rm") {
-        ToolKind::Delete
-    } else if n.contains("move") || n.contains("mv") || n.contains("rename") {
-        ToolKind::Move
-    } else if n.contains("grep") || n.contains("search") || n.contains("glob") || n.contains("find")
-    {
-        ToolKind::Search
-    } else if n.contains("fetch") || n.contains("http") || n.contains("web") {
-        ToolKind::Fetch
-    } else if n.contains("bash") || n.contains("shell") || n.contains("exec") || n.contains("run") {
-        ToolKind::Execute
-    } else {
-        ToolKind::Other
+use super::tool_display::{Kind, ToolDisplay};
+
+pub(super) fn tool_update(id: &str, display: ToolDisplay) -> ToolCallUpdate {
+    use agent_client_protocol::schema::v2::{AbsolutePath, ToolCallLocation};
+    let kind = match display.kind {
+        Kind::Read => ToolKind::Read,
+        Kind::Edit => ToolKind::Edit,
+        Kind::Delete => ToolKind::Delete,
+        Kind::Move => ToolKind::Move,
+        Kind::Search => ToolKind::Search,
+        Kind::Execute => ToolKind::Execute,
+        Kind::Think => ToolKind::Think,
+        Kind::Fetch => ToolKind::Fetch,
+        Kind::Other => ToolKind::Other,
+    };
+    let mut update = ToolCallUpdate::new(ToolCallId::new(id.to_owned()))
+        .title(display.title)
+        .kind(kind)
+        .raw_input(display.raw_input);
+    if !display.locations.is_empty() {
+        update = update.locations(
+            display
+                .locations
+                .into_iter()
+                .map(|location| {
+                    ToolCallLocation::new(AbsolutePath::new(location.path)).line(location.line)
+                })
+                .collect::<Vec<_>>(),
+        );
     }
+    update
 }
 
 /// Preserve native tool output for both live delivery and historical replay.
-fn tool_result_contents(text: &str, images: &[ImageContent]) -> Vec<ToolCallContent> {
+pub(super) fn tool_result_contents(text: &str, images: &[ImageContent]) -> Vec<ToolCallContent> {
     let mut content = vec![ToolCallContent::Content(Box::new(Content::new(
         ContentBlock::Text(TextContent::new(text.to_owned())),
     )))];
@@ -263,6 +273,14 @@ fn tool_result_contents(text: &str, images: &[ImageContent]) -> Vec<ToolCallCont
 /// Chunk updates are tagged with the current agent message id; tool call
 /// updates are upserts keyed by the kernel call id.
 pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdate> {
+    event_to_update_at(ev, message_id, None)
+}
+
+fn event_to_update_at(
+    ev: &AgentEvent,
+    message_id: &str,
+    cwd: Option<&std::path::Path>,
+) -> Option<SessionUpdate> {
     match ev {
         AgentEvent::TextDelta(s) => Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(s.clone())),
@@ -273,32 +291,105 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
             message_id,
         ))),
         AgentEvent::ToolStarted { call } => Some(SessionUpdate::ToolCallUpdate(
-            ToolCallUpdate::new(ToolCallId::new(call.id.clone()))
-                .title(call.name.clone())
-                .kind(tool_kind(&call.name))
-                .status(ToolCallStatus::InProgress)
-                .raw_input(crate::acp::replay::raw_input_from_arguments(
-                    &call.arguments,
-                )),
+            tool_update(
+                &call.id,
+                ToolDisplay::from_arguments(&call.name, &call.arguments, cwd),
+            )
+            .status(ToolCallStatus::InProgress),
         )),
-        AgentEvent::ToolResult { result } => {
-            let status = if result.is_error {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
-            Some(SessionUpdate::ToolCallUpdate(
-                ToolCallUpdate::new(ToolCallId::new(result.call_id.clone()))
-                    .status(status)
-                    .content(tool_result_contents(&result.content, &result.images)),
-            ))
-        }
+        AgentEvent::ToolProgress { call_id, message } => Some(SessionUpdate::ToolCallUpdate(
+            ToolCallUpdate::new(ToolCallId::new(call_id.clone()))
+                .content(tool_result_contents(message, &[])),
+        )),
+        AgentEvent::ToolResult { result } => Some(tool_result_update(result, Vec::new(), false)),
         AgentEvent::Usage(meta) => Some(SessionUpdate::UsageUpdate(UsageUpdate::new(
             u64::from(meta.used_tokens),
             u64::from(meta.ctx_window),
         ))),
         _ => None,
     }
+}
+
+fn tool_result_update(
+    result: &atomcode_kernel::tool::ToolResult,
+    edits: Vec<atomcode_kernel::tool::ToolFileEdit>,
+    shell_output: bool,
+) -> SessionUpdate {
+    let mut content = tool_result_contents(&result.content, &result.images);
+    if shell_output {
+        content.push(shell_terminal(&result.call_id));
+    }
+    if !result.is_error {
+        content.extend(
+            edits
+                .into_iter()
+                .map(|edit| ToolCallContent::Diff(applied_diff(edit))),
+        );
+    }
+    let status = if result.is_error {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    SessionUpdate::ToolCallUpdate(
+        ToolCallUpdate::new(ToolCallId::new(result.call_id.clone()))
+            .status(status)
+            .content(content),
+    )
+}
+
+fn shell_terminal(call_id: &str) -> ToolCallContent {
+    ToolCallContent::Terminal(agent_client_protocol::schema::v2::Terminal::new(call_id))
+}
+
+fn applied_diff(
+    edit: atomcode_kernel::tool::ToolFileEdit,
+) -> agent_client_protocol::schema::v2::Diff {
+    use agent_client_protocol::schema::v2::{AbsolutePath, Diff, DiffChange};
+
+    let path = edit.path.to_str().map(git_patch_path);
+    let absolute = AbsolutePath::new(edit.path);
+    let changes = vec![if edit.before.is_some() {
+        DiffChange::modify(absolute)
+    } else {
+        DiffChange::add(absolute)
+    }];
+    let Some(path) = path else {
+        return Diff::new(changes);
+    };
+    let (mode, old_path) = if edit.before.is_some() {
+        ("", path.as_str())
+    } else {
+        ("new file mode 100644\n", "/dev/null")
+    };
+    let hunks = atomcode_capabilities::tools::edit::unified_diff(
+        edit.before.as_deref().unwrap_or_default(),
+        &edit.after,
+        Some((old_path, &path)),
+    );
+    Diff::patch(format!("diff --git {path} {path}\n{mode}{hunks}"), changes)
+}
+
+// ACP Git patches use native absolute paths, including their patch headers.
+fn git_patch_path(path: &str) -> String {
+    use std::fmt::Write;
+    if path
+        .bytes()
+        .all(|byte| matches!(byte, b'!'..=b'~') && !matches!(byte, b'"' | b'\\'))
+    {
+        return path.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for byte in path.bytes() {
+        match byte {
+            b'\\' => quoted.push_str("\\\\"),
+            b'"' => quoted.push_str("\\\""),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => write!(quoted, "\\{byte:03o}").expect("write to String"),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Build the v2 `session/update` replay sequence for a resumed session
@@ -318,7 +409,11 @@ pub fn build_replay_updates(
 ) -> Result<Vec<SessionUpdate>, agent_client_protocol::Error> {
     let entries = build_replay_entries(native_id, working_dir)
         .map_err(agent_client_protocol::util::internal_error)?;
-    Ok(replay_entries_to_v2_updates(&entries, msg_ids))
+    Ok(replay_entries_to_v2_updates(
+        &entries,
+        msg_ids,
+        Some(working_dir),
+    ))
 }
 
 /// Map neutral replay entries onto v2 `session/update` shapes, allocating a
@@ -326,6 +421,7 @@ pub fn build_replay_updates(
 fn replay_entries_to_v2_updates(
     entries: &[ReplayEntry],
     msg_ids: &AtomicU64,
+    cwd: Option<&std::path::Path>,
 ) -> Vec<SessionUpdate> {
     let next_id = || MessageId::new(next_message_id(msg_ids));
     let mut updates: Vec<SessionUpdate> = Vec::new();
@@ -361,11 +457,8 @@ fn replay_entries_to_v2_updates(
                 // the recorded result (`completed`/`failed`). Tool records key
                 // off `toolCallId`; no message id is involved.
                 updates.push(SessionUpdate::ToolCallUpdate(
-                    ToolCallUpdate::new(ToolCallId::new(id.clone()))
-                        .title(name.clone())
-                        .kind(tool_kind(name))
-                        .status(ToolCallStatus::InProgress)
-                        .raw_input(crate::acp::replay::raw_input_from_arguments(arguments)),
+                    tool_update(id, ToolDisplay::from_arguments(name, arguments, cwd))
+                        .status(ToolCallStatus::InProgress),
                 ));
                 if let Some(result) = result {
                     let status = if result.is_error {
@@ -412,18 +505,16 @@ pub async fn run_prompt_turn_v2(
     sid: SessionId,
     text: String,
     images: Vec<ImageContent>,
-    auto_approve: bool,
     msg_ids: Arc<AtomicU64>,
     cancellation: RequestCancellation,
-    elicitation_form: &std::sync::atomic::AtomicBool,
 ) -> Result<(), agent_client_protocol::Error> {
     let mut wire = V2Wire {
         cx: cx.clone(),
         sid: sid.clone(),
+        cwd: None,
     };
     crate::acp::turn::run_turn(
         &mut wire,
-        cx,
         &sessions,
         sid.0.as_ref(),
         text,
@@ -432,9 +523,7 @@ pub async fn run_prompt_turn_v2(
         // gates v1's local slash interception, which v2 never runs (slash
         // input reaches the kernel as text), so `false` is always correct.
         false,
-        auto_approve,
         &msg_ids,
-        elicitation_form,
         cancellation,
     )
     .await
@@ -448,17 +537,44 @@ pub async fn run_prompt_turn_v2(
 /// v1 wire there is no slash table and no `announced` set — an approval
 /// announcement is itself the record, and the kernel's `ToolStarted` flows
 /// through the generic translation as an upsert transition.
+#[derive(Clone)]
 struct V2Wire {
     cx: ConnectionTo<Client>,
     sid: SessionId,
+    cwd: Option<std::path::PathBuf>,
 }
 
+#[async_trait::async_trait]
 impl TurnWire for V2Wire {
+    fn set_working_dir(&mut self, cwd: std::path::PathBuf) {
+        self.cwd = Some(cwd);
+    }
+
+    fn request_wire(&self) -> Self {
+        self.clone()
+    }
+
     type Update = SessionUpdate;
 
     fn notify(&self, update: Self::Update) -> Result<(), agent_client_protocol::Error> {
         self.cx
             .send_notification(UpdateSessionNotification::new(self.sid.clone(), update))
+    }
+
+    fn mode_changed(
+        &self,
+        _mode: atomcode_coding::RuntimeMode,
+        catalog: &[agent_client_protocol::schema::v1::SessionConfigOption],
+    ) -> Result<(), agent_client_protocol::Error> {
+        if catalog
+            .iter()
+            .any(|option| option.id.0.as_ref() == super::options::MODE_CONFIG_ID)
+        {
+            self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                v1_to_v2_config_options(catalog),
+            )))?;
+        }
+        Ok(())
     }
 
     fn running_update(&self) -> Option<Self::Update> {
@@ -478,7 +594,27 @@ impl TurnWire for V2Wire {
     }
 
     fn translate(&self, ev: &AgentEvent, msg_id: &str) -> Option<Self::Update> {
-        event_to_update(ev, msg_id)
+        event_to_update_at(ev, msg_id, self.cwd.as_deref())
+    }
+
+    fn announce_approval(
+        &mut self,
+        payload: &serde_json::Value,
+    ) -> Result<(), agent_client_protocol::Error> {
+        // Announce the tool call as `pending` BEFORE the permission
+        // round-trip (v2 tool-call updates are upserts, so this creates the
+        // record; the kernel's `ToolStarted` then transitions it to
+        // in_progress, and a denial finalizes it with the kernel's error
+        // `ToolResult`). Best-effort announcement: a dropped update is an
+        // approval hiccup, not transport death — swallow it (mirrors the
+        // original v2 loop, which did not propagate here).
+        let (call_id, display) = permission::approval_display(payload, self.cwd.as_deref());
+        if !call_id.is_empty() {
+            let _ = self.notify(SessionUpdate::ToolCallUpdate(
+                tool_update(call_id, display).status(ToolCallStatus::Pending),
+            ));
+        }
+        Ok(())
     }
 
     async fn handle_approval_request(
@@ -488,37 +624,20 @@ impl TurnWire for V2Wire {
         payload: serde_json::Value,
         auto_approve: bool,
     ) -> Result<(), agent_client_protocol::Error> {
-        // Announce the tool call as `pending` BEFORE the permission
-        // round-trip (v2 tool-call updates are upserts, so this creates the
-        // record; the kernel's `ToolStarted` then transitions it to
-        // in_progress, and a denial finalizes it with the kernel's error
-        // `ToolResult`). Best-effort announcement: a dropped update is an
-        // approval hiccup, not transport death — swallow it (mirrors the
-        // original v2 loop, which did not propagate here).
-        let call_id = payload
-            .get("call_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let tool = payload
-            .get("tool")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        if !call_id.is_empty() {
-            let _ = self.notify(SessionUpdate::ToolCallUpdate(
-                ToolCallUpdate::new(ToolCallId::new(call_id.to_string()))
-                    .title(tool.to_string())
-                    .kind(tool_kind(tool))
-                    .status(ToolCallStatus::Pending)
-                    .raw_input(crate::acp::permission::approval_input(&payload)),
-            ));
-        }
         if auto_approve {
             let _ = commands.send(AgentCommand::Respond {
                 id: req_id,
                 value: serde_json::json!({"decision": "allow"}),
             });
-        } else if let Err(e) =
-            permission::handle_approval_v2(&self.cx, &self.sid, commands, req_id, payload).await
+        } else if let Err(e) = permission::handle_approval_v2(
+            &self.cx,
+            &self.sid,
+            commands,
+            req_id,
+            payload,
+            self.cwd.as_deref(),
+        )
+        .await
         {
             eprintln!("acp: v2 approval handling errored ({e}); denying this call, turn continues");
             let _ = commands.send(AgentCommand::Respond {
@@ -558,6 +677,51 @@ impl TurnWire for V2Wire {
         None
     }
 
+    fn notify_tool_progress(
+        &self,
+        call_id: String,
+        message: &str,
+        shell: bool,
+        first: bool,
+        _display_delta: (&str, bool),
+        msg_id: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        use agent_client_protocol::schema::v2::{TerminalOutput, TerminalUpdate};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        if !shell {
+            let event = AgentEvent::ToolProgress {
+                call_id,
+                message: message.to_owned(),
+            };
+            if let Some(update) = self.translate(&event, msg_id) {
+                self.notify(update)?;
+            }
+            return Ok(());
+        }
+        if first {
+            self.notify(SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(ToolCallId::new(call_id.clone()))
+                    .content(vec![shell_terminal(&call_id)]),
+            ))?;
+        }
+        // The event reader holds a bounded output tail. Replacing the terminal
+        // snapshot keeps the client's buffer bounded too.
+        let data = STANDARD.encode(message.replace('\n', "\r\n"));
+        self.notify(SessionUpdate::TerminalUpdate(
+            TerminalUpdate::new(call_id.as_str()).output(TerminalOutput::new(data)),
+        ))
+    }
+
+    fn tool_result(
+        &mut self,
+        result: &atomcode_kernel::tool::ToolResult,
+        edits: Vec<atomcode_kernel::tool::ToolFileEdit>,
+        shell_output: bool,
+    ) -> Self::Update {
+        tool_result_update(result, edits, shell_output)
+    }
+
     fn plan_update(&self, todos: &[TodoItem], native_id: &str) -> Self::Update {
         crate::acp::commands::plan_update_from_todos_v2(todos, &format!("plan-{native_id}"))
     }
@@ -582,20 +746,14 @@ impl TurnWire for V2Wire {
         )))
     }
 
-    fn finish(
-        &mut self,
-        terminal: Result<KernelStop, KernelStop>,
-        last_error: Option<String>,
+    fn session_finished(
+        &self,
+        outcome: &super::turn::Outcome,
         msg_id: &str,
+        _autonomous: bool,
     ) -> Result<(), agent_client_protocol::Error> {
-        // A terminal is a reason either way; `Err` is the loop giving up on
-        // hearing one. "Finished but not written down" now arrives as
-        // `last_error`, folded in by the driver from what the host pushed.
-        let (stop, error_text) = (
-            v2_stop_reason(terminal.unwrap_or_else(|stop| stop)),
-            last_error,
-        );
-        if let Some(text) = error_text {
+        let stop = v2_stop_reason(outcome.reason);
+        if let Some(text) = &outcome.error {
             let _ = self.notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new(text)),
                 MessageId::new(msg_id.to_string()),
@@ -609,6 +767,11 @@ impl TurnWire for V2Wire {
 
 /// Build the v2 agent chain for [`crate::acp::serve_over`]'s protocol router.
 pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
+    use super::authentication;
+    use agent_client_protocol::schema::v2::{
+        AuthMethod, AuthMethodAgent, LoginAuthRequest, LoginAuthResponse, LogoutAuthRequest,
+        LogoutAuthResponse,
+    };
     let SharedState {
         sessions,
         engine,
@@ -618,6 +781,10 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
         client_elicitation_form,
         config_options,
     } = state;
+    let authentication = engine
+        .as_ref()
+        .as_ref()
+        .and_then(super::EngineConfig::authentication);
     // Each `async move` handler closure captures the shared counter binding by
     // value; hand every handler its own Arc clone so the later handlers still
     // compile (the prompt handler consumes the original binding).
@@ -629,6 +796,7 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
         .on_receive_request(
             {
                 let client_elicitation_form = Arc::clone(&client_elicitation_form);
+                let advertises_auth = authentication.is_some();
                 async move |init: InitializeRequest, responder, _cx| {
                     // Record whether the client supports form elicitation; the
                     // v2 turn loop gates `request_user_input` on it (same as v1).
@@ -640,11 +808,53 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                             .is_some(),
                         std::sync::atomic::Ordering::Relaxed,
                     );
-                    responder.respond(
+                    let mut response =
                         InitializeResponse::new(init.protocol_version, implementation_info())
-                            .capabilities(agent_capabilities()),
-                    )
+                            .capabilities(agent_capabilities());
+                    if advertises_auth {
+                        response = response.auth_methods(vec![AuthMethod::Agent(
+                            AuthMethodAgent::new(authentication::METHOD, authentication::NAME)
+                                .description(authentication::DESCRIPTION),
+                        )]);
+                    }
+                    responder.respond(response)
                 }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let authentication = authentication.clone();
+                async move |req: LoginAuthRequest, responder, cx: ConnectionTo<Client>| {
+                    let authentication = authentication
+                        .as_ref()
+                        .ok_or_else(agent_client_protocol::Error::method_not_found)?
+                        .clone();
+                    cx.spawn(async move {
+                        match authentication
+                            .login(req.method_id.0.as_ref(), responder.cancellation())
+                            .await
+                        {
+                            Ok(()) => responder.respond(LoginAuthResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_req: LogoutAuthRequest, responder, cx: ConnectionTo<Client>| {
+                let authentication = authentication
+                    .as_ref()
+                    .ok_or_else(agent_client_protocol::Error::method_not_found)?
+                    .clone();
+                cx.spawn(async move {
+                    match authentication.logout().await {
+                        Ok(()) => responder.respond(LogoutAuthResponse::new()),
+                        Err(error) => responder.respond_with_error(error),
+                    }
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -654,6 +864,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                 let engine = Arc::clone(&engine);
                 let provider_factory = provider_factory.clone();
                 let config_options = Arc::clone(&config_options);
+                let event_msg_ids = Arc::clone(&msg_ids);
+                let event_elicitation = Arc::clone(&client_elicitation_form);
                 async move |req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                     let engine_ref = require_engine(&engine)?;
                     // Stdio servers are connected into the session's tool
@@ -675,12 +887,26 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                         atomcode_coding::SessionMode::Fresh,
                     )
                     .await?;
-                    // `config_options` is skipped on the wire when empty, so the
-                    // no-catalog case keeps the minimal `{ sessionId }` shape.
+                    let (_, catalog) =
+                        super::sessions::session_options(&sessions, id.0.as_ref()).await?;
                     responder.respond(
                         NewSessionResponse::new(id.clone())
-                            .config_options(v1_to_v2_config_options(&config_options)),
+                            .config_options(v1_to_v2_config_options(&catalog)),
                     )?;
+                    crate::acp::turn::start_session_events(
+                        &cx,
+                        &sessions,
+                        id.0.as_ref(),
+                        V2Wire {
+                            cx: cx.clone(),
+                            sid: id.clone().into(),
+                            cwd: None,
+                        },
+                        auto_approve,
+                        event_msg_ids.clone(),
+                        event_elicitation.clone(),
+                    )
+                    .await?;
                     // Advertise the slash-command surface right after setup
                     // (best-effort, mirroring the v1 chain's reasoning).
                     let catalog = crate::acp::commands::catalog_of(&sessions, id.0.as_ref()).await;
@@ -698,7 +924,6 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
         .on_receive_request(
             {
                 let sessions = Arc::clone(&sessions);
-                let client_elicitation_form = Arc::clone(&client_elicitation_form);
                 async move |req: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     // v2: ack immediately, run the lifecycle off the dispatch
                     // loop so cancel/permission responses keep flowing. Clone the
@@ -714,7 +939,6 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     let cancellation = responder.cancellation();
                     cx.spawn({
                         let cx = cx.clone();
-                        let client_elicitation_form = Arc::clone(&client_elicitation_form);
                         async move {
                             run_prompt_turn_v2(
                                 cx,
@@ -722,10 +946,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                                 sid,
                                 text,
                                 images,
-                                auto_approve,
                                 turn_msg_ids,
                                 cancellation,
-                                client_elicitation_form.as_ref(),
                             )
                             .await
                         }
@@ -822,6 +1044,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                 let provider_factory = provider_factory.clone();
                 let msg_ids = Arc::clone(&resume_msg_ids);
                 let config_options = Arc::clone(&config_options);
+                let event_msg_ids = Arc::clone(&msg_ids);
+                let event_elicitation = Arc::clone(&client_elicitation_form);
                 async move |req: ResumeSessionRequest, responder, cx: ConnectionTo<Client>| {
                     let engine_ref = require_engine(&engine)?;
                     let v1_sid =
@@ -890,12 +1114,26 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                                 ))?;
                             }
                         }
-                        // Advertise the initial config catalog (skipped on the wire
-                        // when empty), mirroring `session/new`.
+                        let (_, catalog) =
+                            super::sessions::session_options(&sessions, v1_sid.0.as_ref()).await?;
                         responder.respond(
                             ResumeSessionResponse::new()
-                                .config_options(v1_to_v2_config_options(&config_options)),
+                                .config_options(v1_to_v2_config_options(&catalog)),
                         )?;
+                        crate::acp::turn::start_session_events(
+                            &cx,
+                            &sessions,
+                            req.session_id.0.as_ref(),
+                            V2Wire {
+                                cx: cx.clone(),
+                                sid: req.session_id.clone(),
+                                cwd: None,
+                            },
+                            auto_approve,
+                            event_msg_ids.clone(),
+                            event_elicitation.clone(),
+                        )
+                        .await?;
                         // Advertise the slash-command surface right after resume
                         // (best-effort, mirroring the v1 chain's reasoning).
                         let catalog =
@@ -936,19 +1174,23 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                             req.config_id.0.clone(),
                             v1_value,
                         );
-                    let (catalog, _switched_mode) =
+                    let (catalog, switched_mode) =
                         crate::acp::options::apply_session_config_option(&sessions, &v1_req)
                             .await?;
                     // v2 has no separate current_mode_update; the mode switch
                     // (if any) is reflected by the `config_option_update` carrying
                     // the full updated catalog.
                     let v2_catalog = v1_to_v2_config_options(&catalog);
-                    cx.send_notification(UpdateSessionNotification::new(
-                        req.session_id.clone(),
-                        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
-                            v2_catalog.clone(),
-                        )),
-                    ))?;
+                    if switched_mode.is_some()
+                        || req.config_id.0.as_ref() != super::options::MODE_CONFIG_ID
+                    {
+                        cx.send_notification(UpdateSessionNotification::new(
+                            req.session_id.clone(),
+                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                                v2_catalog.clone(),
+                            )),
+                        ))?;
+                    }
                     responder.respond(SetSessionConfigOptionResponse::new(v2_catalog))
                 }
             },
@@ -975,7 +1217,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
 ///
 /// Mirrors the v1 [`crate::acp::dispatch::prompt_text`]: `ResourceLink`
 /// (baseline) is rendered as an inline `[resource: …]` marker so the reference
-/// survives into the kernel prompt instead of being silently dropped.
+/// survives into the kernel prompt instead of being silently dropped, and an
+/// embedded `Resource` is inlined the same way v1 inlines it.
 fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
     let mut text = String::new();
     let mut images = Vec::new();
@@ -993,6 +1236,29 @@ fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
             }
             ContentBlock::ResourceLink(link) => {
                 text.push_str(&format!("[resource: {} ({})]", link.name, link.uri));
+            }
+            ContentBlock::Resource(embedded) => {
+                use crate::acp::dispatch::{embedded_blob_marker, embedded_text};
+                use agent_client_protocol::schema::v2::EmbeddedResourceResource as Embedded;
+                match &embedded.resource {
+                    Embedded::TextResourceContents(t) => {
+                        text.push_str(&embedded_text(&t.uri, &t.text));
+                    }
+                    Embedded::BlobResourceContents(b) => {
+                        let mime = b.mime_type.as_ref().map(ToString::to_string);
+                        match mime.as_deref() {
+                            Some(mime) if mime.starts_with("image/") => {
+                                let (media_type, data) =
+                                    atomcode_capabilities::image_normalize::normalize_image_base64(
+                                        mime, &b.blob,
+                                    );
+                                images.push(ImageContent { media_type, data });
+                            }
+                            mime => text.push_str(&embedded_blob_marker(&b.uri, mime)),
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -1114,6 +1380,53 @@ mod tests {
     use atomcode_kernel::message::{Message, SessionSnapshot};
 
     #[test]
+    fn confirmed_edit_uses_the_real_file_context_in_the_v2_patch() {
+        let cwd = std::env::temp_dir();
+        let edit = atomcode_kernel::tool::ToolFileEdit {
+            path: cwd.join("note.txt"),
+            before: Some("context\nbefore\n".into()),
+            after: "context\nafter\n".into(),
+        };
+        let diff = super::applied_diff(edit);
+        let value = serde_json::to_value(diff).unwrap();
+        assert_eq!(value["changes"][0]["operation"], "modify");
+        assert_eq!(
+            value["changes"][0]["path"],
+            cwd.join("note.txt").to_str().unwrap()
+        );
+        let patch = value["patch"]["text"].as_str().unwrap();
+        let path = super::git_patch_path(cwd.join("note.txt").to_str().unwrap());
+        assert!(patch.starts_with(&format!(
+            "diff --git {path} {path}\n--- {path}\n+++ {path}\n"
+        )));
+        assert!(patch.contains(" context\n-before\n+after\n"));
+    }
+
+    #[test]
+    fn confirmed_creation_uses_add_and_a_git_creation_patch() {
+        let path = std::env::temp_dir().join("new note.txt");
+        let quoted = super::git_patch_path(path.to_str().unwrap());
+        for content in ["", "first line\n"] {
+            let diff = super::applied_diff(atomcode_kernel::tool::ToolFileEdit {
+                path: path.clone(),
+                before: None,
+                after: content.into(),
+            });
+            let value = serde_json::to_value(diff).unwrap();
+            assert_eq!(value["changes"][0]["operation"], "add");
+            assert_eq!(value["changes"][0]["path"], path.to_str().unwrap());
+            let patch = value["patch"]["text"].as_str().unwrap();
+            let headers = format!("diff --git {quoted} {quoted}\nnew file mode 100644\n");
+            if content.is_empty() {
+                assert_eq!(patch, headers);
+            } else {
+                assert!(patch.starts_with(&format!("{headers}--- /dev/null\n+++ {quoted}\n")));
+                assert!(patch.contains("+first line\n"));
+            }
+        }
+    }
+
+    #[test]
     fn replay_tool_images_match_live_wire_content() {
         let images = vec![atomcode_kernel::message::ImageContent {
             data: "IMAGE".into(),
@@ -1129,7 +1442,7 @@ mod tests {
                 images: images.clone(),
             }),
         }];
-        let updates = replay_entries_to_v2_updates(&entries, &AtomicU64::new(0));
+        let updates = replay_entries_to_v2_updates(&entries, &AtomicU64::new(0), None);
         let replay = serde_json::to_value(updates.last().unwrap()).unwrap();
         let event = AgentEvent::ToolResult {
             result: atomcode_kernel::tool::ToolResult {
@@ -1520,7 +1833,7 @@ mod tests {
         let first = serde_json::to_value(&updates[3]).unwrap();
         assert_eq!(first["sessionUpdate"], "tool_call_update");
         assert_eq!(first["toolCallId"], "call-1");
-        assert_eq!(first["title"], "bash");
+        assert_eq!(first["title"], "Run ls");
         assert_eq!(first["status"], "in_progress");
         assert_eq!(first["rawInput"]["cmd"], "ls");
         let second = serde_json::to_value(&updates[4]).unwrap();
@@ -1593,11 +1906,38 @@ mod tests {
     }
 
     #[test]
+    fn v2_prompt_inlines_embedded_resources() {
+        let uri = "file:///home/user/project/main.py";
+        let req: PromptRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "acp-test",
+            "prompt": [
+                {"type": "text", "text": "fix this"},
+                {"type": "resource", "resource": {"uri": uri, "text": "print('unsaved')"}},
+                {"type": "resource", "resource": {
+                    "uri": "file:///p/data.bin", "blob": "AAAA",
+                    "mimeType": "application/octet-stream"
+                }},
+            ],
+        }))
+        .unwrap();
+        let (text, images) = prompt_text_v2(&req);
+        assert_eq!(
+            text,
+            format!(
+                "fix this\n<context ref=\"{uri}\">\nprint('unsaved')\n</context>\n\
+                 [resource: file:///p/data.bin (application/octet-stream, not included)]"
+            )
+        );
+        assert!(images.is_empty());
+    }
+
+    #[test]
     fn v2_capabilities_only_advertise_implemented_surfaces() {
-        // The v2 `initialize` response must advertise only what this agent
-        // implements: the baseline session surface, prompt image support,
-        // `session/delete`, `additionalDirectories`, and MCP `http` transport. It
-        // must NOT advertise auth (empty authMethods), MCP `sse` (no SSE transport
+        // The v2 base capabilities must advertise only what this agent
+        // implements: the baseline session surface, prompt image and
+        // embedded-context support, `session/delete`, `additionalDirectories`,
+        // and MCP `http` transport. The base set carries no auth (`initialize`
+        // adds auth methods only with a login handler), MCP `sse` (no SSE transport
         // in the capabilities MCP layer), or any client-side fs/terminal surface
         // (dropped from v2, not implemented).
         let caps = agent_capabilities();
@@ -1606,6 +1946,10 @@ mod tests {
         assert!(
             session.get("prompt").is_some(),
             "prompt capability advertised"
+        );
+        assert!(
+            session["prompt"].get("embeddedContext").is_some(),
+            "embedded context advertised: {json}"
         );
         assert!(
             session.get("delete").is_some(),

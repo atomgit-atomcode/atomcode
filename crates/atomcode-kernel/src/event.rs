@@ -492,6 +492,11 @@ pub enum AgentEvent {
         call_id: String,
         message: String,
     },
+    /// Transient file change reported by the tool after its write succeeds.
+    ToolFileEdited {
+        call_id: String,
+        edit: crate::tool::ToolFileEdit,
+    },
     ToolResult {
         result: ToolResult,
     },
