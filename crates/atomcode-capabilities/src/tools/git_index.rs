@@ -6,7 +6,7 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git).";
+const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -479,7 +479,9 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
         .filter_map(|i| root.named_child(i))
         .filter(|n| n.kind() != "comment")
         .collect();
-    let standalone = calls.len() == 1 && nodes.len() == 1 && simple_command(nodes[0]);
+    let standalone = nodes.len() == 1
+        && ((calls.len() == 1 && simple_command(nodes[0]))
+            || (calls.len() == 2 && trimmed_output(nodes[0], source)));
     // `git add <explicit paths> && git diff --cached --stat` is the shape a model reaches
     // for after staging. The inspections cannot move the index, so the review of the add
     // still describes exactly what the chain leaves staged. A commit stays standalone:
@@ -513,6 +515,52 @@ fn simple_command(node: tree_sitter::Node) -> bool {
                     "command_name" | "word" | "raw_string" | "string" | "concatenation" | "number"
                 )
             })
+}
+
+/// `<one command> [2>&1] | tail|head [-N | -n N]`. The filter only shortens what
+/// the one command prints, so a review of that command still covers the call.
+/// Models reach for this on every commit; refusing it cost a round per repository.
+fn trimmed_output(node: tree_sitter::Node, source: &str) -> bool {
+    let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or_default();
+    if node.kind() != "pipeline" {
+        return false;
+    }
+    let parts: Vec<_> = (0..node.child_count() as u32)
+        .filter_map(|i| node.child(i))
+        .collect();
+    let [first, pipe, filter] = parts.as_slice() else {
+        return false;
+    };
+    if pipe.kind() != "|" {
+        return false;
+    }
+    let first_ok = simple_command(*first)
+        || (first.kind() == "redirected_statement"
+            && first
+                .child_by_field_name("body")
+                .is_some_and(simple_command)
+            && first.named_child_count() == 2
+            && first
+                .child_by_field_name("redirect")
+                .is_some_and(|r| r.kind() == "file_redirect" && text(r) == "2>&1"));
+    if !first_ok || !simple_command(*filter) {
+        return false;
+    }
+    let words: Vec<_> = (0..filter.named_child_count() as u32)
+        .filter_map(|i| filter.named_child(i))
+        .map(text)
+        .collect();
+    let count = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(words.first().copied(), Some("tail" | "head"))
+        && match &words[1..] {
+            [] => true,
+            [n] => n
+                .strip_prefix("-n")
+                .or_else(|| n.strip_prefix('-'))
+                .is_some_and(count),
+            [flag, n] => *flag == "-n" && count(n),
+            _ => false,
+        }
 }
 
 /// Simple commands joined only by `&&` — no `;`, `||`, pipes, background jobs or subshells.
@@ -905,6 +953,44 @@ mod tests {
         ] {
             assert!(classify(command).is_err(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_reviewed_command_may_have_its_output_trimmed() {
+        // Refused before, once per repository, in a 100-repository session.
+        for command in [
+            "git -C repo commit -F /tmp/msg.txt 2>&1 | tail -2",
+            "git commit -m fix | tail",
+            "git commit -m fix | head -n 3",
+            "git commit -m fix 2>&1 | head -n5",
+            "git -C repo add src/a.rs 2>&1 | tail -1",
+        ] {
+            assert!(matches!(classify(command), Ok(Some(_))), "{command}");
+        }
+        for command in [
+            // Anything but a line count can do more than shorten the output.
+            "git commit -m fix | tail -f",
+            "git commit -m fix | tail -c 10",
+            "git commit -m fix | tee log",
+            "git commit -m fix | head -n 3 | tail -1",
+            "git commit -m fix 2>/dev/null | tail -2",
+            "git commit -m fix > out | tail -2",
+            "git commit -m fix |& tail -2",
+            "cd repo && git commit -m fix | tail -2",
+            "git add . && git commit -m fix | tail -2",
+            "git commit -m fix | tail -2; git status",
+            "echo x | git commit -F -",
+        ] {
+            assert!(classify(command).is_err(), "{command}");
+        }
+        // The trimmed command is still reviewed for what it stages.
+        assert!(matches!(
+            classify("git add . 2>&1 | tail -3"),
+            Ok(Some(Plan {
+                operation: Operation::Stage { broad: true, .. },
+                ..
+            }))
+        ));
     }
 
     #[test]
