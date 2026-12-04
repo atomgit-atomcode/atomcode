@@ -78,7 +78,7 @@ class AgentService : Service() {
     /** What the last health poll saw, as a fallback before the hook fires. */
     @Volatile private var busyFromPoll = 0
     /** 连续多少次 /health 失败才判定服务器已死并重启（5 秒一轮，3 轮≈15 秒）。 */
-    private var healthFailures = 0
+    @Volatile private var healthFailures = 0
     /** 非 0 表示前台服务只在“陪跑”外部 daemon（端口），进程内 daemon 已停。 */
     @Volatile private var externalPort = 0
     /** Where the status poller asks: needed again to resolve session titles on demand. */
@@ -138,6 +138,12 @@ class AgentService : Service() {
                     // 进程内 daemon 由调用方停掉（JNI）：两份运行时同时写同一份会话
                     // 日志会互相打架。这里只留前台服务与轮询。
                     startStatusPolling("http://127.0.0.1:$port/")
+                } else {
+                    // The caller stops the in-process daemon on its way here, so a
+                    // malformed attach leaves the process with nothing running. Say
+                    // so instead of returning START_STICKY as if it worked.
+                    Log.w(TAG, "ignoring an attach request without a usable port: $port")
+                    urlOrError = null to "external daemon attach without a port"
                 }
             }
             ACTION_DETACH_EXTERNAL -> {
@@ -192,7 +198,9 @@ class AgentService : Service() {
     private fun stopActiveTurns() {
         val port = statusPort
         if (port == 0) return
-        for (requestId in activeRequestIds(port, statusToken)) {
+        // `/chat/active` answers session ids, and `/chat/stop` takes `session_id`:
+        // both sides name the same thing, so keep the name honest.
+        for (sessionId in activeSessionIds(port, statusToken)) {
             val connection = (java.net.URL("http://127.0.0.1:$port/chat/stop").openConnection()
                 as java.net.HttpURLConnection).apply {
                 connectTimeout = 3000
@@ -203,12 +211,12 @@ class AgentService : Service() {
                 statusToken?.let { setRequestProperty("Authorization", "Bearer $it") }
             }
             try {
-                val body = JSONObject().put("session_id", requestId).toString()
+                val body = JSONObject().put("session_id", sessionId).toString()
                 connection.outputStream.use { it.write(body.toByteArray()) }
                 val code = connection.responseCode
-                if (code >= 400) Log.w(TAG, "stopping $requestId answered $code")
+                if (code >= 400) Log.w(TAG, "stopping $sessionId answered $code")
             } catch (failure: Exception) {
-                Log.w(TAG, "could not stop $requestId", failure)
+                Log.w(TAG, "could not stop $sessionId", failure)
             } finally {
                 connection.disconnect()
             }
@@ -216,13 +224,13 @@ class AgentService : Service() {
     }
 
     /**
-     * The request ids of the turns running right now.
+     * The session ids of the turns running right now.
      *
      * `/health` only counts them; `/chat/active` names them, and that is what the
      * cancel endpoint takes. A daemon that cannot answer yields an empty list, so
      * the action does nothing rather than guessing an id.
      */
-    private fun activeRequestIds(port: Int, token: String?): List<String> {
+    private fun activeSessionIds(port: Int, token: String?): List<String> {
         return try {
             val connection = (java.net.URL("http://127.0.0.1:$port/chat/active").openConnection()
                 as java.net.HttpURLConnection).apply {
@@ -346,16 +354,23 @@ class AgentService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val power = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "atomcode:agent").apply {
-            setReferenceCounted(false)
-            acquire()
+        // Reached from the main thread (`onStartCommand`) and from the daemon's
+        // JNI thread (`onTurnActive`), so the check-then-create has to be atomic:
+        // two interleaved callers would each acquire a lock and orphan the first.
+        synchronized(statusLock) {
+            if (wakeLock?.isHeld == true) return
+            val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "atomcode:agent").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
         }
     }
 
     private fun releaseWakeLock() {
-        wakeLock?.takeIf { it.isHeld }?.release()
+        synchronized(statusLock) {
+            wakeLock?.takeIf { it.isHeld }?.release()
+        }
     }
 
     /**
@@ -390,7 +405,10 @@ class AgentService : Service() {
                 NotificationChannel(CHANNEL_ID, getString(R.string.channel_agent), NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val open = openAppIntent(0, openSession)
+        // A request code that follows the target: sharing one code between the
+        // in-progress and the finished notification would make PendingIntent treat
+        // them as the same object and keep the stale extras (see `openAppIntent`).
+        val open = openAppIntent(openSession?.let { perSessionNotificationId(it) } ?: 0, openSession)
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(text)
@@ -480,41 +498,52 @@ class AgentService : Service() {
             }
 
             tick = {
-                if (acceptingStatus) {
-                    val status = fetchStatus(port, token)
-                    if (status == null) {
-                        if (externalPort != 0) {
-                            // 外部 daemon 不归我们重启：通知说实话，回落由界面回前台决定。
-                            healthFailures += 1
-                            if (healthFailures == HEALTH_FAILURES_BEFORE_RESTART) {
-                                Log.w(TAG, "external daemon on port $externalPort stopped answering")
-                                publishExternalLost()
+                // The chain is self-rescheduling and nobody inspects the scheduled
+                // future, so an exception escaping `tick` would be swallowed by the
+                // executor and the poll would stop for the life of the service.
+                // Reschedule in `finally` for the same reason.
+                try {
+                    if (acceptingStatus) {
+                        val status = fetchStatus(port, token)
+                        if (status == null) {
+                            if (externalPort != 0) {
+                                // 外部 daemon 不归我们重启：通知说实话，回落由界面回前台决定。
+                                healthFailures += 1
+                                if (healthFailures == HEALTH_FAILURES_BEFORE_RESTART) {
+                                    Log.w(TAG, "external daemon on port $externalPort stopped answering")
+                                    publishExternalLost()
+                                }
+                            } else {
+                                // 服务器不再应答：daemon 任务自己退了（`/shutdown`，或
+                                // run_server 出错）。Kotlin 侧只缓存了 URL，不查活就会一直把
+                                // 它当“在跑”，于是每次启动都跳过 startAgent —— 页面是缓存的，
+                                // 功能全死。
+                                healthFailures += 1
+                                if (healthFailures >= HEALTH_FAILURES_BEFORE_RESTART && acceptingStatus) {
+                                    Log.w(
+                                        TAG,
+                                        "agent server stopped answering after $healthFailures polls; restarting",
+                                    )
+                                    healthFailures = 0
+                                    NativeAgent.nativeStop()
+                                    urlOrError = null to null
+                                    startAgent()
+                                }
                             }
                         } else {
-                            // 服务器不再应答：daemon 任务自己退了（`/shutdown`，或
-                            // run_server 出错）。Kotlin 侧只缓存了 URL，不查活就会一直把
-                            // 它当“在跑”，于是每次启动都跳过 startAgent —— 页面是缓存的，
-                            // 功能全死。
-                            healthFailures += 1
-                            if (healthFailures >= HEALTH_FAILURES_BEFORE_RESTART && acceptingStatus) {
-                                Log.w(
-                                    TAG,
-                                    "agent server stopped answering after $healthFailures polls; restarting",
-                                )
-                                healthFailures = 0
-                                NativeAgent.nativeStop()
-                                urlOrError = null to null
-                                startAgent()
+                            healthFailures = 0
+                            synchronized(statusLock) {
+                                if (acceptingStatus) publishStatus(status)
                             }
                         }
-                    } else {
-                        healthFailures = 0
-                        synchronized(statusLock) {
-                            if (acceptingStatus) publishStatus(status)
-                        }
                     }
+                } catch (failure: Exception) {
+                    // One bad notification (a missing string resource on an OEM
+                    // build, a notification-manager failure) must not end the poll.
+                    Log.w(TAG, "status poll failed", failure)
+                } finally {
+                    scheduleNext()
                 }
-                scheduleNext()
             }
 
             // 第一轮很快跑，之后由 scheduleNext() 决定节奏。

@@ -124,7 +124,11 @@ class VoiceRecorder(private val directory: File) {
 
     /** Stop capturing and return the finished WAV, or null if nothing was captured. */
     fun stop(): File? {
-        if (!isRecording) return null
+        // `isRecording` is also cleared by the pump thread when it gives up, so a
+        // take that failed mid-write still has a recorder and a file open here.
+        // Early-returning on the flag alone would leak the microphone (still
+        // started, never released) and orphan the half-written file.
+        if (!isRecording && record == null && sink == null) return null
         isRecording = false
         // Order matters: the pump thread is blocked in `recorder.read()`. Releasing
         // the recorder first makes that call throw `IllegalStateException` on a
@@ -143,7 +147,25 @@ class VoiceRecorder(private val directory: File) {
         // The thread checks `isRecording` between reads, so it exits promptly; the
         // join is bounded in case a read is stuck in the driver.
         pump?.join(2_000)
+        val stuck = pump?.isAlive == true
         pump = null
+        if (stuck) {
+            // The driver never returned the read, so the pump may still be inside
+            // `handle.write`. Releasing the recorder unblocks it (the read throws
+            // and the pump returns), but rewriting the header under a live writer
+            // would corrupt the file: discard the take instead of patching it.
+            Log.w(TAG, "the microphone is stuck, discarding the take")
+            record?.release()
+            record = null
+            val open = sink
+            sink = null
+            val partial = output
+            output = null
+            runCatching { open?.close() }
+            partial?.delete()
+            lastTake = null
+            return null
+        }
         record?.release()
         record = null
         val handle = sink
@@ -184,8 +206,20 @@ class VoiceRecorder(private val directory: File) {
                 Log.w(TAG, "the microphone was closed while reading", error)
                 return
             }
-            if (read <= 0) {
-                if (read < 0) Log.w(TAG, "the microphone returned $read")
+            if (read < 0) {
+                // A negative return is a persistent driver error (the device lost
+                // the microphone, the recorder died): `read` keeps returning it
+                // immediately, so continuing would spin this thread at 100% CPU
+                // until the person stops the take. End it instead; `stop()` then
+                // releases what is still open.
+                Log.w(TAG, "the microphone returned $read, ending the take")
+                isRecording = false
+                return
+            }
+            if (read == 0) {
+                // Nothing captured yet; a short pause keeps the loop from spinning
+                // when the driver answers 0 without blocking.
+                runCatching { Thread.sleep(10) }
                 continue
             }
             try {
