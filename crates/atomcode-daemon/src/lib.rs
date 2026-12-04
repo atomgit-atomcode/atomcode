@@ -37,7 +37,7 @@ pub mod approval_mode;
 mod commands;
 mod display_history;
 mod git_branch;
-pub mod hub_registry;
+pub(crate) mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
 pub mod live_hub;
@@ -11732,6 +11732,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
 
         assert_eq!(location.project_bucket, historical_bucket);
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "resumed-session".into(),
