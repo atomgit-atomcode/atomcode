@@ -548,47 +548,71 @@ fn build_client(host: &str, pinned: &[SocketAddr]) -> Result<reqwest::Client, St
 // HTML → text (pure, testable)
 // ---------------------------------------------------------------------------
 
+/// Elements that open a new line in the plain-text rendering.
+const BLOCK_ELEMENTS: &[&str] = &[
+    "p",
+    "div",
+    "br",
+    "li",
+    "tr",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "article",
+    "section",
+    "blockquote",
+    "pre",
+    "dd",
+    "dt",
+];
+
 /// Convert HTML to readable plain text: drop script/style/head/nav/footer, turn block
 /// elements into newlines, strip remaining tags, decode common entities, collapse blanks.
 fn html_to_text(html: &str) -> String {
-    let cleaned = remove_tag_content(html, "script");
-    let cleaned = remove_tag_content(&cleaned, "style");
-    let cleaned = remove_tag_content(&cleaned, "head");
-    let cleaned = remove_tag_content(&cleaned, "nav");
-    let cleaned = remove_tag_content(&cleaned, "footer");
-
-    let mut result = cleaned;
-    for tag in &[
-        "p",
-        "div",
-        "br",
-        "li",
-        "tr",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "article",
-        "section",
-        "blockquote",
-        "pre",
-        "dd",
-        "dt",
-    ] {
-        result = replace_tag_with(&result, tag, "\n");
-    }
-
-    let mut text = String::with_capacity(result.len());
-    let mut in_tag = false;
-    for c in result.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(c),
-            _ => {}
+    let cleaned = strip_content_elements(html);
+    let source = cleaned.as_ref();
+    let bytes = source.as_bytes();
+    let mut text = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = source[i..].find('<') else {
+            text.push_str(&source[i..]);
+            break;
+        };
+        let lt = i + rel;
+        text.push_str(&source[i..lt]);
+        let rest = &source[lt..];
+        // Comments are not text. Drop through their real terminator; the old
+        // tag-stripper stopped at the first `>` and leaked the remainder.
+        if rest.starts_with("<!--") {
+            match rest.find("-->") {
+                Some(end) => i = lt + end + 3,
+                None => break,
+            }
+            continue;
         }
+        // Browser-tolerant: an unterminated tag drops the rest of the document.
+        let Some(gt) = rest.find('>') else { break };
+        let inner = rest[1..gt].trim_start();
+        let (closing, body) = match inner.strip_prefix('/') {
+            Some(body) => (true, body.trim_start()),
+            None => (false, inner),
+        };
+        if !closing {
+            let name_end = body
+                .find(|c: char| c.is_whitespace() || c == '/')
+                .unwrap_or(body.len());
+            if BLOCK_ELEMENTS
+                .iter()
+                .any(|tag| body[..name_end].eq_ignore_ascii_case(tag))
+            {
+                text.push('\n');
+            }
+        }
+        i = lt + gt + 1;
     }
     let text = decode_entities(&text);
 
@@ -745,11 +769,7 @@ fn collapse_ws(s: &str) -> String {
 /// style / head / nav / footer removed). Best-effort and dependency-free — not a full
 /// CommonMark serializer, but it keeps the signal an LLM reader needs.
 fn html_to_markdown(html: &str) -> String {
-    let cleaned = remove_tag_content(html, "script");
-    let cleaned = remove_tag_content(&cleaned, "style");
-    let cleaned = remove_tag_content(&cleaned, "head");
-    let cleaned = remove_tag_content(&cleaned, "nav");
-    let cleaned = remove_tag_content(&cleaned, "footer");
+    let cleaned = strip_content_elements(html);
 
     let mut out = String::new();
     let mut pre_depth: u32 = 0; // inside <pre>: keep whitespace, fence the block
@@ -966,17 +986,48 @@ fn decode_body(buf: &[u8], content_type: Option<&str>) -> String {
     }
 }
 
+/// Decode the supported HTML entities in one pass.
+///
+/// The old implementation chained one global `replace` per entity: ten full scans and
+/// ten allocations, and escaped text could decode twice (`&amp;lt;` became `<`). A
+/// single pass is what a browser does and keeps escaped markup escaped.
 fn decode_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&#x2F;", "/")
-        .replace("&apos;", "'")
-        .replace("&#160;", " ")
+    const ENTITIES: &[(&str, char)] = &[
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#x27;", '\''),
+        ("&#39;", '\''),
+        ("&nbsp;", ' '),
+        ("&#x2F;", '/'),
+        ("&apos;", '\''),
+        ("&#160;", ' '),
+    ];
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(rel) = s[i..].find('&') {
+        let amp = i + rel;
+        out.push_str(&s[i..amp]);
+        match ENTITIES
+            .iter()
+            .find(|(pattern, _)| s[amp..].starts_with(pattern))
+        {
+            Some((pattern, value)) => {
+                out.push(*value);
+                i = amp + pattern.len();
+            }
+            None => {
+                out.push('&');
+                i = amp + 1;
+            }
+        }
+    }
+    out.push_str(&s[i..]);
+    out
 }
 
 /// Tag-name boundary: the byte after `<tag` must terminate the name so `<head` doesn't
@@ -988,73 +1039,76 @@ fn is_tag_boundary(next: Option<u8>) -> bool {
     )
 }
 
-/// Remove a tag AND its content (`<script>…</script>`). On a prefix collision emit `<`
-/// literally and keep scanning; a truly unclosed tag drops to EOF (browser-tolerant).
-fn remove_tag_content(html: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut result = String::with_capacity(html.len());
-    let mut pos = 0;
-    // ASCII-only lowercase: tag names are ASCII, and `to_ascii_lowercase` is
-    // byte-length-preserving (1 byte → 1 byte, non-ASCII untouched), so offsets found in
-    // `lower` stay valid for slicing `html`. Full `to_lowercase()` is NOT length-preserving
-    // (e.g. `İ`→`i̇` grows a byte), which drifts the two strings' offsets apart and panics
-    // with "byte index out of bounds" on a page containing such a character.
-    let lower = html.to_ascii_lowercase();
-    loop {
-        let Some(rel) = lower[pos..].find(&open) else {
-            result.push_str(&html[pos..]);
-            break;
-        };
-        let abs_start = pos + rel;
-        let after = abs_start + open.len();
-        if !is_tag_boundary(lower.as_bytes().get(after).copied()) {
-            result.push_str(&html[pos..=abs_start]);
-            pos = abs_start + 1;
-            continue;
-        }
-        result.push_str(&html[pos..abs_start]);
-        if let Some(end) = lower[abs_start..].find(&close) {
-            pos = abs_start + end + close.len();
-        } else {
-            break;
-        }
+/// Case-insensitive search for an ASCII needle, starting at byte `from`.
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
+        return None;
     }
-    result
+    (from..=hay.len() - needle.len())
+        .find(|&pos| hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle))
 }
 
-/// Replace opening tags of a given name with `replacement` (same boundary check).
-fn replace_tag_with(html: &str, tag: &str, replacement: &str) -> String {
-    let open = format!("<{tag}");
-    let mut result = String::with_capacity(html.len());
-    // ASCII-only lowercase: tag names are ASCII, and `to_ascii_lowercase` is
-    // byte-length-preserving (1 byte → 1 byte, non-ASCII untouched), so offsets found in
-    // `lower` stay valid for slicing `html`. Full `to_lowercase()` is NOT length-preserving
-    // (e.g. `İ`→`i̇` grows a byte), which drifts the two strings' offsets apart and panics
-    // with "byte index out of bounds" on a page containing such a character.
-    let lower = html.to_ascii_lowercase();
-    let mut pos = 0;
-    loop {
-        let Some(rel) = lower[pos..].find(&open) else {
-            result.push_str(&html[pos..]);
+/// Elements whose content is chrome or code, not reader text, paired with their closing
+/// tag. One pass replaces the old one-pass-per-element chain for both text and Markdown.
+const CONTENT_ELEMENTS: &[(&str, &str)] = &[
+    ("script", "</script>"),
+    ("style", "</style>"),
+    ("head", "</head>"),
+    ("nav", "</nav>"),
+    ("footer", "</footer>"),
+];
+
+/// Remove `<script>`, `<style>`, `<head>`, `<nav>` and `<footer>` elements with their
+/// content.
+///
+/// Matches ASCII tag names case-insensitively and requires a tag boundary after the name,
+/// so `<header>` is not mistaken for `<head>`. Removal runs to the first matching close tag.
+/// An unclosed element drops the rest of the document, matching the old per-tag passes.
+fn strip_content_elements(html: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = html.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    let mut removed = false;
+    while i < bytes.len() {
+        let Some(rel) = html[i..].find('<') else {
             break;
         };
-        let abs_start = pos + rel;
-        let after = abs_start + open.len();
-        if !is_tag_boundary(lower.as_bytes().get(after).copied()) {
-            result.push_str(&html[pos..=abs_start]);
-            pos = abs_start + 1;
+        let lt = i + rel;
+        let name_start = lt + 1;
+        let hit = CONTENT_ELEMENTS
+            .iter()
+            .find(|(tag, _)| {
+                let end = name_start + tag.len();
+                end <= bytes.len()
+                    // Compare BYTES: a 7-byte slice may end inside a multi-byte
+                    // character that follows a stray `<`, and slicing the str would
+                    // panic on that boundary.
+                    && bytes[name_start..end].eq_ignore_ascii_case(tag.as_bytes())
+                    && is_tag_boundary(bytes.get(end).copied())
+            })
+            .map(|(_, close)| *close);
+        let Some(close) = hit else {
+            i = lt + 1;
             continue;
-        }
-        // Emit the text before the tag, then the replacement, then skip to the tag's `>`.
-        result.push_str(&html[pos..abs_start]);
-        result.push_str(replacement);
-        match html[abs_start..].find('>') {
-            Some(gt) => pos = abs_start + gt + 1,
-            None => break, // unclosed tag → drop to EOF (browser-tolerant)
-        }
+        };
+        let Some(at) = find_ascii_ci(html, close, lt) else {
+            out.push_str(&html[copied..lt]);
+            return std::borrow::Cow::Owned(out);
+        };
+        out.push_str(&html[copied..lt]);
+        i = at + close.len();
+        copied = i;
+        removed = true;
     }
-    result
+    if removed {
+        out.push_str(&html[copied..]);
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    }
 }
 
 #[cfg(test)]
@@ -1110,24 +1164,77 @@ mod tests {
         // REGRESSION (web_fetch.rs:710 panic): `İ` (U+0130) lowercases to `i̇` (2 bytes →
         // 3) under full `to_lowercase()`, so offsets found in the lowercased copy drift PAST
         // the end of the original `html` → "byte index out of bounds". A page full of such
-        // chars before a tag reproduces it. With the ASCII-lowercase fix, `İ` is untouched
-        // and offsets stay aligned. Assert no panic AND correct removal.
+        // chars before a tag reproduces it. The single-pass scanner compares ASCII tag bytes
+        // in place, so `İ` is untouched and offsets stay aligned. Assert no panic AND
+        // correct removal/replacement.
         let prefix = "İ".repeat(1000); // 2000 bytes in html, 3000 in full-lowercase
         let html = format!("{prefix}<script>x=1;</script>{prefix}");
-        let out = remove_tag_content(&html, "script");
         assert_eq!(
-            out,
+            strip_content_elements(&html),
             format!("{prefix}{prefix}"),
             "script removed, İ text preserved"
         );
 
         let html2 = format!("{prefix}<br>{prefix}");
-        let out2 = replace_tag_with(&html2, "br", "\n");
+        let out2 = html_to_text(&html2);
         assert_eq!(
             out2,
             format!("{prefix}\n{prefix}"),
             "br replaced, İ text preserved"
         );
+    }
+
+    #[test]
+    fn content_elements_are_removed_case_insensitively() {
+        let html = "<SCRIPT>script-content</SCRIPT><Style>style-content</Style>\
+            <HEAD><title>head-content</title></HEAD><NAV>nav-content</NAV>\
+            <Footer>footer-content</Footer><p>body</p>";
+        let t = html_to_text(html);
+        for gone in [
+            "script-content",
+            "style-content",
+            "head-content",
+            "nav-content",
+            "footer-content",
+        ] {
+            assert!(!t.contains(gone), "{gone} removed: {t:?}");
+        }
+        assert_eq!(t, "body");
+    }
+
+    #[test]
+    fn comments_are_dropped_with_their_terminator() {
+        // The old tag-stripper stopped at the first `>`, so a comment containing one
+        // leaked the remainder as text.
+        let t = html_to_text("<p>before</p><!-- a > b --><p>after</p>");
+        assert_eq!(t, "before\nafter");
+        assert!(!t.contains("a > b"), "{t:?}");
+    }
+
+    #[test]
+    fn unclosed_content_element_drops_the_rest() {
+        // Browser-tolerant and matches the old per-tag passes: no close tag → EOF.
+        let t = html_to_text("<p>kept</p><script>never closed");
+        assert_eq!(t, "kept");
+    }
+
+    #[test]
+    fn entities_decode_in_one_pass() {
+        assert_eq!(
+            decode_entities("&amp; &lt; &gt; &quot; &#x27; &#39; &nbsp; &#x2F; &apos; &#160;"),
+            "& < > \" ' '   / '  "
+        );
+        // Escaped markup stays escaped: the old chained replaces decoded this twice.
+        assert_eq!(decode_entities("&amp;lt;script&amp;gt;"), "&lt;script&gt;");
+        // Unknown entities pass through unchanged.
+        assert_eq!(decode_entities("&unknown; &"), "&unknown; &");
+    }
+
+    #[test]
+    fn block_names_need_a_tag_boundary() {
+        // `<header>` is not `<head>`; `<pre>` is a block but `<param>` is not.
+        assert_eq!(html_to_text("<header>h</header><pre>x</pre>"), "h\nx");
+        assert_eq!(html_to_text("<param name=x><p>y</p>"), "y");
     }
 
     #[test]
