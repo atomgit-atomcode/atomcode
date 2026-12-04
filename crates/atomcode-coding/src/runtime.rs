@@ -691,6 +691,37 @@ struct PendingFollowUp {
     new_session: Option<crate::follow_up::NewSession>,
 }
 
+/// A plain turn the quota window paused, owed one continuation once the window
+/// resets — what a goal or `/loop` turn already gets. Anything the person does in
+/// between (typing, a cancel, another session, a rebuilt runtime) drops it, and
+/// dropping it stops the timer; a fire that finds it gone or stale does nothing.
+struct QuotaResume {
+    epoch: u64,
+    generation: u64,
+    session: Option<String>,
+    /// `next_turn_id` when armed: a turn started since makes this stale.
+    after_turn: u64,
+    account: String,
+    rearms: u8,
+    cancel: CancellationToken,
+}
+
+impl Drop for QuotaResume {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Past this a reset is not "the window this turn ran into" but a plan limit.
+const QUOTA_RESUME_MAX_SECS: u64 = 6 * 60 * 60;
+/// Checks after the first that still find the window closed.
+const QUOTA_RESUME_REARMS: u8 = 2;
+/// The reset a window reports is to the second; arriving on it risks a refusal.
+const QUOTA_RESUME_SLACK_SECS: u64 = 5;
+const QUOTA_RESUME_MESSAGE: &str = "[Quota recovered] The usage window that paused the previous turn has reset. \
+Continue the interrupted work from where it stopped, using the progress already in this conversation. \
+Do not restart completed steps or repeat actions that already took effect.";
+
 /// Inspection of the mounted persona contribution, separate from the full prompt.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RuntimePersonaInfo {
@@ -4937,6 +4968,7 @@ fn spawn_runtime_owner_with_optional_agent(
         mpsc::unbounded_channel::<ControllerRetryOutcome>();
     let (loop_fire_tx, mut loop_fire_rx) =
         mpsc::unbounded_channel::<(u64, u64, u64, WakeupRequest)>();
+    let (quota_resume_tx, mut quota_resume_rx) = mpsc::unbounded_channel::<(u64, QuotaCheck)>();
     let (next_prompt_tx, mut next_prompt_rx) =
         mpsc::unbounded_channel::<NextPromptSuggestionOutcome>();
     let (team_event_tx, mut team_event_rx) = mpsc::unbounded_channel();
@@ -5019,6 +5051,8 @@ fn spawn_runtime_owner_with_optional_agent(
         // turn is one this owner keeps open after the agent finished it, and the
         // agent can open another under it (a message typed while `/loop` waits).
         let mut follow_up: Option<PendingFollowUp> = None;
+        let mut quota_resume: Option<QuotaResume> = None;
+        let mut quota_resume_epoch = 0u64;
         let mut follow_up_elapsed = std::time::Duration::ZERO;
         let mut follow_up_epoch = generation;
         let mut kernel_turn_open = false;
@@ -5096,6 +5130,19 @@ fn spawn_runtime_owner_with_optional_agent(
                 || persistence_failure.is_some()
             {
                 follow_up = None;
+            }
+            if quota_resume.as_ref().is_some_and(|pending| {
+                pending.generation != generation
+                    || pending.session.as_deref()
+                        != resources
+                            .as_ref()
+                            .and_then(|runtime| runtime.parts.session.as_ref())
+                            .map(|binding| binding.id.as_str())
+            }) || controls.stop_now().is_cancelled()
+                || !agent_available
+                || persistence_failure.is_some()
+            {
+                quota_resume = None;
             }
 
             // A cancel is not here: it stops the turn, not the jobs the turn
@@ -6274,6 +6321,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         // this conversation's policy for a turn the person never asked
                         // for.
                         if from.is_none() {
+                            // Whatever the person says now replaces "carry on when
+                            // the quota resets".
+                            quota_resume = None;
                             if follow_up.as_ref().is_some_and(|pending| pending.turn.is_some()) {
                                 follow_up = None;
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
@@ -7252,7 +7302,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     }) => {
                         // The jobs the turn started keep running, and so do
                         // their notifications: the stop is the turn's.
-                        if request_generation == generation { follow_up = None; }
+                        if request_generation == generation { follow_up = None; quota_resume = None; }
                         if request_generation == generation {
                             goal_questions.close(resources.as_ref(), &mut pending_requests, &runtime_event_tx);
                         }
@@ -10783,6 +10833,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                     let stats = std::mem::take(&mut turn_stats);
                                     let turn_id = active_turn.unwrap_or_default();
                                     let mut completion_reason = reason;
+                                    // A goal or loop (even a paused one) owns what
+                                    // happens after this turn; a plain turn's quota
+                                    // resume is armed further down only without one.
+                                    let controlled = goal.is_some() || loop_state.is_some();
                                     if let Some(state) = goal.as_mut().filter(|state| state.active) {
                                         // Keep one bounded runtime-owned recap. It survives
                                         // replacement of the conversation and is attached once
@@ -10862,6 +10916,22 @@ fn spawn_runtime_owner_with_optional_agent(
                                             state.pause_for_recovery("quota account unavailable; automatic recovery paused; goal retained");
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
+                                        } else if matches!(
+                                            reason,
+                                            StopReason::ProviderError
+                                                | StopReason::Timeout
+                                                | StopReason::InternalError
+                                                | StopReason::RateLimited
+                                        ) {
+                                            // The provider or the runtime failed, not the goal.
+                                            // Retrying blind would fail the same way, but ending
+                                            // it threw away hours of goal state over one bad
+                                            // request: the person's next message resumes it.
+                                            state.pause_for_recovery(format!(
+                                                "turn failed ({reason:?}); goal retained; send a message to continue"
+                                            ));
+                                            keep_goal_registered = true;
+                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else {
                                             state.finish(
                                                 GoalTerminal::Failed,
@@ -10924,6 +10994,35 @@ fn spawn_runtime_owner_with_optional_agent(
                                         let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
                                         loop_state = None;
+                                    }
+                                    // A plain turn the quota window paused is continued
+                                    // when it resets. Only a host's window pause with a
+                                    // known reset and a bound account qualifies, and only
+                                    // where the driver shows a turn nobody typed.
+                                    if completion_reason == StopReason::RateLimited && !controlled && agent_available {
+                                        let wakes = resources.as_ref().is_some_and(|runtime| runtime.config.background_wakeups);
+                                        let bound = resources
+                                            .as_ref()
+                                            .and_then(|runtime| runtime.parts.rate_limit_source(&runtime.config.base_url))
+                                            .cloned()
+                                            .and_then(|source| source.account_id().filter(|id| !id.is_empty()).map(|account| (source, account)));
+                                        let reset = main_quota_reset_secs
+                                            .map(|reset| reset.max(main_retry_after_secs.unwrap_or(0)))
+                                            .filter(|reset| *reset <= QUOTA_RESUME_MAX_SECS);
+                                        if let (true, Some(reset), Some((source, account))) = (wakes, reset, bound) {
+                                            quota_resume_epoch = quota_resume_epoch.wrapping_add(1);
+                                            let delay = std::time::Duration::from_secs(reset + QUOTA_RESUME_SLACK_SECS);
+                                            quota_resume = Some(QuotaResume {
+                                                epoch: quota_resume_epoch,
+                                                generation,
+                                                session: resources.as_ref().and_then(|runtime| runtime.parts.session.as_ref()).map(|binding| binding.id.clone()),
+                                                after_turn: next_turn_id,
+                                                account: account.clone(),
+                                                rearms: 0,
+                                                cancel: arm_quota_resume(&quota_resume_tx, quota_resume_epoch, delay, source, account),
+                                            });
+                                            tracing::info!(generation, delay_secs = delay.as_secs(), "quota resume scheduled for a paused turn");
+                                        }
                                     }
                                     if follow_up.as_ref().is_some_and(|pending| pending.turn == Some(turn_id)) {
                                         let pending = follow_up.take().expect("matched follow-up");
@@ -11206,6 +11305,60 @@ fn spawn_runtime_owner_with_optional_agent(
                         break;
                     },
                 },
+                fired = quota_resume_rx.recv(), if !kernel_turn_open && !cancel_pending && !controls.stop_now().is_cancelled() && pending_requests.is_empty() => {
+                    let Some((epoch, quota)) = fired else { continue };
+                    let Some(pending) = quota_resume.take_if(|pending| pending.epoch == epoch) else { continue };
+                    if pending.generation != generation
+                        || pending.after_turn != next_turn_id
+                        || active_turn.is_some()
+                        || held_turn.is_some()
+                        || goal.is_some()
+                        || loop_state.is_some()
+                        || !agent_available
+                        || persistence_failure.is_some()
+                        || pending_policy_intervention.is_some()
+                    {
+                        continue;
+                    }
+                    let windows = match quota {
+                        QuotaCheck::Windows { account, windows } if account == pending.account => windows,
+                        _ => {
+                            tracing::info!("quota resume dropped: the account changed or signed out");
+                            continue;
+                        }
+                    };
+                    let open = windows.as_ref().is_ok_and(|windows| !windows.is_empty() && windows.iter().all(|window| !window.quota_exhausted));
+                    if open {
+                        tracing::info!(generation, "quota window reset; continuing the paused turn");
+                        if !send_agent_command(&agent, AgentCommand::SendSyntheticMessage { text: QUOTA_RESUME_MESSAGE.into() }) {
+                            agent_available = false;
+                        }
+                        continue;
+                    }
+                    // Still closed, or the check itself failed: look again, a
+                    // bounded number of times, rather than continue into a refusal.
+                    let again = match &windows {
+                        Ok(windows) => windows.iter().filter(|window| window.quota_exhausted).map(|window| window.seconds_until_reset.max(0) as u64).max(),
+                        Err(_) => Some(60),
+                    }
+                    .filter(|reset| *reset <= QUOTA_RESUME_MAX_SECS && pending.rearms < QUOTA_RESUME_REARMS);
+                    let source = resources.as_ref().and_then(|runtime| runtime.parts.rate_limit_source(&runtime.config.base_url)).cloned();
+                    let (Some(reset), Some(source)) = (again, source) else {
+                        tracing::info!(rearms = pending.rearms, "quota resume dropped: the window did not reopen");
+                        continue;
+                    };
+                    quota_resume_epoch = quota_resume_epoch.wrapping_add(1);
+                    let delay = std::time::Duration::from_secs(reset + QUOTA_RESUME_SLACK_SECS);
+                    quota_resume = Some(QuotaResume {
+                        epoch: quota_resume_epoch,
+                        generation,
+                        session: pending.session.clone(),
+                        after_turn: pending.after_turn,
+                        account: pending.account.clone(),
+                        rearms: pending.rearms + 1,
+                        cancel: arm_quota_resume(&quota_resume_tx, quota_resume_epoch, delay, source, pending.account.clone()),
+                    });
+                }
                 // Not while a stop settles: the completion stays queued until
                 // the stopped turn has ended, then starts the next one.
                 completion = background_jobs.next(), if background_jobs.pending() && !kernel_turn_open && !cancel_pending && !controls.stop_now().is_cancelled() && pending_requests.is_empty() => {
@@ -12228,6 +12381,31 @@ fn arm_goal_quota_retry(
             } => { let _ = tx.send(ControllerRetryOutcome { controller: RetryController::Goal, generation, controller_id, epoch, quota: Some(quota) }); }
         }
     });
+}
+
+/// Wait out a paused turn's quota window, then report what the account says.
+/// The returned token stops the wait; [`QuotaResume`] cancels it when dropped.
+fn arm_quota_resume(
+    tx: &mpsc::UnboundedSender<(u64, QuotaCheck)>,
+    epoch: u64,
+    delay: std::time::Duration,
+    source: Arc<dyn crate::rate_limit::RateLimitWindowSource>,
+    account: String,
+) -> CancellationToken {
+    let tx = tx.clone();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            quota = async {
+                tokio::time::sleep(delay).await;
+                checked_quota(source, account).await
+            } => { let _ = tx.send((epoch, quota)); }
+        }
+    });
+    cancel
 }
 
 fn arm_goal_retry(

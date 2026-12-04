@@ -238,6 +238,40 @@ async fn authentication_and_quota_failures_do_not_start_goal_recovery() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_rejected_request_pauses_the_goal_for_the_next_message() {
+    let (handle, mut commands, events, mut output, _, _, _adapter) =
+        controller_test_runtime(Arc::new(EvaluatorFactory::default())).await;
+    handle.start_goal("tests pass").await.unwrap();
+    commands.recv().await.unwrap();
+    // A 400 is not retried; it used to end the goal along with the turn.
+    events.send(terminal_error(400)).unwrap();
+    close_kernel_turn(&events, &mut commands, StopReason::ProviderError).await;
+    while !matches!(
+        output.recv().await,
+        Some(CodingRuntimeEvent::TurnFinished(_))
+    ) {}
+
+    let goal = handle
+        .autonomy()
+        .await
+        .unwrap()
+        .goal
+        .expect("the goal is retained");
+    assert!(!goal.active);
+    assert_eq!(goal.phase, GoalPhase::PausedAtCap);
+    assert_ne!(goal.terminal, Some(GoalTerminal::Failed));
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    assert!(
+        commands.try_recv().is_err(),
+        "nothing is retried on its own"
+    );
+
+    handle.submit(UserInput::from("continue")).await.unwrap();
+    assert!(handle.autonomy().await.unwrap().goal.unwrap().active);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn cancel_pause_and_user_input_invalidate_the_pending_cooldown() {
     for action in ["cancel", "pause", "submit", "shutdown"] {
         let (handle, mut commands, events, mut output, _, _, _adapter) =

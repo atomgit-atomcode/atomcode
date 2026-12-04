@@ -499,3 +499,139 @@ async fn an_autonomous_wakeup_invalidates_the_old_quota_timer_but_keeps_the_loop
     assert!(handle.autonomy().await.unwrap().looping.unwrap().active);
     handle.shutdown().await.unwrap();
 }
+
+// ---- a plain turn the quota window paused ---------------------------------
+
+async fn paused_plain_turn(
+    quota: Arc<Quota>,
+    wakes: bool,
+) -> (
+    CodingRuntimeHandle,
+    mpsc::UnboundedReceiver<AgentCommand>,
+    mpsc::UnboundedSender<AgentEvent>,
+    mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+    KernelRuntimeAdapter,
+) {
+    let mut config = super::tests::native_start(false).agent;
+    config.background_wakeups = wakes;
+    let (handle, mut commands, events, mut output, _, _, adapter) =
+        super::tests::controller_test_runtime_with_quota(Arc::new(Factory), config, Some(quota))
+            .await;
+    handle.submit(UserInput::from("work")).await.unwrap();
+    assert!(matches!(
+        commands.recv().await,
+        Some(AgentCommand::SendMessage { .. })
+    ));
+    events.send(pause()).unwrap();
+    close(&events, &mut commands, StopReason::RateLimited).await;
+    ended(&mut output).await;
+    (handle, commands, events, output, adapter)
+}
+
+fn resumes(command: Option<AgentCommand>) -> bool {
+    matches!(command, Some(AgentCommand::SendSyntheticMessage { text }) if text.starts_with("[Quota recovered]"))
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_plain_turn_paused_by_quota_continues_when_the_window_resets() {
+    let quota = Quota::new(vec![Ok(vec![window(false, 18000)])], 0);
+    let (handle, mut commands, _events, _output, _adapter) =
+        paused_plain_turn(quota.clone(), true).await;
+    let began = tokio::time::Instant::now();
+    assert!(resumes(commands.recv().await));
+    assert!(began.elapsed() >= Duration::from_secs(301));
+    assert_eq!(
+        quota.calls.load(Ordering::SeqCst),
+        1,
+        "the allowance is checked first"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_window_still_closed_at_the_reset_is_checked_again() {
+    let quota = Quota::new(
+        vec![Ok(vec![window(true, 120)]), Ok(vec![window(false, 18000)])],
+        0,
+    );
+    let (handle, mut commands, _events, _output, _adapter) =
+        paused_plain_turn(quota.clone(), true).await;
+    let began = tokio::time::Instant::now();
+    assert!(resumes(commands.recv().await));
+    assert!(began.elapsed() >= Duration::from_secs(301 + 120));
+    assert_eq!(quota.calls.load(Ordering::SeqCst), 2);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_window_that_never_reopens_is_not_waited_on_forever() {
+    let quota = Quota::new(
+        vec![
+            Ok(vec![window(true, 60)]),
+            Ok(vec![window(true, 60)]),
+            Ok(vec![window(true, 60)]),
+            Ok(vec![window(false, 18000)]),
+        ],
+        0,
+    );
+    let (handle, mut commands, _events, _output, _adapter) =
+        paused_plain_turn(quota.clone(), true).await;
+    // Each re-check is armed from when the last one answered.
+    for _ in 0..60 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        quota.calls.load(Ordering::SeqCst),
+        3,
+        "one check and two more"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn what_the_person_does_meanwhile_replaces_the_quota_resume() {
+    for interrupt in ["submit", "cancel"] {
+        let quota = Quota::new(vec![Ok(vec![window(false, 18000)])], 0);
+        let (handle, mut commands, events, mut output, _adapter) =
+            paused_plain_turn(quota.clone(), true).await;
+        if interrupt == "submit" {
+            handle
+                .submit(UserInput::from("something else"))
+                .await
+                .unwrap();
+            assert!(matches!(
+                commands.recv().await,
+                Some(AgentCommand::SendMessage { .. })
+            ));
+            close(&events, &mut commands, StopReason::Stopped).await;
+            ended(&mut output).await;
+        } else {
+            let _ = handle.cancel().await;
+        }
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(commands.try_recv().is_err(), "{interrupt}");
+        assert_eq!(quota.calls.load(Ordering::SeqCst), 0, "{interrupt}");
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_driver_that_shows_no_unasked_turn_is_not_resumed() {
+    let quota = Quota::new(vec![Ok(vec![window(false, 18000)])], 0);
+    let (handle, mut commands, _events, _output, _adapter) =
+        paused_plain_turn(quota.clone(), false).await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(commands.try_recv().is_err());
+    assert_eq!(quota.calls.load(Ordering::SeqCst), 0);
+    handle.shutdown().await.unwrap();
+}
