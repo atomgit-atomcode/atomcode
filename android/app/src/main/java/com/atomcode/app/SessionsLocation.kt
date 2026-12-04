@@ -27,8 +27,28 @@ object SessionsLocation {
     private const val PRIVATE_MARKER = "sessions-private"
     private const val SHARED_MARKER = "sessions-shared"
 
-    /** Whether sessions are currently kept app-private. */
-    fun isPrivate(context: Context): Boolean = !marker(context, SHARED_MARKER).exists()
+    /**
+     * Whether sessions are currently kept app-private.
+     *
+     * Three-way, mirroring `resolve_sessions_dir` on the Rust side: with neither
+     * marker the host defaults to private *unless* the shared workspace already
+     * holds a history written by an older build, in which case it keeps reading
+     * that one. Reporting the marker alone would show "private" while the runtime
+     * was still writing to shared storage.
+     */
+    fun isPrivate(context: Context): Boolean = when {
+        marker(context, PRIVATE_MARKER).exists() -> true
+        marker(context, SHARED_MARKER).exists() -> false
+        else -> !sharedHistoryExists()
+    }
+
+    /** Whether the shared workspace already holds a `.sessions` written by an old build. */
+    private fun sharedHistoryExists(): Boolean {
+        val shared = File(android.os.Environment.getExternalStorageDirectory(), "AtomCode")
+        return File(shared, ".sessions").let { dir ->
+            dir.isDirectory && (dir.list()?.isNotEmpty() == true)
+        }
+    }
 
     /**
      * Move the session root. Takes effect on the next process start: the host

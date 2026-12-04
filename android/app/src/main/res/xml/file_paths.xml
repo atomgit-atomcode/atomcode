@@ -43,6 +43,13 @@
     <files-path
         name="product"
         path="atomcode/" />
+    <!--
+      The provider root above is the product directory as a whole. A <files-path>
+      cannot exclude a subdirectory, so the session log (`atomcode/.sessions`,
+      which is the whole conversation) stays inside it: the range is enforced by
+      `MainActivity.isVouchable`, which rejects that subtree before any URI is
+      built. Do not hand out a URI for a path that did not pass it.
+    -->
     <cache-path
         name="shares"
         path="shares/" />

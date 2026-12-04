@@ -32,6 +32,13 @@ object ScheduleAlarm {
     /** Identifies this app's single schedule alarm; a constant so it can be replaced. */
     private const val REQUEST_CODE = 3
 
+    /** The bounded retry for a wake whose foreground-service start was refused. */
+    private const val RETRY_REQUEST_CODE = 4
+    private const val RETRY_DELAY_MS = 10 * 60 * 1000L
+    private const val RETRY_MAX = 6
+    private const val RETRY_PREFS = "atomcode"
+    private const val RETRY_COUNT = "schedule_wake_retries"
+
     const val ACTION_WAKE = "com.atomcode.app.SCHEDULE_WAKE"
 
     /**
@@ -86,10 +93,59 @@ object ScheduleAlarm {
         alarms.cancel(pending(context))
     }
 
+    /**
+     * Try the wake again shortly, because an inexact alarm is not allowed to start
+     * a foreground service from the background on Android 12+.
+     *
+     * The daemon re-arms the real alarm after every sweep, so this is only the
+     * fallback for the case where the service never came up: the attempt is
+     * repeated a bounded number of times instead of the task being lost silently.
+     * [clearRetry] runs when the service starts, which ends the series.
+     */
+    @JvmStatic
+    fun retryLater(context: Context) {
+        val prefs = context.getSharedPreferences(RETRY_PREFS, Context.MODE_PRIVATE)
+        val attempts = prefs.getInt(RETRY_COUNT, 0)
+        if (attempts >= RETRY_MAX) {
+            Log.w(TAG, "giving up on the schedule wake after $attempts retries")
+            return
+        }
+        val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        prefs.edit().putInt(RETRY_COUNT, attempts + 1).apply()
+        try {
+            alarms.setAndAllowWhileIdle(
+                AlarmManager.RTC_WAKEUP,
+                System.currentTimeMillis() + RETRY_DELAY_MS,
+                retryPending(context),
+            )
+            Log.i(TAG, "schedule wake retry ${attempts + 1}/$RETRY_MAX armed")
+        } catch (refused: SecurityException) {
+            Log.w(TAG, "cannot arm the schedule wake retry: ${refused.message}")
+        }
+    }
+
+    /** The service is up: the daemon owns the next alarm again, so stop retrying. */
+    @JvmStatic
+    fun clearRetry(context: Context) {
+        context.getSharedPreferences(RETRY_PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(RETRY_COUNT, 0)
+            .apply()
+        val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+        alarms.cancel(retryPending(context))
+    }
+
     private fun pending(context: Context): PendingIntent =
         PendingIntent.getBroadcast(
             context,
             REQUEST_CODE,
+            Intent(context, ScheduleWakeReceiver::class.java).setAction(ACTION_WAKE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    private fun retryPending(context: Context): PendingIntent =
+        PendingIntent.getBroadcast(
+            context,
+            RETRY_REQUEST_CODE,
             Intent(context, ScheduleWakeReceiver::class.java).setAction(ACTION_WAKE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

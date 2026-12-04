@@ -113,10 +113,16 @@ object ExternalDaemon {
 
     private fun probeAlive(port: Int): Boolean {
         val body = health(port) ?: return false
-        return Regex("\"service\"\\s*:\\s*\"atomcode-daemon\"").containsMatchIn(body)
+        return SERVICE_FINGERPRINT.containsMatchIn(body)
     }
 
-    private fun url(port: Int, token: String) = "http://127.0.0.1:$port/?token=$token"
+    private fun url(port: Int, token: String) =
+        "http://127.0.0.1:$port/?token=" + android.net.Uri.encode(token)
+
+    /** The daemon's own `/health` fingerprint. */
+    private val SERVICE_FINGERPRINT = Regex("\"service\"\\s*:\\s*\"atomcode-daemon\"")
+    private val PORT_FIELD = Regex("\"port\"\\s*:\\s*(\\d+)")
+    private val TOKEN_FIELD = Regex("\"token\"\\s*:\\s*\"([^\"]+)\"")
 
     private fun handoffs(dir: File): List<File> =
         dir.listFiles { file ->
@@ -124,14 +130,14 @@ object ExternalDaemon {
         }?.sortedBy { it.name } ?: emptyList()
 
     private fun portOf(file: File): Int? {
-        val port = Regex("\"port\"\\s*:\\s*(\\d+)").find(read(file) ?: return null)
+        val port = PORT_FIELD.find(read(file) ?: return null)
             ?.groupValues?.get(1)?.toIntOrNull() ?: return null
         return port.takeIf { it in 1..65535 }
     }
 
     private fun tokenOf(file: File): String? {
         val text = read(file) ?: return null
-        return Regex("\"token\"\\s*:\\s*\"([^\"]+)\"").find(text)?.groupValues?.get(1)
+        return TOKEN_FIELD.find(text)?.groupValues?.get(1)
     }
 
     private fun read(file: File): String? = try {

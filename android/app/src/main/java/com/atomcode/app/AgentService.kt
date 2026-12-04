@@ -113,6 +113,8 @@ class AgentService : Service() {
         // this is the context it needs, and it has to be here rather than in an
         // Activity: the alarm can start the service with no UI in the process.
         ScheduleAlarm.attach(this)
+        // We are up, so the daemon owns the next alarm: end any wake retry series.
+        ScheduleAlarm.clearRetry(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

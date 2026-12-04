@@ -43,7 +43,12 @@ object ExternalDaemonLauncher {
      *
      * Returns null on success, or a human-readable reason. Runs off the UI
      * thread — call it from a worker.
+     *
+     * Serialized: the check-then-act on [process] spans a 20 s wait, so two
+     * overlapping callers would each spawn a daemon and the later assignment
+     * would orphan the first (it keeps the fixed port, so the second exits).
      */
+    @Synchronized
     fun start(context: Context): String? {
         if (isRunning()) return null
 

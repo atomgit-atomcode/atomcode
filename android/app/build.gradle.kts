@@ -32,10 +32,19 @@ fun workspaceVersion(): String {
 /// `major * 10000 + minor * 100 + patch` — a single monotonically increasing
 /// integer, which is all Android asks of `versionCode`. A pre-release suffix
 /// (`-beta.1`) is dropped: it would make the code non-monotonic.
+///
+/// The encoding is only injective and monotonic while each component fits its
+/// field, so the ranges are checked: `5.2.100` and `5.3.0` would otherwise share
+/// a code and the newer build could not be installed over the older one.
 fun versionCodeOf(version: String): Int {
     val digits = version.takeWhile { it.isDigit() || it == '.' }
-    val parts = digits.split('.').map { it.toInt() }
+    val parts = digits.split('.').map { part ->
+        part.toIntOrNull() ?: error("version `$version` has a non-numeric component `$part`")
+    }
     require(parts.size >= 3) { "version `$version` is not major.minor.patch" }
+    require(parts[0] < 100 && parts[1] < 100 && parts[2] < 100) {
+        "version `$version` does not fit major*10000+minor*100+patch (each part must be < 100)"
+    }
     return parts[0] * 10000 + parts[1] * 100 + parts[2]
 }
 

@@ -117,7 +117,20 @@ fn record_sessions_choice(data_dir: &std::path::Path, choice: SessionsChoice) {
             tracing::warn!(path = %keep.display(), %error, "cannot record the sessions choice");
         }
     }
-    let _ = std::fs::remove_file(data_dir.join(stale));
+    let stale = data_dir.join(stale);
+    match std::fs::remove_file(&stale) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        // Two markers at once make the resolver pick private while the caller
+        // just recorded shared — the toggle would then lie. Say so.
+        Err(error) => {
+            tracing::warn!(
+                path = %stale.display(),
+                %error,
+                "cannot remove the stale sessions marker"
+            );
+        }
+    }
 }
 
 /// Loopback only. The phone's page is loaded by the app's own WebView; nothing

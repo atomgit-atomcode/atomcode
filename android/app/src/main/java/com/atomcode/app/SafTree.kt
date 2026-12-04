@@ -84,6 +84,18 @@ object SafTree {
 
     /** Drop the grant (used when the person revokes it in settings). */
     fun detach(ctx: Context) {
+        // `takePersistableUriPermission` outlives the process until it is released
+        // or the user revokes it in system settings, so dropping our copy alone
+        // would leave the app holding read/write access the UI reports as gone.
+        val granted = treeUri
+        if (granted != null) {
+            runCatching {
+                ctx.contentResolver.releasePersistableUriPermission(
+                    granted,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }.onFailure { Log.w(TAG, "could not release the SAF grant", it) }
+        }
         treeUri = null
         displayName = null
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_TREE).apply()

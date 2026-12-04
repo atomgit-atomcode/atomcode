@@ -438,7 +438,7 @@ class MainActivity : ComponentActivity() {
         val action = intent.action
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
         intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }?.let {
-            pendingShareText = it
+            synchronized(pendingShares) { pendingShareText = it }
         }
         val uris = when (action) {
             Intent.ACTION_SEND -> listOfNotNull(shareStream(intent))
@@ -447,8 +447,11 @@ class MainActivity : ComponentActivity() {
         if (uris.isEmpty()) return
         val dir = File(cacheDir, SHARES_DIR).apply { mkdirs() }
         pruneStaleShares(dir)
-        for (uri in uris) {
-            val target = File(dir, "${System.currentTimeMillis()}-${shareName(uri)}")
+        for ((index, uri) in uris.withIndex()) {
+            // Same-millisecond copies of same-named files would otherwise truncate
+            // each other: they are copied back to back and one share can carry two
+            // entries whose last path segment matches.
+            val target = File(dir, "${System.currentTimeMillis()}-$index-${shareName(uri)}")
             try {
                 val input = contentResolver.openInputStream(uri) ?: continue
                 // The activity is exported and accepts a share from any app, so
@@ -471,7 +474,7 @@ class MainActivity : ComponentActivity() {
                         total
                     }
                 }
-                pendingShares.add(target.absolutePath)
+                synchronized(pendingShares) { pendingShares.add(target.absolutePath) }
                 Log.i(TAG, "accepted a shared file: ${target.name} ($copied bytes)")
             } catch (failure: Exception) {
                 Log.w(TAG, "could not copy a shared file", failure)
@@ -743,10 +746,15 @@ class MainActivity : ComponentActivity() {
          */
         @android.webkit.JavascriptInterface
         fun takeShares(): String {
-            val paths = pendingShares.toList()
-            pendingShares.clear()
-            val text = pendingShareText.orEmpty()
-            pendingShareText = null
+            // The add happens on the main thread while this runs on the WebView's
+            // bridge thread; draining without the shared monitor could drop one.
+            val (paths, text) = synchronized(pendingShares) {
+                val paths = pendingShares.toList()
+                pendingShares.clear()
+                val text = pendingShareText.orEmpty()
+                pendingShareText = null
+                paths to text
+            }
             return JSONObject().put("paths", JSONArray(paths)).put("text", text).toString()
         }
 
@@ -1029,8 +1037,22 @@ class MainActivity : ComponentActivity() {
             Log.w(TAG, "helper APK is missing: $path")
             return false
         }
+        // The provider root is broader than the helper directory (openPath shares
+        // workspace/session files through it), so enforce the KDoc's contract here
+        // instead of trusting the provider alone.
+        val helperDir = File(filesDir, "atomcode/helper").canonicalFile
+        val canonical = try {
+            file.canonicalFile
+        } catch (failure: Exception) {
+            Log.w(TAG, "cannot resolve the helper APK path", failure)
+            return false
+        }
+        if (!canonical.path.startsWith(helperDir.path + File.separator)) {
+            Log.w(TAG, "helper APK outside the helper directory: $path")
+            return false
+        }
         val uri = try {
-            androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", file)
+            androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", canonical)
         } catch (failure: Exception) {
             Log.w(TAG, "cannot share the helper APK", failure)
             return false
@@ -1132,6 +1154,15 @@ class MainActivity : ComponentActivity() {
             File(filesDir, "atomcode").canonicalFile,
             File(Environment.getExternalStorageDirectory(), SHARED_DIR).canonicalFile,
         )
+        // The session log is the whole conversation and lives under the product
+        // directory, which is also a vouchable root. The FileProvider roots cannot
+        // express an exclusion, so the range is narrowed here.
+        val privateSessions = File(filesDir, "atomcode/.sessions").canonicalFile
+        if (canonical.path == privateSessions.path ||
+            canonical.path.startsWith(privateSessions.path + File.separator)
+        ) {
+            return false
+        }
         return roots.any { root -> canonical.path == root.path || canonical.path.startsWith(root.path + File.separator) }
     }
 
@@ -1159,7 +1190,6 @@ class MainActivity : ComponentActivity() {
      * 确实在跑、而且是我们的）。询问只做一轮：拒绝过的端口不再打扰，端口变了再问。
      */
     private fun maybeAttachExternal() {
-        val prefs = getSharedPreferences("atomcode", MODE_PRIVATE)
         val shared = File(Environment.getExternalStorageDirectory(), SHARED_DIR)
         // 私有目录里的汇合文件可以给 token；共享存储里的只当端口线索（谁都能读）。
         val trusted = ExternalDaemon.searchDirs(File(filesDir, "atomcode"))
@@ -1172,6 +1202,9 @@ class MainActivity : ComponentActivity() {
 
     /** 把发现结果翻译成一次询问：能直接连的，或只拿到“要 token”的端口。 */
     private fun handleDiscovery(found: ExternalDaemon.Discovery) {
+        // `discover` runs on a bare thread; the posted callback can land after the
+        // activity is gone, and showing a dialog then throws BadTokenException.
+        if (isFinishing || isDestroyed) return
         val prefs = getSharedPreferences("atomcode", MODE_PRIVATE)
         val endpoint = found.endpoint
         if (endpoint != null) {
@@ -1207,7 +1240,12 @@ class MainActivity : ComponentActivity() {
             .setPositiveButton(getString(R.string.external_token_connect)) { _, _ ->
                 val token = input.text.toString().trim()
                 if (token.isEmpty()) return@setPositiveButton
-                useExternal(ExternalDaemon.Endpoint(port, "http://127.0.0.1:$port/?token=$token"))
+                // The token is user input: `&`, `#`, `%` or a space would otherwise
+                // change the query grammar and the daemon would see a truncated
+                // credential while the page only shows "authentication failed".
+                useExternal(
+                    ExternalDaemon.Endpoint(port, "http://127.0.0.1:$port/?token=" + Uri.encode(token)),
+                )
             }
             .setNegativeButton(getString(R.string.external_local)) { _, _ ->
                 getSharedPreferences("atomcode", MODE_PRIVATE).edit()
@@ -1309,6 +1347,11 @@ class MainActivity : ComponentActivity() {
             unbindService(connection)
             bound = false
         }
+        // `fileCallback` is static and captures this activity's WebView; a picker
+        // left open across a destroy would keep the whole screen alive. The
+        // delayed capture cleanup holds the File too.
+        fileCallback = null
+        cleanupHandler.removeCallbacksAndMessages(null)
         web.destroy()
         super.onDestroy()
     }
@@ -1513,9 +1556,16 @@ class MainActivity : ComponentActivity() {
      */
     private fun restartAgent() {
         NativeAgent.nativeStop()
-        bound = false
+        // The service was started AND bound; stopping it alone leaves the binding
+        // (and the old runtime) alive, so the restart would not take effect.
+        if (bound) {
+            unbindService(connection)
+            bound = false
+            binder = null
+        }
         AgentService.stop(this)
         AgentService.start(this)
+        bindService(Intent(this, AgentService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
 
     companion object {

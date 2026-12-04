@@ -302,13 +302,24 @@ fn safe_relative(path: &Path) -> Option<PathBuf> {
 #[cfg(unix)]
 fn verify_digest(library: &Path, expected: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(library)
+    use std::io::Read;
+    // Streamed: a preloaded CPython `libpython` is tens of megabytes, and reading
+    // it whole would put that on the heap of a process that is already mapped.
+    let file = std::fs::File::open(library)
         .map_err(|error| format!("cannot read {}: {error}", library.display()))?;
-    let actual = {
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        format!("{:x}", hasher.finalize())
-    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read {}: {error}", library.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
     let expected = expected.trim().to_ascii_lowercase();
     if actual == expected {
         Ok(())
@@ -386,14 +397,26 @@ fn reexec_with_preload(command: &str) {
         return; // `load` will report the real problem
     }
     let mut paths: Vec<String> = Vec::with_capacity(manifest.preload.len());
+    let mut missing: Vec<&str> = Vec::new();
     for relative in &manifest.preload {
         let Some(relative_path) = safe_relative(Path::new(relative)) else {
+            missing.push(relative.as_str());
             continue;
         };
         let target = dir.join(&relative_path);
         if target.is_file() {
             paths.push(target.to_string_lossy().to_string());
+        } else {
+            missing.push(relative.as_str());
         }
+    }
+    if !missing.is_empty() {
+        // Re-executing with a partial preload would surface as an unrelated
+        // dlopen symbol error further down. Name the real cause instead.
+        eprintln!(
+            "pluginhost: package {missing:?} declares preload libraries that are not installed"
+        );
+        return;
     }
     if paths.is_empty() {
         return;
@@ -478,15 +501,22 @@ fn load(command: &str) -> Result<Loaded, String> {
 
 #[cfg(unix)]
 fn main() {
-    let argv: Vec<String> = std::env::args().collect();
+    // `args_os`, not `args`: the arguments are whatever the person passed to the
+    // package, and a file name that is not valid UTF-8 is a real path on Android.
+    // `args()` panics on such an argument — before the package is even resolved —
+    // while the re-exec path below already carries them through as `OsString`s.
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
 
     // `pluginhost --check <command>` loads the package exactly as a real run
     // would, reports whether it worked, and never calls the entry point. That is
     // what lets the packages panel say "this one is broken and why" without
     // starting an interpreter just to find out.
-    if argv.get(1).map(String::as_str) == Some("--check") {
+    if argv.get(1).and_then(|value| value.to_str()) == Some("--check") {
         let Some(command) = argv.get(2) else {
             fail("usage: pluginhost --check <command>");
+        };
+        let Some(command) = command.to_str() else {
+            fail("the package name is not valid UTF-8");
         };
         // The probe must measure the same way a run does. A package whose
         // dependencies resolve only under `preload` — cpython's libpython is one,
@@ -515,16 +545,19 @@ fn main() {
     let invoked = argv
         .first()
         .map(|path| {
-            PathBuf::from(path)
+            PathBuf::from(path.clone())
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default()
         })
         .unwrap_or_default();
 
-    let (command, rest): (String, Vec<String>) = if is_launcher_name(&invoked) {
-        let Some(command) = argv.get(1).cloned() else {
+    let (command, rest): (String, Vec<std::ffi::OsString>) = if is_launcher_name(&invoked) {
+        let Some(command) = argv.get(1) else {
             fail("usage: pluginhost <command> [args…]");
+        };
+        let Some(command) = command.to_str().map(str::to_owned) else {
+            fail("the package name is not valid UTF-8");
         };
         (command, argv[2..].to_vec())
     } else {
@@ -551,15 +584,22 @@ fn main() {
     // argv[0] is how the package was invoked, so a script sees the name the
     // caller typed (`cpython script.py` gives `sys.argv[0]`-style behaviour),
     // then the caller's arguments.
-    let mut owned: Vec<CString> = Vec::with_capacity(rest.len() + 1);
-    for value in std::iter::once(&command).chain(rest.iter()) {
-        owned
-            .push(CString::new(value.as_str()).unwrap_or_else(|_| fail("argument contains a NUL")));
+    use std::os::unix::ffi::OsStrExt;
+    let mut owned: Vec<CString> = Vec::with_capacity(rest.len() + 2);
+    for value in std::iter::once(std::ffi::OsString::from(command.as_str()))
+        .chain(rest.into_iter())
+    {
+        owned.push(
+            CString::new(value.as_bytes()).unwrap_or_else(|_| fail("argument contains a NUL")),
+        );
     }
-    let pointers: Vec<*const c_char> = owned.iter().map(|item| item.as_ptr()).collect();
+    // C requires `argv[argc] == NULL`; a plugin that walks the array with
+    // `while (argv[i])` reads past its end without the terminator.
+    let mut pointers: Vec<*const c_char> = owned.iter().map(|item| item.as_ptr()).collect();
+    pointers.push(std::ptr::null());
 
     let plugin: PluginMain = unsafe { std::mem::transmute(entry) };
-    let code = unsafe { plugin(pointers.len() as c_int, pointers.as_ptr()) };
+    let code = unsafe { plugin(owned.len() as c_int, pointers.as_ptr()) };
     std::process::exit(code);
 }
 

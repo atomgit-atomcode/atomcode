@@ -24,6 +24,10 @@ class ScheduleWakeReceiver : BroadcastReceiver() {
         // foreground-service restriction and logs it: nothing here can do better,
         // and a crashed receiver would take the alarm's delivery report with it.
         AgentService.start(context)
+        // An inexact alarm is not exempt from that restriction, so the start above
+        // may have been refused. Arm a bounded retry; the daemon's own sweep
+        // replaces the main alarm and the service clears this series when it runs.
+        ScheduleAlarm.retryLater(context)
     }
 
     private companion object {
