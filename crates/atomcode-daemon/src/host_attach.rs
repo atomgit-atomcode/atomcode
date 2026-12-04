@@ -195,6 +195,10 @@ pub(crate) fn borrow(session: &str, client: &str) -> Option<Claim> {
 }
 
 /// Whether this holder has been superseded by a newer stream of its window.
+///
+/// Test-only: the streams read the flag through [`Claim::is_superseded`], and a
+/// second spelling of it would be dead code in every other build.
+#[cfg(test)]
 pub(crate) fn is_superseded(holder: &Holder) -> bool {
     holder.superseded.load(Ordering::SeqCst)
 }

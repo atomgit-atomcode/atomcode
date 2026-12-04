@@ -1415,8 +1415,12 @@ impl SessionManager {
         // after they are there: a reader that sees `image_count` finds the
         // bytes. A sidecar written but never named is harmless (the next
         // migration overwrites it); a name without bytes is a lost picture.
-        for (seq, decoded) in &pictures {
-            self.write_tool_images(lease, *seq, decoded.clone())?;
+        //
+        // Taken by value: nothing reads `pictures` after this, so cloning each
+        // decoded picture only to hand it over copied every image byte for
+        // nothing.
+        for (seq, decoded) in pictures {
+            self.write_tool_images(lease, seq, decoded)?;
         }
         self.with_meta_lock(id, || super::manager::atomic_write(&path, &out))?;
         // The index is the catalog's view of the format; a migrated file is 16.

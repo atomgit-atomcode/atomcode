@@ -2671,7 +2671,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     let attaching = !is_headless && cli.attach.is_some();
     let attach_session = resume_session_id.clone();
     let (native_runtime, native_coding_cfg, continued_session) = if attaching {
-        (None, Some(runtime_cfg.agent_config()), None)
+        // No runtime of ours, and no agent config to carry either: the screen
+        // builds its own from the local configuration further down. Computing
+        // one here would only be thrown away by the `zip` below.
+        (None, None, None)
     } else {
         let (runtime, coding_cfg, session) = spawn_native_cli_runtime(
             &runtime_cfg,
@@ -3084,6 +3087,15 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                             .map_err(|why| anyhow::anyhow!(why))
                         }
                         .await;
+                        // The screen never came up, so nothing else says this.
+                        // Stderr already points at the log file — the redirect
+                        // above is what keeps raw-mode output off the terminal
+                        // — so a wrong port or an unreachable daemon would be
+                        // reported only into a log nobody was reading. Say it
+                        // on the terminal too; stdout is untouched here.
+                        if let Err(error) = &attached {
+                            println!("AtomCode error: {}", error_report(error));
+                        }
                         attached
                     }
                     (None, Some(runtime)) => atomcode::tui_front::run(
@@ -3105,8 +3117,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     (None, None) => {
                         unreachable!("a screen has either a runtime or a daemon to attach to")
                     }
-                }
-                .map_err(|why| anyhow::anyhow!(why));
+                };
                 // 退出时在前台的那个会话一句(换过前台就不是启动时那个;空会话
                 // 不打),再加上退出时停掉的每个后台会话一句——同一个格式。宿主
                 // 说不出的时候(没起到屏幕)才退回启动时那个。

@@ -2226,6 +2226,25 @@ pub(crate) async fn host_command(
     while let Ok(event) = rx.try_recv() {
         replies.push(event);
     }
+    // An answer that arrives **after** this response is still owed to the
+    // window: an `Invoke` carrying pictures answers when the runtime takes the
+    // input, not when it is queued, and its answer task outlives this handler.
+    // Dropping the receiver lost it — the remote screen was told nothing, and
+    // could not tell a command that was taken from one that was refused.
+    //
+    // The session's own event stream is where the rest of the protocol already
+    // arrives, so a late answer goes there instead. The channel is still open
+    // while the answer task holds its sender, and closes when that task ends,
+    // so this does not outlive the command.
+    tokio::spawn(async move {
+        let binding = join.binding.clone();
+        while let Some(event) = rx.recv().await {
+            let _ = crate::native_live::publish_unsequenced(
+                &binding,
+                atomcode_coding::CodingRuntimeEvent::Agent(event),
+            );
+        }
+    });
     let body = match answered {
         Ok(turn) => HostCommandReply {
             turn,
