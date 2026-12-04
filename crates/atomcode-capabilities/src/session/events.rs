@@ -1225,6 +1225,9 @@ impl SessionManager {
         };
         let mut header = None;
         let mut events = Vec::new();
+        // Which facts carried pictures, by position: read back in one pass after
+        // the log is parsed, instead of one directory stat per fact.
+        let mut picture_facts: Vec<(usize, u64)> = Vec::new();
         for (index, raw) in complete.split(|b| *b == b'\n').enumerate() {
             if raw.iter().all(u8::is_ascii_whitespace) {
                 continue;
@@ -1245,17 +1248,10 @@ impl SessionManager {
                     // The pictures a tool result carried live beside the log.
                     // Put them back, so the fact a reader sees is the fact the
                     // model saw — the model IS shown a tool's pictures, so this
-                    // is not a display-only attachment.
+                    // is not a display-only attachment. Collected here, fetched
+                    // in one pass below.
                     if line.image_count.is_some_and(|count| count > 0) {
-                        if let Some(saved) = self.read_tool_images(id, seq)? {
-                            if let atomcode_kernel::session::SessionEvent::ToolResultLogged {
-                                images,
-                                ..
-                            } = &mut event
-                            {
-                                *images = saved.images;
-                            }
-                        }
+                        picture_facts.push((events.len(), seq));
                     }
                     events.push(LoggedEvent {
                         seq,
@@ -1271,6 +1267,20 @@ impl SessionManager {
                 }
             }
         }
+        if !picture_facts.is_empty() {
+            let seqs: Vec<u64> = picture_facts.iter().map(|(_, seq)| *seq).collect();
+            let mut saved = self.read_tool_images_many(id, &seqs)?;
+            for (position, seq) in picture_facts {
+                let Some(pictures) = saved.remove(&seq) else {
+                    continue;
+                };
+                if let atomcode_kernel::session::SessionEvent::ToolResultLogged { images, .. } =
+                    &mut events[position].event
+                {
+                    *images = pictures;
+                }
+            }
+        }
         Ok((header, events))
     }
 
@@ -1282,8 +1292,12 @@ impl SessionManager {
     /// bytes move beside the log, and the line records how many there were
     /// ([`SessionManager::write_tool_images`]).
     ///
-    /// Best-effort by design: the log is already readable, so a session that
-    /// cannot be rewritten still opens — only with its pictures where they were.
+    /// **All or nothing.** The whole log is parsed and every picture is
+    /// located *before* a single byte is written: a log that cannot be read as
+    /// a version-16 log is left exactly as it was, still readable, with its
+    /// pictures where they were — rather than half-migrated, with a header
+    /// that claims 16 and bytes that are still inline.
+    ///
     /// Returns whether the file was rewritten.
     pub(crate) fn migrate_inline_tool_images(&self, lease: &SessionLease) -> SessionResult<bool> {
         self.validate_active_lease(lease)?;
@@ -1297,7 +1311,11 @@ impl SessionManager {
         }
         let path = self.events_path(id)?;
         let bytes = read_regular_file_bounded(&path, "session events", MAX_JSONL_BYTES)?;
+        // What the rewritten log will hold, and the pictures that go beside it.
+        // Both are collected before anything is written, so a log that turns
+        // out to be unusable leaves no trace.
         let mut out = Vec::with_capacity(bytes.len());
+        let mut pictures: Vec<(u64, Vec<atomcode_kernel::message::ImageContent>)> = Vec::new();
         let mut changed = false;
         for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
             if !line.ends_with(b"\n") {
@@ -1337,10 +1355,22 @@ impl SessionManager {
                 continue;
             }
             let Some(seq) = value.get("seq").and_then(serde_json::Value::as_u64) else {
-                out.extend_from_slice(line);
-                continue;
+                // Version 16 promises "a tool result's pictures live beside the
+                // log". A line with pictures and no sequence number cannot keep
+                // that promise, and skipping it would write the version into the
+                // header while leaving the bytes inline — a file that lies about
+                // itself. Refuse instead; the log is still readable as it is.
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!(
+                        "{}:{}: a tool result has pictures but no sequence number; \
+                         refusing to migrate it into the sidecar",
+                        path.display(),
+                        index + 1
+                    ),
+                });
             };
-            let pictures = value
+            let decoded = value
                 .get("event")
                 .and_then(|event| event.get("images"))
                 .cloned()
@@ -1352,7 +1382,7 @@ impl SessionManager {
                 })
                 .transpose()?
                 .unwrap_or_default();
-            self.write_tool_images(lease, seq, pictures)?;
+            pictures.push((seq, decoded));
             if let Some(event) = value.get_mut("event") {
                 let count = event
                     .get("images")
@@ -1380,6 +1410,17 @@ impl SessionManager {
                 limit: MAX_JSONL_BYTES,
                 actual: out.len(),
             });
+        }
+        // The pictures go beside the log first, and the log names them only
+        // after they are there: a reader that sees `image_count` finds the
+        // bytes. A sidecar written but never named is harmless (the next
+        // migration overwrites it); a name without bytes is a lost picture.
+        //
+        // Taken by value: nothing reads `pictures` after this, so cloning each
+        // decoded picture only to hand it over copied every image byte for
+        // nothing.
+        for (seq, decoded) in pictures {
+            self.write_tool_images(lease, seq, decoded)?;
         }
         self.with_meta_lock(id, || super::manager::atomic_write(&path, &out))?;
         // The index is the catalog's view of the format; a migrated file is 16.

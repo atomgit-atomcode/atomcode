@@ -636,6 +636,12 @@ impl LiveViewHub {
             .ok_or(HubError::Unbound)
     }
 
+    /// The runtime handle behind `expected`, for a caller outside this module (the
+    /// host wire, which translates a remote terminal's commands onto it).
+    pub fn handle_for(&self, expected: &LiveBinding) -> Result<CodingRuntimeHandle, HubError> {
+        self.bound_handle_for(expected)
+    }
+
     /// Current runtime mode from the installed presentation view. `None`
     /// means no live runtime is bound and callers may use their configured default.
     pub fn current_mode(&self) -> Option<atomcode_coding::RuntimeMode> {

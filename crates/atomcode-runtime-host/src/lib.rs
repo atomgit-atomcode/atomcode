@@ -65,6 +65,13 @@ pub trait HostServices: Send + Sync {
         project_bucket: &str,
         id: &str,
     ) -> Result<Option<PreparedResume>, String>;
+    /// Every raw runtime event the adapter sees, before it is translated.
+    ///
+    /// For a host whose own consumers need the runtime's events in their own
+    /// words — the daemon publishes them to its live view, which the web UI
+    /// draws. The adapter keeps owning the one pump; this is how a host observes
+    /// it without a second one (which would double-route the same events).
+    async fn observe_runtime(&self, _event: &SequencedRuntimeEvent) {}
 }
 
 /// A catalog session prepared for this runtime, as the adapter needs it: the id
@@ -320,6 +327,7 @@ pub fn attach(
     tokio::spawn(async move {
         let _task = task;
         while let Some(sequenced) = runtime_events.recv().await {
+            watched.services.observe_runtime(&sequenced).await;
             // This is a presentation cache, not the runtime's authority. Mode
             // bindings can change the provider without a driver /model command.
             if matches!(&sequenced.event, CodingRuntimeEvent::ProviderChanged { .. }) {
@@ -545,71 +553,18 @@ pub fn attach(
                     args,
                     images,
                 } => {
-                    let found = front
-                        .app()
-                        .ok_or(CommandError::Unavailable)
-                        .and_then(|app| {
-                            atomcode_harness::plugins::handle::catalog_command(
-                                &app, &session, &name,
-                            )
-                        });
-                    // Lead input uses the coding runtime's VL boundary. Member
-                    // commands keep their own native inbox, like member messages.
-                    let lead = command_control
-                        .session
-                        .lock()
-                        .expect("session poisoned")
-                        .clone();
-                    if !images.is_empty() && session == lead {
-                        // Queue before spawning, so a following Cancel cannot overtake
-                        // this input. Keep the command pump free during recognition.
-                        let submitted = handle.submit_catalog(
-                            id.clone(),
-                            session,
-                            name,
-                            UserInput { text: args, images },
-                        );
-                        let out = out.clone();
-                        tokio::spawn(async move {
-                            let (failed, queued, output) = match submitted.await {
-                                Ok(atomcode_coding::SubmitReceipt::NotSent { .. }) => {
-                                    reply(&out, receipt, Err((CommandError::NotRunning, None)));
-                                    (true, false, "Command input cancelled".to_string())
-                                }
-                                Ok(_) => (false, true, String::new()),
-                                Err(error) => {
-                                    let message = error.to_string();
-                                    reply(
-                                        &out,
-                                        receipt,
-                                        Err((command_error(error), Some(message.clone()))),
-                                    );
-                                    (true, false, message)
-                                }
-                            };
-                            let _ = out.send(AgentEvent::Invoked {
-                                id,
-                                output,
-                                queued,
-                                failed: Some(failed),
-                            });
-                        });
-                        continue;
-                    }
-                    match found {
-                        Ok((target, command)) => {
-                            reply(&out, receipt, Ok(None));
-                            atomcode_harness::plugins::handle::run_catalog_command(
-                                target,
-                                command,
-                                id,
-                                args,
-                                images,
-                                out.clone(),
-                            );
-                        }
-                        Err(error) => reply(&out, receipt, Err((error, None))),
-                    }
+                    dispatch_invoke(
+                        &handle,
+                        &front,
+                        &command_control,
+                        &out,
+                        id,
+                        session,
+                        name,
+                        args,
+                        images,
+                        receipt.clone(),
+                    );
                     continue;
                 }
                 other => other,
@@ -636,7 +591,15 @@ pub fn attach(
                 AgentCommand::SendMessage { .. } | AgentCommand::SendMessageWithContext { .. }
             );
             let stop = matches!(command, AgentCommand::Shutdown);
-            let answered = run(&handle, &front, &out, command, receipt.as_ref(), &services).await;
+            let answered = run(
+                &handle,
+                Some(&front),
+                &out,
+                command,
+                receipt.as_ref(),
+                Some(&services),
+            )
+            .await;
             match answered {
                 Ok(_) if answered_by_the_turn => {}
                 other => reply(&out, receipt, other),
@@ -692,7 +655,7 @@ impl Live for RuntimeControl {
 }
 
 /// What happened to a command: taken, or refused and why.
-type Answered = Result<Option<u64>, (CommandError, Option<String>)>;
+pub type Answered = Result<Option<u64>, (CommandError, Option<String>)>;
 
 fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, answered: Answered) {
     match (receipt, answered) {
@@ -900,11 +863,11 @@ async fn submit_named(
 
 async fn run(
     handle: &CodingRuntimeHandle,
-    front: &FrontEnd,
+    front: Option<&FrontEnd>,
     out: &mpsc::UnboundedSender<AgentEvent>,
     command: AgentCommand,
     receipt: Option<&CommandId>,
-    services: &Arc<dyn HostServices>,
+    services: Option<&Arc<dyn HostServices>>,
 ) -> Answered {
     let refused = |error: RuntimeError| {
         let message = match error {
@@ -932,7 +895,9 @@ async fn run(
                 // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
                 // 那边就只见回答不见问题。提交成功才回显。
                 Ok(_) => {
-                    services.echo_local_input(&input);
+                    if let Some(services) = services {
+                        services.echo_local_input(&input);
+                    }
                     Ok(None)
                 }
                 Err(error) => Err(refused(error)),
@@ -982,6 +947,12 @@ async fn run(
             Ok(None)
         }
         AgentCommand::Subscribe { session, from } => {
+            // A host that drives events itself (the daemon) has no in-process
+            // App to feed: its own wire carries the events, so there is nothing
+            // to subscribe to here.
+            let Some(front) = front else {
+                return Ok(None);
+            };
             // No App yet: the runtime is waiting for a provider and mounts one
             // when it can serve. Kept rather than refused — the front end asked
             // once, when it opened, and a refusal then left it fed nothing of
@@ -1008,7 +979,9 @@ async fn run(
             }
         }
         AgentCommand::Unsubscribe { session } => {
-            front.feed().unsubscribe(&session);
+            if let Some(front) = front {
+                front.feed().unsubscribe(&session);
+            }
             Ok(None)
         }
         AgentCommand::Shutdown => {
@@ -1016,6 +989,159 @@ async fn run(
             Ok(None)
         }
         _ => Err((CommandError::Unsupported, None)),
+    }
+}
+
+/// Run one `AgentCommand::Invoke`: a front-end command the runtime's App
+/// recognizes.
+///
+/// Shared by the in-process pump and the remote wire, so a remote terminal's
+/// slash command behaves like a local one's — the promise the daemon's endpoint
+/// makes ("same translation the in-process host uses"). `To` (a team member's
+/// command) is answered the same way by the caller.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_invoke(
+    handle: &CodingRuntimeHandle,
+    front: &FrontEnd,
+    control: &Arc<RuntimeControl>,
+    out: &mpsc::UnboundedSender<AgentEvent>,
+    id: String,
+    session: String,
+    name: String,
+    args: String,
+    images: Vec<atomcode_kernel::message::ImageContent>,
+    receipt: Option<CommandId>,
+) {
+    let found = front
+        .app()
+        .ok_or(CommandError::Unavailable)
+        .and_then(|app| atomcode_harness::plugins::handle::catalog_command(&app, &session, &name));
+    // Lead input uses the coding runtime's VL boundary. Member commands keep
+    // their own native inbox, like member messages.
+    let lead = control.session.lock().expect("session poisoned").clone();
+    if !images.is_empty() && session == lead {
+        // Queue before spawning, so a following Cancel cannot overtake this
+        // input. Keep the command pump free during recognition.
+        let submitted =
+            handle.submit_catalog(id.clone(), session, name, UserInput { text: args, images });
+        let out = out.clone();
+        tokio::spawn(async move {
+            let (failed, queued, output) = match submitted.await {
+                Ok(atomcode_coding::SubmitReceipt::NotSent { .. }) => {
+                    reply(&out, receipt, Err((CommandError::NotRunning, None)));
+                    (true, false, "Command input cancelled".to_string())
+                }
+                Ok(_) => (false, true, String::new()),
+                Err(error) => {
+                    let message = error.to_string();
+                    reply(
+                        &out,
+                        receipt,
+                        Err((command_error(error), Some(message.clone()))),
+                    );
+                    (true, false, message)
+                }
+            };
+            let _ = out.send(AgentEvent::Invoked {
+                id,
+                output,
+                queued,
+                failed: Some(failed),
+            });
+        });
+        return;
+    }
+    match found {
+        Ok((target, command)) => {
+            reply(out, receipt, Ok(None));
+            atomcode_harness::plugins::handle::run_catalog_command(
+                target,
+                command,
+                id,
+                args,
+                images,
+                out.clone(),
+            );
+        }
+        Err(error) => reply(out, receipt, Err((error, None))),
+    }
+}
+
+/// Translate one front-end command onto a runtime handle, for a host that owns
+/// the event pump and the feed itself (the daemon serving a remote terminal).
+///
+/// This is the same translation the in-process adapter uses — there is one
+/// spelling of "what does this command do to the runtime". What cannot be
+/// supplied is the front end: feed subscription commands are answered by the
+/// caller's own wire, so they do nothing here, and input is not echoed to a
+/// sharing layer the caller does not have.
+///
+/// `out` receives the `AgentEvent` answers this call produces immediately. The
+/// rest of the protocol comes back through the caller's event stream.
+///
+/// `front` and `control` are the runtime's own: a front-end command (`Invoke`)
+/// and a team member's (`To`) are answered by the App, and the App is the
+/// runtime's — not the wire's. Without them a remote terminal's slash commands
+/// and member messages were refused as `unsupported`, while the same keystroke
+/// worked in a terminal in this process.
+pub async fn dispatch_agent_command(
+    handle: &CodingRuntimeHandle,
+    front: &FrontEnd,
+    control: &Arc<RuntimeControl>,
+    out: &mpsc::UnboundedSender<AgentEvent>,
+    command: AgentCommand,
+    receipt: Option<&CommandId>,
+) -> Answered {
+    let (receipt, command) = match command {
+        AgentCommand::Tagged { id, command } => (Some(id), command.untagged()),
+        AgentCommand::Invoke { ref id, .. } => (Some(id.clone()), command),
+        // The caller may have unwrapped the tag itself and handed the id over
+        // separately — the daemon's `/host/command` does exactly that. Dropping
+        // it here lost the receipt, so the reply came back untagged and the
+        // remote screen could not match it to the command it sent.
+        other => (receipt.cloned(), other),
+    };
+    match command {
+        // A team member's, not the runtime's: reached in the App, the way the
+        // harness's own pump reaches it (`docs/adr/0023` §4, §8).
+        AgentCommand::To { session, command } => {
+            let (receipt, inner) = match *command {
+                AgentCommand::Tagged { id, command } => (Some(id), command.untagged()),
+                other => (receipt, other.untagged()),
+            };
+            let answered = match front.app() {
+                None => Err((CommandError::Unavailable, None)),
+                Some(app) => atomcode_harness::plugins::handle::command_member(
+                    &app,
+                    &session,
+                    inner,
+                    receipt.as_ref(),
+                    &front.forwarded(),
+                    out,
+                )
+                .map_err(|error| (error, None)),
+            };
+            match answered {
+                // Its receipt comes when the member takes it.
+                Ok(None) => {}
+                Ok(Some(turn)) => reply(out, receipt, Ok(turn)),
+                Err(refused) => reply(out, receipt, Err(refused)),
+            }
+            Ok(None)
+        }
+        AgentCommand::Invoke {
+            id,
+            session,
+            name,
+            args,
+            images,
+        } => {
+            dispatch_invoke(
+                handle, front, control, out, id, session, name, args, images, receipt,
+            );
+            Ok(None)
+        }
+        other => run(handle, Some(front), out, other, receipt.as_ref(), None).await,
     }
 }
 
@@ -1308,7 +1434,12 @@ fn to_mcp_detail(facts: atomcode_coding::McpRowFacts) -> atomcode_host_api::McpS
     }
 }
 
-fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
+/// The one translation from runtime events to the front end's vocabulary.
+///
+/// Public because a host that ships these events over a wire (the daemon, for a
+/// remote terminal) must translate them with this same code: two translations
+/// would sooner or later disagree about what the screen was told.
+pub fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
     match event {
         CodingRuntimeEvent::Agent(event) => Some(event),
         // Deferred questions are available through /goal questions and answer.

@@ -634,6 +634,18 @@ struct Cli {
     #[arg(long)]
     provider: Option<String>,
 
+    /// Attach this screen to a daemon instead of starting a runtime here.
+    ///
+    /// `<port>` is a daemon on this machine (its token comes from
+    /// `daemon-<port>.json`); an `http(s)://` URL is taken as given, with
+    /// `ATOMCODE_DAEMON_TOKEN` as its token. Two windows may attach at once, and
+    /// each keeps to its own session: that is the point of one shared daemon
+    /// (`docs/plans/2026-11-28-multi-instance-memory.md`, 第四片). There is no
+    /// fallback — a daemon that cannot be reached fails the launch rather than
+    /// starting a second runtime on a session the daemon owns.
+    #[arg(long, value_name = "PORT_OR_URL", conflicts_with_all = ["headless_input", "ephemeral"])]
+    attach: Option<String>,
+
     /// Model to use; a configured provider/model selection switches the full route
     #[arg(long)]
     model: Option<String>,
@@ -2652,20 +2664,34 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // Bound to the background sessions once the screen is up (`tui_front::run`);
     // until then — and on any other screen — `code_review` runs inline.
     let review_home = atomcode::background::ReviewHome::new();
-    let (native_runtime, native_coding_cfg, continued_session) = spawn_native_cli_runtime(
-        &runtime_cfg,
-        resume_session_id,
-        provider_bootstrap,
-        cli.ephemeral,
-        cli.no_tools,
-        !is_headless,
-        // TUI-only: the interactive checkpoint replaces the hard round-cap
-        // error. Headless (`-p`) keeps the fail-closed hard error (no picker).
-        !is_headless,
-        tui_front_end.clone(),
-        Some(&review_home),
-    )
-    .await?;
+    // `--attach`: the daemon owns the runtime, so none is started here. The local
+    // configuration is still resolved — this screen's rows act on this disk
+    // (shell, gc, resume), while everything about the runtime comes back over
+    // `HostControl`.
+    let attaching = !is_headless && cli.attach.is_some();
+    let attach_session = resume_session_id.clone();
+    let (native_runtime, native_coding_cfg, continued_session) = if attaching {
+        // No runtime of ours, and no agent config to carry either: the screen
+        // builds its own from the local configuration further down. Computing
+        // one here would only be thrown away by the `zip` below.
+        (None, None, None)
+    } else {
+        let (runtime, coding_cfg, session) = spawn_native_cli_runtime(
+            &runtime_cfg,
+            resume_session_id,
+            provider_bootstrap,
+            cli.ephemeral,
+            cli.no_tools,
+            !is_headless,
+            // TUI-only: the interactive checkpoint replaces the hard round-cap
+            // error. Headless (`-p`) keeps the fail-closed hard error (no picker).
+            !is_headless,
+            tui_front_end.clone(),
+            Some(&review_home),
+        )
+        .await?;
+        (Some(runtime), Some(coding_cfg), session)
+    };
     if let Some(path) = &cli.follow_up_new_file {
         use anyhow::Context;
         let file = std::fs::File::open(path).context("cannot open follow-up specification")?;
@@ -2676,21 +2702,44 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             anyhow::bail!("follow-up specification exceeds 128 KiB");
         }
         let json = String::from_utf8(bytes).context("follow-up specification must be UTF-8")?;
-        native_runtime
-            .handle
-            .follow_up(None, format!("new {json}"))
-            .await?;
+        match &native_runtime {
+            Some(runtime) => {
+                runtime
+                    .handle
+                    .follow_up(None, format!("new {json}"))
+                    .await?;
+            }
+            // An attached screen has no runtime of its own to hand the
+            // follow-up to, and dropping it silently would leave a person
+            // who asked for one with no idea it never happened. Say so.
+            None => anyhow::bail!(
+                "--follow-up-new-file needs a runtime of this process; \
+                 an attached screen cannot register one"
+            ),
+        }
     }
     if let Some(prompt) = &cli.follow_up {
-        native_runtime
-            .handle
-            .follow_up(None, format!("set {prompt}"))
-            .await?;
+        match &native_runtime {
+            Some(runtime) => {
+                runtime
+                    .handle
+                    .follow_up(None, format!("set {prompt}"))
+                    .await?;
+            }
+            None => anyhow::bail!(
+                "--follow-up needs a runtime of this process; \
+                 an attached screen cannot register one"
+            ),
+        }
     }
     // The active session id (fresh or resumed) for the on-exit resume hint,
     // captured before the runtime is moved into the headless/TUI arms below.
-    // `None` for an ephemeral run (no persisted session → nothing to resume).
-    let active_session_id: Option<String> = native_runtime.session.as_ref().map(|s| s.id.clone());
+    // `None` for an ephemeral run (no persisted session → nothing to resume) and
+    // for an attached screen, whose session is the daemon's to name.
+    let active_session_id: Option<String> = native_runtime
+        .as_ref()
+        .and_then(|runtime| runtime.session.as_ref())
+        .map(|session| session.id.clone());
     tracing::info!(
         target: "atomcode::startup",
         stage = "runtime_start",
@@ -2758,9 +2807,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         None => None,
     };
     let (mut native_headless_runtime, mut native_tui_runtime) = if is_headless {
-        (Some(native_runtime), None)
+        (native_runtime, None)
     } else {
-        (None, Some((native_runtime, native_coding_cfg)))
+        (None, native_runtime.zip(native_coding_cfg))
     };
 
     // Resolve effective prompt: --prompt-file reads from disk; -p is inline.
@@ -2908,11 +2957,14 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             redirect_stderr_to_log_file();
 
             // The existing screen/host connection owns session switching;
-            // no frontend-specific runtime wrapper is built here.
-            let (runtime, coding_cfg) = native_tui_runtime
-                .take()
-                .expect("native TUI runtime built above");
-            let front_end = tui_front_end.expect("interactive startup creates the frontend");
+            // no frontend-specific runtime wrapper is built here. An attached
+            // screen has no runtime at all — only this machine's configuration,
+            // which its disk-facing rows still need.
+            let (local_runtime, coding_cfg) = match native_tui_runtime.take() {
+                Some((runtime, coding_cfg)) => (Some(runtime), coding_cfg),
+                None => (None, runtime_cfg.agent_config()),
+            };
+            let front_end = tui_front_end;
             {
                 let screen = atomcode_tui::launch::Screen {
                     mascot: cli.mascot,
@@ -3001,22 +3053,71 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                             >
                     })
                 };
-                let result = atomcode::tui_front::run(
-                    runtime,
-                    front_end,
-                    coding_cfg,
-                    Some(host_config),
-                    &screen,
-                    config_path.clone(),
-                    Some(telemetry.clone()),
-                    startup_notice,
-                    whats_new,
-                    Some(spawn),
-                    Some(review_home.clone()),
-                    process_start,
-                )
-                .await
-                .map_err(|why| anyhow::anyhow!(why));
+                let result = match (cli.attach.as_deref(), local_runtime) {
+                    // Attached: the daemon owns the runtime, so this screen builds
+                    // only its own end of the wire and never falls back to a local
+                    // one — two runtimes appending to one log would break it.
+                    //
+                    // The failure is **collected, not propagated**: this block
+                    // sits inside a scope whose events are flushed by the
+                    // `telemetry.shutdown()` below, and a `?` here would skip
+                    // it — the same rule the headless branch follows, for the
+                    // same reason: an error that is not flushed is an error
+                    // nobody can see.
+                    (Some(target), _) => {
+                        let attached: anyhow::Result<_> = async {
+                            let resolved = atomcode::remote_host::Target::resolve(
+                                target,
+                                attach_session.clone(),
+                            )
+                            .map_err(|why| anyhow::anyhow!(why))?;
+                            let connection = atomcode::remote_host::attach(&resolved)
+                                .map_err(|why| anyhow::anyhow!(why))?;
+                            atomcode::tui_front::run_remote(
+                                connection,
+                                coding_cfg,
+                                &screen,
+                                config_path.clone(),
+                                Some(telemetry.clone()),
+                                startup_notice,
+                                whats_new,
+                                process_start,
+                            )
+                            .await
+                            .map_err(|why| anyhow::anyhow!(why))
+                        }
+                        .await;
+                        // The screen never came up, so nothing else says this.
+                        // Stderr already points at the log file — the redirect
+                        // above is what keeps raw-mode output off the terminal
+                        // — so a wrong port or an unreachable daemon would be
+                        // reported only into a log nobody was reading. Say it
+                        // on the terminal too; stdout is untouched here.
+                        if let Err(error) = &attached {
+                            println!("AtomCode error: {}", error_report(error));
+                        }
+                        attached
+                    }
+                    (None, Some(runtime)) => atomcode::tui_front::run(
+                        runtime,
+                        front_end.expect("interactive startup creates the frontend"),
+                        coding_cfg,
+                        Some(host_config),
+                        &screen,
+                        config_path.clone(),
+                        Some(telemetry.clone()),
+                        startup_notice,
+                        whats_new,
+                        Some(spawn),
+                        Some(review_home.clone()),
+                        process_start,
+                    )
+                    .await
+                    .map_err(|why| anyhow::anyhow!(why)),
+                    (None, None) => {
+                        unreachable!("a screen has either a runtime or a daemon to attach to")
+                    }
+                };
                 // 退出时在前台的那个会话一句(换过前台就不是启动时那个;空会话
                 // 不打),再加上退出时停掉的每个后台会话一句——同一个格式。宿主
                 // 说不出的时候(没起到屏幕)才退回启动时那个。

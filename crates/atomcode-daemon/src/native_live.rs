@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use atomcode_coding::{
-    CodingRuntime, CodingRuntimeConfig, DriverCommand, RuntimeMode, RuntimePhase, UserInput,
-};
+use atomcode_coding::{CodingRuntimeConfig, DriverCommand, RuntimeMode, RuntimePhase, UserInput};
 use atomcode_kernel::message::SessionSnapshot;
 use atomcode_telemetry::Telemetry;
 use tokio::sync::Mutex;
@@ -55,6 +53,10 @@ pub fn background_session_hidden(session: &str) -> bool {
 struct HeadlessRuntime {
     binding: LiveBinding,
     handle: atomcode_coding::CodingRuntimeHandle,
+    /// The host adapter's control over this runtime: the daemon answers a
+    /// remote terminal's `HostCommand` through it, so there is one
+    /// implementation of the contract rather than a second one here.
+    control: Arc<atomcode_runtime_host::RuntimeControl>,
 }
 
 fn hubs() -> &'static HubRegistry {
@@ -281,6 +283,12 @@ pub fn binding() -> Result<LiveBinding, HubError> {
     hub().binding()
 }
 
+/// The runtime handle behind `binding`, for the host wire translating a remote
+/// terminal's commands onto it.
+pub fn handle_for(binding: &LiveBinding) -> Result<atomcode_coding::CodingRuntimeHandle, HubError> {
+    hub_of(binding)?.handle_for(binding)
+}
+
 pub fn submit(input: UserInput) -> Result<(), HubError> {
     hub().submit(input)
 }
@@ -351,6 +359,16 @@ pub fn cancel() -> Result<(), HubError> {
 
 pub async fn cancel_confirmed() -> Result<(), HubError> {
     hub().cancel_confirmed().await
+}
+
+/// The host adapter's control over one daemon-owned session, when this process
+/// started that runtime.
+///
+/// A remote terminal asks its `HostCommand` here; an embedded runtime belongs to
+/// the in-process front end and is not this map's to answer for.
+pub async fn control_for(session: &str) -> Option<Arc<atomcode_runtime_host::RuntimeControl>> {
+    let owner = headless().lock().await;
+    owner.get(session).map(|runtime| runtime.control.clone())
 }
 
 /// Force-tear-down the daemon's headless live runtime regardless of its phase or
@@ -898,17 +916,17 @@ pub async fn ensure_headless_runtime(
             SessionSnapshot::new(Vec::new()),
         ),
     };
-    let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
-        .await
-        .map_err(|error| error.to_string())?;
-    let CodingRuntime {
-        handle,
-        mut events,
-        task,
-        session,
-        ..
-    } = runtime;
-    handle
+    let (runtime, agent_config) =
+        crate::start_native_runtime_with_session(runtime_config, session_mode)
+            .await
+            .map_err(|error| error.to_string())?;
+    let session_id = runtime
+        .session
+        .as_ref()
+        .map(|session| session.id.clone())
+        .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
+    runtime
+        .handle
         .set_mode(mode)
         .await
         .map_err(|error| format!("failed to set live mode: {error}"))?;
@@ -920,12 +938,28 @@ pub async fn ensure_headless_runtime(
     // MCP connections complete, making MCP tools invisible to the agent even
     // though `/mcp/status` shows them as connected.
     // Timeout prevents a stalled MCP server from blocking the first message.
-    let session_id = session
-        .map(|session| session.id)
-        .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
     // This session's own hub — not the current one. A runtime publishes its
     // events to the hub that speaks for its session.
     let session_hub = hub_for(&session_id);
+    // The host adapter owns the runtime's event pump from here, so a daemon and
+    // an in-process screen translate the same events with the same code. What
+    // the hub needs — every raw runtime event, and the snapshot after a session
+    // change — arrives through this process's services.
+    let services = Arc::new(LiveHostServices::new());
+    let (connection, control) = atomcode_runtime_host::attach(
+        runtime,
+        atomcode_coding::front_end::FrontEnd::new(),
+        agent_config,
+        None,
+        false,
+        services.clone(),
+    )
+    .map_err(|error| format!("live runtime attach failed: {error}"))?;
+    // No screen in this process reads the adapter's event channel. Held open and
+    // drained, so a send never fails and stops the pump.
+    let mut adapter_events = connection.events;
+    tokio::spawn(async move { while adapter_events.recv().await.is_some() {} });
+    let handle = control.runtime().clone();
     let binding = bind_after_mcp_ready(
         handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
         || {
@@ -936,59 +970,256 @@ pub async fn ensure_headless_runtime(
                     provider_name,
                     provider_fingerprint,
                     initial_snapshot,
-                    Arc::new(handle.clone()),
+                    Arc::new(AdapterControl(control.clone())),
                 )
                 .map_err(|error| format!("live hub bind failed: {error:?}"))
         },
     )
     .await?;
-    let event_binding = binding.clone();
-    let event_handle = handle.clone();
-    let event_hub = session_hub.clone();
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            let session_change = match &event.event {
-                atomcode_coding::CodingRuntimeEvent::SessionChanged(changed) => {
-                    Some((changed.session_id.clone(), changed.working_dir.clone()))
-                }
-                _ => None,
-            };
-            match event_hub.publish(&event_binding, event) {
-                Ok(()) => {}
-                Err(HubError::StaleEvent) => {
-                    tracing::warn!("discarded stale live runtime event");
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!("stopping live event forwarding: {error:?}");
-                    break;
-                }
-            }
-            if let Some((Some(session_id), working_dir)) = session_change {
-                match event_handle.snapshot().await {
-                    Ok(snapshot) => {
-                        if let Err(error) = event_hub.commit_runtime_snapshot(
-                            &event_binding,
-                            session_id,
-                            working_dir,
-                            snapshot.as_ref().clone(),
-                        ) {
-                            tracing::warn!("live session snapshot commit failed: {error:?}");
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!("live runtime session snapshot unavailable: {error}");
-                    }
-                }
-            }
-        }
-        let _ = task.await;
-    });
+    services
+        .follow(&session_hub, &binding, handle.clone())
+        .await;
     let runtime_session = binding.session_id.clone();
-    owner.insert(runtime_session.clone(), HeadlessRuntime { binding, handle });
+    owner.insert(
+        runtime_session.clone(),
+        HeadlessRuntime {
+            binding,
+            handle,
+            control,
+        },
+    );
     drop(owner);
     join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
+}
+
+/// What the host adapter asks this process for while the daemon serves a live
+/// session.
+///
+/// `observe_runtime` is the one that matters here: the adapter owns the only
+/// event pump, and the daemon's live view — the one the web UI draws — still
+/// needs every raw runtime event plus the snapshot after a session change.
+/// Events that arrive before the hub knows its binding are held and replayed in
+/// order rather than dropped: the runtime starts before the binding exists.
+struct LiveHostServices {
+    state: StdMutex<LiveHostState>,
+}
+
+#[derive(Default)]
+struct LiveHostState {
+    hub: Option<Arc<LiveViewHub>>,
+    binding: Option<LiveBinding>,
+    handle: Option<atomcode_coding::CodingRuntimeHandle>,
+    pending: Vec<atomcode_coding::runtime::SequencedRuntimeEvent>,
+    /// True while [`LiveHostServices::follow`] is still replaying.
+    ///
+    /// Events that arrive then must queue **behind** the ones already waiting:
+    /// publishing them straight away would let a newer event overtake an older
+    /// one, and the hub refuses an out-of-order sequence as stale.
+    replaying: bool,
+}
+
+impl LiveHostServices {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(LiveHostState::default()),
+        }
+    }
+
+    /// Start publishing to `hub` for `binding`, after replaying what arrived
+    /// before it existed.
+    async fn follow(
+        &self,
+        hub: &Arc<LiveViewHub>,
+        binding: &LiveBinding,
+        handle: atomcode_coding::CodingRuntimeHandle,
+    ) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.hub = Some(hub.clone());
+            state.binding = Some(binding.clone());
+            state.handle = Some(handle.clone());
+            state.replaying = true;
+        }
+        // Replay what arrived before the binding existed, oldest first, and keep
+        // going until nothing is queued: events that arrive **while** this runs
+        // are appended to the same list, so taking the whole list each round is
+        // what keeps them behind the ones already waiting.
+        //
+        // The lock is released around the publishes on purpose — a publish
+        // awaits the hub, and holding the lock through it would stall the pump
+        // trying to append. The `replaying` flag is what makes that safe.
+        //
+        // `handle` is passed on: a `SessionChanged` that arrived before the
+        // binding existed is still the session change the hub has to commit a
+        // snapshot for. Replaying it with `None` made that change a bare event
+        // nobody followed.
+        loop {
+            let batch = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pending.is_empty() {
+                    state.replaying = false;
+                    break;
+                }
+                std::mem::take(&mut state.pending)
+            };
+            for event in batch {
+                observe_live_event(hub.clone(), binding.clone(), Some(handle.clone()), event).await;
+            }
+        }
+    }
+}
+
+/// Publish one observed runtime event to the hub, and follow a session change
+/// the way the in-process pump used to.
+async fn observe_live_event(
+    hub: Arc<LiveViewHub>,
+    binding: LiveBinding,
+    handle: Option<atomcode_coding::CodingRuntimeHandle>,
+    event: atomcode_coding::runtime::SequencedRuntimeEvent,
+) {
+    let changed = match &event.event {
+        atomcode_coding::CodingRuntimeEvent::SessionChanged(changed) => {
+            Some((changed.session_id.clone(), changed.working_dir.clone()))
+        }
+        _ => None,
+    };
+    match hub.publish(&binding, event) {
+        Ok(()) => {}
+        Err(HubError::StaleEvent) => {
+            tracing::warn!("discarded stale live runtime event");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!("stopping live event forwarding: {error:?}");
+            return;
+        }
+    }
+    if let (Some((Some(session_id), working_dir)), Some(handle)) = (changed, handle) {
+        match handle.snapshot().await {
+            Ok(snapshot) => {
+                if let Err(error) = hub.commit_runtime_snapshot(
+                    &binding,
+                    session_id,
+                    working_dir,
+                    snapshot.as_ref().clone(),
+                ) {
+                    tracing::warn!("live session snapshot commit failed: {error:?}");
+                }
+            }
+            Err(error) => {
+                tracing::warn!("live runtime session snapshot unavailable: {error}");
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl atomcode_runtime_host::HostServices for LiveHostServices {
+    // The daemon has no `/webui` sharing layers of its own beyond the hub that
+    // is fed directly above; these four are a terminal host's business.
+    fn remember_live(&self, _control: Arc<dyn atomcode_runtime_host::Live>) {}
+    fn publish_live(
+        &self,
+        _runtime_id: usize,
+        _event: &atomcode_coding::runtime::SequencedRuntimeEvent,
+    ) {
+    }
+    fn echo_local_input(&self, _input: &UserInput) {}
+    fn stop_all_sharing(&self) -> bool {
+        false
+    }
+
+    fn apply_language(&self, value: &str) {
+        let wanted = (value != "auto")
+            .then(|| value.parse::<atomcode_config::locale::Locale>().ok())
+            .flatten();
+        atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
+            None, wanted,
+        ));
+    }
+
+    async fn browser(
+        &self,
+        _dirs: &atomcode_capabilities::ProductDirs,
+        _action: atomcode_host_api::BrowserAction,
+    ) -> Result<String, atomcode_host_api::HostError> {
+        Err(atomcode_host_api::HostError::Failed {
+            message: "browser setup is a terminal host's command".into(),
+        })
+    }
+
+    fn prepare_catalog_resume(
+        &self,
+        project_bucket: &str,
+        id: &str,
+    ) -> Result<Option<atomcode_runtime_host::PreparedResume>, String> {
+        crate::legacy_convert::prepare_catalog_session_resume_or_fork_in_project(project_bucket, id)
+            .map_err(|error| error.to_string())
+            .map(|prepared| {
+                prepared.map(|prepared| atomcode_runtime_host::PreparedResume {
+                    session_id: prepared.view.meta.id.clone(),
+                    forked_from: prepared.forked_from,
+                    lease: prepared.lease,
+                })
+            })
+    }
+
+    async fn observe_runtime(&self, event: &atomcode_coding::runtime::SequencedRuntimeEvent) {
+        let (hub, binding, handle) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match (state.hub.clone(), state.binding.clone()) {
+                (Some(hub), Some(binding)) if !state.replaying => {
+                    (hub, binding, state.handle.clone())
+                }
+                _ => {
+                    // Bounded: the hub is bound right after the runtime starts,
+                    // so this list is normally empty. A bind that fails leaves
+                    // the runtime running with nobody to publish to — and an
+                    // unbounded list would then grow for as long as it runs.
+                    // The cap keeps that leak small rather than endless; the
+                    // oldest events go first, because a late subscriber wants
+                    // the recent ones.
+                    if state.pending.len() >= PENDING_EVENT_LIMIT {
+                        state.pending.remove(0);
+                    }
+                    state.pending.push(event.clone());
+                    return;
+                }
+            }
+        };
+        observe_live_event(hub, binding, handle, event.clone()).await;
+    }
+}
+
+/// How many runtime events may wait for a hub that has not been bound yet.
+///
+/// The hub is bound right after the runtime starts, so this list is normally
+/// empty; the cap only matters when a bind fails and the runtime keeps running
+/// with nobody to publish to.
+const PENDING_EVENT_LIMIT: usize = 1024;
+
+/// The adapter's control, as the hub's own `LiveRuntimeControl`.
+///
+/// One runtime, two roles: the adapter answers `HostCommand` and pumps events;
+/// the hub asks this wrapper for the runtime's status and for a handle to
+/// dispatch through.
+struct AdapterControl(Arc<atomcode_runtime_host::RuntimeControl>);
+
+impl LiveRuntimeControl for AdapterControl {
+    fn status(&self) -> atomcode_coding::runtime::RuntimeStatus {
+        self.0.runtime().status()
+    }
+
+    fn dispatch(
+        &self,
+        command: DriverCommand,
+    ) -> Result<(), atomcode_coding::runtime::RuntimeUnavailable> {
+        self.0.runtime().dispatch(command)
+    }
+
+    fn handle(&self) -> Option<atomcode_coding::CodingRuntimeHandle> {
+        Some(self.0.runtime().clone())
+    }
 }
 
 #[cfg(test)]

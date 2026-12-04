@@ -74,7 +74,15 @@ pub use live_api::live_set_mode;
 pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
-mod daemon_token_file;
+/// `~/.atomcode/daemon-<port>.json` (0600): the token the daemon writes and a
+/// client reads as `Authorization: Bearer`. Public because a client in another
+/// binary (`--attach`) resolves a port to its daemon through this file, and the
+/// naming is the daemon's to state, not a client's to copy.
+pub mod daemon_token_file;
+/// One remote window per session (`--attach`): the long-lived event stream
+/// claims its session, and a second window asking for the same one is refused
+/// by name.
+mod host_attach;
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;
@@ -8458,6 +8466,25 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // Chat API
         .merge(chat_message_routes())
+        // A remote host's raw event stream (`docs/plans/2026-11-28-multi-instance-memory.md`,
+        // 第四片). Unlike `/live/message`-style projections, this carries the
+        // runtime's own events so the client translates them once, with the same
+        // code the in-process host uses.
+        .route("/host/events", get(live_api::host_events_stream))
+        // A command is not small: an `Invoke` carries the user's own images
+        // through here, and the default 2 MiB limit is below one screenshot.
+        // Same ceiling the chat routes use, so a picture that the screen accepts
+        // is not refused one hop later.
+        .route(
+            "/host/command",
+            post(live_api::host_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/host/host-command",
+            post(live_api::host_call).layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route("/host/host-events", get(live_api::host_notices_stream))
         .route("/chat/stop", post(stop_chat))
         .route(
             "/chat/recap",

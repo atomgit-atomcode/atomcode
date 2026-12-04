@@ -481,3 +481,32 @@ daemon 实测造成的负载**——重跑（无并发负载）即 60.1 s 无超
 
 `reply_checkpoint` 的重复 reset 已在 #7 的路上先收敛（一回合一次尝试一个空标记，
 九成不带内容）。
+
+## 第四片的实际形状（已交付）
+
+计划里写「下行带 `CodingRuntimeEvent`」，落地时发现它只 `derive(Clone, Debug)`、
+不可序列化，而且前端本来也不消费它（TUI 说的是 `HostControl` 与 `AgentEvent`）。
+所以下行带的是 `AgentEvent`：daemon 用宿主适配器**同一份** `translate` 翻好再发，
+转换仍然只有一份，只是发生在服务端。
+
+| 方向 | 载什么 | 端点 |
+|---|---|---|
+| 下行 | `AgentEvent` | SSE `/host/events` |
+| 下行 | `HostEvent` | SSE `/host/host-events` |
+| 上行 | `AgentCommand` | POST `/host/command` |
+| 上行 | `HostCommand` → `HostReply` | POST `/host/host-command` |
+
+事件泵由适配器拥有：`atomcode_runtime_host::attach` 接管运行时，daemon 在自己的
+`HostServices::observe_runtime` 里把原始事件发布给 `LiveViewHub`（webui 仍要它），
+换会话后的快照也在那里提交；绑定建立之前到达的事件先攒着按序重放。
+
+**一个会话只归一个远程窗口**：承载窗口事件的长流占用它的会话，第二个窗口拿到
+409 + `session_id`，不并进第一个、也不在这边另起运行时；流结束即释放。
+不同会话互不影响——这正是共享 daemon 的目的。
+
+### 尚未做的
+
+- **同一会话被两个窗口打开**只有占用逻辑的单测与 409 接线，没有起真 daemon 的
+  端到端判据（那需要一个能跑的 provider）。
+- daemon 侧 `HostServices` 的 `browser` 明确报「这是终端宿主的命令」，`/webui`
+  共享回调为 no-op：daemon 不共享给浏览器，那是 CLI 宿主的事。
