@@ -685,6 +685,9 @@ fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
     if upper == "turn_end" || lower == "turn_end" || upper == "shell_end" || lower == "shell_end" {
         return true;
     }
+    if lower == "web_sources" {
+        return true;
+    }
     // A user bar gets air on BOTH sides: after it (its answer starts fresh) and
     // before it (the bar is where a reader scans for "what did I ask", and it
     // should not butt up against the previous turn's last line or a compaction
@@ -754,6 +757,7 @@ fn opener(kind: &str) -> Option<Span> {
             format!("{} ", Caps::default().g(Glyph::ToolMark)),
             Style::new(),
         )),
+        "web_sources" => opener("assistant").map(|mark| Span::raw(" ".repeat(mark.width()))),
         _ => None,
     }
 }
@@ -9500,6 +9504,54 @@ mod tests {
         // Not a gap between everything.
         assert!(!blank_between("assistant", "assistant", false));
         assert!(!blank_between("assistant", "injected:memory", false));
+    }
+
+    #[test]
+    fn web_sources_start_on_a_new_paragraph_in_the_reply_column() {
+        use crate::i18n::{t, Msg};
+
+        let h = host();
+        let call = atomcode_kernel::tool::ToolCall {
+            id: "search".into(),
+            name: "web_search".into(),
+            arguments: "{}".into(),
+        };
+        let reply = |round, text: &str, tool_calls| SessionEvent::AssistantMessage {
+            turn: 1,
+            round,
+            text: text.into(),
+            reasoning: String::new(),
+            tool_calls,
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        };
+        h.absorb(&SessionEvent::TurnStart { turn: 1 });
+        h.absorb(&reply(1, "", vec![call]));
+        h.absorb(&SessionEvent::ToolResultLogged {
+            turn: 1,
+            round: 1,
+            call_id: "search".into(),
+            content: "Title: Example page\nURL: https://example.com/page".into(),
+            is_error: false,
+            images: Vec::new(),
+        });
+        h.absorb(&reply(2, "Research summary", Vec::new()));
+        h.absorb(&SessionEvent::TurnEnd {
+            turn: 1,
+            stop: atomcode_harness::seams::StopReason::Stopped,
+            error: None,
+        });
+
+        let rows = stream_rows(&h, (80, 24));
+        let answer = rows
+            .iter()
+            .position(|r| r.contains("Research summary"))
+            .unwrap();
+        let pad = " ".repeat(words(&rows[answer]));
+        assert!(rows[answer + 1].is_empty());
+        let heading = t(Msg::TranscriptWebSources);
+        assert_eq!(rows[answer + 2], format!("{pad}{heading}"));
+        assert_eq!(rows[answer + 3], format!("{pad}- Example page"));
     }
 
     /// The question a person typed stands apart on BOTH sides — from what came
