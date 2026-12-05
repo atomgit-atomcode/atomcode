@@ -1,4 +1,4 @@
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -55,7 +55,7 @@ const server = createServer(async (req, res) => {
   if (path === '/chat/active' || path === '/skills' || path === '/projects') return json([]);
   try {
     const file = resolve(dist, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(dist + '/')) throw new Error('path');
+    if (!file.split('\\').join('/').startsWith(dist.split('\\').join('/') + '/')) throw new Error('path');
     const bytes = await readFile(file);
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream');
     res.end(bytes);
@@ -63,7 +63,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({ executablePath: process.env.MODEL_CARDS_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.MODEL_CARDS_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
 try {
   for (const width of [1440, 390, 320]) {

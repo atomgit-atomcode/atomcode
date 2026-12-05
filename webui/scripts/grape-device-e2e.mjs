@@ -5,7 +5,7 @@ import {spawn} from 'node:child_process';
 import {mkdtemp,readFile,stat,rm,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
-import {chromium} from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 
 const binary=resolve(process.argv[2] || 'target/debug/atomcode');
 const source=process.env.GRAPE_SOURCE;
@@ -33,7 +33,7 @@ let browser,active;
 try{
   const fixture=await Promise.race([ready,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Fixture startup timed out')),20000).unref())]);
   await until(()=>fetch(fixture.url+'/api/auth/device/verify').then(r=>r.ok).catch(()=>false));
-  browser=await chromium.launch({executablePath:process.env.GRAPE_BROWSER || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined),headless:true});
+  browser=await e2eLaunch({executablePath:process.env.GRAPE_BROWSER || (process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined),headless:true});
   active=cli(['connect','--server',fixture.url,'--no-browser']);
   const url=await until(()=>active.url());
   const page=await browser.newPage({viewport:{width:1000,height:800}});
