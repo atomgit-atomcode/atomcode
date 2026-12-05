@@ -226,7 +226,7 @@ fn file_bundle_and_default_scan_report_the_same_diagnostics() {
 #[test]
 fn malformed_or_missing_config_and_unreadable_extra_roots_fail() {
     let project = Project::new();
-    project.write("broken.toml", "[skills\n");
+    project.write("broken.toml", "# 注释\r\n[skills]\r\nextra_dirs = ]\r\n");
     project.write(
         "extra.toml",
         "[skills]\nextra_dirs = [\"missing-skills\"]\n",
@@ -242,6 +242,12 @@ fn malformed_or_missing_config_and_unreadable_extra_roots_fail() {
         assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["findings"][0]["code"], "config");
+        match config {
+            "broken.toml" => assert_eq!(report["findings"][0]["line"], 3),
+            "wrong-type.toml" => assert_eq!(report["findings"][0]["line"], 2),
+            "missing.toml" => assert!(report["findings"][0]["line"].is_null()),
+            _ => {}
+        }
         assert_eq!(report["findings"][0]["severity"], "error");
     }
 }
@@ -314,12 +320,16 @@ fn default_check_includes_installed_plugins_with_their_namespace() {
 #[test]
 fn a_root_and_a_single_file_share_duplicate_detection() {
     let project = Project::new();
-    project.write("root/demo.md", "---\nname: same\n---\nfirst\n");
+    project.write(
+        "root/demo.md",
+        "---\ndescription: displaced\nname: same\n---\nfirst\n",
+    );
     project.write("other.md", "---\nname: same\n---\nsecond\n");
     let output = project.run(&["check", "--strict", "--json", "root", "other.md"]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout_of(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["findings"][0]["code"], "override");
+    assert_eq!(report["findings"][0]["line"], 3);
     assert!(report["findings"][0]["path"]
         .as_str()
         .unwrap()

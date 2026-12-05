@@ -799,6 +799,7 @@ impl ParsedWarning {
 /// the command from the menu.
 #[derive(Debug)]
 pub(crate) struct Parsed {
+    pub(crate) name_line: Option<usize>,
     pub(crate) skill: Skill,
     pub(crate) warnings: Vec<ParsedWarning>,
 }
@@ -883,7 +884,11 @@ fn build_skill(
         skill_dir: skill_dir.to_path_buf(),
         source_path: source.to_path_buf(),
     };
-    Ok(Parsed { skill, warnings })
+    Ok(Parsed {
+        skill,
+        warnings,
+        name_line: fm.name_line.filter(|_| base == declared_name),
+    })
 }
 
 #[cfg(test)]

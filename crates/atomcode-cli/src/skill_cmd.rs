@@ -66,7 +66,7 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
     let product = atomcode_coding::config::product_dirs_from_env();
     let project = match std::env::current_dir() {
         Ok(path) => path,
-        Err(error) => return config_failure(PathBuf::from("."), error.to_string()),
+        Err(error) => return config_failure(PathBuf::from("."), None, error.to_string()),
     };
     let home = dirs::home_dir();
     let path = config_path
@@ -74,7 +74,7 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
         .unwrap_or_else(atomcode_config::config::Config::default_path);
     let skills = match read_skill_config(&path, config_path.is_some()) {
         Ok(skills) => skills,
-        Err(error) => return config_failure(path, error),
+        Err(report) => return report,
     };
     let (dirs, explicit, warnings) = atomcode_coding::parts::resolve_skill_dirs_from(
         &skills.extra_dirs,
@@ -102,7 +102,7 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
 fn read_skill_config(
     path: &Path,
     explicit: bool,
-) -> Result<atomcode_config::config::SkillsConfig, String> {
+) -> Result<atomcode_config::config::SkillsConfig, SkillCheckReport> {
     // Validate only the section the checker uses, without running startup
     // migrations or interpreting unrelated settings such as provider tables.
     #[derive(serde::Deserialize)]
@@ -116,18 +116,36 @@ fn read_skill_config(
         Err(error) if !explicit && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Default::default());
         }
-        Err(error) => return Err(format!("cannot read config: {error}")),
+        Err(error) => {
+            return Err(config_failure(
+                path.to_owned(),
+                None,
+                format!("cannot read config: {error}"),
+            ))
+        }
     };
     toml::from_str::<ConfigSections>(&source)
         .map(|config| config.skills)
-        .map_err(|error| format!("cannot parse config: {}", error.message()))
+        .map_err(|error| {
+            let line = error.span().map(|span| {
+                1 + source.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            });
+            config_failure(
+                path.to_owned(),
+                line,
+                format!("cannot parse config: {}", error.message()),
+            )
+        })
 }
 
-fn config_failure(path: PathBuf, message: String) -> SkillCheckReport {
+fn config_failure(path: PathBuf, line: Option<usize>, message: String) -> SkillCheckReport {
     SkillCheckReport {
         findings: vec![SkillCheckFinding {
             path,
-            line: None,
+            line,
             severity: CheckSeverity::Error,
             code: "config",
             message,
