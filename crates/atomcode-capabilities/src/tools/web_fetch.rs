@@ -1035,80 +1035,114 @@ fn decode_entities(s: &str) -> String {
 fn is_tag_boundary(next: Option<u8>) -> bool {
     matches!(
         next,
-        None | Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        None | Some(b'>')
+            | Some(b'/')
+            | Some(b' ')
+            | Some(b'\t')
+            | Some(b'\n')
+            | Some(b'\r')
+            | Some(0x0c)
     )
 }
 
-/// Case-insensitive search for an ASCII needle, starting at byte `from`.
-fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
-    let hay = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
-        return None;
+/// Skip raw text through its matching end tag, allowing whitespace before `>`.
+fn raw_text_end(html: &str, name: &str) -> usize {
+    for (start, _) in html.match_indices("</") {
+        let after_name = start + 2 + name.len();
+        if html
+            .as_bytes()
+            .get(start + 2..after_name)
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+            && is_tag_boundary(html.as_bytes().get(after_name).copied())
+        {
+            return after_name + tag_end(&html[after_name..]);
+        }
     }
-    (from..=hay.len() - needle.len())
-        .find(|&pos| hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle))
+    html.len()
 }
 
-/// Elements whose content is chrome or code, not reader text, paired with their closing
-/// tag. One pass replaces the old one-pass-per-element chain for both text and Markdown.
-const CONTENT_ELEMENTS: &[(&str, &str)] = &[
-    ("script", "</script>"),
-    ("style", "</style>"),
-    ("head", "</head>"),
-    ("nav", "</nav>"),
-    ("footer", "</footer>"),
-];
+/// Find the end of a tag without interpreting markup inside quoted attributes.
+fn tag_end(html: &str) -> usize {
+    let mut quote = None;
+    for (i, byte) in html.bytes().enumerate() {
+        match quote {
+            Some(q) if byte == q => quote = None,
+            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+            None if byte == b'>' => return i + 1,
+            _ => {}
+        }
+    }
+    html.len()
+}
 
-/// Remove `<script>`, `<style>`, `<head>`, `<nav>` and `<footer>` elements with their
-/// content.
-///
-/// Matches ASCII tag names case-insensitively and requires a tag boundary after the name,
-/// so `<header>` is not mistaken for `<head>`. Removal runs to the first matching close tag.
-/// An unclosed element drops the rest of the document, matching the old per-tag passes.
+/// Drop code and navigation while copying visible spans only when necessary.
+/// Script and style bodies are raw text: markup inside them cannot close a container.
 fn strip_content_elements(html: &str) -> std::borrow::Cow<'_, str> {
-    let bytes = html.as_bytes();
     let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
-    let mut removed = false;
-    while i < bytes.len() {
-        let Some(rel) = html[i..].find('<') else {
-            break;
-        };
-        let lt = i + rel;
-        let name_start = lt + 1;
-        let hit = CONTENT_ELEMENTS
-            .iter()
-            .find(|(tag, _)| {
-                let end = name_start + tag.len();
-                end <= bytes.len()
-                    // Compare BYTES: a 7-byte slice may end inside a multi-byte
-                    // character that follows a stray `<`, and slicing the str would
-                    // panic on that boundary.
-                    && bytes[name_start..end].eq_ignore_ascii_case(tag.as_bytes())
-                    && is_tag_boundary(bytes.get(end).copied())
-            })
-            .map(|(_, close)| *close);
-        let Some(close) = hit else {
+    let mut container = None;
+    let mut depth = 0;
+    while let Some(offset) = html[i..].find('<') {
+        let lt = i + offset;
+        let rest = &html[lt + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            i = comment
+                .find("-->")
+                .map_or(html.len(), |end| lt + 4 + end + 3);
+            continue;
+        }
+        let body = rest.strip_prefix('/').unwrap_or(rest);
+        let closing = rest.len() != body.len();
+        if !body.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
             i = lt + 1;
             continue;
-        };
-        let Some(at) = find_ascii_ci(html, close, lt) else {
-            out.push_str(&html[copied..lt]);
-            return std::borrow::Cow::Owned(out);
-        };
-        out.push_str(&html[copied..lt]);
-        i = at + close.len();
-        copied = i;
-        removed = true;
+        }
+        let name_len = body
+            .bytes()
+            .take_while(|&b| !is_tag_boundary(Some(b)))
+            .count();
+        let name = &body[..name_len];
+        i = lt + 1 + usize::from(closing) + name_len + tag_end(&body[name_len..]);
+        if closing {
+            if container.is_some_and(|tag| name.eq_ignore_ascii_case(tag)) {
+                depth -= 1;
+                if depth == 0 {
+                    container = None;
+                    copied = i;
+                }
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") {
+            if container.is_none() {
+                out.push_str(&html[copied..lt]);
+            }
+            i += raw_text_end(&html[i..], name);
+            if container.is_none() {
+                copied = i;
+            }
+        } else if let Some(tag) = ["head", "nav", "footer"]
+            .into_iter()
+            .find(|tag| name.eq_ignore_ascii_case(tag))
+        {
+            if container.is_none() {
+                out.push_str(&html[copied..lt]);
+                container = Some(tag);
+            }
+            if container == Some(tag) {
+                depth += 1;
+            }
+        }
     }
-    if removed {
-        out.push_str(&html[copied..]);
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(html)
+    if container.is_some() {
+        return std::borrow::Cow::Owned(out);
     }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    out.push_str(&html[copied..]);
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -1200,6 +1234,19 @@ mod tests {
             assert!(!t.contains(gone), "{gone} removed: {t:?}");
         }
         assert_eq!(t, "body");
+    }
+
+    #[test]
+    fn raw_text_cannot_close_a_hidden_container() {
+        for html in [
+            r#"<head><script>const end = "</head>"; const marker = "INTERNAL";</script></head><p>正文</p>"#,
+            r#"<head><script>const example = "</scripted>";</ScRiPt ></head><p>正文</p>"#,
+            r#"<nav><style>a::after { content: "</nav>"; }</style>hidden</nav><p>正文</p>"#,
+            r#"<footer><!-- </footer> --><nav title="</footer>">hidden</nav></footer><p>正文</p>"#,
+        ] {
+            assert_eq!(html_to_text(html), "正文");
+            assert_eq!(html_to_markdown(html), "正文");
+        }
     }
 
     #[test]
