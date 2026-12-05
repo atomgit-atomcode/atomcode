@@ -1540,19 +1540,127 @@ fn resolve_client_mode(header: &str) -> SessionMode {
     }
 }
 
-fn is_loopback_origin(origin: &HeaderValue, _request_parts: &RequestParts) -> bool {
+/// CORS: reflect this server's **own** origin, not merely "some loopback port".
+///
+/// `SameSite=Strict` treats another port on `127.0.0.1` as the same site, so a
+/// page served by any other local app is same-site with the daemon and its
+/// requests carry our cookie. CORS alone only decides what such a page may
+/// *read* — the request still happens, which is why [`same_origin_guard`]
+/// refuses it outright. This predicate is the read half: answer with CORS
+/// headers only when the origin is the origin that served the request.
+fn is_loopback_origin(origin: &HeaderValue, request_parts: &RequestParts) -> bool {
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-
-    let Some(authority) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
+    let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
 
-    is_loopback_authority(authority)
+    match request_authority(request_parts) {
+        // A loopback request must come from its own origin: another port on
+        // 127.0.0.1 is a different local page.
+        Some(host) if is_loopback_authority(host) => same_authority(authority, host, scheme),
+        // Off device (tunnel / LAN): a same-origin page needs no CORS at all, so
+        // keep only the loopback allowance the webui relay relied on.
+        _ => is_loopback_authority(authority),
+    }
+}
+
+/// The authority this request was addressed to: `:authority` for HTTP/2, the
+/// `Host` header for HTTP/1.1.
+fn request_authority(parts: &RequestParts) -> Option<&str> {
+    if let Some(authority) = parts.uri.authority() {
+        return Some(authority.as_str());
+    }
+    parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+}
+
+/// Whether `origin` names the same host and port as `host`.
+fn same_authority(origin: &str, host: &str, scheme: &str) -> bool {
+    match (
+        normalize_authority(origin, scheme),
+        normalize_authority(host, scheme),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn normalize_authority(authority: &str, scheme: &str) -> Option<(String, u16)> {
+    let (host, port) = split_authority(authority.trim());
+    if host.is_empty() {
+        return None;
+    }
+    let default = if scheme == "https" { 443 } else { 80 };
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => default,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// `host[:port]`, with `[v6]:port` handled before the plain split.
+fn split_authority(authority: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let after = &rest[end + 1..];
+            return (&rest[..end], after.strip_prefix(':'));
+        }
+    }
+    match authority.rsplit_once(':') {
+        // Only a numeric tail is a port; bare `::1` has none.
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    }
+}
+
+/// Whether `origin` is the origin that addressed this request.
+fn origin_matches_authority(origin: &str, host: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    (scheme == "http" || scheme == "https") && same_authority(authority, host, scheme)
+}
+
+/// Refuse a state-changing request that a **different** origin sent.
+///
+/// The CORS layer only decides what the browser may read: after the preflight it
+/// still sends the request, and a page on another loopback port is same-site, so
+/// the HttpOnly cookie rides along. This is the check that stops the effect.
+/// Enforced for loopback hosts only: a tunnel may rewrite `Host`, and remote
+/// access is already token-gated.
+async fn same_origin_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        let origin = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        if let (Some(origin), Some(host)) = (origin, host) {
+            if is_loopback_authority(host) && !origin_matches_authority(origin, host) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "cross-origin request refused: this origin is not the server's own",
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 fn is_loopback_authority(authority: &str) -> bool {
@@ -8243,6 +8351,83 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
+/// System trees the file browser must not enumerate or create under.
+///
+/// `/fs/list` and `/fs/mkdir` take an absolute path from the page. The picker
+/// needs the person's own files, not `/proc` or `/data/data`: those are only
+/// useful to something that is not a folder picker, and enumerating them widens
+/// what a compromised page can learn. This is an enumeration bound, not a
+/// sandbox — the agent's own tools keep their full authority.
+fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let text = text.trim_end_matches('/');
+    let denied: &[(&str, &str)] = if cfg!(windows) {
+        &[
+            ("c:/windows", "the Windows directory"),
+            ("c:/program files", "Program Files"),
+            ("c:/program files (x86)", "Program Files"),
+        ]
+    } else {
+        &[
+            ("/proc", "/proc"),
+            ("/sys", "/sys"),
+            ("/dev", "/dev"),
+            ("/system", "/system"),
+            ("/apex", "/apex"),
+            ("/data/data", "/data/data"),
+            ("/data/system", "/data/system"),
+        ]
+    };
+    denied
+        .iter()
+        .find(|(prefix, _)| text == *prefix || text.starts_with(&format!("{prefix}/")))
+        .map(|(_, label)| *label)
+}
+
+#[cfg(test)]
+mod fs_browse_tests {
+    use super::fs_browse_refused;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_refuses_system_trees() {
+        for denied in [
+            "/proc",
+            "/proc/self/environ",
+            "/sys/kernel",
+            "/dev",
+            "/system/bin",
+            "/apex/com.android.runtime",
+            "/data/data/com.example",
+            "/data/system/users",
+        ] {
+            assert!(fs_browse_refused(Path::new(denied)).is_some(), "{denied}");
+        }
+        for allowed in ["/home/me/projects", "/storage/emulated/0/AtomCode", "/tmp"] {
+            assert!(fs_browse_refused(Path::new(allowed)).is_none(), "{allowed}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_browser_refuses_system_trees() {
+        for denied in [
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files\App",
+        ] {
+            assert!(fs_browse_refused(Path::new(denied)).is_some(), "{denied}");
+        }
+        for allowed in [r"C:\Users\me\projects", r"D:\work"] {
+            assert!(fs_browse_refused(Path::new(allowed)).is_none(), "{allowed}");
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct FsListQuery {
     pub path: String,
@@ -8258,6 +8443,13 @@ async fn fs_list(
     let expanded = normalize_dir_arg(&q.path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = atomcode_capabilities::pathnorm::strip_verbatim_path(&dir);
+    if let Some(what) = fs_browse_refused(&dir) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!("refusing to browse {what}: the folder picker works on your files"),
+        )
+        .into_response();
+    }
     match list_subdirs(&dir) {
         Ok(dirs) => Json(serde_json::json!({
             "path": dir.to_string_lossy(),
@@ -8517,7 +8709,30 @@ async fn fs_mkdir(
     Json(req): Json<FsMkdirRequest>,
 ) -> impl IntoResponse {
     let dir = normalize_dir_arg(&req.path);
-    match std::fs::create_dir_all(&dir) {
+    if let Some(what) = fs_browse_refused(&dir) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!("refusing to create a folder under {what}"),
+        )
+        .into_response();
+    }
+    // New folders belong wherever the person is already browsing, so the parent
+    // must exist: this endpoint is the picker's "new folder", not a way to
+    // invent a tree anywhere the process can write.
+    match dir.parent() {
+        Some(parent) if parent.is_dir() => {}
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "cannot create {}: its parent folder does not exist",
+                    dir.display()
+                ),
+            )
+            .into_response()
+        }
+    }
+    match std::fs::create_dir(&dir) {
         Ok(()) => {
             let canon = dir.canonicalize().unwrap_or(dir);
             // Strip the Windows `\\?\` prefix (parity with fs_list): the returned
@@ -8526,6 +8741,11 @@ async fn fs_mkdir(
             let canon = atomcode_capabilities::pathnorm::strip_verbatim_path(&canon);
             Json(serde_json::json!({ "path": canon.to_string_lossy() })).into_response()
         }
+        // An existing folder is the answer the picker wants ("it is there").
+        Err(_) if dir.is_dir() => Json(serde_json::json!({
+            "path": dir.canonicalize().unwrap_or(dir).to_string_lossy()
+        }))
+        .into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     }
 }
@@ -9073,7 +9293,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_token::require_app_user_id,
-        ));
+        ))
+        // 跨源写保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
+        // 带着 cookie 发出去，这一步是真正拦住副作用的地方。
+        .route_layer(axum::middleware::from_fn(same_origin_guard));
 
     let active_chats = state.active_chats.clone();
     // Android has no system scheduler this app can register with, so a task that
@@ -13158,19 +13381,126 @@ done
         assert_eq!(strip_query_key("session=Y", "token"), "session=Y");
     }
 
-    fn origin_is_allowed(origin: &str) -> bool {
+    /// Whether CORS reflects `origin` for a request addressed to `host`.
+    fn origin_is_allowed(origin: &str, host: Option<&str>) -> bool {
         let origin = HeaderValue::from_str(origin).unwrap();
-        let request = axum::http::Request::builder().body(()).unwrap();
-        let (parts, _) = request.into_parts();
+        let mut builder = axum::http::Request::builder();
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        let (parts, _) = builder.body(()).unwrap().into_parts();
         is_loopback_origin(&origin, &parts)
     }
 
     #[test]
-    fn cors_allows_loopback_origins() {
-        assert!(origin_is_allowed("http://localhost:3000"));
-        assert!(origin_is_allowed("http://127.0.0.1:3000"));
-        assert!(origin_is_allowed("http://[::1]:3000"));
-        assert!(origin_is_allowed("https://localhost"));
+    fn cors_reflects_only_the_servers_own_origin() {
+        // The page the daemon served itself (port included).
+        assert!(origin_is_allowed(
+            "http://127.0.0.1:8787",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(origin_is_allowed(
+            "http://localhost:8787",
+            Some("localhost:8787")
+        ));
+        assert!(origin_is_allowed("http://[::1]:8787", Some("[::1]:8787")));
+        assert!(origin_is_allowed("http://localhost", Some("localhost:80")));
+        // Another local app on another port is a different origin — and
+        // SameSite=Strict still sends the cookie there, so it must not be
+        // reflected either.
+        assert!(!origin_is_allowed(
+            "http://127.0.0.1:9999",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(!origin_is_allowed(
+            "http://localhost:9999",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(!origin_is_allowed(
+            "https://localhost:8443",
+            Some("localhost")
+        ));
+        // Off-device hosts keep the old allowance: a same-origin page reached
+        // through a tunnel needs no CORS, and the relay keeps working.
+        assert!(origin_is_allowed(
+            "http://127.0.0.1:3000",
+            Some("abc.trycloudflare.com")
+        ));
+        assert!(!origin_is_allowed(
+            "https://evil.test",
+            Some("abc.trycloudflare.com")
+        ));
+        // No Host: not a browser request; classify by the origin alone.
+        assert!(origin_is_allowed("http://127.0.0.1:3000", None));
+        // Opaque / malformed origins are never reflected.
+        assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
+    }
+
+    #[tokio::test]
+    async fn same_origin_guard_refuses_a_cross_origin_write() {
+        use tower::ServiceExt as _;
+
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        let app = Router::new()
+            .route("/write", axum::routing::get(ok).post(ok))
+            .layer(axum::middleware::from_fn(same_origin_guard));
+        let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri("/write")
+                .header(header::HOST, host);
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        // Its own origin: allowed.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                Some("http://127.0.0.1:8787"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Another loopback port: the preflight would pass, so the effect has to
+        // be refused here.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                Some("http://127.0.0.1:9999"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Reads are not this guard's business: CORS decides what may be read.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                Some("http://127.0.0.1:9999"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Non-browser clients send no Origin and are unaffected.
+        let response = app
+            .clone()
+            .oneshot(request("POST", None, "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
@@ -13548,10 +13878,19 @@ done
 
     #[test]
     fn cors_rejects_remote_and_opaque_origins() {
-        assert!(!origin_is_allowed("http://192.168.1.10:3000"));
-        assert!(!origin_is_allowed("http://localhost.evil.example"));
-        assert!(!origin_is_allowed("null"));
-        assert!(!origin_is_allowed("file://local/index.html"));
+        assert!(!origin_is_allowed(
+            "http://192.168.1.10:3000",
+            Some("192.168.1.10:3000")
+        ));
+        assert!(!origin_is_allowed(
+            "http://localhost.evil.example",
+            Some("localhost.evil.example")
+        ));
+        assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
+        assert!(!origin_is_allowed(
+            "file://local/index.html",
+            Some("127.0.0.1:8787")
+        ));
     }
 
     // ---- 蒲公英(Oray PGY)远程访问探测 ----

@@ -586,8 +586,7 @@ fn main() {
     // then the caller's arguments.
     use std::os::unix::ffi::OsStrExt;
     let mut owned: Vec<CString> = Vec::with_capacity(rest.len() + 2);
-    for value in std::iter::once(std::ffi::OsString::from(command.as_str()))
-        .chain(rest.into_iter())
+    for value in std::iter::once(std::ffi::OsString::from(command.as_str())).chain(rest.into_iter())
     {
         owned.push(
             CString::new(value.as_bytes()).unwrap_or_else(|_| fail("argument contains a NUL")),

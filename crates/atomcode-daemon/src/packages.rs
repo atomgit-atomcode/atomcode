@@ -290,11 +290,11 @@ pub struct InstallRequest {
     pub sha256: Option<String>,
     /// Allow a plaintext `http` bundle URL.
     ///
-    /// Off by default: the digest and the bytes travel over the same channel, so
-    /// a network that can rewrite one can rewrite the other, and what is
-    /// installed is native code inside the agent. `https` needs no flag; a
-    /// self-hosted remote on a LAN is the case this exists for, and it is the
-    /// caller's explicit call — never a fallback.
+    /// Kept for wire compatibility only: it is **not** enough to authorize a
+    /// plaintext source. The caller is a page, and a page that could open the
+    /// door for its own plaintext remote would defeat the reason the digest is
+    /// required at all — the digest and the bytes travel over the same channel.
+    /// Only the operator's `[market] allow_http` (`config.toml`) counts.
     #[serde(default)]
     pub allow_http: bool,
 }
@@ -948,11 +948,22 @@ fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
             return Ok(());
         }
         return Err(format!(
-            "bundle URL must be https: {url} (its digest travels with it; set `allow_http` on \
-             the request, or `[market] allow_http = true` in config.toml for a source you control)"
+            "bundle URL must be https: {url} (its digest travels with it, so plaintext is only \
+             allowed by an operator decision: `[market] allow_http = true` in config.toml)"
         ));
     }
     Err(format!("bundle URL must be https: {url}"))
+}
+
+/// Whether this install may use a plaintext `http` transport.
+///
+/// The request is part of the signature on purpose: `InstallRequest::allow_http`
+/// must **not** be consulted. The caller is a page, and a page that could
+/// authorize its own plaintext remote would make the required digest pointless
+/// (the digest and the bytes share the channel). Only the operator's
+/// `[market] allow_http` counts.
+fn plaintext_for_install(_req: &InstallRequest, operator_allows: bool) -> bool {
+    operator_allows
 }
 
 async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
@@ -962,13 +973,15 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
     let Some(url) = req.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
         return Err("either `url` or `path` is required".to_string());
     };
-    // The request may force plaintext for one call; the configured market policy
-    // is the other half, so a source the person declared as `http` can be both
-    // listed and installed instead of only listed.
-    checked_bundle_url(
-        url,
-        req.allow_http || crate::market::plaintext_installs_allowed(),
-    )?;
+    // Only the operator's decision counts: `[market] allow_http` in config.toml.
+    let plaintext = plaintext_for_install(req, crate::market::plaintext_installs_allowed());
+    checked_bundle_url(url, plaintext)?;
+    if url.starts_with("http://") {
+        tracing::warn!(
+            url = %url,
+            "installing a bundle over plaintext http (operator enabled [market] allow_http)"
+        );
+    }
     let response = reqwest::get(url)
         .await
         .map_err(|error| format!("download failed: {error}"))?;
@@ -1673,7 +1686,7 @@ async fn run_streaming(
         };
         download_streaming(
             url,
-            req.allow_http || crate::market::plaintext_installs_allowed(),
+            plaintext_for_install(&req, crate::market::plaintext_installs_allowed()),
             tx,
         )
         .await?
@@ -3439,6 +3452,20 @@ mod tests {
         assert!(checked_bundle_url("http://example.test/p.tar.gz", true).is_ok());
         assert!(checked_bundle_url("ftp://example.test/p.tar.gz", true).is_err());
         assert!(checked_bundle_url("file:///tmp/p.tar.gz", false).is_err());
+    }
+
+    /// 请求体里的 `allow_http` 不能替运维做决定：调用方是页面，页面若能给自己
+    /// 的明文源开门，必填摘要就失去意义（摘要与包体同路）。
+    #[test]
+    fn a_request_cannot_authorize_its_own_plaintext_source() {
+        let request = InstallRequest {
+            url: Some("http://example.test/p.tar.gz".to_string()),
+            path: None,
+            sha256: Some("00".repeat(32)),
+            allow_http: true,
+        };
+        assert!(!plaintext_for_install(&request, false));
+        assert!(plaintext_for_install(&request, true));
     }
 
     /// 本地包体不能是链接：校验的和装上的必须是同一个文件。
