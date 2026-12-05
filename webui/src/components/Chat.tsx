@@ -145,6 +145,8 @@ import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit 
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { artifactsByAssistantIndex, type TurnArtifact } from '../lib/turnArtifacts';
 
+import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
+
 interface Message {
   retryDiagnostics?: string[];
   turnStop?: string;
@@ -156,6 +158,7 @@ interface Message {
   archiveKey?: string;
   archiveBytes?: number;
   archiveArtifacts?: TurnArtifact[];
+  archiveWebSources?: WebSourceUpdate[];
   processSummary?: ReturnType<typeof processSummary>;
   retainedHistory?: boolean;
   role: 'user' | 'assistant' | 'system';
@@ -510,6 +513,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   const limits = timelineLimits(compactTimeline);
   const { messages, setMessages, read: readTimelineMessage, hold: holdTimelineMessages } = useTimelineMessages<Message>(limits.resident, (message, key) => ({
     ...archivedMessage(message, key), processSummary: processSummary(message), archiveArtifacts: artifactsByAssistantIndex([message]).get(0),
+    archiveWebSources: webSourceUpdates(message.parts),
   }), limits.residentBytes);
   type ServerHistory = { session: string; cursor?: DisplayHistoryCursor; baseline?: DisplayHistoryCursor };
   const [serverHistory, setServerHistoryState] = useState<ServerHistory>({ session: '' });
@@ -1794,6 +1798,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         const tool = displayTools.get(result.call_id);
         if (tool) {
           Object.assign(tool, completedToolPatch(result.success, result.summary, result.images, undefined, result.diff_stats));
+          tool.webSource = webSourceUpdate(tool.name, tool.args, msg.content ?? '', result.success);
           const pending = pendingTodoCalls.get(result.call_id);
           if (pending && isTodoTool(pending.name)) {
             const call = orderedTodoCalls.find(candidate => candidate.id === result.call_id);
@@ -4062,6 +4067,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     } finally { release(); }
   }
   const pollGroups = useMemo(() => groupEmptyPolls(searchTrim ? [] : visibleMessages.map(({ msg }) => msg)), [visibleMessages, searchTrim]);
+  const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   // 计算匹配的原始消息索引列表
   const timelineSearch = useTimelineSearch(messages, searchTrim, searchOpen,
     `${activeSession?.project_hash ?? ''}/${sessionId ?? ''}`, readTimelineMessage, messageText, holdTimelineMessages);
@@ -4904,6 +4910,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 isLastInTurn={isLastInTurn}
                 copyText={() => copyAssistantTurn(origIdx)}
                 artifacts={turnArtifacts.get(origIdx) ?? []}
+                webSources={turnWebSources.get(origIdx)}
                 sessionId={sessionId}
                 searchRef={setMatchRef}
                 timeLabel={timeLabel}
@@ -5182,6 +5189,7 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
   const current = browseActiveTurn(messages, executing);
   const ends = assistantTurnEndFlags(messages.map(message => message.role));
   const artifacts = artifactsByAssistantIndex(messages);
+  const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   const polls = groupEmptyPolls(messages);
   function updateActive() {
     const el = viewport();
@@ -5230,7 +5238,7 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
             .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
-        }} artifacts={artifacts.get(index) ?? []} sessionId={sessionId} searchRef={ref}
+        }} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
@@ -5250,6 +5258,7 @@ function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBefo
 }) {
   const t = useT();
   const messages = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
+  const webSources = useMemo(() => webSourcesByTurnEnd(messages).get(messages.length - 1), [messages]);
   const [start, setStart] = useState<number | null>(null);
   const [processOpen, setProcessOpen] = useState(false);
   const process = useMemo(() => turnProcesses(messages).get(messages.length - 1), [messages]);
@@ -5312,14 +5321,14 @@ function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBefo
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-        artifacts={[]} sessionId={sessionId} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+        artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-            artifacts={[]} sessionId={sessionId} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+            artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
     </div>)}
   </div>;
 }
@@ -5342,6 +5351,7 @@ function AssistantMessageView({
   isLastInTurn,
   copyText,
   artifacts,
+  webSources,
   sessionId,
   searchRef,
   timeLabel,
@@ -5356,6 +5366,7 @@ function AssistantMessageView({
   isLastInTurn: boolean;
   copyText: () => Promise<string>;
   artifacts: TurnArtifact[];
+  webSources?: WebSource[];
   sessionId: string | null;
   searchRef?: (el: HTMLElement | null) => void;
   timeLabel?: string;
@@ -5367,6 +5378,9 @@ function AssistantMessageView({
   const text = messageText(msg);
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
+  const sources = isLastInTurn && !streaming && !isError && webSources
+    ? visibleWebSources(webSources, text)
+    : [];
   // 三点 loading 覆盖整个回合：思考（无可见输出）和文本输出阶段都显示，
   // 直到回合结束（busy 变 false）才消失。不再使用闪烁光标。
   // 终条且简短（无工具、单行）时，去掉多余 of "时间线末端"橙点，只留一个起始点。
@@ -5455,6 +5469,16 @@ function AssistantMessageView({
             </span>
           )}
         </>
+      )}
+      {sources.length > 0 && (
+        <section class="web-sources" aria-label={t('chat.webSources')}>
+          <div class="web-sources-heading">{t('chat.webSources')}</div>
+          <ul>
+            {sources.map(({ url, title }) => (
+              <li key={url}><a href={url} title={url} target="_blank" rel="noopener noreferrer">{title || url}</a></li>
+            ))}
+          </ul>
+        </section>
       )}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} />
