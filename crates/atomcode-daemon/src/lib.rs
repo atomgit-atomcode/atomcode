@@ -10396,6 +10396,14 @@ mod tests {
         assert_browser_security_headers(&response);
 
         let response = send("/some/spa/route").await;
+        if std::env::var("ATOMCODE_WEBUI_DEV").is_ok() {
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        } else if webui::is_built() {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
         assert_browser_security_headers(&response);
     }
 
