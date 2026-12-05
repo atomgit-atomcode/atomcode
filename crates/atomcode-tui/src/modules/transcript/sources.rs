@@ -7,6 +7,12 @@ use crate::theme::{self, Role};
 
 const MAX_SOURCES: usize = 12;
 
+fn web_authority(url: &str) -> Option<&str> {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Sources {
     links: Vec<(String, String)>,
@@ -77,11 +83,7 @@ impl Sources {
 
     fn add(&mut self, url: &str, title: &str) {
         let url = url.trim();
-        let Some(authority) = url
-            .strip_prefix("https://")
-            .or_else(|| url.strip_prefix("http://"))
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-        else {
+        let Some(authority) = web_authority(url) else {
             return;
         };
         if authority.is_empty()
@@ -94,8 +96,10 @@ impl Sources {
         {
             return;
         }
+        let title = title.trim();
+        // Search backends may put the URL in the title field when no title exists.
+        let title = if title == url { "" } else { title };
         let title: String = title
-            .trim()
             .chars()
             .filter(|c| !c.is_control())
             .take(160)
@@ -145,17 +149,31 @@ mod tests {
             "Content from https://example.com/one:\n\nBody",
             false,
         );
+        let fetched = "https://other.example/page?topic=rust#details";
+        sources.collect(
+            "web_search",
+            "{}",
+            &format!("Title: {fetched}\nURL: {fetched}"),
+            false,
+        );
         sources.collect(
             "web_fetch",
             "{}",
-            "Content from https://other.example/:\n\nBody",
+            &format!("Content from {fetched}:\n\nBody"),
             false,
         );
+        let lines = sources.lines(&RenderCtx::bare(80));
+        assert_eq!(lines[1].plain(), "- Example");
+        assert_eq!(lines[2].plain(), "- other.example");
+        assert!(lines[2]
+            .spans
+            .iter()
+            .any(|span| span.link.as_deref() == Some(fetched)));
         assert_eq!(
             sources.links,
             [
                 ("https://example.com/one".into(), "Example".into()),
-                ("https://other.example/".into(), String::new())
+                (fetched.into(), String::new())
             ]
         );
         assert_eq!(
@@ -219,7 +237,11 @@ impl Content for Sources {
             theme::fg(Role::Muted),
         )];
         for (url, title) in &self.links {
-            let label = if title.is_empty() { url } else { title };
+            let label = if title.is_empty() {
+                web_authority(url).unwrap_or_default()
+            } else {
+                title
+            };
             lines.extend(crate::markdown::wrap_spans(
                 &[Span::linked(label, theme::fg(Role::Accent), url.as_str())],
                 ctx.width,

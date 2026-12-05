@@ -5475,7 +5475,7 @@ function AssistantMessageView({
           <div class="web-sources-heading">{t('chat.webSources')}</div>
           <ul>
             {sources.map(({ url, title }) => (
-              <li key={url}><a href={url} title={url} target="_blank" rel="noopener noreferrer">{title || url}</a></li>
+              <li key={url}><a href={url} target="_blank" rel="noopener noreferrer">{title || new URL(url).host}</a></li>
             ))}
           </ul>
         </section>

@@ -51,8 +51,10 @@ export function webSourceUpdate(name: string, args: string, output: string, succ
     const url = line.startsWith('URL: ') ? sourceUrl(line.slice(5))
       : numberedTitle !== undefined ? sourceUrl(line) : undefined;
     if (url) {
-      const title = numberedTitle ?? (/^Title: (.*)$/u.exec(previous)?.[1] ?? '');
-      sources.push({ url, title: Array.from(title.trim().replace(/\p{Cc}/gu, '')).slice(0, 160).join('') });
+      const title = (numberedTitle ?? /^Title: (.*)$/u.exec(previous)?.[1] ?? '').trim();
+      // Search backends may repeat the URL in place of a missing title.
+      const label = title === url ? '' : title.replace(/\p{Cc}/gu, '');
+      sources.push({ url, title: Array.from(label).slice(0, 160).join('') });
     }
     previous = line;
   }

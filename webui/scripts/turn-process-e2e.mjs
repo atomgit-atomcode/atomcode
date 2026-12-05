@@ -8,7 +8,8 @@ const root=resolve(import.meta.dirname,'../dist');
 const id='turn-process';
 const meta={id,name:'Turn process',working_dir:'/fixture',project_hash:'fixture',created_at:1700000000000,updated_at:1700000004000,message_count:4};
 const historicSearch='Title: History source\nURL: https://example.com/history';
-const liveSearch='Title: Live source\nURL: https://example.com/live\nTitle: Missing source\nURL: https://example.com/missing';
+const untitledUrl='https://docs.example.com/guide?lang=en#start';
+const liveSearch=`Title: Live source\nURL: https://example.com/live\nTitle: Missing source\nURL: https://example.com/missing\nTitle: ${untitledUrl}\nURL: ${untitledUrl}`;
 const full=[
   {role:'user',content:'HISTORY_REQUEST',source_seq:2,created_at:1700000000000},
   {role:'assistant',content:'HISTORY_PROCESS',tool_calls:[{id:'read-history',name:'web_search',arguments:'{}'}]},
@@ -99,6 +100,8 @@ try {
   const liveSource=page.getByRole('link',{name:'Live source',exact:true});
   await liveSource.waitFor();
   assert.equal(await liveSource.getAttribute('href'),'https://example.com/live');
+  const untitledSource=page.getByRole('link',{name:'docs.example.com',exact:true});
+  assert.equal(await untitledSource.getAttribute('href'),untitledUrl);
   assert.equal(await page.getByRole('link',{name:'Missing source',exact:true}).count(),0);
   await page.screenshot({path:'/tmp/atomcode-turn-process.png',fullPage:true});
   await page.locator('.turn-process-toggle').last().click();
