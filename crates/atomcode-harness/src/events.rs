@@ -65,6 +65,8 @@ pub struct ModelRequest {
 pub struct ImageLimits {
     /// Encoded image bytes the request may carry; `None`: no limit.
     pub max_bytes: Option<usize>,
+    /// Pictures the request may carry, the newest kept; `None`: no limit.
+    pub max_count: Option<usize>,
     /// Send no pictures at all: the provider refused this request's.
     pub none: bool,
     /// Pictures and encoded bytes the request was sent with.

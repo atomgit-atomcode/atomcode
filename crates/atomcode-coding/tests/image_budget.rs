@@ -1,6 +1,8 @@
 //! `image-budget`: a request carries at most so many image bytes, the oldest
 //! left out first; one refused for its size is sent again with half, one
-//! refused for its pictures is sent again without them, and a picture that
+//! refused for its pictures is sent again without them, one refused for how
+//! many pictures it carried is sent again with the newest only (and the count is
+//! remembered for the model), and a picture that
 //! does not decode is never sent. All of it is judged on what the agent loop
 //! actually sends — a row nearer the provider may rebuild the request from the
 //! log. The log keeps every picture — only what goes on the wire changes.
@@ -12,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use atomcode_harness::agent::{MessageOrigin, OnlySession};
 use atomcode_harness::events::{AgentRequest, ModelRequest, ModelResponse, RequestError};
-use atomcode_harness::plugins::image_budget::{IMAGE_LEFT_OUT, IMAGE_REFUSED};
+use atomcode_harness::plugins::image_budget::{IMAGE_LEFT_OUT, IMAGE_OVER_COUNT, IMAGE_REFUSED};
 use atomcode_harness::seams::StopReason;
 use atomcode_harness::{bundle, create_agent, drive};
 use atomcode_kernel::message::{ImageContent, Message};
@@ -60,6 +62,8 @@ fn tree(root: &std::path::Path, budget: usize) -> ConfigTree {
 /// attempt carried, and answers the first ones with the scripted refusals.
 struct Gateway {
     refusals: Vec<(u16, &'static str)>,
+    /// Refuse any request carrying more pictures than this, as vLLM does.
+    max_images: Option<usize>,
     attempts: Mutex<Vec<(usize, usize)>>,
 }
 
@@ -67,6 +71,14 @@ impl Gateway {
     fn new(refusals: Vec<(u16, &'static str)>) -> Arc<Self> {
         Arc::new(Self {
             refusals,
+            max_images: None,
+            attempts: Mutex::new(Vec::new()),
+        })
+    }
+    fn one_per_prompt() -> Arc<Self> {
+        Arc::new(Self {
+            refusals: Vec::new(),
+            max_images: Some(1),
             attempts: Mutex::new(Vec::new()),
         })
     }
@@ -92,13 +104,28 @@ impl atomcode_kernel::provider::LlmProvider for Gateway {
         let images = messages.iter().map(|m| m.images.len()).sum();
         let notes = messages
             .iter()
-            .map(|m| m.text.matches(IMAGE_LEFT_OUT).count() + m.text.matches(IMAGE_REFUSED).count())
+            .map(|m| {
+                m.text.matches(IMAGE_LEFT_OUT).count()
+                    + m.text.matches(IMAGE_REFUSED).count()
+                    + m.text.matches(IMAGE_OVER_COUNT).count()
+            })
             .sum();
         let attempt = {
             let mut attempts = self.attempts.lock().unwrap();
             attempts.push((images, notes));
             attempts.len() - 1
         };
+        if self.max_images.is_some_and(|max| images > max) {
+            return Err(ProviderError {
+                http_status: Some(400),
+                message: format!(
+                    "HTTP 400: [400] litellm.BadRequestError: OpenAIException - At most {} \
+                     image(s) may be provided in one prompt. (parameter=image)",
+                    self.max_images.unwrap()
+                ),
+                ..Default::default()
+            });
+        }
         if let Some((status, message)) = self.refusals.get(attempt) {
             return Err(ProviderError {
                 http_status: Some(*status),
@@ -269,4 +296,45 @@ async fn a_refused_picture_does_not_end_the_turn() {
         gateway.attempts().iter().map(|a| a.0).collect::<Vec<_>>(),
         [1, 0]
     );
+}
+
+/// The reported session: a deployment that takes one picture per prompt. The
+/// first turn's picture goes through; the second turn carries it again beside
+/// its own and is refused — and is sent again with only the newest, so the
+/// turn ends normally. The third turn, text alone, starts at that count and is
+/// never refused. The log keeps both pictures.
+#[tokio::test]
+async fn a_deployment_that_takes_one_picture_per_prompt_does_not_end_the_session() {
+    let dir = scratch("count");
+    let gateway = Gateway::one_per_prompt();
+    let app = app(&dir, 8 * 1024 * 1024, gateway.clone()).await;
+    let agent = create_agent(&app).await.unwrap();
+
+    agent.send_full("what is this", MessageOrigin::User, vec![picture()]);
+    let first = drive(&app, &agent).await.unwrap();
+    assert_eq!(first.stop, StopReason::Stopped, "{:?}", first.error);
+
+    agent.send_full("and this", MessageOrigin::User, vec![picture()]);
+    let second = drive(&app, &agent).await.unwrap();
+    assert_eq!(second.stop, StopReason::Stopped, "{:?}", second.error);
+
+    agent.send_full("thanks", MessageOrigin::User, vec![]);
+    let third = drive(&app, &agent).await.unwrap();
+    assert_eq!(third.stop, StopReason::Stopped, "{:?}", third.error);
+
+    assert_eq!(
+        gateway.attempts(),
+        vec![(1, 0), (2, 0), (1, 1), (1, 1)],
+        "turn one: its picture; turn two: refused with both, then the newest and a \
+         note; turn three: the remembered count from the start"
+    );
+    let logged: usize = app
+        .context()
+        .only_session()
+        .unwrap()
+        .derive_messages()
+        .iter()
+        .map(|m| m.images.len())
+        .sum();
+    assert_eq!(logged, 2, "the log keeps every picture");
 }
