@@ -37,8 +37,15 @@ object ExternalDaemon {
     /** Pause before the single retry, so a starting daemon has a moment. */
     private const val RETRY_DELAY_MS = 250L
 
-    /** 一个已确认可用的外部守护进程。 */
-    data class Endpoint(val port: Int, val url: String)
+    /**
+     * 一个已确认可用的外部守护进程。
+     *
+     * `authenticated` 说的是这个端点如何证明了自己：`true` 当 token 来自本应用
+     * 私有目录里的汇合文件或本人亲手输入；`false` 当端点只回答了「我在这个端口
+     * 应答」——设备上任何东西都能这样回答。页面与 JS 桥只对前者担保；后者只
+     * 值得一次询问，不值得继承过去的同意。
+     */
+    data class Endpoint(val port: Int, val url: String, val authenticated: Boolean)
 
     /**
      * 发现结果：要么得到一个可用端点，要么只拿到一个“要凭据”的端口。
@@ -69,7 +76,9 @@ object ExternalDaemon {
                 if (token == null) continue
                 if (isAlive(port)) {
                     Log.i(TAG, "external daemon found on port $port (${file.name})")
-                    return Discovery(Endpoint(port, url(port, token)), null)
+                    // The token came from a handoff file in this app's private
+                    // directory — only a process of this uid writes there.
+                    return Discovery(Endpoint(port, url(port, token), true), null)
                 }
                 Log.i(TAG, "${file.name} points at $port but nothing answers")
             }
@@ -84,7 +93,11 @@ object ExternalDaemon {
                 // 共享存储的 token 不采信：只认“它不需要 token”这一种免凭据情形。
                 if (allowsAnonymousIndex(port)) {
                     Log.i(TAG, "external daemon on port $port accepts unauthenticated access")
-                    return Discovery(Endpoint(port, "http://127.0.0.1:$port/"), null)
+                    // Nothing proved this endpoint is ours: answering "I am
+                    // here" is something any app on the device can do. It may
+                    // be the person's `--no-auth` daemon — that is a question
+                    // to ask, not a credential to inherit.
+                    return Discovery(Endpoint(port, "http://127.0.0.1:$port/", false), null)
                 }
                 Log.i(TAG, "external daemon on port $port needs a token; not using ${file.name}")
                 return Discovery(null, port)

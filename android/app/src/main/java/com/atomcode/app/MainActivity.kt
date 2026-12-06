@@ -1154,17 +1154,39 @@ class MainActivity : ComponentActivity() {
             File(filesDir, "atomcode").canonicalFile,
             File(Environment.getExternalStorageDirectory(), SHARED_DIR).canonicalFile,
         )
-        // The session log is the whole conversation and lives under the product
-        // directory, which is also a vouchable root. The FileProvider roots cannot
-        // express an exclusion, so the range is narrowed here.
-        val privateSessions = File(filesDir, "atomcode/.sessions").canonicalFile
-        if (canonical.path == privateSessions.path ||
-            canonical.path.startsWith(privateSessions.path + File.separator)
-        ) {
+        val root = roots.firstOrNull { candidate ->
+            canonical.path == candidate.path ||
+                canonical.path.startsWith(candidate.path + File.separator)
+        } ?: return false
+        val relative = if (canonical.path == root.path) {
+            ""
+        } else {
+            canonical.path.removePrefix(root.path).removePrefix(File.separator)
+        }
+        // The session log is the whole conversation, and it lives under
+        // `.sessions` — private or shared, at any depth. The FileProvider roots
+        // cannot express an exclusion, so the range is narrowed here (the old
+        // check only covered the private spelling, leaving the shared one
+        // vouchable).
+        if (relative.split(File.separatorChar).any { it == ".sessions" }) {
             return false
         }
-        return roots.any { root -> canonical.path == root.path || canonical.path.startsWith(root.path + File.separator) }
+        // A file sitting directly at a root under a credential name is the same
+        // story one directory up: `.git-credentials` is a token in plain text,
+        // `config.toml`/`auth.toml` carry provider keys, `mcp.json` can carry
+        // server credentials, and `daemon-<port>.json` is the token handoff. The
+        // page names the path, so the range is decided here — not left to the
+        // broader FileProvider declaration.
+        if (relative.none { it == File.separatorChar } && isSensitiveRootFile(relative)) {
+            return false
+        }
+        return true
     }
+
+    /** Credential- or key-bearing names that may sit directly at a product root. */
+    private fun isSensitiveRootFile(name: String): Boolean =
+        name == ".git-credentials" || name == "config.toml" || name == "auth.toml" ||
+            name == "mcp.json" || (name.startsWith("daemon-") && name.endsWith(".json"))
 
     /** Hand an external URL to whichever app handles it (browser, usually). */
     private fun openInBrowser(url: String) {        if (!url.startsWith("http://") && !url.startsWith("https://")) {
@@ -1209,7 +1231,10 @@ class MainActivity : ComponentActivity() {
         val endpoint = found.endpoint
         if (endpoint != null) {
             if (endpoint.port == prefs.getInt("external_declined_port", 0)) return
-            if (endpoint.port == prefs.getInt("external_port", 0)) {
+            // The saved yes was given to an endpoint that carried a credential.
+            // An endpoint that only answered "I am here" has not proven it is
+            // the same daemon — ask again instead of inheriting the choice.
+            if (endpoint.authenticated && endpoint.port == prefs.getInt("external_port", 0)) {
                 // 上次就已经选过它：直接用，不再问第二遍。
                 useExternal(endpoint)
             } else {
@@ -1244,7 +1269,7 @@ class MainActivity : ComponentActivity() {
                 // change the query grammar and the daemon would see a truncated
                 // credential while the page only shows "authentication failed".
                 useExternal(
-                    ExternalDaemon.Endpoint(port, "http://127.0.0.1:$port/?token=" + Uri.encode(token)),
+                    ExternalDaemon.Endpoint(port, "http://127.0.0.1:$port/?token=" + Uri.encode(token), true),
                 )
             }
             .setNegativeButton(getString(R.string.external_local)) { _, _ ->
@@ -1284,7 +1309,7 @@ class MainActivity : ComponentActivity() {
             binder = null
         }
         status.visibility = android.view.View.GONE
-        load(endpoint.url)
+        load(endpoint.url, endpoint.authenticated)
         toast(getString(R.string.external_connected, endpoint.port))
     }
 
@@ -1304,11 +1329,14 @@ class MainActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
     }
 
-    private fun load(url: String) {
+    private fun load(url: String, withBridge: Boolean = true) {
         agentUrl = url
         // The origin the bridge is allowed to exist on. Taken from the daemon URL
         // the host handed us — not from whatever the page navigates to later.
-        trustedOrigin = originOf(Uri.parse(url))
+        // An endpoint without a credential gets the page but not the bridge:
+        // whatever answers that port has not proven it is ours, and the bridge
+        // is the microphone, the vouched file range and the installer.
+        trustedOrigin = if (withBridge) originOf(Uri.parse(url)) else null
         val session = pendingOpenSession
         pendingOpenSession = null
         val target = if (session != null) withSession(url, session) else url
