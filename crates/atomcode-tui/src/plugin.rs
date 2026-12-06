@@ -2834,7 +2834,7 @@ impl UserInterface for Tui {
                 ) {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
                 }
-                self.surface.observe_input(input);
+                stale |= self.surface.observe_input_with_repaint(input);
             }
             // The pointer's own vocabulary, needed in the patterns below rather
             // than only inside an arm body.

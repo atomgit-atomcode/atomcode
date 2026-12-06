@@ -5223,6 +5223,24 @@ body {
 .session-hover-card-directory span { overflow-wrap: anywhere; min-width: 0; }
 
 
+/* Sources sit with the completed reply and remain visible when tools are folded. */
+.web-sources {
+  margin-block: 14px 6px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--app-border-subtle);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+.web-sources-heading { color: var(--app-secondary-foreground); font-weight: 600; }
+.web-sources ul { margin-block: 4px 0; padding-inline-start: 1.25rem; list-style: disc; }
+.web-sources li::marker { color: var(--app-tertiary-foreground); }
+.web-sources a {
+  color: var(--app-link-color);
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
 /* A completed turn keeps its answer visible; its transcript stays expandable. */
 .turn-process-toggle {
   display: flex;

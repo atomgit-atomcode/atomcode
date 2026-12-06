@@ -1,7 +1,7 @@
 // Real daemon + real Git writes through the source-control panel. No model calls.
 // Run after: npm run build && cargo build -p atomcode-daemon --bin atomcode-daemon
 // WORKBENCH_BROWSER may override the browser executable; WORKBENCH_DAEMON the binary.
-import { chromium } from "playwright";
+import { e2eLaunch } from './e2e-launch.mjs';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -155,7 +155,7 @@ try {
   };
   const row = async (path) => (await status()).find((change) => change.path === path);
 
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     ...(process.env.WORKBENCH_BROWSER ? { executablePath: process.env.WORKBENCH_BROWSER } : {}),
     headless: true,
   });

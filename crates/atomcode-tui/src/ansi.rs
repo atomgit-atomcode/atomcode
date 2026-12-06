@@ -449,48 +449,28 @@ fn write_sgr(out: &mut String, style: &Style, caps: crate::caps::Caps) -> bool {
     if style.reverse {
         parameter(format_args!("7"));
     }
-    match style.fg {
-        Some(Color::Ansi(n)) => parameter(format_args!("38;5;{n}")),
-        Some(Color::Rgb(r, g, b)) => parameter(format_args!("38;2;{r};{g};{b}")),
-        // A picture's own index: the same resolution the role path does, and the
-        // only other place a colour becomes a sequence. Through the same door as
-        // the resolver, so a terminal without the cube gets the nearest index it
-        // really has instead of one it will map to anything.
-        Some(Color::Picture(n)) => match crate::theme::indexed_colour(n, caps) {
-            Color::Ansi(n) => parameter(format_args!("38;5;{n}")),
-            Color::Rgb(r, g, b) => parameter(format_args!("38;2;{r};{g};{b}")),
+    for (color, background) in [(style.fg, false), (style.bg, true)] {
+        let resolved = match color {
+            Some(Color::Role(role)) => crate::theme::resolve(role, caps),
+            Some(Color::Ground) if background => None,
+            Some(Color::Ground) => {
+                Some(crate::theme::exact_colour(caps.palette.background(), caps))
+            }
+            Some(Color::Picture(index)) => Some(crate::theme::indexed_colour(index, caps)),
+            other => other,
+        };
+        let selector = if background { 48 } else { 38 };
+        match resolved {
+            Some(Color::Ansi(n @ 0..=15)) if caps.colors == crate::caps::Colors::Ansi16 => {
+                // Basic VT terminals need the classic SGR codes even for the first 16 slots.
+                let base = if background { 40 } else { 30 };
+                let code = base + n % 8 + if n >= 8 { 60 } else { 0 };
+                parameter(format_args!("{code}"));
+            }
+            Some(Color::Ansi(n)) => parameter(format_args!("{selector};5;{n}")),
+            Some(Color::Rgb(r, g, b)) => parameter(format_args!("{selector};2;{r};{g};{b}")),
             _ => {}
-        },
-        // The one place a role becomes a colour, against the palette that was
-        // actually measured. A role with no colour means "the terminal's own
-        // foreground" — the absence of an SGR, not a colour that looks like it.
-        Some(Color::Role(r)) => match crate::theme::resolve(r, caps) {
-            Some(Color::Ansi(n)) => parameter(format_args!("38;5;{n}")),
-            Some(Color::Rgb(r, g, b)) => parameter(format_args!("38;2;{r};{g};{b}")),
-            _ => {}
-        },
-        Some(Color::Ground) => match crate::theme::exact_colour(caps.palette.background(), caps) {
-            Color::Ansi(n) => parameter(format_args!("38;5;{n}")),
-            Color::Rgb(r, g, b) => parameter(format_args!("38;2;{r};{g};{b}")),
-            _ => {}
-        },
-        None => {}
-    }
-    match style.bg {
-        Some(Color::Ansi(n)) => parameter(format_args!("48;5;{n}")),
-        Some(Color::Picture(n)) => match crate::theme::indexed_colour(n, caps) {
-            Color::Ansi(n) => parameter(format_args!("48;5;{n}")),
-            Color::Rgb(r, g, b) => parameter(format_args!("48;2;{r};{g};{b}")),
-            _ => {}
-        },
-        Some(Color::Role(r)) => match crate::theme::resolve(r, caps) {
-            Some(Color::Ansi(n)) => parameter(format_args!("48;5;{n}")),
-            Some(Color::Rgb(r, g, b)) => parameter(format_args!("48;2;{r};{g};{b}")),
-            _ => {}
-        },
-        Some(Color::Rgb(r, g, b)) => parameter(format_args!("48;2;{r};{g};{b}")),
-        // The cell's own background is what no SGR says.
-        Some(Color::Ground) | None => {}
+        }
     }
     if first {
         false
@@ -906,6 +886,21 @@ mod tests {
             Some(Color::Rgb(r, g, b)) => parts.push(format!("48;2;{r};{g};{b}")),
             // The cell's own background is what no SGR says.
             Some(Color::Ground) | None => {}
+        }
+        if caps.colors == crate::caps::Colors::Ansi16 {
+            for part in &mut parts {
+                for (prefix, base, bright) in [("38;5;", 30, 90), ("48;5;", 40, 100)] {
+                    if let Some(index) =
+                        part.strip_prefix(prefix).and_then(|n| n.parse::<u8>().ok())
+                    {
+                        match index {
+                            0..=7 => *part = (base + index).to_string(),
+                            8..=15 => *part = (bright + index - 8).to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
         if parts.is_empty() {
             String::new()

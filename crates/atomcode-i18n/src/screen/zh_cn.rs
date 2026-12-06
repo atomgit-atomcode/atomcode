@@ -328,6 +328,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TranscriptShortened { count } => {
             format!("模型看到的 {count} 处工具输出被就地换短了;这里显示的仍是原文").into()
         }
+        Msg::TranscriptWebSources => "网页来源".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("请求失败:{reason} —— {seconds} 秒后重试({attempt}/{max})").into()
         }

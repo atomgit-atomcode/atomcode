@@ -495,6 +495,7 @@ pub enum Msg<'a> {
     },
     /// A provider request failed and is being sent again. The caller supplies
     /// a short localized reason; original diagnostics belong in expandable details.
+    TranscriptWebSources,
     TranscriptProviderRetry {
         reason: &'a str,
         seconds: u64,
