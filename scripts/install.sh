@@ -196,6 +196,55 @@ if head -c 4 "$DEST" | grep -q "<" 2>/dev/null; then
     exit 1
 fi
 
+# --- verify the published digest ---
+#
+# latest.json publishes { version, commit, released_at, binaries: { "<target>":
+# { sha256, size } } } for the latest release. The digest travels over the same
+# channel as the binary, so this catches a truncated transfer or a swapped
+# mirror, not a compromised release host. A mismatch is fatal.
+#
+# Only the latest release carries a manifest: a pinned older tag, or a target the
+# release skipped, has no digest anywhere. Those are loud and need an explicit
+# opt-out rather than a silent unverified install.
+target_key="${os}-${arch}"
+manifest=$($_fetch "$REPO_LATEST_MANIFEST" 2>/dev/null || true)
+manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
+published_sha=""
+if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
+    entry=$(printf '%s\n' "$manifest" | grep -F "\"$target_key\":" | head -n 1 || true)
+    published_sha=$(printf '%s' "$entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p')
+fi
+actual_sha=""
+if [ -n "$published_sha" ]; then
+    # Fed through stdin, not as a filename argument: on MSYS a Windows path with
+    # backslashes makes coreutils escape the WHOLE output line with a leading `\`,
+    # which would compare against a hash that has one character too many.
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha=$(sha256sum < "$DEST" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha=$(shasum -a 256 < "$DEST" | awk '{print $1}')
+    fi
+fi
+if [ -n "$published_sha" ] && [ -n "$actual_sha" ]; then
+    if [ "$published_sha" != "$actual_sha" ]; then
+        echo "Error: $BIN_NAME does not match its published sha256." >&2
+        echo "       expected: $published_sha" >&2
+        echo "       got:      $actual_sha" >&2
+        echo "       The download is not the release; refusing to install." >&2
+        exit 1
+    fi
+    echo "==> Digest verified: $actual_sha"
+elif [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "1" ] || [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "true" ]; then
+    echo "Warning: no published digest for ${VERSION}/${target_key} (or no sha256 tool);" >&2
+    echo "         installing unverified because ATOMCODE_ALLOW_UNVERIFIED is set." >&2
+else
+    echo "Error: no published sha256 for ${VERSION}/${target_key}." >&2
+    echo "       Only the latest release carries a manifest; a pinned version has" >&2
+    echo "       no digest to check against. Re-run without ATOMCODE_VERSION, or" >&2
+    echo "       set ATOMCODE_ALLOW_UNVERIFIED=1 to install unverified." >&2
+    exit 1
+fi
+
 chmod +x "$DEST"
 
 # --- install ---

@@ -1237,15 +1237,41 @@ fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn open_browser(url: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    std::process::Command::new("cmd")
-        .raw_arg(format!("/C start \"\" \"{}\"", url))
-        // Suppress cmd.exe's own window flash; the browser it launches is unaffected.
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("Failed to open browser")?;
+    // Only web URLs reach the opener below: ShellExecuteW would otherwise treat
+    // any other string as a file or a command to run, and the URL arrives from
+    // the MCP server's OAuth metadata (remote-controlled).
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        anyhow::bail!("refusing to open a non-web authorization URL");
+    }
+    // No cmd.exe, no `start`: a quoted URL there is still shell text — a `"` in
+    // the metadata ends the quote and the remainder is parsed as arguments, and
+    // a `%` pair expands to an environment value inside the quotes.
+    // ShellExecuteW hands the string to the shell association directly, so
+    // nothing is parsed and there is nothing to break out of.
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+    };
+    // An instance handle above 32 is success; anything lower is an SE_ERR_* code.
+    if result <= 32 {
+        anyhow::bail!("could not open the browser: ShellExecuteW returned {result}");
+    }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_command: i32,
+    ) -> isize;
 }
 
 #[cfg(test)]

@@ -54,6 +54,11 @@ def main() -> int:
             rel = name[len(strip):].lstrip("/")
             if not rel:
                 continue
+            # A member whose path walks out of the tree would be written outside `root`
+            # (`os.path.join` does not contain `..`). Refuse the whole archive instead
+            # of extracting half of a hostile one.
+            if any(part == ".." for part in rel.split("/")):
+                sys.exit(f"refusing archive: {member.name!r} escapes the tree")
             # Termux ships man pages as `App::Cpan.3.gz`, and `:` is not a legal
             # filename character on Windows: extraction aborts there and leaves a
             # half-written tree (measured with perl — `bin/perl` came out truncated
