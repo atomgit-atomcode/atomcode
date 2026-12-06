@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 
 const dist = resolve(import.meta.dirname, '../dist');
 const first = { id: 'goal-session', name: 'Goal session', working_dir: '/fixture', project_hash: 'fixture' };
@@ -82,7 +82,7 @@ const server = createServer(async (req, res) => {
   if (['/projects', '/skills', '/chat/active'].includes(path)) return json([]);
   try {
     const file = resolve(dist, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(dist + '/')) throw new Error('outside dist');
+    if (!file.split('\\').join('/').startsWith(dist.split('\\').join('/') + '/')) throw new Error('outside dist');
     const bytes = await readFile(file);
     res.setHeader('Content-Type', ({
       '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
@@ -97,7 +97,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 let browser;
 try {
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     executablePath: process.env.LIVE_GOAL_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true,
   });

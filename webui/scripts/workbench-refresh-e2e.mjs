@@ -1,6 +1,6 @@
 // Isolated browser regression: no daemon, filesystem writes or model calls.
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 const fixture = `
@@ -25,7 +25,7 @@ const server = await createServer({ root: resolve(import.meta.dirname, '..'), se
 await server.listen();
 let browser;
 try {
-  browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await e2eLaunch({ executablePath: process.env.WORKBENCH_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));

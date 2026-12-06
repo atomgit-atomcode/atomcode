@@ -1,6 +1,6 @@
 // Browser regression for file/diff maximize, draft and scroll preservation.
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -23,7 +23,7 @@ const server = await createServer({ root, server: { port: 0 }, plugins: [{
   },
 }] });
 await server.listen();
-const browser = await chromium.launch({ executablePath: process.env.WORKBENCH_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.WORKBENCH_BROWSER || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 try {
   const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
   page.on('dialog', dialog => dialog.accept());
