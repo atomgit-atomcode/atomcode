@@ -48,6 +48,14 @@ fi
 # up once and then offered to each host in turn.
 LUPA_VERSION=${LUPA_VERSION:-2.8}
 LUPA_MIRRORS=${LUPA_MIRRORS:-"https://pypi.tuna.tsinghua.edu.cn https://mirrors.aliyun.com/pypi"}
+# The sdist digest PyPI's own index publishes for 2.8 (from its JSON API,
+# 2026-12-06). The mirrors carry the same file, so one pin covers every source
+# this script tries. A version override must bring its own reviewed digest: a
+# digest that travels with a compromised mirror is worth nothing.
+LUPA_PINNED_SHA256=${LUPA_PINNED_SHA256:-}
+if [ "$LUPA_VERSION" = "2.8" ] && [ -z "$LUPA_PINNED_SHA256" ]; then
+  LUPA_PINNED_SHA256="d8022641b9ec8ecf2c5ecbe9f47e5a70e0b87c4b5ae921b92cb02a638e0acd08"
+fi
 SDIST_CACHE="$OUT/lupa-sdist"
 
 # Prints candidate download URLs, best first. The path comes from the PyPI JSON
@@ -101,6 +109,10 @@ PY
 }
 
 download_sdist() {
+  if [ -z "$LUPA_PINNED_SHA256" ]; then
+    echo "error: no digest pinned for lupa $LUPA_VERSION — set LUPA_PINNED_SHA256 after reviewing the release" >&2
+    return 1
+  fi
   rm -rf "$SDIST_CACHE"
   mkdir -p "$SDIST_CACHE"
   local urls="" url
@@ -118,6 +130,14 @@ download_sdist() {
     echo "→ 尝试 $url" >&2
     if curl -fsSL --retry 2 --connect-timeout 20 \
         -o "$SDIST_CACHE/lupa-$LUPA_VERSION.tar.gz" "$url"; then
+      # Every source is checked against the same pin: a mirror that serves a
+      # different file (or a truncated one) must not become the build input.
+      got=$(sha256sum "$SDIST_CACHE/lupa-$LUPA_VERSION.tar.gz" | cut -d' ' -f1)
+      if [ "$got" != "$(printf '%s' "$LUPA_PINNED_SHA256" | tr 'A-F' 'a-f')" ]; then
+        echo "  sha256 mismatch (got $got), trying the next source" >&2
+        rm -f "$SDIST_CACHE/lupa-$LUPA_VERSION.tar.gz"
+        continue
+      fi
       echo "$SDIST_CACHE/lupa-$LUPA_VERSION.tar.gz"
       return 0
     fi
@@ -126,6 +146,18 @@ download_sdist() {
 }
 if [ -z "$SOURCE" ] || [ ! -f "$SOURCE" ]; then
   SOURCE=$(download_sdist) || true
+else
+  # A hand-fed tarball is checked too when a digest is pinned: the build input
+  # should be the release, not "a file that happens to be here".
+  if [ -z "$LUPA_PINNED_SHA256" ]; then
+    echo "error: no digest pinned for lupa $LUPA_VERSION — set LUPA_PINNED_SHA256 after reviewing the release" >&2
+    exit 1
+  fi
+  got=$(sha256sum "$SOURCE" | cut -d' ' -f1)
+  if [ "$got" != "$(printf '%s' "$LUPA_PINNED_SHA256" | tr 'A-F' 'a-f')" ]; then
+    echo "error: $SOURCE sha256 mismatch (expected $LUPA_PINNED_SHA256, got $got)" >&2
+    exit 1
+  fi
 fi
 if [ -z "$SOURCE" ] || [ ! -f "$SOURCE" ]; then
   echo "usage: $0 <lupa-sdist.tar.gz>" >&2

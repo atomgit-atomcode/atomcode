@@ -45,6 +45,25 @@ RG_VERSION="${RG_VERSION:-15.2.0}"
 RUSTPYTHON_VERSION="${RUSTPYTHON_VERSION:-0.6.0}"
 LIBFFI_VERSION="${LIBFFI_VERSION:-3.4.6}"
 
+# Pinned sha256 of each source tarball `fetch` pulls in; `verify_archive`
+# refuses anything else, so a truncated or swapped download never reaches
+# the compiler. Provenance of each pin:
+#   openssl  the release's own openssl-3.0.16.tar.gz.sha256 asset; Debian
+#            and FreeBSD ports record the same value.
+#   curl     curl.se's signed curl-8.11.1.tar.xz.asc; Buildroot and
+#            OpenEmbedded record the same sha256 after PGP verification.
+#   git     kernel.org's PGP-signed sha256sums.asc.
+#   jq     the jq-1.7.1 release's sha256sum.txt (sig/v1.7.1/ in-repo copy).
+#   libffi  upstream ships no checksum file; Chef omnibus, HaikuPorts and
+#            python-build-standalone independently agree on this value.
+# A version override must bring its own reviewed digest: a digest served
+# next to a tampered tarball proves nothing.
+OPENSSL_SHA256="${OPENSSL_SHA256:-57e03c50feab5d31b152af2b764f10379aecd8ee92f16c985983ce4a99f7ef86}"
+CURL_SHA256="${CURL_SHA256:-c7ca7db48b0909743eaef34250da02c19bc61d4f1dcedd6603f109409536ab56}"
+GIT_SHA256="${GIT_SHA256:-f4c4e98667800585d218dfdf415eb72f73baa7abcac4569e2ce497970f8d6665}"
+JQ_SHA256="${JQ_SHA256:-478c9ca129fd2e3443fe27314b455e211e0d8c60bc8ff7df703873deeee580c2}"
+LIBFFI_SHA256="${LIBFFI_SHA256:-b0dea9df23c863a7a50e825440f3ebffabd65df1497108e5d437747843895a4e}"
+
 case "$ABI" in
   arm64-v8a)
     NDK_TRIPLE="aarch64-linux-android"
@@ -142,14 +161,43 @@ export "CC_$(echo "$TARGET" | tr '-' '_')=$CC"
 export "CXX_$(echo "$TARGET" | tr '-' '_')=$CXX"
 export "AR_$(echo "$TARGET" | tr '-' '_')=$AR"
 
+# Refuse anything whose sha256 is not the pinned one. A truncated or swapped
+# download hashes differently, and what this script builds is shipped to phones
+# as executable code — the check happens before `unpack`, and a cached archive
+# is verified like a fresh one (the file on disk is exactly what a stale or
+# tampered build tree would hand over).
+verify_archive() {
+  file="$1"
+  expected="$2"
+  name="$3"
+  if [ -z "$expected" ]; then
+    echo "error: no digest pinned for $name — refusing to build it (pin the release's sha256 in the *_SHA256 variables above)" >&2
+    return 1
+  fi
+  got="$(sha256sum "$file" | cut -d' ' -f1)"
+  expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  if [ "$got" != "$expected" ]; then
+    echo "error: $name sha256 mismatch" >&2
+    echo "  expected: $expected" >&2
+    echo "  got:      $got" >&2
+    return 1
+  fi
+  return 0
+}
+
 fetch() {
   url="$1"
   archive="$2"
-  if [ -f "$SRC/$archive" ]; then
+  expected="$3"
+  if [ -f "$SRC/$archive" ] && verify_archive "$SRC/$archive" "$expected" "$archive"; then
     return
   fi
   echo "→ downloading $archive"
   curl -L --fail --retry 3 -o "$SRC/$archive.part" "$url"
+  if ! verify_archive "$SRC/$archive.part" "$expected" "$archive"; then
+    rm -f "$SRC/$archive.part"
+    exit 1
+  fi
   mv "$SRC/$archive.part" "$SRC/$archive"
 }
 
@@ -169,7 +217,7 @@ NPROC="$(nproc 2>/dev/null || echo 4)"
 # Android has no OpenSSL in the platform; libcurl's TLS needs one, and a
 # dynamic dependency would mean shipping a second `.so`. Static keeps the
 # APK's NEEDED list at system libraries only.
-fetch "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" "openssl-${OPENSSL_VERSION}.tar.gz"
+fetch "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" "openssl-${OPENSSL_VERSION}.tar.gz" "$OPENSSL_SHA256"
 unpack "openssl-${OPENSSL_VERSION}.tar.gz" "openssl-${OPENSSL_VERSION}"
 
 if [ ! -f "$PREFIX/lib/libssl.a" ]; then
@@ -200,7 +248,7 @@ if [ ! -f "$PREFIX/lib/libssl.a" ]; then
 fi
 
 # --- libcurl (static, HTTP only) ------------------------------------------
-fetch "https://curl.se/download/curl-${CURL_VERSION}.tar.xz" "curl-${CURL_VERSION}.tar.xz"
+fetch "https://curl.se/download/curl-${CURL_VERSION}.tar.xz" "curl-${CURL_VERSION}.tar.xz" "$CURL_SHA256"
 unpack "curl-${CURL_VERSION}.tar.xz" "curl-${CURL_VERSION}"
 
 if [ ! -f "$PREFIX/lib/libcurl.a" ]; then
@@ -226,7 +274,7 @@ if [ ! -f "$PREFIX/lib/libcurl.a" ]; then
 fi
 
 # --- git ------------------------------------------------------------------
-fetch "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" "git-${GIT_VERSION}.tar.gz"
+fetch "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.gz" "git-${GIT_VERSION}.tar.gz" "$GIT_SHA256"
 unpack "git-${GIT_VERSION}.tar.gz" "git-${GIT_VERSION}"
 
 # Android executes only files in the APK's lib dir, and only `lib*.so` names get
@@ -281,7 +329,7 @@ echo "→ building git $GIT_VERSION"
 # one. jq is a small C program whose only dependency is oniguruma (bundled in
 # its `modules/` dir), so it cross-compiles with the NDK alone.
 fetch "https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/jq-${JQ_VERSION}.tar.gz" \
-      "jq-${JQ_VERSION}.tar.gz"
+      "jq-${JQ_VERSION}.tar.gz" "$JQ_SHA256"
 unpack "jq-${JQ_VERSION}.tar.gz" "jq-${JQ_VERSION}"
 
 if [ ! -f "$PREFIX/lib/libonig.a" ]; then
@@ -334,7 +382,7 @@ fi
 if [ ! -f "$PREFIX/lib/libffi.a" ]; then
   echo "→ building libffi $LIBFFI_VERSION"
   fetch "https://github.com/libffi/libffi/releases/download/v${LIBFFI_VERSION}/libffi-${LIBFFI_VERSION}.tar.gz" \
-        "libffi-${LIBFFI_VERSION}.tar.gz"
+        "libffi-${LIBFFI_VERSION}.tar.gz" "$LIBFFI_SHA256"
   unpack "libffi-${LIBFFI_VERSION}.tar.gz" "libffi-${LIBFFI_VERSION}"
   (
     cd "$SRC/libffi-${LIBFFI_VERSION}"
