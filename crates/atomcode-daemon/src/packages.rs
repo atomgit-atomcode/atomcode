@@ -591,7 +591,12 @@ pub fn transcribe_audio(package: &str, wav: &std::path::Path) -> Result<String, 
             "`{package}` has no command in this build (is pluginhost installed?)"
         ));
     }
-    let output = std::process::Command::new(&command)
+    // The package's own libraries may sit in a `.libs` directory the loader
+    // path must carry (numpy's libopenblas); the child-process table is
+    // applied at spawn, like every other spawner here.
+    let mut run = std::process::Command::new(&command);
+    atomcode_capabilities::process_env::apply_sync(&mut run);
+    let output = run
         .arg(wav)
         .output()
         .map_err(|error| format!("cannot run `{package}`: {error}"))?;
@@ -771,7 +776,11 @@ fn probe_package(name: &str) -> Result<String, String> {
     if !launcher.exists() {
         return Err("pluginhost is not installed in this build".to_string());
     }
-    let output = std::process::Command::new(&launcher)
+    // Same loader-path table as a real run: the probe must measure what the
+    // package will actually load.
+    let mut probe = std::process::Command::new(&launcher);
+    atomcode_capabilities::process_env::apply_sync(&mut probe);
+    let output = probe
         .arg("--check")
         .arg(name)
         .output()
@@ -906,7 +915,21 @@ pub fn packages_root() -> PathBuf {
 /// they *are* bytes on disk is this function's.
 fn read_bundle_file(path: &str) -> Result<Vec<u8>, String> {
     let (target, _len) = checked_bundle_file(path)?;
-    std::fs::read(target).map_err(|error| format!("cannot read bundle {path}: {error}"))
+    // The size check above is a point-in-time answer: the same inode can grow
+    // before or during the read. Bound the read itself — the streaming local
+    // path does exactly this — instead of trusting the check.
+    let mut file = std::fs::File::open(&target)
+        .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, MAX_BUNDLE_BYTES + 1),
+        &mut bytes,
+    )
+    .map_err(|error| format!("cannot read bundle {path}: {error}"))?;
+    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        return Err("bundle over the size limit".to_string());
+    }
+    Ok(bytes)
 }
 
 /// The checks both local readers share: it exists, it is a regular file, it is
@@ -995,14 +1018,21 @@ async fn read_bundle(req: &InstallRequest) -> Result<Vec<u8>, String> {
             ));
         }
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("download failed: {error}"))?;
-    if bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        return Err("bundle over the size limit".to_string());
+    // Bounded while in flight, not only at the declared length: a chunked
+    // response carries no `content-length`, and `response.bytes()` would buffer
+    // whatever the server keeps sending. The streaming paths enforce the same
+    // bound chunk by chunk; this is that bound without the progress channel.
+    use futures::StreamExt;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("download failed: {error}"))?;
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() as u64 > MAX_BUNDLE_BYTES {
+            return Err("bundle over the size limit".to_string());
+        }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
@@ -1386,7 +1416,12 @@ pub fn refresh_native_library_path() {
     // something in between would survive.
     let mut seen = std::collections::BTreeSet::new();
     dirs.retain(|dir| seen.insert(dir.clone()));
-    std::env::set_var("LD_LIBRARY_PATH", dirs.join(":"));
+    // Registered in the child-process table instead of `std::env::set_var`:
+    // the daemon is a thread pool, and writing the process environment races
+    // every `Command::spawn` that reads it — the reason `process_env` exists
+    // (`install_data_links` registers `ZIG_LIB_DIR` the same way). Every
+    // spawner that needs the loader path applies the table at spawn time.
+    atomcode_capabilities::process_env::set("LD_LIBRARY_PATH", dirs.join(":"));
 }
 
 /// The host's own `LD_LIBRARY_PATH`, captured before any package refresh wrote
@@ -3111,15 +3146,26 @@ mod tests {
             std::fs::create_dir_all(&libs).unwrap();
 
             refresh_native_library_path();
-            let first = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let first = atomcode_capabilities::process_env::get("LD_LIBRARY_PATH")
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
             assert!(first.contains(".libs"), "{first}");
 
             refresh_native_library_path();
             refresh_native_library_path();
-            let third = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            let third = atomcode_capabilities::process_env::get("LD_LIBRARY_PATH")
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_default();
             assert_eq!(
                 first, third,
                 "the library path must be stable across refreshes"
+            );
+            // The process environment stays untouched: `set_var` on a live
+            // thread pool races every `Command::spawn` that reads it.
+            assert!(
+                std::env::var_os("LD_LIBRARY_PATH")
+                    .is_none_or(|value| !value.to_string_lossy().contains(".libs")),
+                "the refresh must not write the process environment",
             );
         });
     }

@@ -185,17 +185,18 @@ fn read_recording_in(root: &std::path::Path, path: &std::path::Path) -> Result<V
     // follows it out of the root, into bytes that are then sent to the provider.
     let mut file = open_without_following(&resolved)
         .map_err(|error| format!("cannot read the recording {}: {error}", resolved.display()))?;
-    // `O_NOFOLLOW` guards only the last component. A directory swapped on the
-    // way is invisible to it, so on Linux ask the kernel what this handle
-    // really is and re-check that — the answer comes from the handle, not from
-    // a second path resolution.
+    // `O_NOFOLLOW` (and its Windows counterpart below) guards only the last
+    // component. A directory swapped on the way is invisible to it, so ask the
+    // kernel what this handle really is and re-check that — the answer comes
+    // from the handle, not from a second path resolution. Linux reads
+    // `/proc/self/fd`; Windows asks `GetFinalPathNameByHandleW`.
     //
     // Both sides are canonicalized before the comparison: the kernel reports
     // the path the file was **opened** with, while `root` was canonicalized at
     // the start, and on Android the same directory is reachable as
     // `/data/data/…` and `/data/user/0/…` — the two spellings do not compare
     // equal. `git_ops.rs` hit exactly this on device.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     if let Some(opened) = opened_path(&file) {
         let opened = std::fs::canonicalize(&opened).unwrap_or(opened);
         let root = std::fs::canonicalize(&root).unwrap_or(root);

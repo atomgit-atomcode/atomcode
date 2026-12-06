@@ -322,6 +322,11 @@ pub fn replace_embedded_live_view(
     hubs().attach_replacing(&expected.session_id, &next.session_id, hub);
     *embedded = Some(next.clone());
     crate::live_set_working_dir(next.working_dir.clone());
+    // The replaced runtime answers for a different conversation now, so the
+    // recorded results of the old one are not news for anyone: forget them and
+    // let the host re-accumulate from the next turn (the semantics
+    // [`crate::turn_outcome::reset`] documents — until now nothing called it).
+    crate::turn_outcome::reset();
     Ok(next)
 }
 

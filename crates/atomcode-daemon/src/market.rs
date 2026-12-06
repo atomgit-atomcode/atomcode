@@ -126,7 +126,8 @@ fn market_flag_in(text: &str, key: &str) -> Option<bool> {
 ///
 /// 一个被本人声明为明文的源，不能「列得出来却装不上」：清单走 `plaintext_allowed`，
 /// 安装走 [`checked_bundle_url`]，两边必须是同一个策略。请求体里的 `allow_http`
-/// 仍然可以为单次调用强行开门。
+/// 字段只为线兼容保留——单次调用不能凭它强行开门（见 [`crate::packages::InstallRequest`]
+/// 的字段说明）；只有操作员的 `[market] allow_http` 算数。
 pub(crate) fn plaintext_installs_allowed() -> bool {
     config_market_flag("allow_http").unwrap_or(false)
 }
@@ -412,10 +413,21 @@ async fn fetch_document(settings: &Settings) -> Result<String, String> {
             if !response.status().is_success() {
                 return Err(format!("{url} returned {}", response.status()));
             }
-            response
-                .text()
-                .await
-                .map_err(|error| format!("cannot read {url}: {error}"))
+            // The document is kilobytes of JSON; bound the read anyway — a
+            // market that answers with endless bytes must not fill the heap.
+            use futures::StreamExt;
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|error| format!("cannot read {url}: {error}"))?;
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+                    return Err(format!(
+                        "market document is over the {MAX_DOCUMENT_BYTES} byte limit"
+                    ));
+                }
+            }
+            String::from_utf8(bytes).map_err(|_| format!("cannot read {url}: not valid UTF-8"))
         }
         Base::Local(dir) => {
             let file = if dir.extension().is_some_and(|ext| ext == "json") {
@@ -455,7 +467,15 @@ fn write_cache(raw: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, raw);
+    // Stage beside the target, opened `create_new`, and rename: the cache name
+    // is predictable, and a plain write to it would follow a pre-planted
+    // symlink. Best effort either way — a cache that cannot be written only
+    // costs the next start a fresh fetch.
+    let staging = path.with_extension("json.tmp");
+    if write_new_private(&staging, raw.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&staging, &path);
+    }
+    let _ = std::fs::remove_file(&staging);
 }
 
 fn read_cache() -> Option<String> {
@@ -747,13 +767,37 @@ fn with_market_base(text: &str, base: &str) -> String {
 /// 原子写：先写临时文件再改名，避免半截配置让下一次启动读不动。
 fn write_atomically(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     let temporary = path.with_extension("toml.tmp");
-    std::fs::write(&temporary, contents)?;
+    // The config carries provider API keys, so the staging file is created
+    // `create_new` (a predictable name under a plain create follows a pre-planted
+    // symlink — the bytes would land wherever that link points) and made
+    // owner-only BEFORE the first byte lands, not after (the shape
+    // `git_credentials.rs::write_lines` uses for the token file).
+    write_new_private(&temporary, contents.as_bytes())?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Write `bytes` to a path that must not exist yet, owner-only from the first
+/// byte, retrying once past our own leftover from an interrupted write.
+fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(path)?;
+            options.open(path)?
+        }
+        Err(error) => return Err(error),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(&temporary, path)
+    std::io::Write::write_all(&mut file, bytes)?;
+    // `sync_all` is the File's own method — not a `Write` trait member.
+    file.sync_all()?;
+    Ok(())
 }
 
 /// First-run seeding for builds that ship a known market (the Android app).
@@ -902,10 +946,21 @@ pub(crate) struct HelperQuery {
     name: String,
 }
 
+/// The most a market artifact may occupy in memory. Real artifacts are tens of
+/// megabytes; this is a DoS bound, not a size promise — a market that answers
+/// with endless bytes (or a chunked response with no `content-length` to check
+/// against) must not fill the daemon's heap.
+const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most a market document (market.json) may occupy. Kilobytes in reality;
+/// the bound exists so a hostile source cannot spend the heap on a listing.
+const MAX_DOCUMENT_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Fetch a market artifact from wherever it lives.
 async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, String> {
     if let Some(path) = target.path.as_deref() {
-        return std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"));
+        return read_capped(path, MAX_ARTIFACT_BYTES)
+            .map_err(|error| format!("cannot read {path}: {error}"));
     }
     let Some(url) = target.url.as_deref() else {
         return Err("the market entry has no download location".to_string());
@@ -917,11 +972,37 @@ async fn fetch_target(settings: &Settings, target: &Target) -> Result<Vec<u8>, S
     if !response.status().is_success() {
         return Err(format!("download failed: HTTP {}", response.status()));
     }
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|error| format!("download failed: {error}"))
+    // Bounded while in flight, chunk by chunk — the shape the install paths
+    // enforce; `response.bytes()` would buffer whatever the server keeps
+    // sending when no `content-length` is declared.
+    use futures::StreamExt;
+    let mut out: Vec<u8> = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("download failed: {error}"))?;
+        out.extend_from_slice(&chunk);
+        if out.len() as u64 > MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "artifact is over the {MAX_ARTIFACT_BYTES} byte limit"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Read a local file with a hard byte bound: the declared size is a
+/// point-in-time answer, the read itself must not run past it.
+fn read_capped(path: &str, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, cap + 1), &mut out)?;
+    if out.len() as u64 > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file is over the {cap} byte limit"),
+        ));
+    }
+    Ok(out)
 }
 
 /// Write the helper APK into the product directory and return its path.

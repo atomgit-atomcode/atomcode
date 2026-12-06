@@ -507,7 +507,18 @@ impl Unsupported {
 
 #[cfg(any(test, target_os = "android"))]
 impl OsScheduler for Unsupported {
-    fn install(&self, _task: &ScheduleTask) -> anyhow::Result<()> {
+    fn install(&self, task: &ScheduleTask) -> anyhow::Result<()> {
+        // The in-process runner this platform falls back to only fires
+        // interval/daily/weekly/hourly tasks — `timing::previous` has no cron
+        // answer. Saying "the app runs tasks itself" for a cron task would be a
+        // lie: it never fires one, and the definition just sits there.
+        if matches!(task.schedule, Schedule::Cron { .. }) {
+            anyhow::bail!(
+                "cron tasks are not run by the in-process scheduler yet (only interval, daily, \
+                 weekly and hourly); the definition is saved, but nothing will fire it on this \
+                 platform"
+            );
+        }
         anyhow::bail!("{}", self.reason)
     }
 
@@ -715,6 +726,25 @@ mod tests {
         );
         // Nothing was registered, so removing it is not a failure.
         assert!(scheduler.uninstall("unsupported").is_ok());
+    }
+
+    /// A cron task on a platform with no OS scheduler is refused with the honest
+    /// reason: the in-process runner has no cron answer either (`timing::previous`
+    /// returns None for it), so the generic "the app runs tasks itself" would be
+    /// a lie — it never fires one.
+    #[test]
+    fn a_cron_task_on_an_unsupported_platform_says_it_will_never_fire() {
+        let scheduler = Unsupported::new("no scheduler on this platform");
+        let mut task = sample_task("cron-unsupported");
+        task.schedule = Schedule::Cron {
+            expr: "* * * * *".into(),
+        };
+
+        let error = scheduler.install(&task).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not run by the in-process scheduler"),
+            "the cron refusal must name the real limit: {error:#}"
+        );
     }
 
     /// The job is started by running the `atomcode` CLI as a child process. On a

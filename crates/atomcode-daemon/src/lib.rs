@@ -1630,18 +1630,30 @@ fn origin_matches_authority(origin: &str, host: &str) -> bool {
     (scheme == "http" || scheme == "https") && same_authority(authority, host, scheme)
 }
 
-/// Refuse a state-changing request that a **different** origin sent.
+/// Refuse a request that a **different** origin sent — GET included.
 ///
 /// The CORS layer only decides what the browser may read: after the preflight it
 /// still sends the request, and a page on another loopback port is same-site, so
-/// the HttpOnly cookie rides along. This is the check that stops the effect.
-/// Enforced for loopback hosts only: a tunnel may rewrite `Host`, and remote
-/// access is already token-gated.
+/// the HttpOnly cookie rides along. This is the check that stops the effect —
+/// and some GETs have effects of their own (the helper APK download, the
+/// recording sweep, the package probe, the market fetch), so reads are not
+/// exempt either. A same-origin page's plain GETs carry no `Origin` header at
+/// all, and non-browser clients send none, so nothing legitimate is answered
+/// here. Enforced for loopback hosts only: a tunnel may rewrite `Host`, and
+/// remote access is already token-gated.
+///
+/// The residual this does not cover: a no-cors subresource (`<img src=…>`)
+/// carries no `Origin` either. `SameSite=Strict` confines that to same-site
+/// (loopback) pages, and what those GETs can do is bounded — digest-verified
+/// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
+/// tokens on reads, which the token+cookie handoff does not justify.
 async fn same_origin_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+    // OPTIONS is the preflight's business (CORS answers it); every other
+    // method — GET included — is checked when it carries an `Origin`.
+    if req.method() != Method::OPTIONS {
         let origin = req
             .headers()
             .get(header::ORIGIN)
@@ -2221,7 +2233,9 @@ pub struct HealthResponse {
     /// How the last finished turn ended, one entry per conversation, newest first
     /// (at most [`crate::turn_outcome::RECENT_LIMIT`]). A host says so in a
     /// notification instead of dropping straight back to "idle"; with more than one
-    /// conversation it can name each of them. Empty until a turn finishes.
+    /// conversation it can name each of them. Empty until a turn finishes, and
+    /// for any caller that has not proven the token — `/health` is public, but
+    /// this field is conversation content (see [`turn_details_visible`]).
     pub last_turns: Vec<crate::turn_outcome::LastTurn>,
     /// Turns blocked on an approval answer right now.
     ///
@@ -2245,7 +2259,15 @@ fn executable_sha256() -> &'static str {
 }
 
 /// GET /health - Health check endpoint
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
+///
+/// Public by contract (liveness probes and the Android discovery fingerprint
+/// read it without credentials). The per-turn content summary is the one field
+/// that is conversation content, so it rides only for a caller that proves it
+/// holds the token — see [`turn_details_visible`].
+async fn health(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -2255,7 +2277,11 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         capabilities: &["goal", "session_scoped_live"],
         active_chats: state.active_chats.operations_count().await,
         active_live: crate::native_live::active_count(),
-        last_turns: crate::turn_outcome::recent_turns(),
+        last_turns: if turn_details_visible(&state, &headers) {
+            crate::turn_outcome::recent_turns()
+        } else {
+            Vec::new()
+        },
         // Two transports, two sources, both meaning the same thing: the runtime
         // has a request it cannot finish without a person. The live hub keeps the
         // requests the native runtime is blocked on; `/chat` keeps the sessions it
@@ -2264,6 +2290,36 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
             atomcode_capabilities::tools::APPROVAL_KIND,
         ) + state.pending_permissions.outstanding_count(),
     })
+}
+
+/// Whether this `/health` caller may see the per-turn content summary.
+///
+/// `/health` stays public — probes and the Android discovery fingerprint read
+/// it without credentials — but `last_turns` carries excerpts of the
+/// conversation, and a public endpoint must not hand those to whatever local
+/// app (or LAN client, on an explicitly non-loopback bind) can reach the port.
+/// The summary rides only for a caller that proves it holds the token: the same
+/// proof the protected routes demand (Bearer header first, the port-scoped
+/// handoff cookie after). A wrong or missing token is silently ignored — the
+/// endpoint stays 200 for probes and broken clients, and it never consumes the
+/// failure budget the protected routes track.
+///
+/// A daemon started with no token store (`--no-auth`) protects nothing else
+/// either — the startup guardrail confines that mode to loopback — so its
+/// summaries stay visible.
+fn turn_details_visible(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    if !state.enforce_token {
+        return true;
+    }
+    let token = auth_token::token_from_request_headers(headers).or_else(|| {
+        auth_token::token_from_cookie(
+            headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|value| value.to_str().ok()),
+            &state.webui_cookie_name,
+        )
+    });
+    token.is_some_and(|tok| state.webui_tokens.is_valid(&tok))
 }
 
 /// Webui index route with one-time-token → HttpOnly-cookie handoff.
@@ -9303,8 +9359,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             state.clone(),
             auth_token::require_app_user_id,
         ))
-        // 跨源写保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
-        // 带着 cookie 发出去，这一步是真正拦住副作用的地方。
+        // 跨源保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
+        // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
+        // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
         .route_layer(axum::middleware::from_fn(same_origin_guard));
 
     let active_chats = state.active_chats.clone();
@@ -13520,7 +13577,7 @@ done
     }
 
     #[tokio::test]
-    async fn same_origin_guard_refuses_a_cross_origin_write() {
+    async fn same_origin_guard_refuses_a_foreign_origin() {
         use tower::ServiceExt as _;
 
         async fn ok() -> &'static str {
@@ -13565,7 +13622,8 @@ done
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
-        // Reads are not this guard's business: CORS decides what may be read.
+        // A GET that names a foreign Origin is refused too: some GETs have side
+        // effects of their own, and CORS only decides what may be read.
         let response = app
             .clone()
             .oneshot(request(
@@ -13573,6 +13631,15 @@ done
                 Some("http://127.0.0.1:9999"),
                 "127.0.0.1:8787",
             ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // The GETs browsers send same-origin carry no `Origin` at all, and
+        // programmatic clients send none — those still pass.
+        let response = app
+            .clone()
+            .oneshot(request("GET", None, "127.0.0.1:8787"))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

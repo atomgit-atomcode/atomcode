@@ -70,3 +70,16 @@ pub fn apply_async(cmd: &mut tokio::process::Command) {
         cmd.env(key, value);
     }
 }
+
+/// Apply the registry to a std `Command` — the sibling of [`apply_async`] for
+/// the spawners outside the tool layer (package probes, the transcription
+/// engine). Same values, same spawn-time semantics: the daemon's own
+/// environment is never written.
+pub fn apply_sync(cmd: &mut std::process::Command) {
+    let Ok(map) = table().read() else {
+        return;
+    };
+    for (key, value) in map.iter() {
+        cmd.env(key, value);
+    }
+}

@@ -125,3 +125,93 @@ async fn every_response_says_not_to_send_the_url_anywhere_else() {
     std::env::remove_var("ATOMCODE_HOME");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// `/health` stays public — probes and the Android discovery fingerprint read
+/// it without credentials — but `last_turns` carries excerpts of the
+/// conversation, so it rides only for a caller that proves the token. A local
+/// app that can reach the port must not read what the person's sessions said.
+#[tokio::test]
+async fn health_turn_summaries_require_the_callers_token() {
+    let tmp = std::env::temp_dir().join(format!("atomcode_health_turns_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::env::set_var("ATOMCODE_HOME", &tmp);
+
+    // One recorded turn, so "empty" and "present" are both meaningful answers.
+    atomcode_daemon::turn_outcome::reset();
+    atomcode_daemon::turn_outcome::record_completed(
+        atomcode_kernel::event::StopReason::Stopped,
+        &atomcode_kernel::message::SessionSnapshot::new(vec![
+            atomcode_kernel::message::Message::assistant("done", vec![]),
+        ]),
+        Some("health-turn-test"),
+        0,
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(atomcode_daemon::turn_outcome::recent_turns().len(), 1);
+
+    let port = 18097u16;
+    let tmp_for_spawn = tmp.clone();
+    let handle = tokio::spawn(async move {
+        atomcode_daemon::run_server(atomcode_daemon::ServerOpts {
+            host: "127.0.0.1".into(),
+            port,
+            cli_override: atomcode_telemetry::CliOverride { disabled: true },
+            idle_timeout_secs: 0,
+            startup_mode: atomcode_telemetry::SessionMode::Ide,
+            webui_tokens: {
+                let store = atomcode_daemon::auth_token::WebuiTokenStore::new();
+                store.insert("it-token".to_string());
+                Some(store)
+            },
+            working_dir_override: Some(tmp_for_spawn),
+            quiet: true,
+            prebound_listener: None,
+            owner_shutdown: None,
+            app_user_id: None,
+            daemon_token_file: Some("it-token".to_string()),
+        })
+        .await
+        .ok();
+    });
+
+    // wait for bind
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let base = format!("http://127.0.0.1:{port}");
+
+    // Without a token: still public (200), but the summary is not there.
+    let anon = reqwest::get(format!("{base}/health")).await.unwrap();
+    assert_eq!(anon.status(), 200, "/health must stay public");
+    let anon_json: serde_json::Value = serde_json::from_str(&anon.text().await.unwrap()).unwrap();
+    assert_eq!(
+        anon_json["last_turns"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "an unauthenticated caller must not read the turn summary"
+    );
+
+    // With the token: the same proof protected routes demand — the summary rides.
+    let authed = reqwest::Client::new()
+        .get(format!("{base}/health"))
+        .header("Authorization", "Bearer it-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+    let authed_json: serde_json::Value =
+        serde_json::from_str(&authed.text().await.unwrap()).unwrap();
+    assert_eq!(
+        authed_json["last_turns"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        1,
+        "a token holder must see the recorded turn"
+    );
+
+    atomcode_daemon::turn_outcome::reset();
+    handle.abort();
+    std::env::remove_var("ATOMCODE_HOME");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

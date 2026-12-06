@@ -116,7 +116,12 @@ fn save_in(root: &std::path::Path, task: &ScheduleTask) -> std::io::Result<()> {
     // plain `write` would therefore delete the task in the only way the person
     // can see: it disappears from the list. Stage and rename instead.
     let staging = root.join(format!(".{}.json.tmp", task.id));
-    std::fs::write(&staging, bytes)?;
+    // `create_new`, not a plain write: the staging name is predictable, and a
+    // plain create follows a pre-planted symlink — the task bytes would land
+    // wherever that link points. A leftover from an interrupted write is ours
+    // to remove, so one retry is enough (the shape `git_credentials.rs` uses
+    // for the token file).
+    write_staging_new(&staging, &bytes)?;
     match std::fs::rename(&staging, &path) {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -124,6 +129,27 @@ fn save_in(root: &std::path::Path, task: &ScheduleTask) -> std::io::Result<()> {
             Err(error)
         }
     }
+}
+
+/// Write the staged bytes to a path that must not exist yet, retrying once
+/// past our own leftover from an interrupted write.
+fn write_staging_new(staging: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match options.open(staging) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(staging)?;
+            options.open(staging)?
+        }
+        Err(error) => return Err(error),
+    };
+    std::io::Write::write_all(&mut file, bytes)?;
+    // The rename is only as durable as the bytes behind it: a power cut between
+    // the write and the rename must not publish a truncated task file.
+    // `sync_all` is the File's own method — not a `Write` trait member.
+    file.sync_all()?;
+    Ok(())
 }
 
 fn load_in(root: &std::path::Path, id: &str) -> std::io::Result<ScheduleTask> {
