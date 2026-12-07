@@ -4407,6 +4407,11 @@ pub struct ChatRequest {
     /// to the current runtime mode set via `/approval_mode` or `/live/mode`.
     #[serde(default)]
     pub approval_mode: Option<crate::approval_mode::ApprovalMode>,
+    /// Create the session with an isolated workspace dir (mirrors POST /sessions):
+    /// a fresh UUID is both the session id and the subdir name under the current
+    /// project dir. Only honored when `session_id` is absent.
+    #[serde(default)]
+    pub isolated_workspace: Option<bool>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -5740,7 +5745,65 @@ async fn chat_stream(
     // Use current project working directory if not specified
     if req.working_dir.is_none() {
         let project = state.project.read().await;
-        req.working_dir = Some(project.working_dir.clone());
+        // isolated_workspace without an explicit dir mirrors POST /sessions: the
+        // generated UUID is both the session id and the subdir name under the
+        // current project dir, so the agent's relative-path artifacts land in
+        // the isolated directory instead of the workspace root.
+        let isolated = req.isolated_workspace.unwrap_or(false);
+        if isolated {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = project.working_dir.join(&id);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to create isolated workspace dir: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            // Persist session metadata the same way POST /sessions does, so the
+            // native runtime can resolve the session from the project bucket.
+            let manager = atomcode_capabilities::session::SessionManager::for_project(
+                &dir,
+                &atomcode_coding::config::product_dirs_from_env(),
+            );
+            let lease = match manager.acquire_lease(&id) {
+                Ok(lease) => lease,
+                Err(e) => {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "error": format!("failed to create session: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let now = atomcode_capabilities::session::now_ms();
+            let mut meta = atomcode_capabilities::session::SessionMeta::new(
+                &id,
+                dir.to_string_lossy(),
+                now,
+            );
+            meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+            let snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
+            let presentation = atomcode_capabilities::session::PresentationFile::default();
+            if let Err(e) = manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta) {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to save session: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            drop(lease);
+            req.session_id = Some(id);
+            req.working_dir = Some(dir);
+        } else {
+            req.working_dir = Some(project.working_dir.clone());
+        }
     }
 
     let admission = match state
