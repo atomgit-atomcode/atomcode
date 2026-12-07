@@ -43,7 +43,7 @@ async function verify(binary,expectedVersion,archive,portable) {
   if (portable) env.ATOMCODE_HOME = join(dist,'qa-product')
   const run = (program,args) => execFileSync(program,args,{cwd:portable ? dist : root,env,stdio:'inherit'})
   try {
-    execFileSync('tar',['-xf','-','-C',dist],{input:tar})
+    execFileSync('tar',['-xf','-'],{cwd:dist,input:tar})
     run(process.execPath,[join(scripts,'verify-install.mjs')])
     run(process.execPath,[join(scripts,'verify-drivers.mjs')])
     if (portable) {
