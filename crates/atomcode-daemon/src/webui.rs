@@ -7,7 +7,9 @@
 //! 重定向到 vite dev server——后续任务实现。
 
 use axum::{
-    http::{header, StatusCode, Uri},
+    extract::Request,
+    http::{header, HeaderName, HeaderValue, StatusCode, Uri},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use rust_embed::RustEmbed;
@@ -32,6 +34,88 @@ pub const NOT_BUILT_HELP: &str = "webui assets are not embedded in this binary.\
      \n\
      \x20   cd webui && npm install && npm run build\n\
      \x20   cargo build -p atomcode\n";
+
+/// Browser policy for the embedded UI.
+///
+/// The UI is a same-origin SPA served by this process: scripts come from the
+/// bundle, styles are also written as React `style` attributes (hence
+/// `'unsafe-inline'` for style only), images may be pasted as `data:`/`blob:`
+/// or be remote avatars, and every API/SSE request stays on this origin.
+pub(crate) const WEBUI_CSP: &str = concat!(
+    "default-src 'self'; ",
+    "base-uri 'none'; ",
+    "object-src 'none'; ",
+    "frame-ancestors 'none'; ",
+    "form-action 'self'; ",
+    "script-src 'self'; ",
+    "style-src 'self' 'unsafe-inline'; ",
+    "img-src 'self' data: blob: https:; ",
+    "font-src 'self' data:; ",
+    "connect-src 'self'; ",
+    "media-src 'self' blob:; ",
+    "worker-src 'self' blob:; ",
+    "manifest-src 'self'"
+);
+
+const SECURITY_HEADERS: &[(&str, &str)] = &[
+    ("content-security-policy", WEBUI_CSP),
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    (
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=()",
+    ),
+];
+
+/// Put the browser policy on every public WebUI response, including the
+/// static bundle, the SPA fallback and the `?token=` handoff.
+pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
+    // DSH browser plugins derive their mount prefix from the document path.
+    if req.method() == axum::http::Method::GET
+        && req.uri().path() == "/"
+        && req.uri().query() == Some("dsh-frame")
+    {
+        return serve_dsh_frame();
+    }
+    let mut response = next.run(req).await;
+    apply_security_headers(&mut response);
+    response
+}
+
+fn apply_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+}
+
+/// An inert bootstrap document for opaque-origin DSH plugin frames. The app
+/// sends approved plugin code to the frame after it loads.
+fn serve_dsh_frame() -> Response {
+    let mut response =
+        axum::response::Html(include_str!("../../../webui/public/dsh-frame.html")).into_response();
+    apply_security_headers(&mut response);
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(concat!(
+            "default-src 'none'; base-uri 'none'; form-action 'none'; ",
+            "frame-ancestors 'self'; sandbox allow-scripts; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; ",
+            "font-src data: blob:; img-src data: blob:; media-src data: blob:"
+        )),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    response
+}
 
 /// 取静态资源；未命中时回退 index.html 的内容（SPA）。
 pub fn asset_or_index(path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {

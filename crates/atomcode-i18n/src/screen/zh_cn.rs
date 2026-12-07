@@ -327,6 +327,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TranscriptShortened { count } => {
             format!("模型看到的 {count} 处工具输出被就地换短了;这里显示的仍是原文").into()
         }
+        Msg::TranscriptWebSources => "网页来源".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("请求失败:{reason} —— {seconds} 秒后重试({attempt}/{max})").into()
         }
@@ -1210,11 +1211,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveWaitingLong => "正在等待模型 · Esc 停止".into(),
         Msg::LiveThinking => "正在思考".into(),
         Msg::LiveThinkingReceiving => "正在思考 · Ctrl+O 查看".into(),
+        Msg::LiveThinkingExpanded => "正在思考 · Ctrl+O 收起".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("请求失败 · {secs}s 后重试（{attempt}/{max}）").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("正在重新请求模型（{attempt}/{max}）").into(),
         Msg::LiveWriting => "正在回复".into(),
         Msg::LiveSilentFor { secs } => format!("已 {secs} 秒没有新内容").into(),
-        Msg::LiveRunningTools { n } => format!("正在运行 {n} 个工具").into(),
+        Msg::LivePendingTools { n } => format!("待完成 {n} 个工具").into(),
         Msg::LiveElapsed { took } => format!("耗时 {took}").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
@@ -1638,6 +1640,11 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("正在回复,/{command} 要等这一轮结束再用;按 Esc 可以先停下这一轮").into()
         }
         Msg::CompactAfterTurn => "这一轮结束后就压缩".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("思考强度 {previous} → {effort}，从下回合起生效").into()
+        } else {
+            format!("思考强度 {previous} → {effort}，从下一次模型请求起生效").into()
+        },
         Msg::ModelNextTurn { model } => format!("本回合仍用 {model}，下回合生效（Esc 可立即切换）").into(),
         Msg::RuntimeBusy => "正在忙(回复、压缩或重新装配进行中),稍后再试".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {

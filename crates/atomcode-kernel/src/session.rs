@@ -263,6 +263,14 @@ pub enum SessionEvent {
         round: u32,
         call: ToolCall,
     },
+    /// The call returned before the batch's ordered results were committed.
+    /// Live presentation only. The result and its output follow separately.
+    ToolExecutionFinished {
+        turn: u64,
+        round: u32,
+        call_id: String,
+        is_error: bool,
+    },
     ToolResultLogged {
         turn: u64,
         round: u32,
@@ -505,7 +513,9 @@ impl SessionEvent {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::AssistantChunk { .. } | Self::ReasoningDiscarded { .. }
+            Self::AssistantChunk { .. }
+                | Self::ReasoningDiscarded { .. }
+                | Self::ToolExecutionFinished { .. }
         )
     }
 
@@ -525,6 +535,7 @@ impl SessionEvent {
             | Self::PartialReply { turn, .. }
             | Self::Stopped { turn }
             | Self::ToolStarted { turn, .. }
+            | Self::ToolExecutionFinished { turn, .. }
             | Self::ToolResultLogged { turn, .. }
             | Self::Injected { turn, .. }
             | Self::Asked { turn, .. }
@@ -791,9 +802,10 @@ pub struct LoggedEvent {
 /// Only the tail after the turn's `TurnStart` is scanned: a settled turn's
 /// chunks never come before it.
 pub fn settle_transients(events: &mut Vec<LoggedEvent>) {
-    let (turn, round) = match events.last().map(|logged| &logged.event) {
-        Some(SessionEvent::AssistantMessage { turn, round, .. }) => (*turn, Some(*round)),
-        Some(SessionEvent::TurnEnd { turn, .. }) => (*turn, None),
+    let (turn, round, tools) = match events.last().map(|logged| &logged.event) {
+        Some(SessionEvent::AssistantMessage { turn, round, .. }) => (*turn, Some(*round), false),
+        Some(SessionEvent::StepEnd { turn, step, .. }) => (*turn, Some(*step), true),
+        Some(SessionEvent::TurnEnd { turn, .. }) => (*turn, None, false),
         _ => return,
     };
     let start = events
@@ -807,8 +819,11 @@ pub fn settle_transients(events: &mut Vec<LoggedEvent>) {
             turn: t, round: r, ..
         }
         | SessionEvent::ReasoningDiscarded { turn: t, round: r } => {
-            *t == turn && round.is_none_or(|round| *r == round)
+            !tools && *t == turn && round.is_none_or(|round| *r == round)
         }
+        SessionEvent::ToolExecutionFinished {
+            turn: t, round: r, ..
+        } => *t == turn && (round.is_none() || (tools && round == Some(*r))),
         _ => false,
     };
     if !events[start..]

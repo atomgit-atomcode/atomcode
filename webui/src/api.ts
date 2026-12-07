@@ -1299,7 +1299,7 @@ export type LiveWireEvent =
   | { type: 'provider'; provider: string; model?: string | null }
   | { type: 'provider_selection_pending'; current: {provider:string;model:string}|null }
   | { type: 'model'; model: string | null }
-  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean }
+  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
   | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
   | { type: 'text'; content: string }
@@ -1418,20 +1418,24 @@ export async function getStoppableTurn(session: string, signal: AbortSignal): Pr
     Number.isSafeInteger(turn.generation) && Number.isSafeInteger(turn.turn_id) && turn.turn_id > 0 ? turn : null;
 }
 
-export async function postLiveStop(sessionId: string, turn?: LiveTurnTarget): Promise<void> {
-  const path = turn ? '/live/stop-turn' : '/live/stop?' + new URLSearchParams({ session_id: sessionId });
-  const resp = await apiFetch(path, {
+export async function postLiveStop(sessionId?: string | null, turn?: LiveTurnTarget): Promise<void> {
+  const resp = await apiFetch(turn ? '/live/stop-turn' : '/live/stop', {
     method: 'POST',
-    headers: turn ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
-    ...(turn && { body: JSON.stringify({
-      session_id: sessionId,
-      binding_id: turn.binding_id,
-      generation: turn.generation,
-      turn_id: turn.turn_id,
-    }) }),
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(turn ? { ...turn, session_id: sessionId } : sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
+}
+
+export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
+  const resp = await apiFetch('/live/goal/start', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, condition }),
+  });
+  const body = await readJson<{ accepted?: boolean; error?: string }>(resp);
+  if (body.accepted !== true) throw new Error(body.error ?? 'Goal start rejected');
 }
 
 export async function postLiveGoalAction(sessionId: string, controlId: string, action: 'pause' | 'remove'): Promise<void> {
@@ -1446,10 +1450,11 @@ export async function postLiveGoalAction(sessionId: string, controlId: string, a
 
 /** Sync-mode manual compaction: dispatch a compaction against the shared live
  *  runtime. `accepted:false` means no live runtime is bound (nothing to compact). */
-export async function postLiveCompact(): Promise<{ accepted: boolean }> {
+export async function postLiveCompact(sessionId?: string): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/compact', {
     method: 'POST',
     headers: authHeaders(),
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   return { accepted: body.accepted === true };
@@ -1611,11 +1616,18 @@ export async function postLivePermission(
   toolName?: string,
   callId?: string,
   approvalId?: string,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/permission', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ decision, tool_name: toolName, call_id: callId, approval_id: approvalId }),
+    body: JSON.stringify({
+      decision,
+      tool_name: toolName,
+      call_id: callId,
+      approval_id: approvalId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   return readJson(resp);
 }
@@ -1668,11 +1680,12 @@ export type UserInputAnswer =
 
 export async function postLiveUserInput(
   body: UserInputAnswer,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
+    body: JSON.stringify(sessionId ? { ...body, session_id: sessionId } : body),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {
@@ -1728,7 +1741,7 @@ export function postUserInputAnswer(
     }
     return postChatUserInput(req.session_id, body);
   }
-  return postLiveUserInput(body);
+  return postLiveUserInput(body, req.session_id);
 }
 
 // User-driven workspace pane. These calls never invoke an agent.

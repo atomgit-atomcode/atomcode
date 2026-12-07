@@ -1,3 +1,4 @@
+import type { WebSourceUpdate } from './webSources.ts';
 import type { DiffStats, ImageData } from '../api.ts';
 
 // Tool-row model + the dedup primitive shared by the chat view.
@@ -21,6 +22,7 @@ export interface ToolRow {
   duration_ms?: number;
   output?: string;
   dshPresentation?: import('../api').DshPresentation;
+  webSource?: WebSourceUpdate;
   images?: ImageData[];
   /** Lines a successful `edit_file` added and removed, as the daemon counted them. */
   diffStats?: DiffStats;

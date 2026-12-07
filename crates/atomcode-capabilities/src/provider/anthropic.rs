@@ -24,6 +24,7 @@
 //!     `(system, messages, tools)` always serialize identically.
 
 use super::retry::{self, RetryPolicy};
+use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -637,6 +638,11 @@ async fn open_stream_attempts(
                         .map(parse_error_obj)
                         .unwrap_or_else(|| truncate_msg(&text));
                     let provider_code = err_obj.and_then(error_type);
+                    if code == 400 && text.trim().is_empty() {
+                        return Err(ProviderError::empty_bad_request(
+                            super::friendly_http_error(code, &detail),
+                        ));
+                    }
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
                         message: super::friendly_http_error(code, &detail),
@@ -1223,6 +1229,11 @@ struct AnthropicSseDecoder {
     /// Largest one line (or its unterminated tail) may grow before the decoder
     /// refuses the stream. See [`MAX_SSE_LINE_BYTES`].
     max_line_bytes: usize,
+    /// Largest argument body all tool blocks may accumulate together. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
+    max_tool_arg_bytes: usize,
+    /// Argument bytes taken in so far, across every tool block of the response.
+    tool_arg_bytes: usize,
 }
 
 impl AnthropicSseDecoder {
@@ -1240,6 +1251,8 @@ impl AnthropicSseDecoder {
             seen_stop: false,
             response_id_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
+            max_tool_arg_bytes: MAX_RESPONSE_TOOL_ARG_BYTES,
+            tool_arg_bytes: 0,
         }
     }
 
@@ -1327,11 +1340,56 @@ impl AnthropicSseDecoder {
         out
     }
 
+    /// Count `bytes` more argument body against the response cap. Over the cap
+    /// the stream is refused and `false` returned; the caller must not retain them.
+    fn admit_tool_arg_bytes(&mut self, bytes: usize, out: &mut Vec<StreamEvent>) -> bool {
+        let total = self.tool_arg_bytes.saturating_add(bytes);
+        if total > self.max_tool_arg_bytes {
+            self.tool_arguments_too_large(out);
+            return false;
+        }
+        self.tool_arg_bytes = total;
+        true
+    }
+
+    /// Refuse a response whose argument bodies exceed the cap. The stream is
+    /// terminal: the partial JSON is dropped, so no truncated call can execute.
+    fn tool_arguments_too_large(&mut self, out: &mut Vec<StreamEvent>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.buf = Vec::new();
+        self.blocks.clear();
+        tracing::warn!(
+            error_origin = "tool_call_arguments_too_large",
+            "provider stream diagnostic"
+        );
+        if self.has_usage() {
+            out.push(StreamEvent::Usage(self.usage()));
+        }
+        out.push(StreamEvent::Error(ProviderError {
+            retryable: false,
+            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            http_status: None,
+            code: Some("tool_call_arguments_too_large".into()),
+            retry_after_secs: None,
+        }));
+    }
+
     /// Test-only override for the line cap, so the boundary can be exercised
     /// without allocating a production-sized (16 MiB) line.
     #[cfg(test)]
     fn with_line_cap(mut self, cap: usize) -> Self {
         self.max_line_bytes = cap;
+        self
+    }
+
+    /// Test-only override for the response argument cap. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
+    #[cfg(test)]
+    fn with_arg_cap(mut self, cap: usize) -> Self {
+        self.max_tool_arg_bytes = cap;
         self
     }
 
@@ -1476,6 +1534,19 @@ impl AnthropicSseDecoder {
                         }
                     }
                 }
+                // A complete initial input is an argument body too; count it
+                // against the cap before it is retained.
+                let initial_input = cb
+                    .and_then(|c| c.get("input"))
+                    .filter(|input| {
+                        deepseek && input.as_object().is_some_and(|obj| !obj.is_empty())
+                    })
+                    .map(Value::to_string);
+                if let Some(input) = &initial_input {
+                    if !self.admit_tool_arg_bytes(input.len(), out) {
+                        return;
+                    }
+                }
                 if let Some(b) = self.block_mut(index) {
                     if deepseek {
                         b.signature = cb
@@ -1483,11 +1554,8 @@ impl AnthropicSseDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        if let Some(input) = cb
-                            .and_then(|c| c.get("input"))
-                            .filter(|input| input.as_object().is_some_and(|obj| !obj.is_empty()))
-                        {
-                            b.initial_input = input.to_string();
+                        if let Some(input) = initial_input {
+                            b.initial_input = input;
                         }
                     }
                     b.kind = kind;
@@ -1538,6 +1606,11 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
+                        // Refuse an oversized body before copying the fragment.
+                        // The cap is shared by every block of the response.
+                        if !self.admit_tool_arg_bytes(frag.len(), out) {
+                            return;
+                        }
                         if let Some(b) = self.block_mut(index) {
                             b.input_json.push_str(&frag);
                             // Live display fragment; the WHOLE call is emitted at stop.
@@ -2889,6 +2962,54 @@ mod tests {
             ev.last().unwrap(),
             StreamEvent::Done { truncated: false }
         ));
+    }
+
+    #[test]
+    fn tool_argument_bytes_are_bounded_per_response() {
+        let mut d = AnthropicSseDecoder::new().with_arg_cap(8);
+        let mut ev = Vec::new();
+        for index in 0..2 {
+            ev.extend(
+                d.feed(
+                    line(
+                        "content_block_start",
+                        json!({"type":"content_block_start","index":index,"content_block":{
+                            "type":"tool_use","id":format!("tu_{index}"),"name":"search","input":{}
+                        }}),
+                    )
+                    .as_bytes(),
+                ),
+            );
+        }
+        let delta = |index: usize, fragment: &str| {
+            line(
+                "content_block_delta",
+                json!({"type":"content_block_delta","index":index,"delta":{
+                    "type":"input_json_delta","partial_json":fragment
+                }}),
+            )
+        };
+
+        // Parallel blocks share one budget: the response as a whole, not each
+        // call, is bounded by the output it may produce.
+        ev.extend(d.feed(delta(0, "12345").as_bytes()));
+        ev.extend(d.feed(delta(1, "678").as_bytes()));
+        assert!(!d.done, "{ev:?}");
+        assert_eq!(d.blocks[0].input_json, "12345");
+        assert_eq!(d.blocks[1].input_json, "678");
+
+        // One more byte in either block refuses the stream and drops the
+        // partial calls, even though neither alone is over the cap.
+        ev.extend(d.feed(delta(0, "9").as_bytes()));
+        assert!(d.done, "{ev:?}");
+        assert!(ev.iter().any(|event| matches!(
+            event,
+            StreamEvent::Error(error)
+                if error.code.as_deref() == Some("tool_call_arguments_too_large")
+        )));
+        assert!(!ev
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ToolCall(_) | StreamEvent::Done { .. })));
     }
 
     #[test]

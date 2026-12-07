@@ -1,5 +1,5 @@
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '..');
@@ -24,7 +24,7 @@ const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 }
 }] });
 await server.listen();
 const base = server.resolvedUrls.local[0];
-const browser = await chromium.launch({ executablePath: process.env.GIT_BRANCH_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.GIT_BRANCH_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 try {
   const page = await browser.newPage({ viewport: { width: 1100, height: 500 } });
   const errors = [];

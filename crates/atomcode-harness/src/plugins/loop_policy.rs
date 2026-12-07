@@ -405,6 +405,11 @@ impl Waterfall<AgentRequest> for Retry {
                     return Ok(response);
                 }
                 Err(error) => {
+                    // A bare 400 is resent once as it was; the overflow row
+                    // reads the count and compacts if it comes back again.
+                    // Without that row, a second one ends the request here.
+                    let repeated_empty_bad_request =
+                        error.is_empty_bad_request() && req.empty_bad_requests > 0;
                     observation.outcome = "failed";
                     observation.error_kind = retry_error_kind(&error);
                     // The provider already classified this. Deciding again from
@@ -425,7 +430,8 @@ impl Waterfall<AgentRequest> for Retry {
                         // handler that knows how to make the next attempt
                         // different; a blind retry here would just burn budget.
                         && !error.is_rate_limited()
-                        && !error.context_overflow;
+                        && !error.context_overflow
+                        && !repeated_empty_bad_request;
                     if attempt >= self.attempts || !worth_retrying {
                         let mut error = error;
                         if worth_retrying {
@@ -520,6 +526,9 @@ impl Waterfall<AgentRequest> for Retry {
                         }),
                     );
                     tokio::time::sleep(wait).await;
+                    if error.is_empty_bad_request() {
+                        req.empty_bad_requests += 1;
+                    }
                     attempt += 1;
                     // The native provider boundary emits the actual shared
                     // attempt ordinal. A local retry sequence is not a new

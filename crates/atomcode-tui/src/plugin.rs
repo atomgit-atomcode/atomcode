@@ -361,15 +361,6 @@ impl AgentClient {
         }
     }
 
-    /// The lead's facts, borrowed — no copy. See [`Self::with_events`].
-    pub fn with_root_events<R>(&self, read: impl FnOnce(&[LoggedEvent]) -> R) -> R {
-        let views = self.view.lock().expect("client poisoned");
-        match views.sessions.get(&views.root) {
-            Some(view) => read(&view.events),
-            None => read(&[]),
-        }
-    }
-
     /// The screen's facts and the lead's, borrowed in one look.
     ///
     /// The two are the same conversation whenever the screen shows the lead —
@@ -2843,7 +2834,7 @@ impl UserInterface for Tui {
                 ) {
                     *self.scroll_drag.lock().expect("scroll drag poisoned") = None;
                 }
-                self.surface.observe_input(input);
+                stale |= self.surface.observe_input_with_repaint(input);
             }
             // The pointer's own vocabulary, needed in the patterns below rather
             // than only inside an arm body.
@@ -3057,6 +3048,35 @@ impl UserInterface for Tui {
                         self.host.say(
                             t(Msg::ModelNextTurn {
                                 model: &current_model,
+                            })
+                            .into_owned(),
+                            false,
+                        );
+                        stale = true;
+                    }
+                }
+                Wake::Host(HostEvent::ReasoningEffortPending {
+                    session,
+                    previous,
+                    effort,
+                    next_turn,
+                }) => {
+                    let visible = {
+                        let moment = self.host.moment.read().expect("moment poisoned");
+                        moment.viewing == session || moment.lead == session
+                    };
+                    if visible {
+                        let default = t(Msg::StatusEffortDefault);
+                        let label = |level: Option<atomcode_kernel::provider::ReasoningEffort>| {
+                            level
+                                .map(|level| level.as_str())
+                                .unwrap_or(default.as_ref())
+                        };
+                        self.host.say(
+                            t(Msg::EffortPending {
+                                previous: label(previous),
+                                effort: label(effort),
+                                next_turn,
                             })
                             .into_owned(),
                             false,
@@ -3685,9 +3705,11 @@ impl UserInterface for Tui {
                                     continue;
                                 }
                             }
-                            // Reserve the pinned header for a click on release.
-                            // It is outside the selectable transcript.
-                            if self.host.prompt_header_at(x, y).is_some() {
+                            // Reserve these controls for a click on release.
+                            if self.host.prompt_header_at(x, y).is_some()
+                                || self.host.reasoning_toggle_at(x, y)
+                                || self.host.jump_at(x, y)
+                            {
                                 *self.extend_on_release.lock().expect("extend poisoned") = None;
                                 self.act(Action::ClearSelection, &client);
                                 stale = true;
@@ -4084,7 +4106,7 @@ impl UserInterface for Tui {
                     match route_ask_key(holds, !composer_on_screen, &press) {
                         AskKeyRoute::Composer(c) => {
                             // Through `act`, so the insert keeps its side
-                            // effects (draft history, suggestion dismissal).
+                            // effects, including resetting draft history.
                             quit = self.act(Action::Insert(c), &client);
                             stale = true;
                         }
@@ -7992,11 +8014,26 @@ impl Tui {
         // the same conversation whenever the screen shows the lead (the
         // ordinary case), and copying them apart meant copying the same
         // megabytes twice on every question.
+        // The batch case is the cheap one to rule out: `batch_for` reads the
+        // screen's facts. `call_asking` walks the whole log, so it is computed
+        // only once a question was actually found — computing it here as well
+        // made every non-batch question (an approval, an ordinary question) scan
+        // the log twice, and the log is the thing this whole change is about
+        // not reading twice.
+        // One look, both halves: the question is read from the screen's facts
+        // and the call from the lead's, and both are read **under one lock**.
+        // Two looks took the lock twice and each threw half away — and the log
+        // is the thing this whole change is about not reading twice.
+        //
+        // `call_asking` walks the whole log, so it is computed only once a
+        // question was actually found — computing it alongside the question
+        // made every approval and every ordinary question scan the log twice.
         let (questions, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::batch_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+            let questions = crate::ask::batch_for(kind, &payload, screen);
+            let call = questions
+                .as_ref()
+                .and_then(|_| crate::ask::call_asking(kind, &payload, root));
+            (questions, call)
         });
         if let Some(questions) = questions {
             // Put together, answered together: one panel with a page per
@@ -8020,11 +8057,14 @@ impl Tui {
             return;
         }
         // Borrowed, not copied: see the batch path above.
+        //
+        // One look, both halves — see the batch path for why.
         let (asked, call) = self.client.with_screen_and_root_events(|screen, root| {
-            (
-                crate::ask::question_for(kind, &payload, screen),
-                crate::ask::call_asking(kind, &payload, root),
-            )
+            let asked = crate::ask::question_for(kind, &payload, screen);
+            let call = asked
+                .as_ref()
+                .and_then(|_| crate::ask::call_asking(kind, &payload, root));
+            (asked, call)
         });
         let Some(asked) = asked else {
             // Nothing this screen knows how to put to a person: refused, never
@@ -9400,19 +9440,14 @@ impl Tui {
             }
             _ => {}
         }
-        // A guess at what to say next is put away by any gesture on the field
-        // other than the two that take it (→ and Tab, handled where they land).
-        // It is drawn on the field's own line, in its own place, so a guess that
-        // outlived a Backspace or a ← read as words already accepted — words no
-        // key could delete, because they were never text. The reference front
-        // end drops it on every key but the one that takes it; so does this.
-        // Esc spends itself on this, the way it does on a selection — but only on
-        // a guess that is on screen with nothing running. A guess is drawn only
-        // on an idle, empty field (`modules::input::suggested`), and one can be
-        // held unseen while something runs (a member's turn on screen, a turn
-        // that started without a submit and has not said so yet): an Esc there
-        // is a stop, and it must not be spent putting away what nobody can see.
-        if m.suggestion.is_some() && dismisses_suggestion(&action) {
+        // The renderer hides the suggestion while a draft is present. Editing
+        // that draft leaves the suggestion available when the field is empty again.
+        // Escape discards it even while hidden, but consumes the key only when
+        // it was visible and there is no turn to stop.
+        if m.suggestion.is_some()
+            && (matches!(action, Action::Escape)
+                || (m.input.is_empty() && dismisses_suggestion(&action)))
+        {
             let shown = m.input.is_empty()
                 && m.secret.is_none()
                 && m.activity == crate::moment::Activity::Idle
@@ -9451,7 +9486,6 @@ impl Tui {
                     m.input.replace_range(at - 1..at, "\n");
                     m.caret = at;
                     m.history_at = None;
-                    m.suggestion = None;
                     drop(m);
                     self.refresh_menu();
                     return false;
@@ -10125,11 +10159,14 @@ impl Tui {
             // painted. Anywhere else — the prompt, the status line, a gap — is
             // not an error, it is simply not a fold.
             Action::ClickAt(x, y) => {
-                // The badge sits on top of a row of the stream, and the thing
-                // on top is the thing that was clicked.
+                // The badge gets its click before the input rule can move the caret.
                 if self.host.jump_at(x, y) {
                     m.scroll = crate::moment::ScrollPos::BOTTOM;
                     return false;
+                }
+                if self.host.reasoning_toggle_at(x, y) {
+                    drop(m);
+                    return self.act(Action::ToggleFold("reasoning"), client);
                 }
                 if let Some(id) = self.host.prompt_header_at(x, y) {
                     if let Some(scroll) = self.host.prompt_scroll(id, &m) {
@@ -12610,17 +12647,12 @@ fn pages_the_conversation(press: crate::surface::KeyPress) -> bool {
     press.mods == Mods::NONE && matches!(press.key, Key::PageUp | Key::PageDown)
 }
 
-/// Whether this action puts a pending guess away: every gesture on the field
-/// but the ones that take it. → takes it (`accept_ghost`), Tab takes it
-/// (`complete_with_tab`), and a submit clears it on its own — what is left here is
-/// editing, moving the caret, and Esc. Scrolling, selecting and folding are
-/// about the conversation, not the field, and leave it where it is.
+/// Editing gestures that dismiss a suggestion when the field is already empty.
+/// Inserting text creates a draft and hides the suggestion through rendering.
 fn dismisses_suggestion(action: &Action) -> bool {
     matches!(
         action,
-        Action::Insert(_)
-            | Action::Paste(_)
-            | Action::Backspace
+        Action::Backspace
             | Action::DeleteForward
             | Action::DeleteWord
             | Action::DeleteToStart
@@ -12631,8 +12663,6 @@ fn dismisses_suggestion(action: &Action) -> bool {
             | Action::CaretEnd
             | Action::CaretUp
             | Action::CaretDown
-            | Action::Newline
-            | Action::Escape
     )
 }
 
@@ -13720,6 +13750,43 @@ mod suggestion_tests {
             viewing: session.into(),
             ..Moment::default()
         })
+    }
+
+    #[test]
+    fn a_guess_returns_when_the_draft_is_erased() {
+        use crate::keymap::Action;
+
+        let (host, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        host.modules
+            .add_view(std::sync::Arc::new(crate::module::Mounted::<
+                crate::modules::input::Input,
+            >::new()))
+            .unwrap();
+        let guess = "Review the login change";
+        assert!(took_suggestion(&host.moment, "", guess));
+        let composer = || {
+            host.compose((80, 24))
+                .part("input")
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| line.plain())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert!(composer().contains(guess));
+        for (edit, erase) in [
+            (Action::Insert('字'), Action::Backspace),
+            (Action::Paste("draft".into()), Action::Clear),
+        ] {
+            tui.act(edit, &tui.client);
+            assert!(!composer().contains(guess));
+
+            tui.act(erase, &tui.client);
+            assert!(host.moment.read().unwrap().input.is_empty());
+            assert!(composer().contains(guess));
+        }
     }
 
     /// A turn that stopped to wait for work it started — a member, a background
@@ -17342,6 +17409,63 @@ mod link_click_tests {
             // A page up from the second prompt shows the end of the first answer.
             tui.act(Action::Scroll(-12), &tui.client);
         }
+    }
+
+    #[test]
+    fn clicking_the_live_thinking_status_toggles_streamed_reasoning() {
+        use crate::module::Mounted;
+        use crate::modules::{live, transcript};
+        use atomcode_harness::session::SessionEvent;
+
+        let (host, tui) = assemble(Headless::new(SIZE.0, SIZE.1));
+        host.modules
+            .add_view(Arc::new(Mounted::<live::Live>::new()))
+            .unwrap();
+        host.modules
+            .add_producer(transcript::Transcript::new())
+            .unwrap();
+        host.moment.write().unwrap().activity = crate::moment::Activity::Working;
+        host.absorb(&SessionEvent::TurnStart { turn: 1 });
+        host.absorb(&SessionEvent::AssistantChunk {
+            turn: 1,
+            round: 1,
+            delta: "received thought".into(),
+            reasoning: true,
+        });
+
+        let click_status = |message| {
+            let frame = host.compose(SIZE);
+            let live = frame.part(live::ID).unwrap();
+            let row = live
+                .lines
+                .iter()
+                .position(|line| line.plain().contains(t(message).as_ref()))
+                .unwrap();
+            let text = live.lines[row].plain();
+            let shortcut = text.find("Ctrl+O").unwrap();
+            let x = live.rect.x + crate::width::str_width(&text[..shortcut]) as u16;
+            let y = live.rect.y + row as u16;
+            assert!(!host.reasoning_toggle_at(live.rect.right() - 1, y));
+            assert!(host.reasoning_toggle_at(x, y));
+            tui.act(Action::ClickAt(x, y), &tui.client);
+        };
+        let thought_is_visible = || {
+            host.compose(SIZE)
+                .rows()
+                .iter()
+                .any(|row| row.contains("received thought"))
+        };
+        assert!(!thought_is_visible());
+        click_status(Msg::LiveThinkingReceiving);
+        assert!(thought_is_visible());
+        click_status(Msg::LiveThinkingExpanded);
+        assert!(!thought_is_visible());
+
+        let narrow = host.compose((15, SIZE.1));
+        let live = narrow.part(live::ID).unwrap();
+        assert!(
+            (live.rect.y..live.rect.bottom()).all(|y| !host.reasoning_toggle_at(live.rect.x, y))
+        );
     }
 
     /// Every cell the painted frame draws `url` on, top to bottom.

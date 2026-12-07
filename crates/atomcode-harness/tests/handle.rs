@@ -324,8 +324,33 @@ async fn tool_calls_arrive_started_then_resulted() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_round_of_several_calls_is_one_batch() {
+    use atomcode_harness::events::{ToolExec, ToolsExecute};
+    use atomcode_harness::session::SessionEvent;
+
+    #[derive(Default)]
+    struct HoldFirst(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl atomcode_plexus::Waterfall<ToolsExecute> for HoldFirst {
+        async fn handle(
+            &self,
+            exec: &mut ToolExec,
+            _next: atomcode_plexus::Next<'_, ToolsExecute>,
+        ) -> atomcode_kernel::tool::ToolResult {
+            if exec.call.arguments.contains("a.txt") {
+                self.0.notified().await;
+            }
+            atomcode_kernel::tool::ToolResult {
+                call_id: exec.call.id.clone(),
+                content: exec.call.arguments.clone(),
+                is_error: false,
+                images: Vec::new(),
+            }
+        }
+    }
+
     let dir = scratch("batch");
     std::fs::write(dir.join("a.txt"), "alpha").unwrap();
     std::fs::write(dir.join("b.txt"), "beta").unwrap();
@@ -337,7 +362,16 @@ async fn a_round_of_several_calls_is_one_batch() {
            { text = "Done." }"#,
     );
     let app = start(tree(&dir, &script, &[])).await;
+    let hold = std::sync::Arc::new(HoldFirst::default());
+    let _listener = app
+        .context()
+        .on_waterfall::<ToolsExecute>(hold.clone(), false);
     let mut handle = handle_of(&app);
+    let (session, log) = only_session(&app);
+    handle
+        .commands
+        .send(AgentCommand::Subscribe { session, from: 0 })
+        .unwrap();
 
     handle
         .commands
@@ -346,7 +380,23 @@ async fn a_round_of_several_calls_is_one_batch() {
             images: Vec::new(),
         })
         .unwrap();
-    let events = drain_turn(&mut handle).await;
+    let mut events = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut events = Vec::new();
+        loop {
+            let event = handle.events.recv().await.expect("event stream is open");
+            let finished = matches!(&event, AgentEvent::Fact(fact) if
+                matches!(fact.event, SessionEvent::ToolExecutionFinished { .. }));
+            assert!(!matches!(&event, AgentEvent::ToolResult { .. }));
+            events.push(event);
+            if finished {
+                break events;
+            }
+        }
+    })
+    .await
+    .expect("the second call finishes while the first is still held");
+    hold.0.notify_one();
+    events.extend(drain_turn(&mut handle).await);
     let seen = names(&events);
 
     let opened = events.iter().find_map(|e| match e {
@@ -376,6 +426,25 @@ async fn a_round_of_several_calls_is_one_batch() {
         Some((batch_id, 2, 2)),
         "the batch closes with the tally it opened for: {seen:?}"
     );
+    let mut finished = Vec::new();
+    let mut recorded = Vec::new();
+    for event in &events {
+        if let AgentEvent::Fact(fact) = event {
+            match &fact.event {
+                SessionEvent::ToolExecutionFinished { call_id, .. } => {
+                    assert!(recorded.is_empty());
+                    finished.push(call_id);
+                }
+                SessionEvent::ToolResultLogged { call_id, .. } => recorded.push(call_id),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(finished.len(), 2);
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(finished, [&calls[1].id, &calls[0].id]);
+    assert_eq!(recorded, [&calls[0].id, &calls[1].id]);
+    assert!(log.events().iter().all(|fact| !fact.event.is_transient()));
 }
 
 // ---- approval: the round-trip a driver has to answer --------------------

@@ -4914,6 +4914,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let error = ctx
@@ -4961,6 +4962,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let seen = std::sync::atomic::AtomicU32::new(0);

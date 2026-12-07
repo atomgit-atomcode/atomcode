@@ -22,7 +22,9 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod sessions_cmd;
 mod skill_cmd;
+mod status_cmd;
 mod telemetry_cmd;
 mod vision;
 use atomcode::uninstall;
@@ -50,6 +52,7 @@ use atomcode_capabilities::mcp::{
     merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
     McpTokenStore, McpTransportConfig,
 };
+use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
 
 use atomcode_auth as auth;
@@ -356,7 +359,7 @@ fn close_thinking_chunk(out: &mut String, open: &mut bool) {
 /// `Cli` so `clap::Parser` accepts it without erroring after the early
 /// scan.
 fn is_dev_mode() -> bool {
-    std::env::args().skip(1).any(|a| a == "--dev")
+    std::env::args_os().skip(1).any(|a| a == "--dev")
 }
 
 /// True when the currently-running binary's filename ends in `.bak`.
@@ -383,16 +386,14 @@ fn is_running_as_backup() -> bool {
 /// This runs BEFORE clap parses the arguments, so that the i18n locale
 /// can be set in time for clap to render localised --help text.
 fn scan_argv_for_lang() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1; // skip program name
-    while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            return args.next().and_then(|value| value.into_string().ok());
         }
-        if let Some(val) = args[i].strip_prefix("--lang=") {
+        if let Some(val) = arg.to_str().and_then(|value| value.strip_prefix("--lang=")) {
             return Some(val.to_string());
         }
-        i += 1;
     }
     None
 }
@@ -471,6 +472,7 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("prompt_file", |a| {
             a.help(t(Msg::CliHelpPromptFile).into_owned())
         })
+        .mut_arg("images", |a| a.help(t(Msg::CliHelpImage).into_owned()))
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
         .mut_arg("no_telemetry", |a| {
@@ -676,6 +678,15 @@ struct Cli {
     )]
     prompt_file: Option<std::path::PathBuf>,
 
+    /// Attach a local image to a headless prompt (repeatable).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
+        requires = "headless_input"
+    )]
+    images: Vec<PathBuf>,
+
     /// Run without creating, resuming, or writing session state (headless only).
     #[arg(long, requires = "headless_input", conflicts_with = "continue_last")]
     ephemeral: bool,
@@ -812,7 +823,14 @@ enum Commands {
     /// Logout from AtomCode
     Logout,
     /// Show current login status
-    Status,
+    Status {
+        /// Print a versioned JSON document with login and CodingPlan status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect locally saved sessions.
+    #[command(subcommand)]
+    Sessions(sessions_cmd::SessionsCli),
     /// Resume a session by id or name (launches the TUI on it). With no
     /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
     /// headless instead. Mirrors `--resume`; the exit hint prints this form.
@@ -1297,18 +1315,100 @@ fn main() {
     }
 }
 
+/// What this invocation is here to do, from the worker count's point of view.
+///
+/// The command line is **parsed** here rather than read as text: only the
+/// parser knows which argument is a subcommand and which is an option's value
+/// (`--resume daemon` names a session, it is not the server). The parse is the
+/// same one the run path makes a moment later; it is cheap next to the
+/// process-table probe it lets us skip.
+///
+/// The match in [`workload_of`] is exhaustive on purpose: a new subcommand does
+/// not compile until someone says whether it runs an agent, so "a local command
+/// quietly became an agent" cannot happen by omission — that direction would
+/// hand an agent every core instead of its share.
+fn workload() -> atomcode::worker_threads::Workload {
+    // The detached upgrade-prep child (see `spawn_detached_upgrade_prep`) is
+    // handed no arguments — it runs this same binary with only the marker
+    // variable set — so its command line is the bare launch, which by itself
+    // says "the screen". It downloads one release and exits; no agent.
+    if std::env::var(INTERNAL_PREPARE_UPGRADE_ENV).is_ok() {
+        return atomcode::worker_threads::Workload::Local;
+    }
+    match Cli::try_parse() {
+        Ok(cli) => workload_of(cli.command.as_ref()),
+        // `--help` and `--version` answer and exit. Any other parse failure is
+        // reported by the run path a moment later, in the localised parser —
+        // and it exits there without running an agent either.
+        Err(_) => atomcode::worker_threads::Workload::Local,
+    }
+}
+
+/// Which of the three kinds of invocation this is.
+///
+/// Errs towards `Agent`: that keeps the probe and the share, which is what the
+/// program had before this distinction existed. The other direction — calling an
+/// agent a local command — would give it every core and oversubscribe the
+/// machine, which is the problem this module exists to fix.
+fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload {
+    use atomcode::worker_threads::Workload;
+    match command {
+        // The servers answer clients for as long as those stay connected, and
+        // may be doing work on everyone's behalf, so they keep the machine.
+        Some(Commands::Daemon { .. } | Commands::Webui { .. } | Commands::Acp) => Workload::Server,
+        // No subcommand is the screen (or a headless `-p` run). These drive an
+        // agent from the command line: a resumed session, the login flow that
+        // then opens the screen, and the one-shot review.
+        None
+        | Some(
+            Commands::Resume { .. } | Commands::Login | Commands::Codingplan | Commands::Review(_),
+        ) => Workload::Agent,
+        // A scheduled task is an agent run — the store carries the prompt and
+        // the lease; it is the same turn, reached from the scheduler.
+        Some(Commands::Schedule(schedule_cmd::ScheduleCli::Run { .. })) => Workload::Agent,
+        // What is left reads or writes local state and exits: it configures a
+        // tool, prints a report, installs a plugin, swaps the binary. None of
+        // them runs a turn, so none of them needs a share of the cores.
+        Some(
+            Commands::Import { .. }
+            | Commands::Browser(_)
+            | Commands::Cloud(_)
+            | Commands::Grape(_)
+            | Commands::GitAuth(_)
+            | Commands::Logout
+            | Commands::Status { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Rollback
+            | Commands::Mcp(_)
+            | Commands::Lsp(_)
+            | Commands::Telemetry { .. }
+            | Commands::Plugin(_)
+            | Commands::Uninstall { .. }
+            | Commands::Setup { .. }
+            | Commands::Hooks(_)
+            | Commands::Completion(_)
+            | Commands::Askpass { .. }
+            | Commands::Skill(_)
+            | Commands::Schedule(_)
+            | Commands::Sessions(_)
+            | Commands::AcpLogin,
+        ) => Workload::Local,
+    }
+}
+
 fn real_main(process_start: std::time::Instant) {
     // The worker count is shared out among the instances running on this
     // machine: one instance still gets every core (nothing changes for the
     // common case), several instances each take their share, so the total is
-    // still one worker per core instead of one per core *per instance*.
+    // one worker per core instead of one per core *per instance* — as long as
+    // they were all running when each of them started.
     // See `atomcode::worker_threads` for why, and for the override.
-    let plan = atomcode::worker_threads::plan();
-    tracing::debug!(
-        workers = plan.workers,
-        reason = ?plan.reason,
-        "tokio worker count"
-    );
+    //
+    // The count has to be known here — the runtime is built around it. The
+    // line saying so is written later, once the log subscriber exists: said
+    // here it would go to a dispatcher that is still a no-op, and at `debug`
+    // it would not have been written down either.
+    let plan = atomcode::worker_threads::plan(workload());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(plan.workers)
@@ -1317,7 +1417,7 @@ fn real_main(process_start: std::time::Instant) {
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start));
+    rt.block_on(async_main(process_start, plan));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1447,7 +1547,10 @@ async fn load_saved_git_auth() -> Result<()> {
     Ok(())
 }
 
-async fn async_main(process_start: std::time::Instant) {
+async fn async_main(
+    process_start: std::time::Instant,
+    worker_plan: atomcode::worker_threads::WorkerPlan,
+) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
     }
@@ -1456,9 +1559,18 @@ async fn async_main(process_start: std::time::Instant) {
     // must not create a product tree. Parse the full CLI, not an argv substring
     // that could also be a prompt or an option value.
     if let Ok(cli) = Cli::try_parse() {
+        if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
+            eprintln!("AtomCode error: --image applies to the main headless coding agent");
+            std::process::exit(2);
+        }
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
+                command,
+                atomcode_coding::config::product_dirs_from_env().user(),
+            )),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -1482,6 +1594,15 @@ async fn async_main(process_start: std::time::Instant) {
         running_version = VERSION,
         process_id = std::process::id(),
         "running atomcode build"
+    );
+    // Why this many workers — said here, where the log subscriber exists and
+    // the level reaches the file. Said earlier it would have gone to a
+    // dispatcher that was still a no-op, and at `debug` it would not have been
+    // written down at all: so "why is this only using 3 cores" had no answer.
+    tracing::info!(
+        workers = worker_plan.workers,
+        reason = ?worker_plan.reason,
+        "tokio worker count"
     );
     warn_console_encoding();
     // Detached upgrade-prep worker mode. The parent atomcode spawns a
@@ -1709,8 +1830,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // Build the clap Command with i18n-injected about/help text, then parse.
     // Check if --help or -h was requested by scanning argv.
     // If so, render the i18n-localised help via our custom Command and exit.
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
         // --help renders BEFORE the authoritative Config load, so settle the
         // brand from the pre-scan (default config path + env) just for this
         // branch. The normal launch path does NOT call set_brand here — it
@@ -1728,6 +1851,18 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
 
     // No --help was passed. Parse normally to get the Cli struct.
     let cli = Cli::parse();
+    // Headless startup can fail before the runtime is built. Keep its output
+    // free of terminal restore escapes on those paths too.
+    HEADLESS_MODE.store(
+        cli.prompt.is_some() || cli.prompt_file.is_some(),
+        Ordering::Relaxed,
+    );
+    let images = cli
+        .images
+        .iter()
+        .map(|path| vision::load_headless_image(path))
+        .collect::<Result<Vec<_>>>()?;
+
     if matches!(&cli.command, Some(Commands::AcpLogin)) {
         HEADLESS_MODE.store(true, Ordering::Relaxed);
         if !atomcode_auth::gateway_crypto::signer_available() {
@@ -1782,13 +1917,6 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             .ok_or_else(|| anyhow::anyhow!("schedule store has no product directory"))?;
         std::env::set_var("ATOMCODE_HOME", home);
     }
-    // Configuration errors happen before run_headless; keep its stdout free
-    // of terminal restore escapes even when startup fails early.
-    HEADLESS_MODE.store(
-        cli.prompt.is_some() || cli.prompt_file.is_some(),
-        Ordering::Relaxed,
-    );
-
     // Scheduled execution owns its configuration error boundary: admit a run
     // first so malformed config/provider startup failures receive a terminal
     // fact instead of exiting in the generic CLI bootstrap without history.
@@ -2440,8 +2568,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         }
     }
 
-    // Default: start TUI
-
+    // Launch the main coding agent (TUI or headless).
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     // Whether someone used this machine before — asked before anything below can
     // seed or write a configuration. A fresh install is not told what changed
@@ -2887,7 +3014,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let result = match run_native_headless(
                 notifications_cfg,
                 engine_runtime,
-                prompt,
+                UserInput {
+                    text: prompt,
+                    images,
+                },
                 runtime_cfg.provider_name.clone(),
                 runtime_cfg.model.clone(),
                 verbose,
@@ -3685,7 +3815,7 @@ fn write_headless_json_event(event: &headless_json::HeadlessEvent) -> io::Result
 pub(crate) async fn run_native_headless(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: String,
+    input: UserInput,
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3699,7 +3829,7 @@ pub(crate) async fn run_native_headless(
     let (code, text, _diagnostic) = run_native_headless_detailed(
         notifications_cfg,
         runtime,
-        (prompt, None),
+        (input, None),
         provider_name,
         model_name,
         verbose,
@@ -3717,7 +3847,7 @@ pub(crate) async fn run_native_headless(
 pub(crate) async fn run_native_headless_detailed(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: (String, Option<String>),
+    (input, context): (UserInput, Option<String>),
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3729,7 +3859,7 @@ pub(crate) async fn run_native_headless_detailed(
     strict_unattended: bool,
 ) -> Result<(i32, Option<String>, Option<String>)> {
     use atomcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
-    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion, UserInput};
+    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion};
     use atomcode_kernel::event::{AgentEvent as KernelEvent, StopReason};
 
     HEADLESS_MODE.store(true, Ordering::Relaxed);
@@ -3788,10 +3918,7 @@ pub(crate) async fn run_native_headless_detailed(
         return Err(anyhow::Error::new(error));
     }
     let started = std::time::Instant::now();
-    if let Err(error) = handle
-        .submit_with_context(UserInput::from(prompt.0), prompt.1)
-        .await
-    {
+    if let Err(error) = handle.submit_with_context(input, context).await {
         if jsonl {
             let message = error.to_string();
             write_headless_json_event(&headless_json::HeadlessEvent::Error {
@@ -4390,7 +4517,9 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
-        Commands::Status => {
+        Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
+        Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
+        Commands::Status { json: false } => {
             if let Some(auth) =
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             {
@@ -5622,6 +5751,155 @@ fn install_panic_hook(telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>) 
 
 #[cfg(test)]
 mod tests {
+    /// The option table in `worker_threads` is in step with the real parser.
+    ///
+    /// An option added to the parser and forgotten in the table would let its
+    /// value be read as the subcommand: `atomcode --resume daemon` would be
+    /// taken for the server, and the terminal would keep the whole machine
+    /// instead of its share. The table is a hand-written copy of what clap
+    /// knows, so this is what keeps the copy honest.
+    #[test]
+    fn the_worker_option_table_matches_the_parser() {
+        use clap::CommandFactory;
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen = 0usize;
+        for argument in command.get_arguments() {
+            // Whether it takes a value is asked of the **action**: an argument
+            // that takes one is a `Set`, a flag is `SetTrue`/`Count`/`Help`.
+            // Asking `get_num_args()` instead would answer `None` for every
+            // derive-generated argument — the guard would then find nothing to
+            // check and pass without looking at anything.
+            if !argument.get_action().takes_values() {
+                continue;
+            }
+            seen += 1;
+            // **Every** option that takes a value needs an entry: clap accepts
+            // both `--opt value` and `--opt=value`, and only the separated form
+            // can be mistaken for the subcommand. So an option missing from the
+            // table is a gap — not a proxy to be excused.
+            //
+            // The table spells options the way a person types them (`--resume`,
+            // `-p`); clap names them without the dashes. Both sides are put in
+            // the same shape before they are compared.
+            let long = argument.get_long().map(|long| format!("--{long}"));
+            let short = argument.get_short().map(|short| format!("-{short}"));
+            let named = long
+                .as_ref()
+                .is_none_or(|long| listed.contains(&long.as_str()))
+                && short
+                    .as_ref()
+                    .is_none_or(|short| listed.contains(&short.as_str()));
+            if !named {
+                missing.push(long.unwrap_or_else(|| short.unwrap_or_default()));
+            }
+        }
+        assert!(
+            seen > 0,
+            "the guard must look at the options that take values, not at none of them"
+        );
+        assert!(
+            missing.is_empty(),
+            "these options take a value but are not in the table: {missing:?}"
+        );
+    }
+
+    /// The option table has no **stale** entries.
+    ///
+    /// The other guard catches an option the parser has and the table does not.
+    /// This one catches the opposite: an entry left in the table after the
+    /// option was renamed or removed. A stale entry is harmless to the parser
+    /// but lies to the reader — it says an option whose value is not there any
+    /// more can be mistaken for the subcommand.
+    #[test]
+    fn the_worker_option_table_has_no_stale_entries() {
+        use clap::CommandFactory;
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        // Every option the parser knows, in the shape the table spells them.
+        let mut known: Vec<String> = Vec::new();
+        for argument in command.get_arguments() {
+            if let Some(long) = argument.get_long() {
+                known.push(format!("--{long}"));
+            }
+            if let Some(short) = argument.get_short() {
+                known.push(format!("-{short}"));
+            }
+        }
+        let stale: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|option| !known.iter().any(|known| known == option))
+            .collect();
+        assert!(
+            !known.is_empty(),
+            "the guard must know the parser's options, not none of them"
+        );
+        assert!(
+            stale.is_empty(),
+            "these entries are in the table but not in the parser: {stale:?}"
+        );
+    }
+
+    /// What each subcommand is, for the worker count.
+    ///
+    /// The classification decides two things at once — whether the cores are
+    /// shared, and whether the process table is read at all — and the two ways
+    /// of being wrong are not symmetric. Calling a local command an agent costs
+    /// a probe and a share it cannot use. Calling an agent command local gives
+    /// it the floor instead of its share: it still runs, on two threads, and
+    /// nothing tells anyone why. So the commands that look local but run an
+    /// agent are pinned here, through the real parser.
+    #[test]
+    fn only_a_command_that_runs_no_agent_is_a_local_command() {
+        use super::workload_of;
+        use atomcode::worker_threads::Workload;
+        let workload = |args: &[&str]| {
+            use clap::Parser;
+            let parsed =
+                super::Cli::try_parse_from(std::iter::once("atomcode").chain(args.iter().copied()))
+                    .unwrap_or_else(|error| panic!("{args:?} must parse: {error}"));
+            workload_of(parsed.command.as_ref())
+        };
+        // A scheduled task is one turn, reached from the scheduler instead of
+        // from the keyboard.
+        assert_eq!(workload(&["schedule", "run", "task-1"]), Workload::Agent);
+        assert_eq!(workload(&["schedule", "list"]), Workload::Local);
+        // The one-shot review drives an agent, and `login` ends by opening the
+        // screen.
+        assert_eq!(workload(&["review"]), Workload::Agent);
+        assert_eq!(workload(&["login"]), Workload::Agent);
+        // A resumed session is a turn too — including one *named* like a local
+        // command, and one whose prompt reads like a subcommand.
+        assert_eq!(workload(&["resume", "status"]), Workload::Agent);
+        assert_eq!(workload(&["--resume", "daemon"]), Workload::Agent);
+        assert_eq!(workload(&["-p", "webui"]), Workload::Agent);
+        // The screen, and the three servers.
+        assert_eq!(workload(&[]), Workload::Agent);
+        assert_eq!(workload(&["daemon"]), Workload::Server);
+        assert_eq!(workload(&["webui"]), Workload::Server);
+        assert_eq!(workload(&["acp"]), Workload::Server);
+        // These answer and exit without a turn.
+        for local in [
+            &["status"][..],
+            &["logout"][..],
+            &["browser", "status"][..],
+            &["git-auth", "status"][..],
+            &["telemetry", "status"][..],
+            &["hooks", "list"][..],
+            &["import"][..],
+            &["upgrade"][..],
+            &["rollback"][..],
+        ] {
+            assert_eq!(
+                workload(local),
+                Workload::Local,
+                "{local:?} runs no agent, so it takes no share"
+            );
+        }
+    }
+
     #[test]
     fn no_review_is_available_without_disabling_tools_or_interactivity() {
         use clap::Parser;

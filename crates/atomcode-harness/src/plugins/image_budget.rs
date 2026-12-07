@@ -1,4 +1,4 @@
-//! `image-budget` — how many image bytes one model request may carry.
+//! `image-budget` — how many images, and image bytes, one model request may carry.
 //!
 //! An image a tool returned (`read_file` on a `.png`) stays in the session log,
 //! and the log is what every request is projected from: so every later request
@@ -29,6 +29,20 @@
 //! once more without them. Nothing is remembered about a refusal: which picture
 //! it was is not said, and another model may take it.
 //!
+//! And a deployment can cap how *many* pictures one request carries: vLLM
+//! started with `--limit-mm-per-prompt image=1` answers `400 … At most 1
+//! image(s) may be provided in one prompt`. The first picture of a session
+//! goes through; the second turn sends it again beside the new one, and from
+//! then on every request — text alone included — carries two and is refused.
+//! So a count refusal is sent once more with only the newest pictures, as
+//! many as the provider said it takes (one when it did not say), and that
+//! number is remembered for the model for as long as this process runs: it is
+//! the deployment's own figure, not a guess about which picture was at fault,
+//! and without it every later request would be refused once before it went
+//! through. opencode and codex bound no count; oh-my-pi and deepseek-harness
+//! bound a configured one and give up on a refusal — but the person meeting
+//! this limit is the one who did not know to configure it.
+//!
 //! All of it is judged where the request is sent ([`finalize`], called by the
 //! agent loop on a copy of the final messages), not here: a row nearer the
 //! provider may rebuild the request from the log — compaction does — and would
@@ -51,6 +65,10 @@ use crate::events::{AgentRequest, ImageLimits, ModelRequest, ModelResponse, Requ
 /// What stands where a picture was left out.
 pub const IMAGE_LEFT_OUT: &str = "[an earlier image was left out of this request to keep it \
 under the size limit — read the file again if you need to see it]";
+
+/// What stands where a picture was left out for the provider's picture count.
+pub const IMAGE_OVER_COUNT: &str = "[an earlier image was left out of this request: the model \
+service takes only so many images per request — read the file again if you need to see it]";
 
 /// What stands where a picture the provider cannot take was left out.
 pub const IMAGE_REFUSED: &str = "[an image was left out of this request: it is damaged or in \
@@ -110,6 +128,38 @@ pub fn keep_within(messages: &mut Vec<Message>, budget: usize) -> usize {
         message.images.drain(..dropped);
         to_drop -= dropped;
         notes.push((index, counted(IMAGE_LEFT_OUT, dropped)));
+    }
+    say(messages, notes);
+    left_out
+}
+
+/// Leave the oldest images out of `messages` until at most `max` are left,
+/// newest kept. Returns how many were left out.
+///
+/// In [`STEP`]s like [`keep_within`], but never a step larger than `max`: a
+/// whole step past a cap of one would take the newest picture too — the one
+/// the person just sent. With the step no larger than the cap, at least one
+/// picture is always kept.
+pub fn keep_newest(messages: &mut Vec<Message>, max: usize) -> usize {
+    let total: usize = messages.iter().map(|m| m.images.len()).sum();
+    if total <= max {
+        return 0;
+    }
+    let step = STEP.min(max).max(1);
+    let left_out = (total - max).div_ceil(step).saturating_mul(step).min(total);
+    let mut to_drop = left_out;
+    let mut notes = Vec::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        if to_drop == 0 {
+            break;
+        }
+        if message.images.is_empty() {
+            continue;
+        }
+        let dropped = to_drop.min(message.images.len());
+        message.images.drain(..dropped);
+        to_drop -= dropped;
+        notes.push((index, counted(IMAGE_OVER_COUNT, dropped)));
     }
     say(messages, notes);
     left_out
@@ -188,6 +238,106 @@ fn refused_image(error: &RequestError) -> bool {
         ]
         .iter()
         .any(|word| text.contains(word))
+}
+
+/// A request the provider refused for how many pictures it carried, before any
+/// reply began: `Some(limit)`, with the count it said it takes when it said one.
+///
+/// Read from the words, which differ by server — vLLM's `At most 1 image(s) may
+/// be provided in one prompt`, `too many images`, `maximum of 5 images`, `image
+/// count exceeds the limit of 20`. Only a count: `image must be at most 5 MB` is
+/// about size, and the number has to stand before `image` to be one.
+fn image_count_limit(error: &RequestError) -> Option<Option<usize>> {
+    if !nothing_said(error) || error.context_overflow {
+        return None;
+    }
+    if !matches!(error.http_status, None | Some(400) | Some(413) | Some(422)) {
+        return None;
+    }
+    let text = error.message.to_ascii_lowercase();
+    if let Some(limit) = count_before_image(&text) {
+        return Some(Some(limit));
+    }
+    let named = [
+        "too many images",
+        "image count",
+        "number of images",
+        "images count",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase));
+    named.then(|| count_after_limit(&text))
+}
+
+/// `N` in "at most N image", "maximum of N images", "limit of N images",
+/// "up to N images", "max N images".
+fn count_before_image(text: &str) -> Option<usize> {
+    const BOUNDS: [&str; 6] = [
+        "at most",
+        "maximum of",
+        "maximum",
+        "limit of",
+        "up to",
+        "max",
+    ];
+    text.match_indices("image").find_map(|(at, _)| {
+        // The word itself — `image`, `images`, `image(s)` — not `image_url`.
+        let after = &text[at + "image".len()..];
+        let after = after
+            .strip_prefix("(s)")
+            .or_else(|| after.strip_prefix('s'))
+            .unwrap_or(after);
+        if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        let before = text[..at].trim_end();
+        let digits = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 {
+            return None;
+        }
+        let (words, number) = before.split_at(before.len() - digits);
+        let words = words.trim_end();
+        BOUNDS
+            .iter()
+            .any(|bound| words.ends_with(bound))
+            .then(|| number.parse().ok())
+            .flatten()
+    })
+}
+
+/// The first number after a word that bounds it: "too many images: maximum
+/// 100", "image count exceeds the limit of 20", "max is 500".
+fn count_after_limit(text: &str) -> Option<usize> {
+    [
+        "at most", "maximum", "limit of", "limit is", "max is", "max",
+    ]
+    .iter()
+    .filter_map(|bound| {
+        let rest = &text[text.find(bound)? + bound.len()..];
+        let rest = rest.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let rest = rest.strip_prefix("of ").unwrap_or(rest);
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    })
+    .next()
+}
+
+/// The most pictures one request to each model may carry, as its provider said
+/// — for as long as this process runs. See the module docs for why a count is
+/// remembered when a refused picture is not.
+fn learned_counts() -> &'static Mutex<HashMap<String, usize>> {
+    static LEARNED: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    LEARNED.get_or_init(Default::default)
+}
+
+/// The model this request goes to, by name: the agent whose turn it is.
+/// Empty outside a turn — and then nothing is learned or applied, or a count
+/// one model said would hold for every model.
+fn model_name() -> String {
+    crate::agent::current()
+        .and_then(|ctx| ctx.service::<crate::seams::LlmSvc>())
+        .map(|provider| provider.model_name().to_string())
+        .unwrap_or_default()
 }
 
 /// Which picture this is, by its bytes.
@@ -296,6 +446,9 @@ pub fn finalize(messages: &mut Vec<Message>, limits: &mut ImageLimits) {
         if let Some(budget) = limits.max_bytes {
             keep_within(messages, budget);
         }
+        if let Some(max) = limits.max_count {
+            keep_newest(messages, max);
+        }
     }
     let sent = messages.iter().flat_map(|m| &m.images);
     limits.sent = sent.clone().count();
@@ -326,8 +479,19 @@ impl Waterfall<AgentRequest> for ImageBudget {
         // and changes only what may be done with its pictures.
         let mut halved = false;
         let mut refused = false;
+        let mut recounted = false;
+        let model = model_name();
         req.images = ImageLimits {
             max_bytes: Some(self.max_bytes),
+            max_count: (!model.is_empty())
+                .then(|| {
+                    learned_counts()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&model)
+                        .copied()
+                })
+                .flatten(),
             ..ImageLimits::default()
         };
         loop {
@@ -337,9 +501,38 @@ impl Waterfall<AgentRequest> for ImageBudget {
             req.images.sent_bytes = 0;
             let result = next.run(req).await;
             let carried = req.images.sent > 0;
+            let count_limit = match &result {
+                Err(error) if !error.policy_denied => image_count_limit(error),
+                _ => None,
+            };
             match result {
                 // A host policy refused it before any provider saw it.
                 Err(error) if error.policy_denied => return Err(error),
+                // Before the size arm: a gateway may say 413 for a count.
+                Err(_) if req.images.sent > 1 && !recounted && count_limit.is_some() => {
+                    // The newest the provider said it takes — fewer than were
+                    // sent, or the second send would be refused the same way.
+                    let limit = count_limit
+                        .flatten()
+                        .unwrap_or(1)
+                        .clamp(1, req.images.sent - 1);
+                    recounted = true;
+                    req.images.max_count = Some(limit);
+                    if !model.is_empty() {
+                        learned_counts()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(model.clone())
+                            .and_modify(|known| *known = (*known).min(limit))
+                            .or_insert(limit);
+                    }
+                    tracing::warn!(
+                        sent = req.images.sent,
+                        limit,
+                        model = %model,
+                        "the provider refused this request's image count; sending it again with the newest only"
+                    );
+                }
                 Err(error) if carried && !halved && nothing_said(&error) && too_large(&error) => {
                     // Halve what was actually sent, not just the configured
                     // ceiling: a gateway may reject a request below it already.
@@ -370,7 +563,7 @@ impl Plugin for ImageBudgetPlugin {
         "image-budget"
     }
     fn description(&self) -> &'static str {
-        "how many image bytes one model request carries; the oldest are left out first"
+        "how many images and image bytes one model request carries; the oldest are left out first"
     }
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         #[derive(Deserialize)]
@@ -493,6 +686,7 @@ mod tests {
             turn: 1,
             round: 1,
             answering_a_nudge: false,
+            empty_bad_requests: 0,
             images: Default::default(),
         }
     }
@@ -974,5 +1168,124 @@ mod tests {
         assert!(!too_large(&RequestError::message(
             "context_length_exceeded"
         )));
+    }
+
+    /// The words of the reported session: the AtomGit gateway in front of a
+    /// vLLM deployment started with one picture per prompt.
+    const ONE_PER_PROMPT: &str = "HTTP 400: [400] litellm.BadRequestError: OpenAIException - \
+        At most 1 image(s) may be provided in one prompt. (parameter=image)No fallback model \
+        group found for original model_group=Qwen4-35B-A3B.";
+
+    fn bad_request(text: &str) -> RequestError {
+        let mut error = RequestError::message(text);
+        error.http_status = Some(400);
+        error
+    }
+
+    #[test]
+    fn a_count_refusal_is_recognised_and_its_count_read() {
+        let limit = |text: &str| image_count_limit(&bad_request(text));
+        assert_eq!(limit(ONE_PER_PROMPT), Some(Some(1)));
+        assert_eq!(
+            limit("A maximum of 5 images may be provided"),
+            Some(Some(5))
+        );
+        assert_eq!(limit("too many images: maximum 100"), Some(Some(100)));
+        assert_eq!(limit("image count exceeds the limit of 20"), Some(Some(20)));
+        assert_eq!(limit("Too many images in request"), Some(None));
+        // Size, format and everything else are not a count.
+        assert_eq!(limit("image must be at most 5 MB"), None);
+        assert_eq!(limit("at most 2 image_url parts per message"), None);
+        assert_eq!(limit(REFUSED), None);
+        assert_eq!(limit("invalid tool_call_id"), None);
+        let mut overflow = bad_request(ONE_PER_PROMPT);
+        overflow.context_overflow = true;
+        assert_eq!(image_count_limit(&overflow), None);
+    }
+
+    #[test]
+    fn a_count_cap_keeps_the_newest_and_never_all_of_them_out() {
+        let mut two = vec![
+            carrying("old", vec![picture(4)]),
+            carrying("new", vec![picture(4)]),
+        ];
+        assert_eq!(
+            keep_newest(&mut two, 1),
+            1,
+            "a cap of one takes one, not a step"
+        );
+        assert!(two[0].images.is_empty());
+        assert!(two[0].text.ends_with(IMAGE_OVER_COUNT), "{}", two[0].text);
+        assert_eq!(two[1].images.len(), 1, "the newest is the one kept");
+
+        let mut seven: Vec<Message> = (0..7).map(|_| carrying("", vec![picture(4)])).collect();
+        assert_eq!(
+            keep_newest(&mut seven, 5),
+            4,
+            "a whole step, no larger than the cap"
+        );
+        assert_eq!(images_in(&seven), 3);
+
+        let mut under = vec![carrying("", vec![picture(4)])];
+        assert_eq!(keep_newest(&mut under, 1), 0);
+    }
+
+    /// The reported session: the second turn sends the first turn's picture
+    /// beside its own and is refused — and so would every request after it be.
+    /// It goes again with the newest only. (Remembering the count needs the
+    /// model's name, which only a running agent has: see the coding test
+    /// `a_deployment_that_takes_one_picture_per_prompt_does_not_end_the_session`.)
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_count_the_provider_refuses_does_not_end_the_session() {
+        fn one_per_prompt(carried: usize) -> Result<(), RequestError> {
+            if carried > 1 {
+                Err(bad_request(ONE_PER_PROMPT))
+            } else {
+                Ok(())
+            }
+        }
+        let row = row();
+        let history = vec![
+            carrying("first", vec![decodable(100)]),
+            carrying("second", vec![png(PNG)]),
+        ];
+        let sent = send(row.clone(), history.clone(), one_per_prompt).await;
+        assert!(sent.result.is_ok(), "{:?}", sent.result);
+        assert_eq!(sent.seen, [2, 1]);
+        assert!(
+            sent.last[0].text.contains(IMAGE_OVER_COUNT),
+            "{}",
+            sent.last[0].text
+        );
+        assert_eq!(
+            sent.last[1].images,
+            vec![png(PNG)],
+            "the picture just sent is seen"
+        );
+        assert_eq!(
+            sent.req.messages[0].images.len(),
+            1,
+            "the request as projected is untouched"
+        );
+
+        let sent = send(row, history, one_per_prompt).await;
+        assert!(sent.result.is_ok());
+        assert_eq!(
+            sent.seen,
+            [2, 1],
+            "with no model to hold it to, nothing is remembered"
+        );
+    }
+
+    /// One picture refused for a count of one cannot be helped by sending
+    /// fewer: the refusal goes through as it came.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_count_refusal_of_a_single_picture_is_let_through() {
+        fn refuse(_: usize) -> Result<(), RequestError> {
+            Err(bad_request(ONE_PER_PROMPT))
+        }
+        let sent = send(row(), vec![carrying("look", vec![png(PNG)])], refuse).await;
+        assert!(sent.result.is_err());
+        assert_eq!(sent.seen, [1], "not retried");
     }
 }

@@ -356,6 +356,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TranscriptShortened { count } => {
             format!("{count} tool outputs were shortened for the model; what is shown here is still the original").into()
         }
+        Msg::TranscriptWebSources => "Web sources".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("request failed: {reason} — retrying in {seconds}s ({attempt}/{max})").into()
         }
@@ -1278,11 +1279,12 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveWaitingLong => "waiting for the model · Esc to stop".into(),
         Msg::LiveThinking => "thinking".into(),
         Msg::LiveThinkingReceiving => "thinking · Ctrl+O to view".into(),
+        Msg::LiveThinkingExpanded => "thinking · Ctrl+O to hide".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("request failed · retrying in {secs}s ({attempt}/{max})").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("requesting the model again ({attempt}/{max})").into(),
         Msg::LiveWriting => "writing".into(),
         Msg::LiveSilentFor { secs } => format!("nothing new for {secs}s").into(),
-        Msg::LiveRunningTools { n } => format!("running {n} tools").into(),
+        Msg::LivePendingTools { n } => format!("{n} tools pending").into(),
         Msg::LiveElapsed { took } => format!("{took} elapsed").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
@@ -1740,6 +1742,11 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         )
         .into(),
         Msg::CompactAfterTurn => "Will compact once this turn ends".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("Reasoning effort {previous} → {effort} from the next turn").into()
+        } else {
+            format!("Reasoning effort {previous} → {effort} from the next model request").into()
+        },
         Msg::ModelNextTurn { model } => format!("{model} finishes this turn; new model applies next turn (Esc to switch now)").into(),
         Msg::RuntimeBusy => "Busy (a reply, a compaction or a rebuild is under way); try again shortly".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {

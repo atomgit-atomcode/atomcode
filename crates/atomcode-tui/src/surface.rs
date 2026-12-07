@@ -190,8 +190,14 @@ pub trait Surface: Send + Sync {
         None
     }
 
-    /// Observe input without requiring a repaint, for terminal-owned link feedback.
+    /// Observe input for surface-owned feedback.
     fn observe_input(&self, _input: &Input) {}
+
+    /// Observe input and report whether the surface needs the frame repainted.
+    fn observe_input_with_repaint(&self, input: &Input) -> bool {
+        self.observe_input(input);
+        false
+    }
 
     /// What the terminal on the other end can render.
     ///
@@ -2732,7 +2738,15 @@ impl Surface for Terminal {
         if ensure_console_utf8() {
             self.painted.forget();
         }
-        let patch = self.patch(frame);
+        let link_feedback = link_pointer::POINTER.enabled() && self.mouse();
+        let underlined = link_feedback
+            .then(|| {
+                let mut hover = self.link_hover.lock().expect("link hover poisoned");
+                hover.paint(frame);
+                hover.underline(frame)
+            })
+            .flatten();
+        let patch = self.patch(underlined.as_ref().unwrap_or(frame));
         let mut out = std::io::stdout();
         match write_frame_patch(&mut out, &patch, &self.startup) {
             Ok(Some((total, ui))) => {
@@ -2745,9 +2759,8 @@ impl Surface for Terminal {
             Err(_) => self.painted.forget(),
             Ok(None) => {}
         }
-        if link_pointer::POINTER.enabled() && self.mouse() {
-            let mut hover = self.link_hover.lock().expect("link hover poisoned");
-            hover.paint(frame);
+        if link_feedback {
+            let hover = self.link_hover.lock().expect("link hover poisoned");
             if !patch.is_empty() {
                 let _ =
                     link_pointer::POINTER.update_after_terminal_write(&mut out, hover.over_link());
@@ -2757,17 +2770,20 @@ impl Surface for Terminal {
         }
     }
     fn observe_input(&self, input: &Input) {
+        self.observe_input_with_repaint(input);
+    }
+    fn observe_input_with_repaint(&self, input: &Input) -> bool {
         if !link_pointer::POINTER.enabled() || !self.mouse() || self.showing_transcript() {
-            return;
+            return false;
         }
         if !matches!(
             input,
             Input::Mouse(..) | Input::Focus(false) | Input::Resize(..)
         ) {
-            return;
+            return false;
         }
         let mut hover = self.link_hover.lock().expect("link hover poisoned");
-        hover.observe(input);
+        let changed = hover.observe(input);
         let mut out = std::io::stdout();
         if matches!(input, Input::Focus(false) | Input::Resize(..)) {
             let _ = link_pointer::POINTER.restore(&mut out);
@@ -2776,6 +2792,7 @@ impl Surface for Terminal {
         } else {
             let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
         }
+        changed
     }
     fn caps(&self) -> crate::caps::Caps {
         self.caps

@@ -60,16 +60,16 @@ test('searchFiles URL-encodes the dir and the raw @ token, returns matches', asy
 });
 
 test('a refused live stop keeps its session scope and does not retry', async () => {
-  const requests: string[] = [];
+  const requests: unknown[] = [];
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async url => {
-    requests.push(String(url));
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url), JSON.parse(String(init?.body))]);
     return Response.json({ accepted: false });
   };
   try {
     const { postLiveStop } = await import('./api.ts');
     await assert.rejects(postLiveStop('session/A&B'), /rejected/);
-    assert.deepEqual(requests, ['/live/stop?session_id=session%2FA%26B']);
+    assert.deepEqual(requests, [['/live/stop', {session_id:'session/A&B'}]]);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1117,6 +1117,44 @@ test('live approval answers carry the one-shot request identity', async () => {
     const { postLivePermission } = await import('./api.ts');
     assert.deepEqual(await postLivePermission('allow_persist', 'mcp__s__tool', 'call-1', 'approval-1'), { accepted: false });
     assert.deepEqual(body, { decision: 'allow_persist', tool_name: 'mcp__s__tool', call_id: 'call-1', approval_id: 'approval-1' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+/// The answers name the session they are about.
+///
+/// A pending request's id is counted per runtime, so two sessions can hold the
+/// same number — an answer without the session would go to whichever session
+/// held that number first. Losing the session silently turns that into
+/// "answered the wrong session", so the pass-through is pinned here.
+test('live answers name the session they are about', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: unknown[] = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response('{"accepted":true,"released":true}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const { postLivePermission, postLiveUserInput, postLiveStop } = await import('./api.ts');
+    await postLivePermission('allow', 'mcp__s__tool', 'call-1', 'approval-1', 'session-a');
+    await postLiveUserInput({ request_id: 42, declined: false, selected: [], text: null }, 'session-a');
+    await postLiveStop('session-a');
+    assert.deepEqual(bodies[0], {
+      decision: 'allow',
+      tool_name: 'mcp__s__tool',
+      call_id: 'call-1',
+      approval_id: 'approval-1',
+      session_id: 'session-a',
+    });
+    assert.deepEqual(bodies[1], {
+      request_id: 42,
+      declined: false,
+      selected: [],
+      text: null,
+      session_id: 'session-a',
+    });
+    assert.deepEqual(bodies[2], { session_id: 'session-a' });
   } finally {
     globalThis.fetch = originalFetch;
   }

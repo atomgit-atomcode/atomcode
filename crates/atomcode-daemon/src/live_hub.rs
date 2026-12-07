@@ -41,6 +41,12 @@ impl LiveRuntimeControl for CodingRuntimeHandle {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveBinding {
+    /// The hub's own id, unique across the process.
+    ///
+    /// A binding's `id` is counted **per hub**, so two hubs both have a binding
+    /// with id 1 — it says which binding within its hub, not which hub. This one
+    /// says which hub, and it is what makes a binding findable.
+    pub hub_id: u64,
     pub id: u64,
     pub generation: u64,
     pub session_id: String,
@@ -197,6 +203,13 @@ fn approval_claim_requires_the_exact_single_use_token() {
 struct HubState {
     next_binding_id: u64,
     next_cursor: u64,
+    /// How many times this hub has moved to another session.
+    ///
+    /// The move is reported to the registry **after** this hub's lock is
+    /// released, so two moves can arrive out of order. The number says which
+    /// report is newer: the registry ignores an older one, so a late report
+    /// cannot route the session back to where it came from.
+    move_sequence: u64,
     binding: Option<BoundRuntime>,
     snapshot: Option<Arc<SessionSnapshot>>,
     mode: atomcode_coding::RuntimeMode,
@@ -294,9 +307,47 @@ fn redact_correlated_steer_images(
     }
 }
 
+/// The next hub id, unique across the process.
+///
+/// The binding's own id is per hub (each hub counts its bindings from one), so
+/// it cannot say which hub is which. This can.
+fn next_hub_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Told when this hub's binding moves to another session.
+///
+/// The registry routes by session id, so a hub that changes its binding's
+/// session id has to say so — otherwise every request addressed to the new
+/// session finds no hub, while the hub's own view of the runtime was fine.
+///
+/// Said from **inside** the hub, so every path that moves a session is
+/// covered — resume, fork, fresh, the event stream — not only the ones a
+/// caller remembered to report. Three of them were remembered and one was not,
+/// which is exactly how the gap happened.
+///
+/// The **hub's own id** travels with the report: the registry cannot look the
+/// hub up by the old session name, because by the time the report arrives that
+/// name may already point at a different hub — the report would then move the
+/// wrong hub's mapping, or find nothing and drop the move entirely.
+pub type SessionMoved = Arc<dyn Fn(u64, u64, &str, &str) + Send + Sync>;
+
 pub struct LiveViewHub {
+    /// This hub's own id, unique across the process.
+    ///
+    /// The binding's `id` is **not** unique across hubs: each hub counts its
+    /// own bindings from one, so two hubs both have a binding with id 1. A map
+    /// keyed by that would let one session's runtime overwrite another's, and
+    /// the two would be indistinguishable afterwards.
+    id: u64,
     state: Mutex<HubState>,
     events: broadcast::Sender<LiveObservation>,
+    /// Where to say that this hub moved to another session.
+    ///
+    /// `None` for a hub nobody is routing (the empty one a request about no
+    /// session gets, and the tests' own).
+    moved: Option<SessionMoved>,
 }
 
 impl Default for LiveViewHub {
@@ -321,9 +372,50 @@ impl LiveViewHub {
     pub fn new() -> Self {
         let (events, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
+            id: next_hub_id(),
             state: Mutex::new(HubState::default()),
             events,
+            moved: None,
         }
+    }
+
+    /// This hub's id, unique across the process.
+    pub fn hub_id(&self) -> u64 {
+        self.id
+    }
+
+    /// A hub that tells `moved` when its binding moves to another session.
+    ///
+    /// The registry creates its hubs this way, so a session switch is routed
+    /// correctly whichever path caused it — not only the ones a caller
+    /// remembered to report.
+    pub fn with_mover(moved: SessionMoved) -> Self {
+        let mut hub = Self::new();
+        hub.moved = Some(moved);
+        hub
+    }
+
+    /// Say that this hub moved from one session to another.
+    ///
+    /// `sequence` is the move number, claimed **while the hub's lock was held**
+    /// by the change that caused the move — not here. Two moves can be
+    /// reported out of order (the report happens after the lock is released),
+    /// and only a number taken at the moment of the change says which is newer.
+    /// A number claimed here would be taken *after* the release, so a later
+    /// move could claim a smaller number and look older than it is.
+    fn notify_moved(&self, sequence: u64, previous: &str, session: &str) {
+        if let Some(moved) = &self.moved {
+            moved(self.id, sequence, previous, session);
+        }
+    }
+
+    /// Claim the next move number for this hub.
+    ///
+    /// Called with the hub's lock held, so the number is claimed in the same
+    /// critical section as the change that caused the move.
+    fn claim_move_sequence(state: &mut HubState) -> u64 {
+        state.move_sequence += 1;
+        state.move_sequence
     }
 
     #[cfg(test)]
@@ -501,6 +593,12 @@ impl LiveViewHub {
         next.next_binding_id = state.next_binding_id + 1;
         if let Some(bound) = next.binding.as_mut() {
             bound.identity.id = next.next_binding_id;
+            // The binding now belongs to **this** hub, not to the staging one it
+            // was built in: the staging hub is dropped, and the binding's
+            // `hub_id` is what says which hub owns it — so a binding left
+            // pointing at the staging hub would be unfindable, and a lookup by
+            // it would find no hub at all.
+            bound.identity.hub_id = self.id;
         }
         for event in &mut next.replay {
             event.cursor += state.next_cursor;
@@ -518,6 +616,26 @@ impl LiveViewHub {
             .expect("staged binding")
             .identity
             .clone();
+        // The session this hub spoke for before the view was replaced. The
+        // registry routes by session id, so it has to be told where the hub
+        // went — reported from inside the hub, so a caller cannot forget.
+        //
+        // Read from **this hub's own binding**, not from the caller's
+        // `expected`: the caller may be holding a binding that has since
+        // moved to another session, and the hub's binding is the one that says
+        // which session this hub actually speaks for.
+        let previous_session = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
+        // The move number is claimed **here**, in the same critical section as
+        // the change that caused the move. The report itself happens after the
+        // lock is released, so two moves can reach the registry out of order —
+        // and only a number taken at the moment of the change says which is
+        // newer. The staging hub's own counter is not this hub's, so it does
+        // not carry over.
+        next.move_sequence = state.move_sequence;
+        let sequence = Self::claim_move_sequence(&mut next);
         *state = next;
         commit();
         if let Some(previous) = expected {
@@ -536,6 +654,16 @@ impl LiveViewHub {
                     },
                 )),
             });
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take the hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock.
+        drop(state);
+        if let Some(previous_session) = previous_session {
+            if previous_session != binding.session_id {
+                self.notify_moved(sequence, &previous_session, &binding.session_id);
+            }
         }
         Ok(binding)
     }
@@ -567,8 +695,19 @@ impl LiveViewHub {
         if state.turn_active {
             return Err(HubError::ActiveTurn);
         }
+        // The session this hub spoke for before the bind replaced it. A bind
+        // for another session is a move, and the registry routes by session id —
+        // so it has to be told, exactly like the other paths that change it.
+        let previous_session = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
+        // The move number is claimed **here**, in the same critical section as
+        // the bind that caused the move.
+        let sequence = Self::claim_move_sequence(&mut state);
         state.next_binding_id += 1;
         let identity = LiveBinding {
+            hub_id: self.id,
             id: state.next_binding_id,
             generation: status.generation,
             session_id: session_id.into(),
@@ -576,6 +715,7 @@ impl LiveViewHub {
             provider: provider.into(),
             provider_fingerprint: provider_fingerprint.into(),
         };
+        let moved_to = identity.session_id.clone();
         state.binding = Some(BoundRuntime {
             identity: identity.clone(),
             control,
@@ -592,7 +732,26 @@ impl LiveViewHub {
         state.pending_web_steers.clear();
         state.turn_active = false;
         state.last_runtime_sequence = None;
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take a hub's lock, and the hub also calls back
+        // into the registry when it moves sessions — holding both at once is
+        // the classic deadlock.
+        drop(state);
+        if let Some(previous) = previous_session {
+            if previous != moved_to {
+                self.notify_moved(sequence, &previous, &moved_to);
+            }
+        }
         Ok(identity)
+    }
+
+    /// Whether anybody is watching this hub.
+    ///
+    /// A runtime whose hub still has subscribers is **not** idle, however long
+    /// ago it was last asked for: a window may sit and read it for minutes.
+    /// The broadcast channel counts its receivers.
+    pub fn has_watchers(&self) -> bool {
+        self.events.receiver_count() > 0
     }
 
     pub fn join(&self) -> Result<LiveJoin, HubError> {
@@ -747,12 +906,23 @@ impl LiveViewHub {
         announce: bool,
     ) -> Result<LiveBinding, HubError> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        // What the hub speaks for now, read before the binding is borrowed for
+        // writing.
+        let (previous_session, clear_model) = {
+            let current = state.binding.as_ref().ok_or(HubError::Unbound)?;
+            if current.identity.id != binding.id {
+                return Err(HubError::StaleBinding);
+            }
+            (
+                current.identity.session_id.clone(),
+                current.identity.session_id != session_id
+                    || current.identity.generation != current.control.status().generation,
+            )
+        };
+        // The move number is claimed **here**, in the same critical section as
+        // the rebind that caused the move.
+        let sequence = Self::claim_move_sequence(&mut state);
         let current = state.binding.as_mut().ok_or(HubError::Unbound)?;
-        if current.identity.id != binding.id {
-            return Err(HubError::StaleBinding);
-        }
-        let clear_model = current.identity.session_id != session_id
-            || current.identity.generation != current.control.status().generation;
         current.identity.generation = current.control.status().generation;
         current.identity.session_id = session_id;
         current.identity.working_dir = working_dir;
@@ -782,6 +952,14 @@ impl LiveViewHub {
                 )),
                 false,
             );
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take the hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock. The hub lock is released here.
+        drop(state);
+        if previous_session != identity.session_id {
+            self.notify_moved(sequence, &previous_session, &identity.session_id);
         }
         Ok(identity)
     }
@@ -961,6 +1139,17 @@ impl LiveViewHub {
         Self::dispatch_locked(&state, command)
     }
 
+    pub(crate) async fn start_goal(
+        &self,
+        expected: &LiveBinding,
+        condition: String,
+    ) -> Result<(), HubError> {
+        self.bound_handle_for(expected)?
+            .start_goal_at_generation(expected.generation, condition)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))
+    }
+
     pub(crate) async fn control_goal(
         &self,
         session_id: &str,
@@ -1137,6 +1326,21 @@ impl LiveViewHub {
             Some((provider, provider_fingerprint)),
         )?;
         Ok(generation)
+    }
+
+    pub async fn update_reasoning_effort(
+        &self,
+        expected: &LiveBinding,
+        next: atomcode_coding::CodingAgentConfig,
+        fingerprint: String,
+    ) -> Result<(), HubError> {
+        let handle = self.bound_handle_for(expected)?;
+        let provider = next.provider_name.clone();
+        let generation = handle
+            .update_reasoning_effort(next)
+            .await
+            .map_err(|error| HubError::RuntimeRejected(error.to_string()))?;
+        self.commit_reconfigure_generation(expected, generation, Some((provider, fingerprint)))
     }
 
     pub async fn resume_session_with_lease(
@@ -1409,6 +1613,30 @@ impl LiveViewHub {
         Ok(id)
     }
 
+    /// Whether this hub holds a pending request with this id.
+    ///
+    /// The answer to a pending request belongs to the hub that raised it, which
+    /// is not necessarily the daemon's current session: a window on another
+    /// session has questions of its own waiting.
+    pub fn has_pending(&self, id: RequestId) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.contains_key(&id)
+    }
+
+    /// Whether this hub holds a pending **approval** with this token.
+    ///
+    /// The token is the single-use credential of one approval request, so it
+    /// names the request exactly — which is what makes it a safe way to find
+    /// the hub that raised it. A request **id** would not: it is counted per
+    /// runtime, so two sessions can hold the same number.
+    pub fn has_pending_approval(&self, token: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.values().any(|pending| {
+            pending.kind == atomcode_capabilities::tools::APPROVAL_KIND
+                && pending.approval_id.as_deref() == Some(token)
+        })
+    }
+
     /// The pending request of `kind`, as the runtime raised it: its id and
     /// payload. `None` when nothing of that kind is waiting.
     pub fn pending_of_kind(&self, kind: &str) -> Option<(RequestId, serde_json::Value)> {
@@ -1608,6 +1836,15 @@ impl LiveViewHub {
         ) {
             state.pending_turn_model = None;
         }
+        // The session this hub spoke for before it moves — see
+        // `replace_snapshot_inner`: the registry routes by session id. The
+        // move is **reported after this hub's lock is released**, or the
+        // registry's own lookups (which take a hub's lock) would deadlock
+        // against it.
+        let mut moved_from: Option<String> = None;
+        // The move number claimed with the change that caused the move — see
+        // `claim_move_sequence`.
+        let mut moved_sequence: Option<u64> = None;
         match &event {
             CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) => {
                 // A new turn closes the prior driver-owned recovery window. A turn
@@ -1636,6 +1873,11 @@ impl LiveViewHub {
                 state.pending_requests.insert(
                     request.id,
                     PendingRequest {
+                        // A **fresh** token every time, even for a request id
+                        // seen before: a reused runtime id must not be able to
+                        // reuse an approval identity, or a stale answer — one
+                        // given for the earlier request — would be accepted for
+                        // this one.
                         approval_id: (request.kind == atomcode_capabilities::tools::APPROVAL_KIND)
                             .then(|| uuid::Uuid::new_v4().to_string()),
                         kind: request.kind.clone(),
@@ -1714,10 +1956,19 @@ impl LiveViewHub {
                     .as_ref()
                     .is_some_and(|session_id| session_id != &current.identity.session_id)
                     || changed.working_dir != current.identity.working_dir;
+                // The session this hub spoke for before it moves — see
+                // `replace_snapshot_inner`: the registry routes by session id.
+                let previous_session = current.identity.session_id.clone();
                 if let Some(session_id) = &changed.session_id {
                     current.identity.session_id = session_id.clone();
                 }
                 current.identity.working_dir = changed.working_dir.clone();
+                if previous_session != current.identity.session_id {
+                    moved_from = Some(previous_session);
+                    // The move number is claimed **here**, in the same critical
+                    // section as the change that caused the move.
+                    moved_sequence = Some(Self::claim_move_sequence(&mut state));
+                }
                 if identity_changed {
                     // The identity changes before the owner can asynchronously fetch
                     // the replacement snapshot. Never pair it with the previous
@@ -1775,6 +2026,29 @@ impl LiveViewHub {
                 },
                 replay,
             );
+        }
+        // The registry is told **after** this hub's lock is released: the
+        // registry's own lookups take a hub's lock, so calling back while
+        // holding it would let two threads take the two locks in opposite
+        // orders — the classic deadlock.
+        //
+        // The report happens **after** the view was published above, so a
+        // reader that sees the new session in the registry also sees the
+        // events that belong to it. Reported the other way round, a request
+        // addressed to the new session could arrive in the window between the
+        // registry's re-point and this hub's own state — and be answered by a
+        // hub that does not yet know it speaks for that session.
+        let moved_to = state
+            .binding
+            .as_ref()
+            .map(|bound| bound.identity.session_id.clone());
+        drop(state);
+        if let (Some(previous), Some(session), Some(sequence)) =
+            (moved_from, moved_to, moved_sequence)
+        {
+            if previous != session {
+                self.notify_moved(sequence, &previous, &session);
+            }
         }
         Ok(())
     }
@@ -2726,6 +3000,128 @@ mod tests {
         SessionSnapshot::new(vec![Message::user(text)])
     }
 
+    /// A hub that records every move it reports.
+    ///
+    /// The record is what the registry acts on: the hub tells it which
+    /// session it now speaks for, and in which order the moves happened.
+    fn recording_hub() -> (LiveViewHub, Arc<Mutex<Vec<(u64, u64, String, String)>>>) {
+        let moves = Arc::new(Mutex::new(Vec::new()));
+        let recorded = moves.clone();
+        let hub = LiveViewHub::with_mover(Arc::new(move |hub_id, sequence, previous, session| {
+            recorded.lock().unwrap().push((
+                hub_id,
+                sequence,
+                previous.to_string(),
+                session.to_string(),
+            ));
+        }));
+        (hub, moves)
+    }
+
+    /// A rebind to another session tells the registry where the hub went.
+    ///
+    /// The registry routes by session id, so a hub that moved and stayed
+    /// behind would leave every request about the new session unbound.
+    #[test]
+    fn a_rebind_to_another_session_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        hub.bind("a", "/work".into(), snapshot("a"), first).unwrap();
+        let (next, _) = control();
+        hub.bind_with_provider("b", "/work".into(), "p", "f", snapshot("b"), next)
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the rebind must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id(), "the report names its own hub");
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        // The first bind already claimed number 1, so this move must claim a
+        // later one — a number taken from a fresh counter would be 1 again,
+        // and the registry could no longer tell the two reports apart.
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// A session change on a bound hub tells the registry where the hub went.
+    ///
+    /// This is the path a resume, a fork and a fresh session take.
+    #[test]
+    fn a_session_change_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        let binding = hub.bind("a", "/work".into(), snapshot("a"), first).unwrap();
+        hub.replace_snapshot(&binding, "b".into(), "/work".into(), snapshot("b"))
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the session change must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id());
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// A view installed for another session tells the registry where the hub
+    /// went.
+    ///
+    /// This is the path a terminal host takes when it hands its shared view
+    /// to another runtime.
+    #[test]
+    fn a_view_installed_for_another_session_reports_the_move() {
+        let (hub, moves) = recording_hub();
+        let (first, _) = control();
+        let binding = hub.bind("a", "/work".into(), snapshot("a"), first).unwrap();
+        let view = atomcode_coding::runtime::RuntimeLiveView::from_snapshot(
+            1,
+            "b".into(),
+            "/work".into(),
+            snapshot("b"),
+        );
+        let (next, _) = control();
+        hub.replace_live_view(&binding, view, "p".into(), "f".into(), next)
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 1, "the install must report one move");
+        let (hub_id, sequence, previous, session) = &moves[0];
+        assert_eq!(*hub_id, hub.hub_id());
+        assert_eq!(previous, "a");
+        assert_eq!(session, "b");
+        // The view is built in a **staging hub** with its own counter, so the
+        // number must be carried over from this hub — a number taken from the
+        // staging hub's counter would be 1 again, and the registry could no
+        // longer tell which of two reports is the newer one.
+        assert!(*sequence > 1, "the move number must follow the bind's");
+    }
+
+    /// Each move on a hub claims a later number than the one before it.
+    ///
+    /// The registry drops a report that is older than the one it already
+    /// applied: two moves can be reported out of order, and only a number
+    /// taken at the moment of the change says which is newer.
+    #[test]
+    fn each_move_on_a_hub_claims_a_later_number() {
+        let (hub, moves) = recording_hub();
+        let (control, _) = control();
+        let binding = hub
+            .bind("a", "/work".into(), snapshot("a"), control)
+            .unwrap();
+        hub.replace_snapshot(&binding, "b".into(), "/work".into(), snapshot("b"))
+            .unwrap();
+        hub.replace_snapshot(&binding, "c".into(), "/work".into(), snapshot("c"))
+            .unwrap();
+
+        let moves = moves.lock().unwrap();
+        assert_eq!(moves.len(), 2, "both moves must be reported");
+        assert!(
+            moves[0].1 < moves[1].1,
+            "move numbers must increase: {:?}",
+            moves
+        );
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_prepared_message_does_not_follow_a_rebound_hub() {
         let project = tempfile::tempdir().unwrap();
@@ -2785,6 +3181,7 @@ mod tests {
     #[test]
     fn same_generation_and_identity_is_a_noop_session_change() {
         let binding = LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 7,
             session_id: "session-1".into(),
@@ -4371,6 +4768,7 @@ mod tests {
                     provider: "provider-a".into(),
                     effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
                     applicable: true,
+                    transition: None,
                 },
             },
         )
@@ -4384,7 +4782,8 @@ mod tests {
             LiveViewEvent::Runtime(CodingRuntimeEvent::ReasoningEffortChanged {
                 ref provider,
                 effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
-                applicable: true
+                applicable: true,
+                transition: None,
             }) if provider == "provider-a"
         ));
     }

@@ -149,6 +149,14 @@ fn overflowing() -> RequestError {
     }
 }
 
+/// A 400 that came back with nothing in it, classified the way a provider
+/// adapter classifies it.
+fn empty_bad_request() -> RequestError {
+    RequestError::from_provider(&atomcode_kernel::stream::ProviderError::empty_bad_request(
+        "HTTP 400: ".into(),
+    ))
+}
+
 // ---- rate limiting ------------------------------------------------------
 
 #[tokio::test]
@@ -781,6 +789,72 @@ async fn a_bounded_ladder_gives_up_instead_of_spinning() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_bare_400_is_resent_once_as_it_was() {
+    let dir = scratch("empty-400-once");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+
+    let run = run_with(&app, 1, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert_eq!(run.text, "recovered");
+    assert_eq!(run.attempts, 2);
+    assert_eq!(
+        run.sizes[0], run.sizes[1],
+        "the first resend must not cost the conversation a compaction"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_repeated_bare_400_compacts_before_the_next_attempt() {
+    let dir = scratch("empty-400-twice");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+    run_turn(&app, "second").await.unwrap();
+    run_turn(&app, "third").await.unwrap();
+
+    let run = run_with(&app, 2, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert_eq!(run.text, "recovered");
+    assert_eq!(run.attempts, 3, "send, resend, then send compacted");
+    assert_eq!(run.sizes[0], run.sizes[1]);
+    assert!(
+        run.sizes[2] < run.sizes[1],
+        "a 400 the gateway would not explain twice is handled as an overflow: {:?}",
+        run.sizes
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_bare_400_that_never_clears_still_ends_the_turn() {
+    let dir = scratch("empty-400-forever");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+    run_turn(&app, "second").await.unwrap();
+
+    let run = run_with(&app, u32::MAX, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert!(
+        run.attempts <= 8,
+        "resending and compacting are both bounded: {} attempts",
+        run.attempts
+    );
+}
+
+#[tokio::test]
+async fn a_400_that_says_why_is_still_not_retried() {
+    let dir = scratch("400-with-body");
+    let app = start(tree(&dir, &[])).await;
+    let rejected = RequestError {
+        http_status: Some(400),
+        code: Some("invalid_request_error".into()),
+        ..RequestError::message("HTTP 400: tools[3].function.name is invalid")
+    };
+    let run = run_with(&app, 99, rejected).await;
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert_eq!(run.attempts, 1);
+}
+
 #[tokio::test]
 async fn an_overflow_with_nothing_to_compact_says_so() {
     let dir = scratch("overflow-no-provider");
@@ -806,6 +880,16 @@ async fn removing_the_overflow_row_removes_the_ladder() {
         run.attempts, 1,
         "nothing tried to make the next attempt fit"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn without_the_overflow_row_a_bare_400_is_resent_only_once() {
+    let dir = scratch("empty-400-no-ladder");
+    let app = start(tree(&dir, &["[[remove]]\nid = \"compaction-overflow\""])).await;
+    let run = run_with(&app, 99, empty_bad_request()).await;
+
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert_eq!(run.attempts, 2, "one resend, not the whole retry budget");
 }
 
 // ---- classification -----------------------------------------------------

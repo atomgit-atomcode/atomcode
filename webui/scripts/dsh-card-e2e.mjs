@@ -1,11 +1,12 @@
 // Exercise a published module with the DSH browser runtime built from the selected source.
 import {execFileSync} from 'node:child_process';
+import {createServer} from 'node:http';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 
 const webui = fileURLToPath(new URL('..', import.meta.url));
 const dsh = resolve(process.env.DSH_SRC);
@@ -22,6 +23,7 @@ const plugin = join(profile, 'node_modules/dsh-devkit-plugin');
 assert.equal(JSON.parse(await readFile(join(plugin, 'package.json'))).version, '0.3.0');
 const work = await mkdtemp(join(tmpdir(), 'atomcode-dsh-card-'));
 let browser;
+let server;
 try {
   const common = { bundle: true, write: false, jsx: 'automatic', define: { 'process.env.NODE_ENV': '"production"' } };
   const assetsDir = process.env.DSH_BROWSER_DIST || work;
@@ -236,8 +238,16 @@ try {
       const state = JSON.parse(location.hash.slice(1) ? decodeURIComponent(location.hash.slice(1)) : 'null');
       if (state === 'tail') showTail(); else show(...(state || ['session-a','call-a',undefined,'checks','pending']));
     ` } });
-  const file = join(work, 'host.html');
-  await writeFile(file, '<!doctype html><meta charset=utf-8><main id=app></main>' + script(host.outputFiles[0].text));
+  const pageHtml = '<!doctype html><meta charset=utf-8><main id=app></main>' + script(host.outputFiles[0].text);
+  const frameHtml = await readFile(join(webui, 'public/dsh-frame.html'));
+  server = createServer((req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(req.url === '/?dsh-frame' ? frameHtml : pageHtml);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
   browser = await chromium.launch({ executablePath: process.env.DSH_BROWSER || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : chromium.executablePath()) });
   const page = await browser.newPage();
   if (petAssets) {
@@ -250,7 +260,7 @@ try {
   const errors = [];
   page.on('pageerror', e => { console.error(e.message); errors.push(e.message); });
   page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text()); });
-  await page.goto(pathToFileURL(file).href);
+  await page.goto('http://127.0.0.1:' + server.address().port);
   const frame = page.frameLocator('iframe[title="checks"]');
   for (const [session, call, result] of [['session-a','call-a','first result'], ['session-b','call-b','second result']]) {
     if (call === 'call-b') await page.evaluate(args => window.show(...args), [session, call, result]);
@@ -419,5 +429,6 @@ try {
   console.log('Published checks card expanded for both tool calls in the sandboxed WebUI component.');
 } finally {
   await browser?.close();
+  server?.close();
   await rm(work, { recursive: true, force: true });
 }

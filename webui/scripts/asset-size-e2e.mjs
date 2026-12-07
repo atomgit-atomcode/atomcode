@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile, readdir } from 'node:fs/promises';
 import { resolve, extname, relative } from 'node:path';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import katex from 'katex';
 
 const root = resolve(import.meta.dirname, '../dist');
@@ -34,7 +34,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(done => server.listen(0, '127.0.0.1', done));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({headless:true, executablePath:process.env.ASSET_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
+const browser = await e2eLaunch({headless:true, executablePath:process.env.ASSET_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'});
 try {
   const page = await browser.newPage();
   page.on('requestfailed', req => failures.push(req.url()));

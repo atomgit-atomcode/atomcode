@@ -67,6 +67,11 @@ try {
       el.addEventListener('error',() => { clearTimeout(timer); fail(Error('Pet animation failed to load')) },{once:true})
     }))
     assert.ok(await video.evaluate(el => el.videoWidth > 0 && el.videoHeight > 0))
+    assert.deepEqual(await view.locator('body').evaluate(() => {
+      let parentReadable = true
+      try { void parent.document } catch { parentReadable = false }
+      return [self.origin, parentReadable]
+    }), ['null', false])
     return view
   }
   async function changeModelAccess(enable) {
@@ -81,7 +86,12 @@ try {
       assert.equal(await row.getByRole('button',{name:'Allow model access',exact:true}).count(),0)
       await trust.click()
     }
+    const operation = enable ? 'allow-model' : 'deny-model'
+    const change = page.waitForResponse(reply => reply.url().endsWith('/plugins/dsh') &&
+      reply.request().method() === 'POST' && reply.request().postDataJSON()?.operation === operation)
     await row.getByRole('button',{name:enable ? 'Allow model access' : 'Revoke model access',exact:true}).click()
+    const response = await change
+    assert.equal(response.status(),204,await response.text())
     await row.getByRole('button',{name:enable ? 'Revoke model access' : 'Allow model access',exact:true}).waitFor()
     await page.locator('.modal-close:visible').last().click()
   }

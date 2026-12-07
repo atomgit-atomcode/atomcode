@@ -353,6 +353,22 @@ async function verify() {
     return;
   }
   assert.deepEqual((await discover(process.env.TEST_SESSION)).sort(), published ? ['dsh-devkit-plugin','dsh-integrations-plugin','web-clock'] : ['web-clock']);
+  async function expandProcesses() {
+    const folded = page.locator('.turn-process-toggle[aria-expanded="false"]:visible');
+    while (await folded.count()) await folded.first().click();
+  }
+  async function verifyPublishedCard() {
+    const tail = page.frameLocator('iframe[title="dsh-devkit"]').locator('[data-integration-card="published-card-1"]');
+    await tail.getByRole('heading',{name:'Project checks'}).first().waitFor();
+    await tail.getByText('typecheck',{exact:true}).first().waitFor();
+    await expandProcesses();
+    const checks = page.frameLocator('iframe[title="checks"]').first();
+    const summary = checks.locator('summary').filter({hasText:'Project checks'});
+    if (await summary.locator('..').getAttribute('open') === null) await summary.click();
+    const result = await checks.locator('details[open] pre').innerText();
+    // The published card truncates long tool results for display.
+    assert.ok(result.startsWith('args: {"name":"typecheck"}\n\nChecks from ' + process.env.TEST_DIR.slice(0,48)));
+  }
   if (published) {
     const overlay = page.locator('iframe[title="Clock overlay"]');
     await overlay.waitFor({state:'attached'});
@@ -364,6 +380,14 @@ async function verify() {
     await page.getByText('model finished',{exact:true}).last().waitFor();
     assert.equal(await readFile(join(process.env.TEST_DIR,'devkit-result'),'utf8'),'devkit-recipe');
     assert.match(await readFile(join(process.env.TEST_DIR,'devkit-report'),'utf8'), /1 of 1 passed/);
+    if (process.env.DSH_TEST_PUBLISHED_CARD_ONLY === '1') {
+      await verifyPublishedCard();
+      await page.reload();
+      await verifyPublishedCard();
+      assert.deepEqual((await discover(process.env.TEST_SESSION)).sort(), ['dsh-devkit-plugin','dsh-integrations-plugin','web-clock']);
+      console.log('Published DSH checks card and turn footer rendered before and after reload in the authenticated daemon session.');
+      return;
+    }
   }
   {
     const endpoint = url.origin + '/live/plugin-commands';
@@ -483,30 +507,28 @@ async function verify() {
     assert.equal(popupHistoryReads,0);
     assert.equal((await invoke('receipt', 'unrelated-session')).status(), 409);
   }
+  async function showTurn(prompt) {
+    const toggle = page.getByRole('button',{name:'Expand turn navigation'});
+    if (await toggle.isVisible()) await toggle.click();
+    await page.locator('.turn-nav-node').filter({hasText:prompt}).first().click();
+    await page.locator('.user-message-wrapper').filter({hasText:prompt}).first().waitFor();
+    const collapse = page.getByRole('button',{name:'Collapse turn navigation'});
+    if (await collapse.isVisible()) await collapse.click();
+  }
   const frame = page.frameLocator('iframe[title="fixture_ask_permission"]');
   for (const refresh of [false, true]) {
     if (refresh) await page.reload();
-    // History can also contain a hidden duplicate during timeline restoration.
-    // Wait for the visible transcript before expanding its tool rows.
-    await page.waitForFunction(() => document.body.innerText.includes('Plugin decision: cancelled'));
-    // The model text can appear before the completed turn is restored.
-    if (published) await page.frameLocator('iframe[title="dsh-devkit"]').getByRole('heading',{name:'Project checks'}).waitFor();
-    const folded = page.locator('.turn-process-toggle[aria-expanded="false"]');
-    while (await folded.count()) await folded.first().click();
-    await frame.locator('summary').filter({hasText:'Clock approval'}).click();
+    await showTurn('direct-permission-fixture withdraw');
+    await expandProcesses();
+    const approvalSummary = frame.locator('summary').filter({hasText:'Clock approval'});
+    if (await approvalSummary.locator('..').getAttribute('open') === null) await approvalSummary.click();
     const [session, call, result] = JSON.parse(await frame.locator('details[open] pre').innerText());
     assert.equal(session, process.env.TEST_SESSION);
     assert.ok(call.startsWith('direct-approval-'));
     assert.match(JSON.stringify(result), /cancelled/);
     if (published) {
-      const tail = page.frameLocator('iframe[title="dsh-devkit"]');
-      await tail.locator('[data-integration-card="published-card-1"]').getByRole('heading',{name:'Project checks'}).waitFor();
-      await tail.getByText('typecheck',{exact:true}).waitFor();
-      const checks = page.frameLocator('iframe[title="checks"]');
-      await checks.locator('summary').filter({hasText:'Project checks'}).click();
-      const result = await checks.locator('details[open] pre').innerText();
-      // The published card truncates long tool results for display.
-      assert.ok(result.startsWith('args: {"name":"typecheck"}\n\nChecks from ' + process.env.TEST_DIR.slice(0,48)));
+      await showTurn('published-card-fixture');
+      await verifyPublishedCard();
     }
   }
   const floating = page.frameLocator('iframe[title="Clock overlay"]');

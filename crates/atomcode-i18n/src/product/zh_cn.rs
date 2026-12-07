@@ -1655,6 +1655,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliHelpDir => "工作目录（默认为当前目录）".into(),
         Msg::CliHelpPrompt => "在无头（非交互）模式下运行的提示".into(),
         Msg::CliHelpPromptFile => "从文件读取提示".into(),
+        Msg::CliHelpImage => "为无交互模式的提示附加本地图片（可重复指定）".into(),
         Msg::CliHelpVerbose => "在 stderr 上显示工具调用、token 用量和回合摘要".into(),
         Msg::CliHelpDev => "禁用本次启动的自动更新".into(),
         Msg::CliHelpNoTelemetry => "禁用本次调用的遥测".into(),

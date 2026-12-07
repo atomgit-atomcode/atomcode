@@ -39,7 +39,7 @@ pub mod approval_mode;
 mod commands;
 mod display_history;
 mod git_branch;
-pub mod hub_registry;
+pub(crate) mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
 pub mod live_hub;
@@ -4516,6 +4516,11 @@ pub struct ChatRequest {
     /// to the current runtime mode set via `/approval_mode` or `/live/mode`.
     #[serde(default)]
     pub approval_mode: Option<crate::approval_mode::ApprovalMode>,
+    /// Create the session with an isolated workspace dir (mirrors POST /sessions):
+    /// a fresh UUID is both the session id and the subdir name under the current
+    /// project dir. Only honored when `session_id` is absent.
+    #[serde(default)]
+    pub isolated_workspace: Option<bool>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -5884,7 +5889,64 @@ async fn chat_stream(
     // Use current project working directory if not specified
     if req.working_dir.is_none() {
         let project = state.project.read().await;
-        req.working_dir = Some(project.working_dir.clone());
+        // isolated_workspace without an explicit dir mirrors POST /sessions: the
+        // generated UUID is both the session id and the subdir name under the
+        // current project dir, so the agent's relative-path artifacts land in
+        // the isolated directory instead of the workspace root.
+        let isolated = req.isolated_workspace.unwrap_or(false);
+        if isolated {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = project.working_dir.join(&id);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to create isolated workspace dir: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            // Persist session metadata the same way POST /sessions does, so the
+            // native runtime can resolve the session from the project bucket.
+            let manager = atomcode_capabilities::session::SessionManager::for_project(
+                &dir,
+                &atomcode_coding::config::product_dirs_from_env(),
+            );
+            let lease = match manager.acquire_lease(&id) {
+                Ok(lease) => lease,
+                Err(e) => {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "error": format!("failed to create session: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let now = atomcode_capabilities::session::now_ms();
+            let mut meta =
+                atomcode_capabilities::session::SessionMeta::new(&id, dir.to_string_lossy(), now);
+            meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+            let snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
+            let presentation = atomcode_capabilities::session::PresentationFile::default();
+            if let Err(e) =
+                manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
+            {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to save session: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            drop(lease);
+            req.session_id = Some(id);
+            req.working_dir = Some(dir);
+        } else {
+            req.working_dir = Some(project.working_dir.clone());
+        }
     }
 
     let admission = match state
@@ -8503,6 +8565,25 @@ fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> S
     }
 }
 
+/// The public WebUI surface: health, the page/token handoff and every static
+/// or SPA response. Security headers belong to this assembly, not to a test's
+/// copy of it, so a request test that uses this function fails if the layer is
+/// ever dropped.
+pub(crate) fn public_webui_router() -> Router<AppState> {
+    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
+    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
+    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
+    Router::new()
+        // Health check
+        .route("/health", get(health))
+        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
+        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
+        // fallback serves SPA routes/assets and never carries a token.
+        .route("/", axum::routing::get(serve_webui_index))
+        .fallback(webui::serve_webui)
+        .layer(axum::middleware::from_fn(webui::security_headers))
+}
+
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -8674,17 +8755,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         cue_providers: api_cue::CueProviders::default(),
     };
 
-    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
-    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
-    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
-    let public = Router::new()
-        // Health check
-        .route("/health", get(health))
-        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
-        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
-        // fallback serves SPA routes/assets and never carries a token.
-        .route("/", axum::routing::get(serve_webui_index))
-        .fallback(webui::serve_webui);
+    let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
     // enforce_token=true（自持 token、写 `daemon-<port>.json`，客户端读该文件后作为
@@ -10512,6 +10583,93 @@ mod tests {
         }
     }
 
+    fn assert_browser_security_headers(response: &axum::response::Response) {
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            headers[axum::http::HeaderName::from_static("permissions-policy")],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let csp = headers[axum::http::HeaderName::from_static("content-security-policy")]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "connect-src 'self'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_public_router_carries_security_headers_on_handoff_and_fallbacks() {
+        use tower::ServiceExt;
+
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        state.webui_tokens.insert("good-token".into());
+        let app = public_webui_router().with_state(state);
+
+        let send = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // The one-time-token handoff is the most sensitive public response:
+        // it carries the session cookie and must have the same policy.
+        let response = send("/?token=good-token").await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+        assert_browser_security_headers(&response);
+
+        // JSON 404 for an unknown API path still comes through the public
+        // fallback and must not lose the headers.
+        let response = send("/api/does-not-exist").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_browser_security_headers(&response);
+
+        let response = send("/some/spa/route").await;
+        if std::env::var("ATOMCODE_WEBUI_DEV").is_ok() {
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        } else if webui::is_built() {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        assert_browser_security_headers(&response);
+
+        let response = send("/?dsh-frame").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let csp = response.headers()
+            [axum::http::HeaderName::from_static("content-security-policy")]
+        .to_str()
+        .unwrap();
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(csp.contains("frame-ancestors 'self'"));
+        assert!(csp.contains("default-src 'none'"));
+        assert!(!csp.contains("allow-same-origin"));
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn webui_index_handoff_shares_the_auth_failure_budget() {
         use tower::ServiceExt;
@@ -10974,6 +11132,7 @@ mod tests {
         let state = chat_test_state(&home);
         let session_id = "11111111-1111-4111-8111-111111111111";
         let request = |request_id: &str| ChatRequest {
+            isolated_workspace: None,
             reasoning_effort: None,
             message: "hold this turn".into(),
             working_dir: Some(home._dir.path().to_path_buf()),
@@ -11022,6 +11181,7 @@ mod tests {
             State(state.clone()),
             axum::Extension(SessionMode::Vscode),
             Json(ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "hold this turn".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -11279,6 +11439,7 @@ mod tests {
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "this runtime cannot acquire the held session".into(),
                 working_dir: Some(working_dir),
@@ -11941,6 +12102,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
 
         assert_eq!(location.project_bucket, historical_bucket);
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "resumed-session".into(),
@@ -12396,6 +12558,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
             let operation_id = admission.operation_id.clone();
             process_chat_request(
                 ChatRequest {
+                    isolated_workspace: None,
                     reasoning_effort: None,
                     message: message.into(),
                     working_dir: Some(dir.to_path_buf()),
@@ -12578,6 +12741,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "explain this screenshot".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -12700,6 +12864,7 @@ done
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "which tools do you have".into(),
                 working_dir: Some(dir.clone()),

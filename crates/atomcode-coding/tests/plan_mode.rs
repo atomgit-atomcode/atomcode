@@ -1,5 +1,6 @@
-//! Plan mode through the FULL assembly: an active plan mode blocks a mutating tool.
+//! Plan mode through the full assembly: file writes and shell execution are blocked.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +20,7 @@ fn _isolate_atomcode_home() {
 }
 
 #[tokio::test]
-async fn plan_mode_blocks_a_write_tool_through_the_assembly() {
+async fn plan_mode_blocks_writes_and_shell_execution_through_the_assembly() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     std::env::set_var("ATOMCODE_HOME", home.path());
@@ -61,13 +62,23 @@ async fn plan_mode_blocks_a_write_tool_through_the_assembly() {
     // Activate plan mode before the turn, matching CodingRuntime::set_mode.
     parts.plan_mode.store(true, Ordering::Relaxed);
 
-    // Round 1: the model calls write_file (Risky). Round 2: it gives up and answers.
+    // Use a harmless command that Bash's normal approval policy classifies as safe.
     let provider = Arc::new(RecordingProvider::new(vec![
         vec![
             StreamEvent::ToolCall(ToolCall {
                 id: "c1".into(),
                 name: "write_file".into(),
                 arguments: r#"{"path":"x.txt","content":"hi"}"#.into(),
+            }),
+            StreamEvent::ToolCall(ToolCall {
+                id: "c2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"echo plan-shell"}"#.into(),
+            }),
+            StreamEvent::ToolCall(ToolCall {
+                id: "c3".into(),
+                name: "bash_start".into(),
+                arguments: r#"{"command":"echo plan-shell","notify_on_exit":false}"#.into(),
             }),
             StreamEvent::Done { truncated: false },
         ],
@@ -86,11 +97,11 @@ async fn plan_mode_blocks_a_write_tool_through_the_assembly() {
         })
         .unwrap();
 
-    let mut blocked_content = None;
+    let mut results = HashMap::new();
     while let Some(ev) = h.events.recv().await {
         match ev {
             AgentEvent::ToolResult { result } => {
-                blocked_content = Some((result.is_error, result.content));
+                results.insert(result.call_id, (result.is_error, result.content));
             }
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
@@ -98,16 +109,14 @@ async fn plan_mode_blocks_a_write_tool_through_the_assembly() {
     }
     h.commands.send(AgentCommand::Shutdown).unwrap();
 
-    let (is_error, content) =
-        blocked_content.expect("write_file should have produced a tool result");
-    assert!(
-        is_error,
-        "a plan-mode-blocked write must be an error result"
-    );
-    assert!(
-        content.contains("plan mode"),
-        "the blocked result must explain plan mode; got: {content:?}"
-    );
+    for (id, name) in [("c1", "write_file"), ("c2", "bash"), ("c3", "bash_start")] {
+        let (is_error, content) = &results[id];
+        assert!(*is_error, "plan mode must block {name}; got: {content:?}");
+        assert!(
+            content.contains("plan mode"),
+            "the blocked result for {name} must explain plan mode; got: {content:?}"
+        );
+    }
 
     // The file must NOT have been written.
     assert!(

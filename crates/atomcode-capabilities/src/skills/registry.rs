@@ -236,6 +236,12 @@ pub struct FailedAsset {
     pub reason: String,
 }
 
+#[derive(Clone, Copy)]
+struct DiscoverySlot {
+    index: usize,
+    name_line: Option<usize>,
+}
+
 #[derive(Default)]
 struct SkillIndex {
     directories: Vec<PathBuf>,
@@ -257,10 +263,10 @@ struct SkillIndex {
     /// roots), and the same path can sit in both indexes — so looking a
     /// record up by path finds the wrong one. The slot says which record
     /// actually holds the name.
-    skill_records: BTreeMap<String, usize>,
+    skill_records: BTreeMap<String, DiscoverySlot>,
     /// The same, for the command index. A **separate** map: the two indexes
     /// never compete, so one index's loss says nothing about the other's.
-    command_records: BTreeMap<String, usize>,
+    command_records: BTreeMap<String, DiscoverySlot>,
     skills: BTreeMap<String, Arc<Skill>>,
     commands: BTreeMap<String, Arc<Skill>>,
 }
@@ -514,7 +520,10 @@ impl SkillRegistry {
                 };
                 // The walk's own record of what it found. The report reads it
                 // instead of walking the disk a second time.
-                let record = index.discovered.len();
+                let record = DiscoverySlot {
+                    index: index.discovered.len(),
+                    name_line: parsed.name_line,
+                };
                 index.discovered.push(DiscoveredTemplate {
                     path: path.to_path_buf(),
                     asset: asset.to_path_buf(),
@@ -550,9 +559,14 @@ impl SkillRegistry {
                     // either.
                     if previous.source_path != source && !same_definition {
                         let reason = format!("overridden by {}", source.display());
+                        let line = displaced
+                            .filter(|slot| {
+                                index.discovered[slot.index].path == previous.source_path
+                            })
+                            .and_then(|slot| slot.name_line);
                         index.diagnostics.push(SkillDiagnostic {
                             path: previous.source_path.clone(),
-                            line: None,
+                            line,
                             reason: reason.clone(),
                             warning: false,
                         });
@@ -561,14 +575,14 @@ impl SkillRegistry {
                         // candidate can never borrow it. It goes on the
                         // DISPLACED record, which is the one that lost.
                         if let Some(slot) = displaced {
-                            if let Some(displaced_entry) = index.discovered.get_mut(slot) {
+                            if let Some(displaced_entry) = index.discovered.get_mut(slot.index) {
                                 displaced_entry.diagnostics.push((reason, false));
                             }
                         }
                     }
                 }
                 if let Some(slot) = displaced {
-                    if let Some(displaced_entry) = index.discovered.get_mut(slot) {
+                    if let Some(displaced_entry) = index.discovered.get_mut(slot.index) {
                         displaced_entry.replaced = true;
                     }
                 }
@@ -608,6 +622,67 @@ impl SkillRegistry {
             TemplateKind::Skill
         };
         self.load_template_dir(dir, namespace, kind);
+    }
+
+    /// Register a file, bundle, or discovery root named by the offline checker.
+    pub(super) fn load_check_path(&self, path: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        if metadata.is_dir() {
+            let skill_md = path.join("SKILL.md");
+            if skill_md.is_file() {
+                self.insert_parsed(
+                    parse_skill_dir(path, &skill_md, None),
+                    &skill_md,
+                    path,
+                    path,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else if let Some(failure) = entry_failure(&skill_md) {
+                self.record_failed(
+                    &skill_md,
+                    path,
+                    path,
+                    EntryKind::SkillDir,
+                    failure,
+                    failure_reason(failure),
+                );
+            } else {
+                self.load_standard_dir(path, None);
+            }
+        } else if metadata.is_file() {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            if path.file_name().is_some_and(|name| name == "SKILL.md") {
+                self.insert_parsed(
+                    parse_skill_dir(parent, path, None),
+                    path,
+                    parent,
+                    parent,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else {
+                let kind = if parent.file_name().is_some_and(|name| name == "commands") {
+                    TemplateKind::Command
+                } else {
+                    TemplateKind::Skill
+                };
+                self.insert_parsed(
+                    parse_skill_file(path, None),
+                    path,
+                    path,
+                    parent,
+                    kind,
+                    EntryKind::FlatFile,
+                );
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a skill file or directory",
+            ));
+        }
+        Ok(())
     }
 
     pub fn load_template_dir(&self, dir: &Path, namespace: Option<&str>, kind: TemplateKind) {

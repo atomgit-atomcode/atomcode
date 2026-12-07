@@ -93,6 +93,21 @@ interface CardProps {
 // replacement or a change of winning overlays during the same invocation.
 const openedCommands = new WeakSet<object>();
 const noContributors: DshCardAssets[] = [];
+const frameSource = '/?dsh-frame';
+
+function useFrameBootstrap(frame: {current: HTMLIFrameElement | null}, html: string) {
+  useLayoutEffect(() => {
+    let sent: HTMLIFrameElement | null = null;
+    function bootstrap(event: MessageEvent) {
+      if (!frame.current || sent === frame.current || event.source !== frame.current.contentWindow ||
+          event.origin !== 'null' || event.data?.type !== 'atomcode.dsh.frame-bootstrap') return;
+      sent = frame.current;
+      frame.current.contentWindow?.postMessage({type: 'atomcode.dsh.frame-content', html}, '*');
+    }
+    window.addEventListener('message', bootstrap);
+    return () => window.removeEventListener('message', bootstrap);
+  }, [frame, html]);
+}
 
 function useCardDocument(sessionId: string, callId: string, toolName: string, assets: DshCardAssets, contributors = noContributors, commandSurface = '') {
   const lang = useLanguage();
@@ -168,6 +183,7 @@ export function CardRegistration({ sessionId, assets, register, shortcutOwner }:
 }) {
   const doc = useCardDocument(sessionId, '', '', assets);
   const frame = useRef<HTMLIFrameElement>(null);
+  useFrameBootstrap(frame, doc.html);
   const [registered, setRegistered] = useState('');
   const [candidate,setCandidate] = useState<{token:string;frame:HTMLIFrameElement;port:MessagePort;rows:unknown[];hasPageLauncher:boolean} | null>(null);
   const keepLauncher = candidate?.token === doc.token && candidate.hasPageLauncher;
@@ -208,7 +224,7 @@ export function CardRegistration({ sessionId, assets, register, shortcutOwner }:
     window.addEventListener('message', ready);
     return () => { window.removeEventListener('message', ready); port?.close(); };
   }, [doc, assets, register]);
-  return registered === doc.token && !live && !keepLauncher ? null : <iframe key={doc.token} ref={frame} hidden sandbox="allow-scripts" srcDoc={doc.html} />;
+  return registered === doc.token && !live && !keepLauncher ? null : <iframe key={doc.token} ref={frame} hidden sandbox="allow-scripts" src={frameSource} />;
 }
 
 export function DshToolCard({ sessionId, tool, assets, fallback }: CardProps) {
@@ -218,6 +234,7 @@ export function DshToolCard({ sessionId, tool, assets, fallback }: CardProps) {
 
 function CardFrame({ sessionId, tool, assets, html, token, fallback }: CardProps & { html: string; token: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
+  useFrameBootstrap(frame, html);
   useRoutes(frame,token,sessionId,assets);
   const [port, setPort] = useState<MessagePort | null>(null);
   const [unsupported, setUnsupported] = useState(false);
@@ -260,7 +277,7 @@ function CardFrame({ sessionId, tool, assets, html, token, fallback }: CardProps
       phase: settled ? 'result' : 'start', block });
   }, [port, sessionId, tool.id, tool.name, tool.args, tool.status, tool.output, tool.dshPresentation, assets]);
   if (unsupported) return <>{fallback}</>;
-  return <>{!rendered && fallback}<iframe ref={frame} hidden={!rendered} title={tool.name} sandbox="allow-scripts" srcDoc={html} /></>;
+  return <>{!rendered && fallback}<iframe ref={frame} hidden={!rendered} title={tool.name} sandbox="allow-scripts" src={frameSource} /></>;
 }
 
 export interface InputZone {
@@ -291,6 +308,7 @@ export function DshPluginView({assets, sessionId, section, onClose, contributors
 }) {
   const doc = useCardDocument(sessionId, JSON.stringify([section.id,tail?.turn]), kind, assets, contributors, resident ? '$resident' : invocation?.name);
   const frame = useRef<HTMLIFrameElement>(null);
+  useFrameBootstrap(frame, doc.html);
   const permission = useRef<{token:string; signal:AbortSignal} | null>(null);
   const selected = anchored?.invocation ?? invocation;
   const selectedRef = useRef(selected);
@@ -437,7 +455,7 @@ export function DshPluginView({assets, sessionId, section, onClose, contributors
     style={{width:'100%', border:0, ...((kind === 'shell.overlay' || kind === 'conversation.input.overlay') ? {
       ...(kind === 'shell.overlay' ? {position:'fixed',inset:0,height:'100%'} as const :
         {position:'absolute',bottom:0,left:0,height:'var(--composer-overlay-space, 0px)'} as const), zIndex:20,
-      clipPath:overlay.token === doc.token ? overlay.clipPath : 'inset(50%)',pointerEvents:overlay.token === doc.token && overlay.interactive ? 'auto' : 'none',background:'transparent'} as const : {}), ...((kind === 'conversation.input.dock' || kind === 'conversation.chat.turnTail') ? {height,display:shown === doc.token ? 'block' : 'none'} : {})}} sandbox="allow-scripts" srcDoc={doc.html} />;
+      clipPath:overlay.token === doc.token ? overlay.clipPath : 'inset(50%)',pointerEvents:overlay.token === doc.token && overlay.interactive ? 'auto' : 'none',background:'transparent'} as const : {}), ...((kind === 'conversation.input.dock' || kind === 'conversation.chat.turnTail') ? {height,display:shown === doc.token ? 'block' : 'none'} : {})}} sandbox="allow-scripts" src={frameSource} />;
   return kind === 'sidebar.right.pane.tab' ? <DshPanelFrame rect={navigation?.floating} level={floatLevel} order={paneOrder}
     visible={visible && shown === doc.token} title={section.label} commit={onFloatRect}>{element}</DshPanelFrame> : element;
 }

@@ -326,11 +326,21 @@ impl View for Status {
         }
         let cwd = vp.moment.member_cwd.as_deref().unwrap_or(&vp.moment.cwd);
         let cwd_full = crate::text::collapse_home(cwd);
-        let cwd_base = path_basename(&cwd_full).to_string();
-        let branch = crate::git_branch::current(cwd);
-        let branch_suffix = branch.map(|name| format!(" [{name}]")).unwrap_or_default();
-        let cwd_full = format!("{cwd_full}{branch_suffix}");
-        let cwd_base = format!("{cwd_base}{branch_suffix}");
+        let (cwd_full, cwd_base, branch_suffix) = match crate::git_branch::worktree_branch(cwd) {
+            Some((root, branch)) => {
+                let project = root
+                    .file_name()
+                    .unwrap_or(root.as_os_str())
+                    .to_string_lossy();
+                let suffix = format!(" [{branch}]");
+                let label = format!("{project}{suffix}");
+                (label.clone(), label, suffix)
+            }
+            None => {
+                let base = path_basename(&cwd_full).to_owned();
+                (cwd_full, base, String::new())
+            }
+        };
         // What the model is carrying now: the last request's prompt, or — when a
         // fold has shrunk the view since it was reported — what the fold left.
         let used = gauge_tokens(state, vp.moment);
@@ -2025,16 +2035,38 @@ mod tests {
             ..Default::default()
         };
         let m = Moment {
-            cwd: "~/Documents/workspace/atomcode".into(),
+            cwd: "~/example-status-tests/project".into(),
             ctx_window: 512_000,
             ..Default::default()
         };
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("glm5.3-flash-pro"), "{line:?}");
-        assert!(line.contains("~/Documents/workspace/atomcode"), "{line:?}");
+        assert!(line.contains("~/example-status-tests/project"), "{line:?}");
         // 49000/512000 ≈ 9.57% → 10%.
         assert!(line.contains("49.0K/512K tok (10%)"), "{line:?}");
         assert!(line.contains("缓存 96%"), "{line:?}");
+    }
+
+    #[test]
+    fn the_footer_names_the_worktree_and_branch_from_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let git = root.join(".git");
+        let src = root.join("src");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature/demo").unwrap();
+        let m = Moment {
+            cwd: src.display().to_string(),
+            ..Default::default()
+        };
+        let line =
+            Status::render(&State::default(), &Viewport::new(Rect::sized(200, 1), &m))[0].plain();
+        assert!(line.contains("project [feature/demo]"), "{line:?}");
+        assert!(
+            !line.contains(&temp.path().display().to_string()),
+            "{line:?}"
+        );
     }
 
     /// The footer collapses the home directory to `~`, the space-saving

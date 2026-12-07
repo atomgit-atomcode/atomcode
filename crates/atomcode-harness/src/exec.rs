@@ -215,6 +215,7 @@ async fn execute(
     // result must never become proof that an operation actually ran.
     let proof = std::sync::Arc::new(std::sync::Mutex::new(None));
     let executed = proof.clone();
+    let turn = exec.turn;
     let round = exec.round;
     let mut prepared = None;
     if let (Some(wrapper), Some(tool)) = (
@@ -462,11 +463,23 @@ async fn execute(
     if !result.is_error {
         if let (Some(progress), Some(log), Some((tool, call, cwd))) = (
             recovery,
-            session,
+            session.as_ref(),
             proof.lock().unwrap_or_else(|e| e.into_inner()).take(),
         ) {
-            progress.record(&log, round, tool, call, cwd, &result);
+            progress.record(log, round, tool, call, cwd, &result);
         }
+    }
+    if let Some(log) = session {
+        crate::session::commit(
+            agent_ctx,
+            &log,
+            crate::session::SessionEvent::ToolExecutionFinished {
+                turn,
+                round,
+                call_id: result.call_id.clone(),
+                is_error: result.is_error,
+            },
+        );
     }
     result
 }

@@ -721,10 +721,14 @@ pub fn resolve(role: Role, caps: Caps) -> Option<Color> {
                     _ => exact(ink, caps.colors, p),
                 });
             }
-            // Nobody answered: synthesise from the standard candidate and stop
-            // just above the floor. Taking an assumed slot here instead is what
-            // made metadata black — the loudest ink there is — on a white
-            // ground.
+            // Without measurements, a sixteen-colour terminal can only use a
+            // palette slot. Pick the quietest readable grey before falling back
+            // to synthesis, which favours maximum contrast at this depth.
+            if caps.colors == Colors::Ansi16 {
+                if let Some(slot) = quietest(role, caps, false) {
+                    return Some(Color::Ansi(slot));
+                }
+            }
             synthesise(role, caps)
         }
         _ => from_slots(role, caps),
@@ -1224,6 +1228,15 @@ mod tests {
             contrast(muted, (1, 36, 86)) < contrast((238, 237, 240), (1, 36, 86)),
             "and quieter than the text"
         );
+    }
+
+    #[test]
+    fn an_unmeasured_sixteen_colour_screen_has_distinct_metadata() {
+        let caps = Caps {
+            colors: Colors::Ansi16,
+            ..Caps::default()
+        };
+        assert_eq!(resolve(Role::Muted, caps), Some(Color::Ansi(8)));
     }
 
     #[test]

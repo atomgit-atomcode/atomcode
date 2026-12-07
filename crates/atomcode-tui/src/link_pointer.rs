@@ -152,7 +152,8 @@ impl LinkHover {
     pub(super) fn clear(&mut self) {
         self.position = None;
     }
-    pub(super) fn observe(&mut self, input: &Input) {
+    pub(super) fn observe(&mut self, input: &Input) -> bool {
+        let previous = self.target();
         match input {
             Input::Mouse(
                 Click::Hover | Click::Release | Click::WheelUp | Click::WheelDown,
@@ -166,14 +167,53 @@ impl LinkHover {
             Input::Mouse(..) | Input::Focus(false) => self.clear(),
             _ => {}
         }
+        previous != self.target()
     }
     pub(super) fn paint(&mut self, frame: &Frame) {
         self.frame = Some(frame.clone());
     }
+    fn target(&self) -> Option<(u16, std::sync::Arc<str>)> {
+        let (x, y) = self.position?;
+        let url = self.frame.as_ref()?.link_at(x, y)?;
+        (!url.bytes().any(|b| b < 0x20 || b == 0x7f)).then_some((y, url))
+    }
+
     pub(super) fn over_link(&self) -> bool {
-        self.position
-            .and_then(|(x, y)| self.frame.as_ref()?.link_at(x, y))
-            .is_some_and(|url| !url.bytes().any(|b| b < 0x20 || b == 0x7f))
+        self.target().is_some()
+    }
+
+    pub(super) fn underline(&self, frame: &Frame) -> Option<Frame> {
+        let (y, url) = self.target()?;
+        let mut frame = frame.clone();
+        for part in &mut frame.parts {
+            if !(part.rect.y..part.rect.bottom()).contains(&y) {
+                continue;
+            }
+            let row = usize::from(y - part.rect.y);
+            let has_link = |line: &crate::frame::Line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.link.as_ref() == Some(&url))
+            };
+            if !part.lines.get(row).is_some_and(has_link) {
+                continue;
+            }
+            let start = part.lines[..row]
+                .iter()
+                .rposition(|line| !has_link(line))
+                .map_or(0, |index| index + 1);
+            for line in part.lines[start..]
+                .iter_mut()
+                .take_while(|line| has_link(line))
+            {
+                for span in &mut line.spans {
+                    if span.link.as_ref() == Some(&url) {
+                        span.style = span.style.underline();
+                    }
+                }
+            }
+        }
+        Some(frame)
     }
 }
 
@@ -363,6 +403,32 @@ mod tests {
             hover.observe(&event);
             assert!(!hover.over_link());
         }
+    }
+
+    #[test]
+    fn hover_underlines_only_the_active_link_and_clears_on_exit() {
+        let mut frame = frame(true);
+        let part = &mut frame.parts[0];
+        part.rect.h = 3;
+        let wrapped = part.lines[0].clone();
+        part.lines.push(wrapped);
+        part.lines.push(Line::from_spans(vec![Span::linked(
+            "other",
+            Style::new(),
+            "https://example.org",
+        )]));
+
+        let mut hover = LinkHover::default();
+        hover.paint(&frame);
+        assert!(hover.observe(&Input::Mouse(Click::Hover, 1, 0)));
+        assert!(!hover.observe(&Input::Mouse(Click::Hover, 2, 0)));
+        let decorated = hover.underline(&frame).unwrap();
+        assert!(decorated.parts[0].lines[0].spans[0].style.underline);
+        assert!(decorated.parts[0].lines[1].spans[0].style.underline);
+        assert!(!decorated.parts[0].lines[2].spans[0].style.underline);
+        assert!(!frame.parts[0].lines[0].spans[0].style.underline);
+        assert!(hover.observe(&Input::Mouse(Click::Hover, 9, 0)));
+        assert!(hover.underline(&frame).is_none());
     }
 
     #[test]

@@ -2707,7 +2707,13 @@ impl RunningAgent {
                 // errors (auth / 400 / balance) skip this and hard-fail below, so we
                 // never spin through the (now-patient) retry backoff on an error that
                 // cannot recover. 429 is handled above by the host hook before this branch.
-                Err(e) if e.retryable && provider_retry < self.max_provider_retries => {
+                // A bare 400 gets one resend, as on the harness path; this loop
+                // has no compaction to try after that.
+                Err(e)
+                    if e.retryable
+                        && provider_retry < self.max_provider_retries
+                        && !(e.is_empty_bad_request() && provider_retry > 0) =>
+                {
                     provider_retry += 1;
                     let wait = provider_retry_backoff_secs(provider_retry, e.retry_after_secs);
                     self.rt.emit(AgentEvent::ProviderRetry {

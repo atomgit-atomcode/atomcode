@@ -1,6 +1,7 @@
 //! Content approval for npm bundles installed in the AtomCode DSH profile.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -60,7 +61,10 @@ pub fn lock_for_activation(dirs: &ProductDirs) -> Result<std::fs::File> {
 
 fn lock_for_change(dirs: &ProductDirs) -> Result<std::fs::File> {
     let file = profile_lock_file(dirs, "activation.lock")?;
-    wait_for_exclusive(&file).context("DSH profile is being loaded or changed")?;
+    // Activation includes hashing the selected packages and a sidecar handshake
+    // that can itself take up to ten seconds.
+    wait_for_exclusive(&file, Duration::from_secs(20))
+        .context("DSH profile is being loaded or changed")?;
     let next = profile_revision(dirs)?
         .checked_add(1)
         .context("DSH profile revision exhausted")?;
@@ -72,20 +76,21 @@ fn lock_for_change(dirs: &ProductDirs) -> Result<std::fs::File> {
     // No new sidecar can acquire a lease while the activation lock is exclusive.
     // Wait for every prior process generation to quit before modifying its files.
     let live = profile_lock_file(dirs, "live.lock")?;
-    wait_for_exclusive(&live).context("DSH sidecar still holds the old profile")?;
+    wait_for_exclusive(&live, Duration::from_secs(5))
+        .context("DSH sidecar still holds the old profile")?;
     Ok(file)
 }
 
-fn wait_for_exclusive(file: &std::fs::File) -> std::io::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+fn wait_for_exclusive(file: &std::fs::File, timeout: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         match fs2::FileExt::try_lock_exclusive(file) {
             Ok(()) => return Ok(()),
             Err(e)
                 if e.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                    && std::time::Instant::now() < deadline =>
+                    && Instant::now() < deadline =>
             {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => return Err(e),
         }

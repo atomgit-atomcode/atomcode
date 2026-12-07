@@ -703,7 +703,7 @@ def main():
             subprocess.run(["node", "scripts/dsh-command-e2e.mjs"], cwd=ROOT / "webui",
                            env=dict(env, TEST_PORT=str(port), TEST_SESSION=index.stem, TEST_TOKEN=token, TEST_DIR=str(root)),
                            check=True)
-            if any(os.environ.get(mode) for mode in ("DSH_TEST_CROSS_VIEWER","DSH_TEST_PARKED_PANEL","DSH_TEST_SPLIT_PANEL")):
+            if any(os.environ.get(mode) for mode in ("DSH_TEST_CROSS_VIEWER","DSH_TEST_PARKED_PANEL","DSH_TEST_SPLIT_PANEL","DSH_TEST_PUBLISHED_CARD_ONLY")):
                 return
             for frontend in ("tui", "browser", "idle"):
                 assert (root / "plugin-output" / (frontend + ".txt")).read_text() == frontend + " published"

@@ -494,6 +494,7 @@ pub enum Msg<'a> {
     },
     /// A provider request failed and is being sent again. The caller supplies
     /// a short localized reason; original diagnostics belong in expandable details.
+    TranscriptWebSources,
     TranscriptProviderRetry {
         reason: &'a str,
         seconds: u64,
@@ -1948,6 +1949,7 @@ pub enum Msg<'a> {
     LiveWaitingLong,
     LiveThinking,
     LiveThinkingReceiving,
+    LiveThinkingExpanded,
     LiveRetryWait {
         secs: u64,
         attempt: u32,
@@ -1964,7 +1966,7 @@ pub enum Msg<'a> {
     LiveSilentFor {
         secs: u64,
     },
-    LiveRunningTools {
+    LivePendingTools {
         n: u32,
     },
     LiveElapsed {
@@ -2625,6 +2627,11 @@ pub enum Msg<'a> {
     CompactAfterTurn,
     /// The runtime refused because it is busy (a turn, a compaction or a
     /// rebuild under way) — what the host says in place of its own words.
+    EffortPending {
+        previous: &'a str,
+        effort: &'a str,
+        next_turn: bool,
+    },
     ModelNextTurn {
         model: &'a str,
     },

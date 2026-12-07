@@ -25,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.2.9</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -130,8 +130,12 @@
       <p>Useful in scripts, remote servers, or container images for a one-shot setup. The CLI subcommand and the TUI <code>/login</code> share the same flow and emit the same report. <em>Note: <code>atomcode codingplan</code> is kept as a hidden alias so existing scripts and muscle memory don't break after the fold.</em></p>
 
       <h3 id="check-status-log-out">Check status / log out</h3>
-      <pre><code>atomcode status     # or /status in the TUI — includes CodingPlan usage and expiry
-atomcode logout     # or /logout in the TUI — clears the OAuth token</code></pre>
+      <pre><code>atomcode status
+atomcode status --json
+atomcode logout</code></pre>
+      <p><code>atomcode status</code> shows local login details. The TUI's <code>/status</code> also shows CodingPlan usage. Scripts, desktop apps, and IDE integrations can use <code>atomcode status --json</code> to read one JSON object with <code>schema_version</code> (currently <code>1</code>), <code>version</code>, <code>authenticated</code>, <code>codingplan_status</code>, and <code>codingplan</code>.</p>
+      <p>When a plan is available, <code>codingplan</code> contains <code>plan</code>, <code>expires_at</code>, <code>usage_window</code>, <code>usage_windows</code>, and <code>models</code>. The primary usage window is usually the shortest visible window. Each window gives its <code>metric</code>, <code>window_hours</code>, <code>used_percent</code>, <code>resets_at</code>, and <code>quota_exhausted</code>. A <code>null</code> model list means model availability could not be determined.</p>
+      <p>Read <code>codingplan_status</code> to distinguish <code>available</code>, <code>no_plan</code>, <code>not_authenticated</code>, <code>auth_expired</code>, <code>auth_unavailable</code>, <code>config_unavailable</code>, <code>offline</code>, and <code>unavailable</code>. These states are returned as JSON even when no quota data is available. <code>authenticated</code> reflects stored login credentials and any rejection during the quota check. It is <code>null</code> when the credential store cannot be read.</p>
 
       <h2 id="api-key-method">API key method</h2>
       <p>To use your own OpenAI / Claude / DeepSeek / GLM key, there are three ways:</p>

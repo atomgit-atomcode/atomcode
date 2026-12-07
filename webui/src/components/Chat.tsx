@@ -12,7 +12,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, taskSpecs, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
@@ -148,6 +148,8 @@ import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit 
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { artifactsByAssistantIndex, type TurnArtifact } from '../lib/turnArtifacts';
 
+import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
+
 interface Message {
   retryDiagnostics?: string[];
   turnStop?: string;
@@ -159,6 +161,7 @@ interface Message {
   archiveKey?: string;
   archiveBytes?: number;
   archiveArtifacts?: TurnArtifact[];
+  archiveWebSources?: WebSourceUpdate[];
   processSummary?: ReturnType<typeof processSummary>;
   retainedHistory?: boolean;
   role: 'user' | 'assistant' | 'system';
@@ -533,6 +536,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   const limits = timelineLimits(compactTimeline);
   const { messages, setMessages, read: readTimelineMessage, hold: holdTimelineMessages } = useTimelineMessages<Message>(limits.resident, (message, key) => ({
     ...archivedMessage(message, key), processSummary: processSummary(message), archiveArtifacts: artifactsByAssistantIndex([message]).get(0),
+    archiveWebSources: webSourceUpdates(message.parts),
   }), limits.residentBytes);
   type ServerHistory = { session: string; cursor?: DisplayHistoryCursor; baseline?: DisplayHistoryCursor };
   const [serverHistory, setServerHistoryState] = useState<ServerHistory>({ session: '' });
@@ -1920,6 +1924,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         const tool = displayTools.get(result.call_id);
         if (tool) {
           Object.assign(tool, completedToolPatch(result.success, result.summary, result.images, undefined, result.diff_stats));
+          tool.webSource = webSourceUpdate(tool.name, tool.args, msg.content ?? '', result.success);
           const pending = pendingTodoCalls.get(result.call_id);
           if (pending && isTodoTool(pending.name)) {
             const call = orderedTodoCalls.find(candidate => candidate.id === result.call_id);
@@ -2135,6 +2140,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     if (e.type === 'reasoning_effort') {
       if (providerRef.current === e.provider) {
         setReasoningEffort({ provider: e.provider, effort: e.effort });
+        if (e.transition) {
+          pushCommandNotice(t(e.transition.next_turn ? 'effort.nextTurn' : 'effort.nextRequest', {
+            previous: e.transition.previous ?? t('effort.default'),
+            effort: e.effort ?? t('effort.default'),
+          }));
+        }
       }
       return;
     }
@@ -2745,6 +2756,49 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         void deliver(text, [], modeState.confirmedMode);
       },
       execServerCommand: async (command, arg) => {
+        if (command === 'goal') {
+          if (!arg || ['help', '?', '-h', '--help'].includes(arg)) {
+            pushCommandNotice(t('cmd.goal.usage'));
+            return;
+          }
+          if (!sync || !sessionId || sessionId !== liveSessionIdRef.current) {
+            pushCommandNotice(t('cmd.goal.requiresSync'));
+            return;
+          }
+          const goal = goalProgress && ['pursuing', 'paused', 'paused_at_cap'].includes(goalProgress.phase)
+            ? goalProgress : null;
+          if (['status', 'state', 'progress', '状态'].includes(arg)) {
+            pushCommandNotice(goal?.condition ? t('cmd.goal.current', { condition: goal.condition }) : t('cmd.goal.none'));
+            return;
+          }
+          if (['recheck', 'report', 'questions', '__app_arm'].includes(arg) || /^answer(?:\s|$)/.test(arg)) {
+            pushCommandNotice(t('cmd.goal.usage'));
+            return;
+          }
+          const action = arg === 'pause' ? 'pause'
+            : ['stop', 'off', 'clear', 'cancel', 'reset', 'none'].includes(arg) ? 'remove' : null;
+          const generation = sessionGenerationRef.current;
+          try {
+            if (action) {
+              if (!goal?.control_id) {
+                pushCommandNotice(t('cmd.goal.none'));
+                return;
+              }
+              await postLiveGoalAction(sessionId, goal.control_id, action);
+            } else {
+              if (busyRef.current) {
+                pushCommandNotice(t('cmd.session.busy'));
+                return;
+              }
+              await postLiveGoalStart(sessionId, arg);
+            }
+          } catch (error) {
+            if (generation === sessionGenerationRef.current) {
+              pushCommandNotice(t('cmd.goal.failed', { msg: error instanceof Error ? error.message : String(error) }));
+            }
+          }
+          return;
+        }
         if (command === 'fork') {
           if (arg.trim()) { pushCommandNotice('Usage: /fork'); return; }
           try { if (!onForkSession) throw new Error(t('cmd.fork.unavailable')); await onForkSession(); } catch (error) { pushCommandNotice(String(error)); }
@@ -2891,7 +2945,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       t,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length],
+    [t, modeState, sync, onCwdChanged, onForkSession, slashSkills, slashLoading, slashOpen, sessionId, draft.owner, cwd, activeSession, provider, messages.length, goalProgress],
   );
 
   // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
@@ -3529,9 +3583,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const images = pendingImages;
     if (!text && images.length === 0) return;
 
-    // 斜杠命令拦截：命中已知命令则执行且不作为聊天发送。带图时不拦截（命令不处理图片）。
+    const parsed = parseSlashCommand(text);
+    if (images.length > 0 && parsed?.name === 'goal') {
+      pushCommandNotice(t('cmd.goal.noImages'));
+      return;
+    }
+    // 斜杠命令拦截：命中已知命令则执行且不作为聊天发送。带图时不拦截其他命令。
     if (images.length === 0) {
-      const parsed = parseSlashCommand(text);
       if (parsed && slashCommandMap.has(parsed.name)) {
         // Preserve the existing command gate: this fix only makes ordinary
         // prompts queueable while a turn is active.
@@ -3846,8 +3904,29 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           onPermissionResolved?.(null);
           pushCommandNotice(t('chat.detachedStopped'));
         }
-      } else if (sync && sessionId) {
-        await postLiveStop(sessionId);
+      } else if (sync) {
+        // Named, so the daemon stops **this** session's turn: with more than one
+        // session live, stopping "the current one" would cancel another
+        // window's work.
+        //
+        // The session is the one the **live stream** belongs to, not the one
+        // the canvas shows: a person can be reading another session's history
+        // while a turn runs here, and stopping the one they are reading would
+        // leave the running turn alone.
+        //
+        // So there is no fallback: the live stream's own session is the only
+        // one that can be named. `activeIdRef` follows the canvas, and the
+        // canvas may be showing another session's history entirely.
+        //
+        // The button is only on screen when there is a session to name (see
+        // `canStop`), so this is the one case that cannot happen — and if it
+        // somehow does, the daemon is told rather than the turn left running.
+        const stopId = liveSessionIdRef.current;
+        if (!stopId) {
+          pushCommandNotice(t('chat.sessionUnknownToStop'));
+          return;
+        }
+        await postLiveStop(stopId);
       }
     } catch (error) {
       if (!stillCurrent()) return;
@@ -4226,6 +4305,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     } finally { release(); }
   }
   const pollGroups = useMemo(() => groupEmptyPolls(searchTrim ? [] : visibleMessages.map(({ msg }) => msg)), [visibleMessages, searchTrim]);
+  const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   // 计算匹配的原始消息索引列表
   const timelineSearch = useTimelineSearch(messages, searchTrim, searchOpen,
     `${activeSession?.project_hash ?? ''}/${sessionId ?? ''}`, readTimelineMessage, messageText, holdTimelineMessages);
@@ -4477,7 +4557,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   // 输入框只渲染一份，按落地/常规两处择一挂载（避免两个 textarea 抢同一 ref）。
-  const canStop = busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery);
+  //
+  // In sync mode the stop has to name a session: the daemon stops **that**
+  // session's turn, and with more than one session live an unnamed stop would
+  // stop whichever the daemon served last — another window's. So while the
+  // session is still unknown, there is no stop button to press: offering one
+  // that cannot say what it would stop is worse than offering none.
+  const stopSessionId = liveSessionIdRef.current;
+  const canStop = (sync
+    ? Boolean(stopSessionId)
+    : true) &&
+    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()
@@ -4678,7 +4768,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             onChange={(m) => switchMode(m)}
           />
           <ModelSelector
-            busy={busy || Boolean(modeState.pendingMode)}
+            effortBlocked={(!sync && busy) || Boolean(modeState.pendingMode)}
             onError={pushCommandNotice}
             value={provider}
             runtime={sync || busy ? runtimeModel : null}
@@ -4785,7 +4875,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       key={`live:${livePending.approval_id}`}
       req={{ session_id: '', tool_name: livePending.tool_name, reason: livePending.reason, call_id: livePending.call_id, arguments: livePending.arguments, allow_all_bash: livePending.allow_all_bash, project_rule: livePending.project_rule }}
       onDone={() => setLiveApprovals((pending) => pending.filter((request) => request.approval_id !== livePending.approval_id))}
-      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id); return result.accepted; }}
+      onDecide={async (decision, toolName) => { const result = await postLivePermission(decision, toolName, livePending.call_id, livePending.approval_id, liveSessionIdRef.current); return result.accepted; }}
     />
   );
 
@@ -5144,6 +5234,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 isLastInTurn={isLastInTurn}
                 copyText={() => copyAssistantTurn(origIdx)}
                 artifacts={turnArtifacts.get(origIdx) ?? []}
+                webSources={turnWebSources.get(origIdx)}
                 sessionId={sessionId}
                 searchRef={setMatchRef}
                 timeLabel={timeLabel}
@@ -5426,6 +5517,7 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
   const current = browseActiveTurn(messages, executing);
   const ends = assistantTurnEndFlags(messages.map(message => message.role));
   const artifacts = artifactsByAssistantIndex(messages);
+  const turnWebSources = useMemo(() => webSourcesByTurnEnd(messages), [messages]);
   const polls = groupEmptyPolls(messages);
   function updateActive() {
     const el = viewport();
@@ -5474,7 +5566,7 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
             .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
-        }} artifacts={artifacts.get(index) ?? []} sessionId={sessionId} searchRef={ref}
+        }} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
@@ -5494,6 +5586,7 @@ function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBefo
 }) {
   const t = useT();
   const messages = useMemo(() => segmentMessages(historyMessages(turn)), [turn]);
+  const webSources = useMemo(() => webSourcesByTurnEnd(messages).get(messages.length - 1), [messages]);
   const [start, setStart] = useState<number | null>(null);
   const [processOpen, setProcessOpen] = useState(false);
   const process = useMemo(() => turnProcesses(messages).get(messages.length - 1), [messages]);
@@ -5556,14 +5649,14 @@ function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBefo
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-        artifacts={[]} sessionId={sessionId} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+        artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-            artifacts={[]} sessionId={sessionId} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+            artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
@@ -5587,6 +5680,7 @@ function AssistantMessageView({
   isLastInTurn,
   copyText,
   artifacts,
+  webSources,
   sessionId,
   searchRef,
   timeLabel,
@@ -5601,6 +5695,7 @@ function AssistantMessageView({
   isLastInTurn: boolean;
   copyText: () => Promise<string>;
   artifacts: TurnArtifact[];
+  webSources?: WebSource[];
   sessionId: string | null;
   searchRef?: (el: HTMLElement | null) => void;
   timeLabel?: string;
@@ -5612,6 +5707,9 @@ function AssistantMessageView({
   const text = messageText(msg);
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
+  const sources = isLastInTurn && !streaming && !isError && webSources
+    ? visibleWebSources(webSources, text)
+    : [];
   // 三点 loading 覆盖整个回合：思考（无可见输出）和文本输出阶段都显示，
   // 直到回合结束（busy 变 false）才消失。不再使用闪烁光标。
   // 终条且简短（无工具、单行）时，去掉多余 of "时间线末端"橙点，只留一个起始点。
@@ -5700,6 +5798,16 @@ function AssistantMessageView({
             </span>
           )}
         </>
+      )}
+      {sources.length > 0 && (
+        <section class="web-sources" aria-label={t('chat.webSources')}>
+          <div class="web-sources-heading">{t('chat.webSources')}</div>
+          <ul>
+            {sources.map(({ url, title }) => (
+              <li key={url}><a href={url} target="_blank" rel="noopener noreferrer">{title || new URL(url).host}</a></li>
+            ))}
+          </ul>
+        </section>
       )}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} />

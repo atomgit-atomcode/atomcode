@@ -155,6 +155,12 @@ impl PluginAgentLoop {
         round: u32,
         mut req: ModelRequest,
     ) -> Result<ModelResponse, RequestError> {
+        let provider = if let Some((snapshot, effort)) = provider.request_snapshot() {
+            req.options.reasoning_effort = req.options.reasoning_effort.or(effort);
+            snapshot
+        } else {
+            provider
+        };
         let ctx = agent_ctx.clone();
         let text_only = req.options.tool_choice == ToolChoice::None;
         let request_started = std::time::Instant::now();
@@ -1007,6 +1013,7 @@ impl PluginAgentLoop {
                     turn,
                     round: step,
                     answering_a_nudge,
+                    empty_bad_requests: 0,
                     images: Default::default(),
                 },
             );

@@ -1378,7 +1378,10 @@ impl SessionManager {
             "session index",
             super::manager::MAX_META_BYTES,
         )?;
-        super::manager::atomic_write(&self.index_path(&meta.id)?, &bytes)
+        let path = self.index_path(&meta.id)?;
+        let result = super::manager::atomic_write(&path, &bytes);
+        self.invalidate_meta_cache_path(&path);
+        result
     }
 
     /// Fork an event session: the new one starts from every fact the source has,
@@ -1913,6 +1916,7 @@ impl SessionManager {
             }
             let aside = self.path_for(id, &format!("{extension}.migrated"))?;
             fs::rename(&path, &aside).map_err(|error| io_at(&path, error))?;
+            self.invalidate_meta_cache_path(&path);
         }
         Ok(())
     }

@@ -456,6 +456,13 @@ impl CommandSet for TakeAwayCommands {
             // and a reply with no block answered "no code block" to a plain
             // `/copy`).
             "copy" => {
+                // Whether there is a clipboard at all is asked **first**: it is
+                // the more fundamental refusal, and a terminal without one
+                // (no `SurfaceSvc` mounted) would otherwise answer "there is
+                // nothing to copy yet" — pointing the person at the wrong thing.
+                let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
+                    return Outcome::Refused(t(Msg::NoClipboard).into_owned());
+                };
                 // The text is read under the client's lock (so the copy is of
                 // one consistent conversation), but the clipboard write is not:
                 // it is terminal I/O, and holding the lock across it would
@@ -465,9 +472,6 @@ impl CommandSet for TakeAwayCommands {
                 match copied {
                     CopyOutcome::Refused(reason) => Outcome::Refused(reason),
                     CopyOutcome::Ready { text, said } => {
-                        let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
-                            return Outcome::Refused(t(Msg::NoClipboard).into_owned());
-                        };
                         Outcome::Said(surface.copy(&text).words(said))
                     }
                 }
@@ -2406,6 +2410,27 @@ impl CommandSet for SessionCommands {
                     Ok(control) => control,
                     Err(refused) => return refused,
                 };
+                let selection = ctx
+                    .service::<crate::plugin::ProvidersSvc>()
+                    .and_then(|port| {
+                        let rows = port.rows();
+                        if let Some(row) = rows.model(wanted) {
+                            return Some(row.id.clone());
+                        }
+                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
+                        let first = hit.next()?;
+                        hit.next().is_none().then(|| first.id.clone())
+                    });
+                if let Some(level) = level {
+                    let current = client.selection();
+                    if current.as_deref() == Some(wanted)
+                        || selection
+                            .as_ref()
+                            .is_some_and(|id| current.as_ref() == Some(id))
+                    {
+                        return self.run("effort", level, ctx).await;
+                    }
+                }
                 // 换成了说哪个:网关给模型起了显示别名,提示就用别名 ——
                 // 和选择器、状态栏同一口径;没别名的仍是原来的名字。
                 let display = ctx
@@ -2434,20 +2459,6 @@ impl CommandSet for SessionCommands {
                     Ok(_) => (t(Msg::ModelSet { wanted: &display }).into_owned(), None),
                     Err(error) => return Outcome::Refused(refusal(error)),
                 };
-                // Keep the accepted exact choice available immediately for
-                // `/model <id> <effort>`. Resolve aliases and shared wire names
-                // from the runtime as well, rather than keeping a guessed row.
-                let selection = ctx
-                    .service::<crate::plugin::ProvidersSvc>()
-                    .and_then(|port| {
-                        let rows = port.rows();
-                        if let Some(row) = rows.model(wanted) {
-                            return Some(row.id.clone());
-                        }
-                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
-                        let first = hit.next()?;
-                        hit.next().is_none().then(|| first.id.clone())
-                    });
                 // An explicit choice: an add still on its way, claimed to take
                 // the session to its model, now only saves.
                 client.revoke_auto_use();
@@ -5838,13 +5849,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // 带着 default 来的(F2 一步步切模型发的就是这一句):直接换好,强度交给
-        // 接口默认,不再停在挑强度那一层 —— 快捷键是快切,每按一下都要再选一次
-        // 是两个选择。
+        // The model is already selected. Choosing its default effort should
+        // only change effort, so the running turn retains the same selection.
+        let before = host.asked.lock().unwrap().len();
         match all.dispatch("/model glm default", &app.context()).await {
-            Outcome::Said(said) => assert!(said.contains("glm"), "{said}"),
+            Outcome::Said(said) => assert!(said.contains("default"), "{said}"),
             other => panic!("F2's line stopped on the level picker: {other:?}"),
         }
+        assert!(matches!(
+            &host.asked.lock().unwrap()[before..],
+            [HostCommand::SetReasoningEffort { level: None, .. }]
+        ));
 
         // 没声明的:还是那一句,不进挑强度那一层。
         match all.dispatch("/model plain", &app.context()).await {
@@ -5907,6 +5922,10 @@ mod tests {
 
         // 模型换过去了、强度那一步被拒:拒绝要说,「换成了」那句也得留着 ——
         // 只报拒绝,人会以为什么都没变,可会话已经在新模型上了。
+        assert!(matches!(
+            all.dispatch("/model plain", &app.context()).await,
+            Outcome::Said(_)
+        ));
         host.replies
             .lock()
             .unwrap()
@@ -7304,6 +7323,63 @@ mod tests {
         let all = Arc::new(Commands::new());
         let _ = all.add(Arc::new(TakeAwayCommands));
         (app, all, surface)
+    }
+
+    /// The commands over a session whose log is exactly `events`, on a screen
+    /// with **no clipboard** — the case where the refusal has to be about the
+    /// clipboard rather than about the content.
+    fn with_events_without_clipboard(
+        events: Vec<SessionEvent>,
+        host: Arc<Recording>,
+    ) -> (App, Arc<Commands>) {
+        let app = bare();
+        let client = Arc::new(crate::plugin::AgentClient::default());
+        let (commands, _agent) = tokio::sync::mpsc::unbounded_channel();
+        client.connect(commands, host);
+        client.follow("lead");
+        for (seq, event) in events.into_iter().enumerate() {
+            client.keep(&atomcode_kernel::session::Committed {
+                session: "lead".into(),
+                seq: seq as u64 + 1,
+                at: 0,
+                event,
+            });
+        }
+        let ctx = app.context();
+        let _ = ctx.provide::<crate::plugin::AgentClientSvc>(client);
+        // No `SurfaceSvc`: this screen has no clipboard at all.
+        let all = Arc::new(Commands::new());
+        let _ = all.add(Arc::new(TakeAwayCommands));
+        (app, all)
+    }
+
+    /// A screen with no clipboard says **that**, not "there is nothing to copy".
+    ///
+    /// The clipboard is the more fundamental refusal: without one there is
+    /// nothing to copy *into*, whatever the conversation holds. Answering
+    /// "there is nothing to copy yet" would point the person at the wrong thing
+    /// — their own conversation instead of their terminal.
+    ///
+    /// The conversation is **empty** on purpose: both content refusals ("nothing
+    /// to copy yet", "no code block") would fire before the clipboard one, so
+    /// only the order pins which refusal the person sees.
+    #[tokio::test]
+    async fn a_screen_without_a_clipboard_says_so_first() {
+        let (app, all) = with_events_without_clipboard(Vec::new(), Arc::new(Recording::default()));
+        let outcome = all.dispatch("/copy", &app.context()).await;
+        match outcome {
+            Outcome::Refused(reason) => {
+                assert!(
+                    reason.contains("剪贴板") || reason.contains("clipboard"),
+                    "the refusal is about the clipboard, not about the content: {reason}"
+                );
+                assert!(
+                    !reason.contains("还没有") && !reason.contains("nothing to copy"),
+                    "and not the content refusal that would come first in the wrong order: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[tokio::test]

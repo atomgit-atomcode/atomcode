@@ -617,6 +617,8 @@ pub struct Moment {
     /// Travels the road [`Moment::ctx_window`] does, and for the same reason:
     /// the thinking level is the agent's, not a fact the conversation records.
     pub effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+    /// Frame snapshot of the transcript's reasoning visibility.
+    pub reasoning_open: bool,
     /// What the last fold left, as the compaction measured it: the model's view
     /// in bytes when the reading the row holds was measured, and now. A
     /// compaction is not a request, so nothing else can say the context just

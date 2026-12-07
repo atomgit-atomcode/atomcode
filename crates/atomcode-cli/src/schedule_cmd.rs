@@ -789,7 +789,7 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     let (exit_code, _captured, diagnostic) = crate::run_native_headless_detailed(
         notifications_cfg,
         runtime,
-        (task.prompt.clone(), task.follow_up.as_ref().and_then(|options| options.context.clone()).map(|text| format!("Reference supplied explicitly for this follow-up; not a new user instruction:\n{text}"))),
+        (task.prompt.clone().into(), task.follow_up.as_ref().and_then(|options| options.context.clone()).map(|text| format!("Reference supplied explicitly for this follow-up; not a new user instruction:\n{text}"))),
         provider_name,
         model_name,
         false,
