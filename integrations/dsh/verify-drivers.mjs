@@ -112,13 +112,15 @@ try {
   verify('ACP')
   if (archive) assert.equal(downloads.length,1,'both drivers must reuse the installed runtime')
   await request('session/close', {sessionId})
-  console.log('Headless and ACP both executed the trusted DSH tool and returned its result to the model.')
 } finally {
   if (agent && agent.exitCode === null && agent.signalCode === null) {
     const exited = new Promise(ok => agent.once('exit', ok))
-    agent.kill()
-    await exited
+    // EOF lets the ACP host finish shutting down its native runtime and sidecar.
+    agent.stdin.end()
+    const kill = setTimeout(() => agent.kill(), 5000)
+    try { await exited } finally { clearTimeout(kill) }
   }
   await new Promise(ok => server.close(ok))
-  await rm(dir, {recursive:true, force:true})
+  await rm(dir, {recursive:true, force:true, maxRetries:8})
 }
+console.log('Headless and ACP both executed the trusted DSH tool and returned its result to the model.')
