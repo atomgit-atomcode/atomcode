@@ -1157,14 +1157,51 @@ pub fn aggregate_session_cost(meta: &SessionMeta) -> SessionCostReport {
     }
 }
 
-/// One parsed catalog [`SessionMeta`] plus the on-disk identity it came from.
-///
-/// `list()` reuses a cached parse only while `(mtime, len)` still match. A
-/// meta written by another process, or edited directly on disk, therefore
-/// re-reads instead of returning a stale `parent` or name.
-struct CachedMeta {
-    modified: std::time::SystemTime,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetaFingerprint {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    modified: (i64, i64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(unix)]
     len: u64,
+}
+
+impl MetaFingerprint {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            mode: metadata.mode(),
+            owner: (metadata.uid(), metadata.gid()),
+            len: metadata.len(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(_metadata: &fs::Metadata) -> Option<Self> {
+        // Portable metadata cannot distinguish equal-size replacements or
+        // access control changes. Reopen and parse these files on each scan.
+        None
+    }
+}
+
+/// One parsed catalog [`SessionMeta`] plus the identity of the file it came from.
+struct CachedMeta {
+    fingerprint: MetaFingerprint,
     meta: SessionMeta,
 }
 
@@ -2661,9 +2698,6 @@ impl SessionManager {
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
         let path = self.meta_path(&meta.id)?;
         let result = atomic_write(&path, &bytes);
-        // The list may have cached the previous parse. A same-length rewrite can
-        // land inside the filesystem's mtime tick, so `(mtime, len)` alone is not
-        // enough to notice it.
         self.invalidate_meta_cache_path(&path);
         result
     }
@@ -4336,7 +4370,7 @@ impl SessionManager {
 
         // Phase 1: stat each candidate and take cache hits. The cache lock is
         // held only for map access, never across a file read.
-        let mut candidates: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> = Vec::new();
+        let mut candidates = Vec::new();
         for entry in rd.flatten() {
             let path = entry.path();
             if !matches!(
@@ -4345,27 +4379,13 @@ impl SessionManager {
             ) {
                 continue;
             }
-            // Mirror `read_regular_file_bounded`: symlinks and special files
-            // are not sessions. `None` means the file exists but its identity is
-            // unavailable, so it can be read but not cached.
-            let identity = fs::symlink_metadata(&path).ok().and_then(|metadata| {
-                if !metadata.file_type().is_file() || metadata.len() > MAX_META_BYTES as u64 {
-                    return None;
-                }
-                Some(
-                    metadata
-                        .modified()
-                        .ok()
-                        .map(|modified| (modified, metadata.len())),
-                )
-            });
-            // An unreadable/non-regular file is not a session; drop any parse
-            // cached from when it was.
-            if identity.is_none() {
-                self.invalidate_meta_cache_path(&path);
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() || metadata.len() > MAX_META_BYTES as u64 {
                 continue;
             }
-            candidates.push((path, identity.flatten()));
+            candidates.push((path, MetaFingerprint::from_metadata(&metadata)));
         }
 
         let mut misses = Vec::new();
@@ -4374,24 +4394,17 @@ impl SessionManager {
                 .meta_cache
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            for (path, identity) in &candidates {
-                let hit = match identity {
-                    Some((modified, len)) => cache
+            for (path, fingerprint) in &candidates {
+                let hit = fingerprint.and_then(|fingerprint| {
+                    cache
                         .get(path)
-                        .filter(|cached| cached.modified == *modified && cached.len == *len)
-                        .map(|cached| cached.meta.clone()),
-                    None => None,
-                };
+                        .filter(|cached| cached.fingerprint == fingerprint)
+                });
                 match hit {
-                    Some(meta) => out.push(meta),
+                    Some(cached) => out.push(cached.meta.clone()),
                     None => {
                         cache.remove(path);
-                        // Keep the identity observed BEFORE the read. Using a
-                        // post-read stat could key bytes read from one version
-                        // under a newer identity and keep serving them until the
-                        // next rewrite; a pre-read identity is at most older,
-                        // which only costs one extra read on the next list.
-                        misses.push((path.clone(), *identity));
+                        misses.push(path);
                     }
                 }
             }
@@ -4402,15 +4415,13 @@ impl SessionManager {
             cache.retain(|path, _| live.contains(path.as_path()));
         }
 
-        // Phase 2: read the misses outside the cache lock, then cache the parse
-        // under the identity observed BEFORE the read. A rename between the
-        // stat and the read leaves that key older than the bytes, so the next
-        // list re-reads instead of trusting a mismatched entry.
+        // Phase 2: read misses outside the cache lock. The identity comes from
+        // the opened file so a rename cannot associate its bytes with another file.
         let mut inserts = Vec::new();
-        for (path, identity) in misses {
+        for path in misses {
             #[cfg(test)]
             self.meta_scan_reads.fetch_add(1, Ordering::Relaxed);
-            let Some(meta) = read_listed_meta(&path) else {
+            let Some((meta, fingerprint)) = read_listed_meta(path) else {
                 continue;
             };
             #[cfg(test)]
@@ -4418,12 +4429,11 @@ impl SessionManager {
                 pause.entered.wait();
                 pause.resume.wait();
             }
-            if let Some((modified, len)) = identity {
+            if let Some(fingerprint) = fingerprint {
                 inserts.push((
-                    path,
+                    path.clone(),
                     CachedMeta {
-                        modified,
-                        len,
+                        fingerprint,
                         meta: meta.clone(),
                     },
                 ));
@@ -4462,7 +4472,7 @@ impl SessionManager {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn meta_scan_read_count(&self) -> usize {
         self.meta_scan_reads.load(Ordering::Relaxed)
     }
@@ -5938,12 +5948,25 @@ fn ensure_size(kind: &'static str, actual: usize, limit: usize) -> SessionResult
 ///
 /// Invalid, future-schema, and id-mismatched files return `None`. `every_meta`
 /// has always skipped them rather than failing the whole list.
-fn read_listed_meta(path: &Path) -> Option<SessionMeta> {
-    let bytes = read_regular_file_bounded(path, "session meta", MAX_META_BYTES).ok()?;
+fn read_listed_meta(path: &Path) -> Option<(SessionMeta, Option<MetaFingerprint>)> {
+    let (file, metadata) = open_read_file_with_metadata(path).ok()?;
+    let size = usize::try_from(metadata.len()).ok()?;
+    ensure_size("session meta", size, MAX_META_BYTES).ok()?;
+    let fingerprint = MetaFingerprint::from_metadata(&metadata);
+    let bytes = read_opened_file_bounded(&file, path, "session meta", size, MAX_META_BYTES).ok()?;
+    // An in-place edit during the read may still produce parseable bytes. Let
+    // the next scan read them again when the file has settled.
+    let fingerprint = fingerprint.filter(|before| {
+        file.metadata()
+            .ok()
+            .and_then(|after| MetaFingerprint::from_metadata(&after))
+            .as_ref()
+            == Some(before)
+    });
     let meta: SessionMeta = deserialize(&bytes, "session meta").ok()?;
     let file_id = path.file_stem().and_then(|stem| stem.to_str());
     (meta.v <= META_VERSION && validate_meta(&meta).is_ok() && file_id == Some(meta.id.as_str()))
-        .then_some(meta)
+        .then_some((meta, fingerprint))
 }
 
 pub(crate) fn regular_file_len(path: &Path) -> SessionResult<usize> {
@@ -5974,12 +5997,23 @@ fn reject_existing_non_regular(path: &Path) -> SessionResult<()> {
 }
 
 pub(super) fn open_read_file(path: &Path) -> SessionResult<File> {
+    open_read_file_with_metadata(path).map(|(file, _)| file)
+}
+
+fn open_read_file_with_metadata(path: &Path) -> SessionResult<(File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path replaced with a FIFO must not block before the type check.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
     no_follow(&mut options);
     let file = options.open(path).map_err(|e| io_at(path, e))?;
-    ensure_opened_regular(path, &file)?;
-    Ok(file)
+    let metadata = opened_regular_metadata(path, &file)?;
+    Ok((file, metadata))
 }
 
 pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
@@ -6128,9 +6162,13 @@ fn ensure_private_file_permissions(path: &Path, file: &File) -> SessionResult<()
 }
 
 fn ensure_opened_regular(path: &Path, file: &File) -> SessionResult<()> {
+    opened_regular_metadata(path, file).map(|_| ())
+}
+
+fn opened_regular_metadata(path: &Path, file: &File) -> SessionResult<fs::Metadata> {
     let metadata = file.metadata().map_err(|e| io_at(path, e))?;
     if metadata.file_type().is_file() {
-        Ok(())
+        Ok(metadata)
     } else {
         Err(SessionStoreError::UnsafeFile {
             path: path.to_path_buf(),
@@ -6164,6 +6202,16 @@ pub(super) fn read_regular_file_bounded(
     let size = regular_file_len(path)?;
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
+    read_opened_file_bounded(&file, path, kind, size, limit)
+}
+
+fn read_opened_file_bounded(
+    file: &File,
+    path: &Path,
+    kind: &'static str,
+    size: usize,
+    limit: usize,
+) -> SessionResult<Vec<u8>> {
     let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::with_capacity(size.min(limit));
     file.take(take_limit)
@@ -8131,6 +8179,7 @@ mod tests {
     /// The list reuses a cached parse while the file identity is unchanged.
     /// `meta_scan_read_count` is the direct measure: a second list must not
     /// touch the file again.
+    #[cfg(unix)]
     #[test]
     fn list_reuses_a_cached_meta_until_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -8158,6 +8207,7 @@ mod tests {
     }
 
     /// A warm list over a large bucket must not re-read a single meta.
+    #[cfg(unix)]
     #[test]
     fn list_reuses_every_cached_parse_for_a_large_bucket() {
         let dir = tempfile::tempdir().unwrap();
@@ -8224,6 +8274,56 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn children_sees_an_equal_length_replacement_with_unchanged_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = SessionManager::with_root(dir.path());
+        let writer = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.parent = Some("lead-a".into());
+        writer.write_meta(&meta).unwrap();
+        let path = writer.meta_path("s1").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        assert_eq!(reader.children("lead-a").len(), 1);
+
+        meta.parent = Some("lead-b".into());
+        writer.write_meta(&meta).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert!(reader.children("lead-a").is_empty());
+        assert_eq!(reader.children("lead-b").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_rechecks_read_access_after_meta_permissions_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(dir.path());
+        manager
+            .write_meta(&SessionMeta::new("s1", "/p", 1))
+            .unwrap();
+        assert_eq!(manager.list().len(), 1);
+        let reads = manager.meta_scan_read_count();
+        let path = manager.meta_path("s1").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still open a file with mode 000.
+        let readable = open_read_file(&path).is_ok();
+        assert_eq!(manager.list().len(), usize::from(readable));
+        assert_eq!(manager.meta_scan_read_count(), reads + 1);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(manager.list().len(), 1);
+    }
+
     /// A rename that lands between the read and the cache insert must not be
     /// cached under the new file identity. The old entry would keep serving the
     /// pre-rename `parent: None` until the file is rewritten again.
@@ -8278,8 +8378,8 @@ mod tests {
         assert!(reader.list().is_empty());
     }
 
-    /// The cache is keyed by `(path, mtime, len)`, so a reader must never serve
-    /// a parse older than one it already observed while another manager writes.
+    /// A reader must never serve a parse older than one it already observed
+    /// while another manager atomically replaces the file.
     #[test]
     fn concurrent_meta_writes_and_lists_never_go_backwards() {
         use std::sync::atomic::{AtomicBool, Ordering};

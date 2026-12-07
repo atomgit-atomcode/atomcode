@@ -1353,8 +1353,6 @@ impl SessionManager {
         )?;
         let path = self.index_path(&meta.id)?;
         let result = super::manager::atomic_write(&path, &bytes);
-        // The list caches `.index` parses too; a same-length rewrite inside the
-        // filesystem's mtime tick would otherwise look unchanged.
         self.invalidate_meta_cache_path(&path);
         result
     }
