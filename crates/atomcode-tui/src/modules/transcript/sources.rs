@@ -7,10 +7,9 @@ use crate::theme::{self, Role};
 
 const MAX_SOURCES: usize = 12;
 
-fn web_authority(url: &str) -> Option<&str> {
+fn web_location(url: &str) -> Option<&str> {
     url.strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split(['/', '?', '#']).next())
 }
 
 #[derive(Debug, Default)]
@@ -83,7 +82,8 @@ impl Sources {
 
     fn add(&mut self, url: &str, title: &str) {
         let url = url.trim();
-        let Some(authority) = web_authority(url) else {
+        let Some(authority) = web_location(url).and_then(|rest| rest.split(['/', '?', '#']).next())
+        else {
             return;
         };
         if authority.is_empty()
@@ -162,18 +162,31 @@ mod tests {
             &format!("Content from {fetched}:\n\nBody"),
             false,
         );
+        let api = "https://other.example/api/page?blobs=true";
+        sources.collect(
+            "web_fetch",
+            "{}",
+            &format!("Content from {api}:\n\n{{}}"),
+            false,
+        );
         let lines = sources.lines(&RenderCtx::bare(80));
         assert_eq!(lines[1].plain(), "- Example");
-        assert_eq!(lines[2].plain(), "- other.example");
+        assert_eq!(lines[2].plain(), "- other.example/page");
         assert!(lines[2]
             .spans
             .iter()
             .any(|span| span.link.as_deref() == Some(fetched)));
+        assert_eq!(lines[3].plain(), "- other.example/api/page");
+        assert!(lines[3]
+            .spans
+            .iter()
+            .any(|span| span.link.as_deref() == Some(api)));
         assert_eq!(
             sources.links,
             [
                 ("https://example.com/one".into(), "Example".into()),
-                (fetched.into(), String::new())
+                (fetched.into(), String::new()),
+                (api.into(), String::new())
             ]
         );
         assert_eq!(
@@ -182,7 +195,7 @@ mod tests {
                 .unwrap()
                 .links
                 .len(),
-            2
+            3
         );
     }
 
@@ -238,7 +251,9 @@ impl Content for Sources {
         )];
         for (url, title) in &self.links {
             let label = if title.is_empty() {
-                web_authority(url).unwrap_or_default()
+                web_location(url)
+                    .and_then(|rest| rest.split(['?', '#']).next())
+                    .unwrap_or(url)
             } else {
                 title
             };
