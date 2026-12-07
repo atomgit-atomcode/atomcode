@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use atomcode_config::config::TelemetryConfig;
+use atomcode_i18n::product::{t, Msg};
 use atomcode_telemetry::{
     config::{resolve, ProcessEnv},
     queue::Queue,
@@ -82,11 +83,14 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
                 h.bytes_sent as f64 / 1024.0,
                 last_post
             );
-            println!("Tracked:   {} events", h.events_tracked);
+            println!("{}", t(Msg::TelemetryTracked { events: h.events_tracked }));
             if h.events_dropped_mpsc + h.events_dropped_disk > 0 {
                 println!(
-                    "Dropped:   {} mpsc, {} disk",
-                    h.events_dropped_mpsc, h.events_dropped_disk
+                    "{}",
+                    t(Msg::TelemetryDropped {
+                        mpsc: h.events_dropped_mpsc,
+                        disk: h.events_dropped_disk,
+                    })
                 );
             }
         }
@@ -97,7 +101,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
 
 pub fn enable(cfg_path: &std::path::Path) -> Result<()> {
     write_flag(cfg_path, true)?;
-    println!("Telemetry enabled.");
+    println!("{}", t(Msg::TelemetryEnabled));
     Ok(())
 }
 
@@ -111,17 +115,14 @@ pub async fn disable(cfg_path: &std::path::Path, tel: &Arc<Telemetry>) -> Result
         tel.shutdown(Duration::from_millis(500)).await;
     }
     write_flag(cfg_path, false)?;
-    println!(
-        "Telemetry disabled. Queued events retained for 7 days \
-         (use `telemetry clear` to remove)."
-    );
+    println!("{}", t(Msg::TelemetryDisabled));
     Ok(())
 }
 
 pub fn dump(atomcode_dir: &std::path::Path, last: usize, pretty: bool) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(no queued events)");
+        println!("{}", t(Msg::TelemetryQueueEmpty));
         return Ok(());
     }
     for line in collect_tail_lines(&qdir, last)? {
@@ -162,18 +163,21 @@ fn collect_tail_lines(qdir: &std::path::Path, last: usize) -> Result<Vec<String>
 pub fn clear(atomcode_dir: &std::path::Path) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(already empty)");
+        println!("{}", t(Msg::TelemetryQueueAlreadyEmpty));
         return Ok(());
     }
     let queue = Queue::open(qdir)?;
     let stats = queue.clear_inactive()?;
     if stats.skipped > 0 {
         println!(
-            "Queue cleared ({} file(s) removed, {} active file(s) skipped).",
-            stats.removed, stats.skipped
+            "{}",
+            t(Msg::TelemetryClearedSkipped {
+                removed: stats.removed,
+                skipped: stats.skipped,
+            })
         );
     } else {
-        println!("Queue cleared ({} file(s) removed).", stats.removed);
+        println!("{}", t(Msg::TelemetryCleared { removed: stats.removed }));
     }
     Ok(())
 }
@@ -181,12 +185,12 @@ pub fn clear(atomcode_dir: &std::path::Path) -> Result<()> {
 pub fn recover(atomcode_dir: &std::path::Path) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(no legacy telemetry segments)");
+        println!("{}", t(Msg::TelemetryNoLegacy));
         return Ok(());
     }
     let queue = Queue::open(qdir)?;
     let recovered = queue.recover_legacy_partials()?;
-    println!("Recovered {recovered} legacy telemetry segment(s).");
+    println!("{}", t(Msg::TelemetryRecovered { recovered }));
     Ok(())
 }
 

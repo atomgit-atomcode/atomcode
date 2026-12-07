@@ -9049,9 +9049,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     );
     if !quiet {
         if idle_timeout_secs > 0 {
-            println!("Idle timeout: {} minutes", idle_timeout_secs / 60);
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::IdleTimeoutMinutes {
+                    minutes: (idle_timeout_secs / 60) as usize,
+                })
+            );
         } else {
-            println!("Idle timeout: disabled");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::IdleTimeoutDisabled)
+            );
         }
     }
 

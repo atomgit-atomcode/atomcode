@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
+use atomcode_i18n::product::{t, Msg};
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -4885,18 +4886,25 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 .filter(|s| !s.trusted)
                 .collect();
             if !untrusted.is_empty() {
-                println!("Untrusted plugin hooks (not loaded):");
+                println!("{}", t(Msg::UntrustedHooksHeader));
                 for s in &untrusted {
                     if s.hash.starts_with("invalid:") {
-                        println!("  {} — incompatible hooks: {} · repair the script entry point or disable this plugin", s.plugin_id, s.hash);
+                        println!(
+                            "{}",
+                            t(Msg::UntrustedHooksInvalid {
+                                plugin: &s.plugin_id,
+                                hash: &s.hash,
+                            })
+                        );
                         continue;
                     }
                     println!(
-                        "  {} — {} hook(s) [{}] · run: atomcode plugin trust {}",
-                        s.plugin,
-                        s.hook_count,
-                        s.events.join(", "),
-                        s.plugin
+                        "{}",
+                        t(Msg::UntrustedHooksLine {
+                            plugin: &s.plugin,
+                            count: s.hook_count,
+                            events: &s.events.join(", "),
+                        })
                     );
                 }
                 println!();
@@ -5320,7 +5328,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         atomcode_coding::config::product_dirs_from_env().user(),
                         &s.plugin_id,
                     )?;
-                    println!("Untrusted hooks from `{name}`.");
+                    println!("{}", t(Msg::UntrustedHooksUntrusted { name: &name }));
                 }
                 many => {
                     let mut msg = format!("plugin `{name}` has hooks in multiple installations:\n");

@@ -403,7 +403,7 @@ async fn exec_fork(
                 source_id: source.into(),
                 warning: result
                     .projection_error
-                    .map(|e| { tracing::warn!(error = ?e, "fork committed but live projection failed"); "The copy was created, but the live view needs reconnecting. Reopen this conversation.".to_owned() }),
+                    .map(|e| { tracing::warn!(error = ?e, "fork committed but live projection failed"); atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkProjectionWarning).into_owned().to_owned() }),
             });
         }
     }

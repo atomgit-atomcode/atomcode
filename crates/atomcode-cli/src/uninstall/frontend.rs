@@ -9,6 +9,7 @@ use super::{
     scan::scan,
     Decisions, ExecuteContext, Group, Outcome,
 };
+use atomcode_i18n::product::{t, Msg};
 use atomcode_updater::current_exe_path;
 
 pub struct Args {
@@ -164,11 +165,11 @@ fn confirm_and_kill_running_processes(
         return Ok(true);
     }
 
-    println!("\nFound {} running atomcode process(es):", procs.len());
+    println!("{}", t(Msg::UninstallFound { count: procs.len() }));
     for p in &procs {
         println!("  pid {}  {}", p.pid, p.name);
     }
-    print!("Kill them and continue? [y/N]: ");
+    print!("{}", t(Msg::UninstallKillPrompt));
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
@@ -181,14 +182,17 @@ fn confirm_and_kill_running_processes(
         if let Err(e) = kill_process(p.pid) {
             #[cfg(windows)]
             {
-                eprintln!("could not kill pid {}: {}", p.pid, e);
+                eprintln!("{}", t(Msg::UninstallKillFailed { pid: p.pid, error: &e.to_string() }));
                 return Ok(false); // Windows: must succeed or rename will fail
             }
             #[cfg(not(windows))]
             {
                 eprintln!(
-                    "warn: could not kill pid {}: {} (continuing — Unix unlink doesn't need it)",
-                    p.pid, e
+                    "{}",
+                    t(Msg::UninstallKillFailedContinuing {
+                        pid: p.pid,
+                        error: &e.to_string(),
+                    })
                 );
             }
         }
@@ -199,24 +203,24 @@ fn confirm_and_kill_running_processes(
 // ----- Task 9 implementations -----
 
 fn print_plan(plan: &super::scan::Plan, decisions: Decisions) {
-    println!("DRY RUN — no changes will be made.\n");
+    println!("{}", t(Msg::UninstallDryRun));
 
     print_group(
         plan,
         Group::Binary,
-        "[Group 1] Binary + PATH edit",
+        &t(Msg::UninstallGroupBinaryLabel),
         decisions.binary,
     );
     print_group(
         plan,
         Group::Credentials,
-        "[Group 2] Credentials and global config",
+        &t(Msg::UninstallGroupCredentialsLabel),
         decisions.credentials,
     );
     print_group(
         plan,
         Group::State,
-        "[Group 3] Local state and extensions",
+        &t(Msg::UninstallGroupStateLabel),
         decisions.state,
     );
 }
@@ -228,7 +232,11 @@ fn print_group(plan: &super::scan::Plan, g: Group, label: &str, will_remove: boo
     }
     println!(
         "{label}  [{}]",
-        if will_remove { "WILL REMOVE" } else { "KEEP" }
+        if will_remove {
+            t(Msg::UninstallWillRemove)
+        } else {
+            t(Msg::UninstallKeep)
+        }
     );
     for it in &items {
         let mark = if it.needs_privilege { " (sudo)" } else { "" };
@@ -260,37 +268,37 @@ fn human_size(bytes: u64) -> String {
 fn prompt_user(plan: &super::scan::Plan) -> anyhow::Result<Option<Decisions>> {
     use std::io::{BufRead, Write};
 
-    println!("This will uninstall AtomCode from your system.\n");
+    println!("{}", t(Msg::UninstallBanner));
 
     let g1 = ask_group(
         plan,
         Group::Binary,
-        "[Group 1] Remove binary and PATH edit?",
+        &t(Msg::UninstallGroupBinaryQ),
         true,
     )?;
     if !g1 {
-        eprintln!("Group 1 declined; aborting (cannot keep binary while removing data).");
+        eprintln!("{}", t(Msg::UninstallGroupDeclined));
         return Ok(None);
     }
     let g2 = ask_group(
         plan,
         Group::Credentials,
-        "[Group 2] Remove credentials and global config?",
+        &t(Msg::UninstallGroupCredentialsQ),
         false,
     )?;
     let g3 = ask_group(
         plan,
         Group::State,
-        "[Group 3] Remove local state and extensions?",
+        &t(Msg::UninstallGroupStateQ),
         true,
     )?;
 
-    println!("\nSummary:");
+    println!("{}", t(Msg::UninstallSummaryHeader));
     summarize_decision(plan, Group::Binary, true);
     summarize_decision(plan, Group::Credentials, g2);
     summarize_decision(plan, Group::State, g3);
 
-    print!("\nContinue? [y/N]: ");
+    print!("{}", t(Msg::UninstallContinuePrompt));
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
@@ -326,7 +334,7 @@ fn ask_group(
         );
     }
     let prompt_suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
-    print!("Proceed? {prompt_suffix}: ");
+    print!("{}", t(Msg::UninstallProceed { suffix: prompt_suffix }));
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
@@ -344,37 +352,48 @@ fn summarize_decision(plan: &super::scan::Plan, g: Group, will_remove: bool) {
     if count == 0 {
         return;
     }
-    let action = if will_remove { "Remove" } else { "Keep" };
-    let label = match g {
-        Group::Binary => "binary + PATH",
-        Group::Credentials => "credentials",
-        Group::State => "local state",
+    let action = if will_remove {
+        t(Msg::UninstallActionRemove)
+    } else {
+        t(Msg::UninstallActionKeep)
     };
-    println!("  {action}: {count} items ({label})");
+    let label = match g {
+        Group::Binary => t(Msg::UninstallLabelBinary),
+        Group::Credentials => t(Msg::UninstallLabelCredentials),
+        Group::State => t(Msg::UninstallLabelState),
+    };
+    println!(
+        "{}",
+        t(Msg::UninstallSummaryLine {
+            action: &action,
+            count,
+            label: &label,
+        })
+    );
 }
 
 fn print_summary(outcome: &Outcome) {
     println!("\n──────────────────");
     if !outcome.removed.is_empty() {
-        println!("Removed:");
+        println!("{}", t(Msg::UninstallRemoved));
         for p in &outcome.removed {
             println!("  {}", p.display());
         }
     }
     if !outcome.kept.is_empty() {
-        println!("Kept (use --purge to remove later):");
+        println!("{}", t(Msg::UninstallKeptPurge));
         for p in &outcome.kept {
             println!("  {}", p.display());
         }
     }
     if !outcome.failed.is_empty() {
-        println!("Failed:");
+        println!("{}", t(Msg::UninstallFailed));
         for (p, e) in &outcome.failed {
             println!("  {}  ({})", p.display(), e);
         }
     }
     if !outcome.backups.is_empty() {
-        println!("Backups:");
+        println!("{}", t(Msg::UninstallBackups));
         for p in &outcome.backups {
             println!("  {}", p.display());
         }

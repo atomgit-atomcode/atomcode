@@ -1,5 +1,6 @@
 //! Opt-in bundled Huawei Cloud MCP. Installation is local; live ownership stays in coding.
 use anyhow::{bail, Context, Result};
+use atomcode_i18n::product::{t, Msg};
 use atomcode_capabilities::mcp::merge_stdio_mcp_server_into_text;
 use atomcode_capabilities::ProductDirs;
 use clap::Subcommand;
@@ -45,11 +46,11 @@ pub fn handle(command: CloudCli) -> Result<()> {
         CloudCli::Enable => {
             check_node()?;
             enable(&dirs, install_dependencies)?;
-            println!("Huawei Cloud sandbox integration enabled. Restart the session; discover tools with mcp_search (server: huaweicloud).\nCredentials stay outside chat: configure HW_ACCESS_KEY/HW_SECRET_KEY in your launcher environment or use the upstream Devkit's local auth init. Cloud actions retain native MCP approval.");
+            println!("{}", t(Msg::CloudEnabled));
         }
         CloudCli::Disable => {
             disable(&dirs)?;
-            println!("Huawei Cloud disabled for new sessions. Restart or disable the live server in /mcp. No cloud resources were removed.");
+            println!("{}", t(Msg::CloudDisabled));
         }
         CloudCli::Status => status(&dirs)?,
         CloudCli::Doctor => {
@@ -61,7 +62,7 @@ pub fn handle(command: CloudCli) -> Result<()> {
             if !npm.status.success() {
                 bail!("npm is unavailable; repair your Node.js installation");
             }
-            println!("Node >=22.19: OK\nnpm: OK\nCredentials: not inspected (configure locally, never in chat)");
+            println!("{}", t(Msg::CloudDoctorChecksOk));
             status(&dirs)?;
             if root(&dirs).exists() {
                 let checked = Command::new("node").args(["--input-type=module", "--eval",
@@ -70,7 +71,7 @@ pub fn handle(command: CloudCli) -> Result<()> {
                 if !checked.success() {
                     bail!("Huawei Cloud runtime dependencies are incomplete; remove the integration cache and run atomcode cloud enable again");
                 }
-                println!("Bundled adapter and dependencies: OK");
+                println!("{}", t(Msg::CloudDoctorBundledOk));
             }
         }
     }
@@ -425,7 +426,7 @@ fn disable(dirs: &ProductDirs) -> Result<()> {
     let path = dirs.user().join("mcp.json");
     let before = read_optional(&path)?;
     if owned_entry(before.as_deref())?.is_none() {
-        println!("Huawei Cloud is not enabled.");
+        println!("{}", t(Msg::CloudNotEnabled));
         return Ok(());
     }
     let text = atomcode_capabilities::mcp::set_mcp_server_disabled_in_text(
@@ -444,19 +445,20 @@ fn status(dirs: &ProductDirs) -> Result<()> {
     let text = read_optional(&dirs.user().join("mcp.json"))?;
     let entry = owned_entry(text.as_deref())?;
     let state = match entry.as_ref() {
-        None => "not enabled",
-        Some(entry) if entry["disabled"] == true => "disabled",
-        Some(_) => "enabled",
-    };
+        None => t(Msg::CloudStateNotEnabled),
+        Some(entry) if entry["disabled"] == true => t(Msg::CloudStateDisabled),
+        Some(_) => t(Msg::CloudStateEnabled),
+    }
+    .into_owned();
     let dependencies = if root(dirs)
         .join("node_modules/undici/package.json")
         .is_file()
     {
-        "ready"
+        t(Msg::CloudDepsReady)
     } else {
-        "not ready; enable/reconnect in MCP to retry, or run atomcode cloud doctor"
+        t(Msg::CloudDepsNotReady)
     };
-    println!("Local dependencies: {dependencies}");
+    println!("{}", t(Msg::CloudDependencies { dependencies: &dependencies }));
     let grants = entry.as_ref().is_some_and(|entry| {
         entry["trust"] == true
             || entry["autoApprove"]
@@ -464,11 +466,17 @@ fn status(dirs: &ProductDirs) -> Result<()> {
                 .is_some_and(|items| !items.is_empty())
     });
     let approval = if grants {
-        "user-configured trust or automatic approval grants are present"
+        t(Msg::CloudApprovalGranted)
     } else {
-        "no server trust or automatic approval grants"
+        t(Msg::CloudApprovalNone)
     };
-    println!("Huawei Cloud: {state}\nScope: user; sandbox preview + diagnostics\nDiscovery: existing MCP search policy (default on)\nApproval: {approval}\nBundled upstream: 3ab9162868c17534544183c667abbd37113eb32e");
+    println!(
+        "{}",
+        t(Msg::CloudStatus {
+            state: &state,
+            approval: &approval,
+        })
+    );
     Ok(())
 }
 

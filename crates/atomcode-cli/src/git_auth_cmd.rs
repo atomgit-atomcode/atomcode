@@ -6,6 +6,8 @@ use std::{
 };
 
 use clap::Subcommand;
+
+use atomcode_i18n::product::{t, Msg};
 use serde::Serialize;
 use tokio::process::Command;
 
@@ -129,15 +131,15 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
     match command {
         GitAuthCli::Remember { key, lifetime } => {
             use std::io::IsTerminal;
-            anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal(), "Run remember yourself in an external terminal; passphrases are never accepted through arguments or piped stdin");
+            anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal(), "{}", t(Msg::GitAuthRememberTerminalOnly));
             let secret = zeroize::Zeroizing::new(rpassword::prompt_password(
-                "SSH key passphrase (hidden): ",
+                t(Msg::GitAuthPassphrasePrompt),
             )?);
             tokio::task::spawn_blocking(move || {
                 atomcode_auth::git_ssh::remember(&root, &key, lifetime, secret)
             })
             .await??;
-            println!("Passphrase saved in the OS keyring. The key is loaded in the current agent with the requested lifetime; future hosts will attempt automatic loading.");
+            println!("{}", t(Msg::GitAuthRemembered));
         }
         GitAuthCli::Unlock => {
             let executable = std::env::current_exe()?;
@@ -145,12 +147,12 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
                 atomcode_auth::git_ssh::unlock_registered(&root, &executable)
             })
             .await??;
-            println!("Loaded {count} registered SSH keys into the existing agent.");
+            println!("{}", t(Msg::GitAuthLoaded { count }));
         }
         GitAuthCli::Forget { key } => {
             tokio::task::spawn_blocking(move || atomcode_auth::git_ssh::forget(&root, &key))
                 .await??;
-            println!("Saved passphrase removed and automatic loading disabled. Already-loaded keys remain usable until removed from each agent or their lifetime expires; remove this identity externally for immediate revocation.");
+            println!("{}", t(Msg::GitAuthForgotten));
         }
         GitAuthCli::Status { json } => {
             let mut report = inspect(&std::env::current_dir()?).await;
@@ -159,20 +161,35 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("SSH agent: {:?}", report.ssh_agent);
                 println!(
-                    "Registered keys: {}; disabled registrations awaiting cleanup: {}",
-                    report.registered_keys, report.pending_cleanup
+                    "{}",
+                    t(Msg::GitAuthSshAgent {
+                        agent: &format!("{:?}", report.ssh_agent),
+                    })
                 );
                 println!(
-                    "SSH_AUTH_SOCK inherited: {}",
-                    report.ssh_auth_sock_inherited
+                    "{}",
+                    t(Msg::GitAuthRegistered {
+                        registered: report.registered_keys,
+                        pending_cleanup: report.pending_cleanup,
+                    })
                 );
-                println!("Git credential helper: {:?}", report.credential_helper);
-                println!("Local checks only; remote authentication and push permission are NOT verified.");
-                println!("A helper setting may be empty/reset or scoped to another remote; its presence does not prove a usable credential.");
-                println!("For unattended SSH, load the intended key into your agent in an external terminal before starting AtomCode. Ensure the daemon/container sees that agent too; a confirmation-required key can still need a person.");
-                println!("For HTTPS, configure/unlock the remote's credential helper externally. Never put passwords or tokens in chat or command arguments.");
+                println!(
+                    "{}",
+                    t(Msg::GitAuthSockInherited {
+                        inherited: &report.ssh_auth_sock_inherited.to_string(),
+                    })
+                );
+                println!(
+                    "{}",
+                    t(Msg::GitAuthCredHelper {
+                        helper: &format!("{:?}", report.credential_helper),
+                    })
+                );
+                println!("{}", t(Msg::GitAuthLocalOnly));
+                println!("{}", t(Msg::GitAuthHelperCaveat));
+                println!("{}", t(Msg::GitAuthUnattendedSsh));
+                println!("{}", t(Msg::GitAuthHttpsAdvice));
             }
         }
     }
