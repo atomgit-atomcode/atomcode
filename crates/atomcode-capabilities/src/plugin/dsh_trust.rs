@@ -54,12 +54,22 @@ pub fn profile(dirs: &ProductDirs) -> PathBuf {
 
 /// Keep the package selection and its bytes stable across verification and Loader startup.
 pub fn lock_for_activation(dirs: &ProductDirs) -> Result<std::fs::File> {
+    // A pending writer drains current readers before admitting another scan.
+    let change = profile_lock_file(dirs, "change.lock")?;
+    fs2::FileExt::try_lock_shared(&change).context("DSH profile is being changed")?;
     let file = profile_lock_file(dirs, "activation.lock")?;
     fs2::FileExt::try_lock_shared(&file).context("DSH profile is being changed")?;
     Ok(file)
 }
 
-fn lock_for_change(dirs: &ProductDirs) -> Result<std::fs::File> {
+struct ChangeLease {
+    _activation: std::fs::File,
+    _change: std::fs::File,
+}
+
+fn lock_for_change(dirs: &ProductDirs) -> Result<ChangeLease> {
+    let change = profile_lock_file(dirs, "change.lock")?;
+    wait_for_exclusive(&change, Duration::from_secs(5)).context("DSH profile is being changed")?;
     let file = profile_lock_file(dirs, "activation.lock")?;
     // Activation includes hashing the selected packages and a sidecar handshake
     // that can itself take up to ten seconds.
@@ -78,7 +88,10 @@ fn lock_for_change(dirs: &ProductDirs) -> Result<std::fs::File> {
     let live = profile_lock_file(dirs, "live.lock")?;
     wait_for_exclusive(&live, Duration::from_secs(5))
         .context("DSH sidecar still holds the old profile")?;
-    Ok(file)
+    Ok(ChangeLease {
+        _activation: file,
+        _change: change,
+    })
 }
 
 fn wait_for_exclusive(file: &std::fs::File, timeout: Duration) -> std::io::Result<()> {
@@ -636,6 +649,7 @@ mod tests {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ));
             assert_eq!(profile_revision(dirs).unwrap(), 0);
+            assert!(lock_for_activation(dirs).is_err());
             drop(activation);
             result
                 .recv_timeout(std::time::Duration::from_secs(2))

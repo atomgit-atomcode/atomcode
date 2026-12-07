@@ -357,7 +357,16 @@ async function verify() {
     const folded = page.locator('.turn-process-toggle[aria-expanded="false"]:visible');
     while (await folded.count()) await folded.first().click();
   }
+  async function showTurn(prompt) {
+    const toggle = page.getByRole('button',{name:'Expand turn navigation'});
+    if (await toggle.isVisible()) await toggle.click();
+    await page.locator('.turn-nav-node').filter({hasText:prompt}).first().click();
+    await page.locator('.user-message-wrapper').filter({hasText:prompt}).first().waitFor();
+    const collapse = page.getByRole('button',{name:'Collapse turn navigation'});
+    if (await collapse.isVisible()) await collapse.click();
+  }
   async function verifyPublishedCard() {
+    await showTurn('published-card-fixture');
     const tail = page.frameLocator('iframe[title="dsh-devkit"]').locator('[data-integration-card="published-card-1"]');
     await tail.getByRole('heading',{name:'Project checks'}).first().waitFor();
     await tail.getByText('typecheck',{exact:true}).first().waitFor();
@@ -507,14 +516,6 @@ async function verify() {
     assert.equal(popupHistoryReads,0);
     assert.equal((await invoke('receipt', 'unrelated-session')).status(), 409);
   }
-  async function showTurn(prompt) {
-    const toggle = page.getByRole('button',{name:'Expand turn navigation'});
-    if (await toggle.isVisible()) await toggle.click();
-    await page.locator('.turn-nav-node').filter({hasText:prompt}).first().click();
-    await page.locator('.user-message-wrapper').filter({hasText:prompt}).first().waitFor();
-    const collapse = page.getByRole('button',{name:'Collapse turn navigation'});
-    if (await collapse.isVisible()) await collapse.click();
-  }
   const frame = page.frameLocator('iframe[title="fixture_ask_permission"]');
   for (const refresh of [false, true]) {
     if (refresh) await page.reload();
@@ -526,10 +527,7 @@ async function verify() {
     assert.equal(session, process.env.TEST_SESSION);
     assert.ok(call.startsWith('direct-approval-'));
     assert.match(JSON.stringify(result), /cancelled/);
-    if (published) {
-      await showTurn('published-card-fixture');
-      await verifyPublishedCard();
-    }
+    if (published) await verifyPublishedCard();
   }
   const floating = page.frameLocator('iframe[title="Clock overlay"]');
   await floating.getByRole('button',{name:'Read floating clock'}).click();
