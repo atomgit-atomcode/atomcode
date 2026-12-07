@@ -4368,9 +4368,9 @@ impl SessionManager {
             }
             // Files that disappeared since the last list must not keep their
             // parse (and must not keep memory) forever.
-            let live: std::collections::HashSet<PathBuf> =
-                candidates.iter().map(|(path, _)| path.clone()).collect();
-            cache.retain(|path, _| live.contains(path));
+            let live: std::collections::HashSet<&Path> =
+                candidates.iter().map(|(path, _)| path.as_path()).collect();
+            cache.retain(|path, _| live.contains(path.as_path()));
         }
 
         // Phase 2: read the misses outside the cache lock, then cache the parse
