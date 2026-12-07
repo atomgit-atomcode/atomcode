@@ -15,7 +15,7 @@
 //! 也允许没有(有些网关不需要)。
 
 use anyhow::{bail, Context, Result};
-use atomcode_i18n::product::{t, Msg};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_kernel::agent::Agent;
 use atomcode_kernel::event::{AgentCommand, AgentEvent, StopReason};
 use atomcode_review::{
@@ -392,9 +392,11 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
             .map(|(n, c)| format!("{n}×{c}"))
             .collect();
         eprintln!(
-            "— trace — {} tool call(s): {}",
-            run.tool_calls,
-            profile.join(", ")
+            "{}",
+            t(Msg::ReviewTraceSummary {
+                calls: run.tool_calls,
+                profile: &profile.join(", "),
+            })
         );
     }
     if let Some(u) = run.usage {
@@ -502,7 +504,14 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
         println!("{}", t(Msg::ReviewClean));
     }
     if !args.json && !run.text.trim().is_empty() {
-        println!("{}", t(Msg::ReviewerSummary { text: run.text.trim() }));
+        // run.text is model output: render through the verbatim path so its
+        // own `{…}` sequences (paths, brand tokens) survive untouched.
+        println!(
+            "{}",
+            t_verbatim(Msg::ReviewerSummary {
+                text: run.text.trim()
+            })
+        );
     }
 
     // Exit policy: a clean run exits 0. On error, exit non-zero ONLY when nothing was

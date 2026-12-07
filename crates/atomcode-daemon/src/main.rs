@@ -142,6 +142,11 @@ async fn main() {
     // rather than by the CLI, so it resolves the tree on its own.
     atomcode_config::distribution::bootstrap_home();
 
+    // A standalone daemon process never runs the CLI's locale bootstrap, so
+    // resolve from the environment here — otherwise the product locale stays
+    // En for the whole process and the zh summaries stay English.
+    atomcode_i18n::product::set_locale(atomcode_i18n::product::resolve_initial_locale(None, None));
+
     // On Windows, when built as a GUI-subsystem binary (windows_subsystem = "windows"),
     // there is no default console. If launched from a terminal (cmd.exe / PowerShell),
     // re-attach to the parent's console so eprintln!/tracing output is visible.

@@ -121,7 +121,7 @@ async fn inspect(cwd: &Path) -> Report {
 pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
     let report = inspect(&std::env::current_dir()?).await;
     let (active, pending) = atomcode_auth::git_ssh::registration_status(root)?;
-    Ok(format!("SSH agent: {:?}\nGit helper: {:?}\n已登记密钥：{active}；待清理：{pending}\n仅检查本地设置，未验证远端认证或 push 权限。", report.ssh_agent, report.credential_helper))
+    Ok(format!("SSH agent: {:?}\nGit helper: {:?}\n已注册密钥：{active}；等待清理的已停用注册：{pending}\n仅检查本地设置，未验证远端认证或 push 权限。", report.ssh_agent, report.credential_helper))
 }
 
 pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {

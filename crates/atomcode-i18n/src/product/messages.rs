@@ -2597,6 +2597,13 @@ pub enum Msg<'a> {
     CloudDisabled,
     CloudDoctorChecksOk,
     CloudDoctorBundledOk,
+    CloudNpmMissing,
+    CloudNodeMissing,
+    CloudNpmUnavailable,
+    CloudNodeTooOld,
+    CloudDepsIncomplete,
+    CloudNpmRunFailed,
+    CloudDepsInstallFailed,
     CloudNotEnabled,
     /// The dependencies fragment of the `cloud status` output, already localized.
     CloudDependencies {
@@ -2605,6 +2612,7 @@ pub enum Msg<'a> {
     CloudStatus {
         state: &'a str,
         approval: &'a str,
+        bundled: &'a str,
     },
     CloudStateNotEnabled,
     CloudStateDisabled,
@@ -2647,6 +2655,35 @@ pub enum Msg<'a> {
     TelemetryDropped {
         mpsc: u64,
         disk: u64,
+    },
+    TelemetryStatusEnabled,
+    TelemetryStatusDisabled {
+        reason: &'a str,
+    },
+    TelemetryStatusConfig {
+        enabled: &'a str,
+        path: &'a str,
+    },
+    TelemetryStatusQueue {
+        events: u64,
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusPartial {
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusQueueEmpty,
+    TelemetryStatusEndpoint {
+        endpoint: &'a str,
+    },
+    TelemetryStatusSchema {
+        version: u32,
+    },
+    TelemetryStatusSent {
+        segments: usize,
+        kb: &'a str,
+        last: &'a str,
     },
     TelemetryEnabled,
     TelemetryDisabled,

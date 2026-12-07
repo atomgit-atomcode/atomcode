@@ -23,39 +23,60 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
         atomcode_config::config::offline::is_offline_active(),
     );
     match &resolved.state {
-        TelemetryState::Enabled => println!("Telemetry: enabled"),
-        TelemetryState::Disabled(r) => println!("Telemetry: disabled (reason: {})", r),
+        TelemetryState::Enabled => println!("{}", t(Msg::TelemetryStatusEnabled)),
+        TelemetryState::Disabled(r) => {
+            println!("{}", t(Msg::TelemetryStatusDisabled { reason: &r.to_string() }))
+        }
     }
+    let cfg_enabled = match cfg.enabled {
+        Some(v) => v.to_string(),
+        None => "default-true".into(),
+    };
     println!(
-        "Config:    enabled = {} ({}/config.toml)",
-        match cfg.enabled {
-            Some(v) => v.to_string(),
-            None => "default-true".into(),
-        },
-        atomcode_dir.display()
+        "{}",
+        t(Msg::TelemetryStatusConfig {
+            enabled: &cfg_enabled,
+            path: &atomcode_dir.display().to_string(),
+        })
     );
     let qdir = atomcode_dir.join("telemetry/queue");
     if qdir.exists() {
         let q = Queue::open(qdir)?;
         let s = q.stats()?;
+        let kb = format!("{:.1}", s.total_bytes as f64 / 1024.0);
         println!(
-            "Queue:     {} events in {} segment(s) ({:.1} KB)",
-            s.total_events,
-            s.segment_count,
-            s.total_bytes as f64 / 1024.0
+            "{}",
+            t(Msg::TelemetryStatusQueue {
+                events: s.total_events,
+                segments: s.segment_count,
+                kb: &kb,
+            })
         );
         if s.stranded_partial_count > 0 {
+            let pkb = format!("{:.1}", s.stranded_partial_bytes as f64 / 1024.0);
             println!(
-                "Partial:   {} segment(s) not ready ({:.1} KB)",
-                s.stranded_partial_count,
-                s.stranded_partial_bytes as f64 / 1024.0
+                "{}",
+                t(Msg::TelemetryStatusPartial {
+                    segments: s.stranded_partial_count,
+                    kb: &pkb,
+                })
             );
         }
     } else {
-        println!("Queue:     (empty)");
+        println!("{}", t(Msg::TelemetryStatusQueueEmpty));
     }
-    println!("Endpoint:  {}", resolved.endpoint);
-    println!("Schema:    v{}", atomcode_telemetry::SCHEMA_VERSION);
+    println!(
+        "{}",
+        t(Msg::TelemetryStatusEndpoint {
+            endpoint: &resolved.endpoint,
+        })
+    );
+    println!(
+        "{}",
+        t(Msg::TelemetryStatusSchema {
+            version: atomcode_telemetry::SCHEMA_VERSION,
+        })
+    );
 
     // Enrich with persistent health counters if available.
     let health_path = atomcode_dir.join("telemetry/health.json");
@@ -77,11 +98,14 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
                     format!("{}h ago", secs_ago / 3600)
                 }
             };
+            let skb = format!("{:.1}", h.bytes_sent as f64 / 1024.0);
             println!(
-                "Sent:      {} segments / {:.1} KB (last: {})",
-                h.segments_posted,
-                h.bytes_sent as f64 / 1024.0,
-                last_post
+                "{}",
+                t(Msg::TelemetryStatusSent {
+                    segments: usize::try_from(h.segments_posted).unwrap_or(0),
+                    kb: &skb,
+                    last: &last_post,
+                })
             );
             println!("{}", t(Msg::TelemetryTracked { events: h.events_tracked }));
             if h.events_dropped_mpsc + h.events_dropped_disk > 0 {

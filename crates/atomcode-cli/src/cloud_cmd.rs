@@ -14,6 +14,10 @@ include!("../assets/huaweicloud/files.rs");
 const SERVER: &str = "huaweicloud";
 const OWNER: &str = "atomcode-huaweicloud-v1";
 const SKILL: &str = include_str!("../assets/huaweicloud/skill/SKILL.md");
+/// The upstream commit this directory bundles; keep in sync with
+/// `assets/huaweicloud/UPSTREAM.md`. Surfaced via `Msg::CloudStatus` so the
+/// fact has a single source instead of a copy in each language file.
+const BUNDLED_UPSTREAM: &str = "3ab9162868c17534544183c667abbd37113eb32e";
 
 #[derive(Subcommand)]
 pub enum CloudCli {
@@ -58,9 +62,9 @@ pub fn handle(command: CloudCli) -> Result<()> {
             let npm = npm_command()
                 .arg("--version")
                 .output()
-                .context("npm is missing; install Node.js >=22.19 with npm")?;
+                .context(t(Msg::CloudNpmMissing).into_owned())?;
             if !npm.status.success() {
-                bail!("npm is unavailable; repair your Node.js installation");
+                bail!("{}", t(Msg::CloudNpmUnavailable));
             }
             println!("{}", t(Msg::CloudDoctorChecksOk));
             status(&dirs)?;
@@ -69,7 +73,7 @@ pub fn handle(command: CloudCli) -> Result<()> {
                     "await import('./adapter.mjs'); await import('./vendor/src/tools.mjs'); await import('undici');"])
                     .current_dir(root(&dirs)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 if !checked.success() {
-                    bail!("Huawei Cloud runtime dependencies are incomplete; remove the integration cache and run atomcode cloud enable again");
+                    bail!("{}", t(Msg::CloudDepsIncomplete));
                 }
                 println!("{}", t(Msg::CloudDoctorBundledOk));
             }
@@ -82,7 +86,7 @@ fn check_node() -> Result<()> {
     let out = Command::new("node")
         .arg("--version")
         .output()
-        .context("Node.js is missing; install Node.js >=22.19 with npm")?;
+        .context(t(Msg::CloudNodeMissing).into_owned())?;
     let version = String::from_utf8_lossy(&out.stdout);
     let mut parts = version.trim().trim_start_matches('v').split('.');
     let major = parts
@@ -94,7 +98,7 @@ fn check_node() -> Result<()> {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     if !out.status.success() || !(major > 22 || (major == 22 && minor >= 19)) {
-        bail!("Huawei Cloud requires Node.js >=22.19; update your local Node.js installation");
+        bail!("{}", t(Msg::CloudNodeTooOld));
     }
     Ok(())
 }
@@ -119,9 +123,9 @@ fn install_dependencies(root: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .context("could not run npm; install Node.js >=22.19 with npm")?;
+        .context(t(Msg::CloudNpmRunFailed).into_owned())?;
     if !status.success() {
-        bail!("Huawei Cloud dependency installation failed; check npm registry/network access and retry. Integration was not enabled.");
+        bail!("{}", t(Msg::CloudDepsInstallFailed));
     }
     Ok(())
 }
@@ -475,6 +479,7 @@ fn status(dirs: &ProductDirs) -> Result<()> {
         t(Msg::CloudStatus {
             state: &state,
             approval: &approval,
+            bundled: BUNDLED_UPSTREAM,
         })
     );
     Ok(())
