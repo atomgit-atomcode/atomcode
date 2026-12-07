@@ -10910,6 +10910,7 @@ mod tests {
         let state = chat_test_state(&home);
         let session_id = "11111111-1111-4111-8111-111111111111";
         let request = |request_id: &str| ChatRequest {
+            isolated_workspace: None,
             reasoning_effort: None,
             message: "hold this turn".into(),
             working_dir: Some(home._dir.path().to_path_buf()),
@@ -10958,6 +10959,7 @@ mod tests {
             State(state.clone()),
             axum::Extension(SessionMode::Vscode),
             Json(ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "hold this turn".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -11215,6 +11217,7 @@ mod tests {
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "this runtime cannot acquire the held session".into(),
                 working_dir: Some(working_dir),
@@ -12333,6 +12336,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
             let operation_id = admission.operation_id.clone();
             process_chat_request(
                 ChatRequest {
+                    isolated_workspace: None,
                     reasoning_effort: None,
                     message: message.into(),
                     working_dir: Some(dir.to_path_buf()),
@@ -12515,6 +12519,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "explain this screenshot".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -12637,6 +12642,7 @@ done
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "which tools do you have".into(),
                 working_dir: Some(dir.clone()),
