@@ -1175,6 +1175,10 @@ pub struct SessionManager {
     meta_cache: Mutex<HashMap<PathBuf, CachedMeta>>,
     #[cfg(test)]
     meta_read_pause: Mutex<Option<Arc<MetaReadPause>>>,
+    /// Pauses list-time reads right after the bytes are parsed, before the
+    /// parse is cached. Test-only; exercises a rename between read and insert.
+    #[cfg(test)]
+    meta_scan_pause: Mutex<Option<Arc<MetaReadPause>>>,
     #[cfg(test)]
     commit_write_faults: Mutex<VecDeque<CommitWriteFault>>,
     #[cfg(test)]
@@ -1339,6 +1343,8 @@ impl SessionManager {
             #[cfg(test)]
             meta_read_pause: Mutex::new(None),
             #[cfg(test)]
+            meta_scan_pause: Mutex::new(None),
+            #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             commit_write_log: Mutex::new(Vec::new()),
@@ -1354,6 +1360,8 @@ impl SessionManager {
             meta_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             meta_read_pause: Mutex::new(None),
+            #[cfg(test)]
+            meta_scan_pause: Mutex::new(None),
             #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
@@ -2770,6 +2778,12 @@ impl SessionManager {
             self.invalidate_meta_cache_path(path);
         }
         atomic_write_tracked(path, bytes)?;
+        // A concurrent list can re-cache the pre-rename bytes between the
+        // invalidation above and the rename. Drop that again now that the new
+        // bytes are on disk.
+        if artifact == CommitArtifact::Meta {
+            self.invalidate_meta_cache_path(path);
+        }
         #[cfg(test)]
         if self.take_commit_write_fault(artifact, CommitFaultTiming::AfterReplace) {
             return Err(AtomicWriteFailure {
@@ -4250,6 +4264,16 @@ impl SessionManager {
         pause
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_meta_scan(&self) -> Arc<MetaReadPause> {
+        let pause = Arc::new(MetaReadPause {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        *self.meta_scan_pause.lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
     /// Scan every project bucket below an explicit sessions root. Missing roots are
     /// an empty catalog; malformed individual entries become diagnostics.
     pub fn scan_catalog(sessions_root: &Path) -> CatalogScan {
@@ -4362,7 +4386,12 @@ impl SessionManager {
                     Some(meta) => out.push(meta),
                     None => {
                         cache.remove(path);
-                        misses.push(path.clone());
+                        // Keep the identity observed BEFORE the read. Using a
+                        // post-read stat could key bytes read from one version
+                        // under a newer identity and keep serving them until the
+                        // next rewrite; a pre-read identity is at most older,
+                        // which only costs one extra read on the next list.
+                        misses.push((path.clone(), *identity));
                     }
                 }
             }
@@ -4374,28 +4403,30 @@ impl SessionManager {
         }
 
         // Phase 2: read the misses outside the cache lock, then cache the parse
-        // under the identity observed after the read. That identity cannot be
-        // older than the bytes we parsed.
+        // under the identity observed BEFORE the read. A rename between the
+        // stat and the read leaves that key older than the bytes, so the next
+        // list re-reads instead of trusting a mismatched entry.
         let mut inserts = Vec::new();
-        for path in misses {
+        for (path, identity) in misses {
             #[cfg(test)]
             self.meta_scan_reads.fetch_add(1, Ordering::Relaxed);
             let Some(meta) = read_listed_meta(&path) else {
                 continue;
             };
-            if let Ok(metadata) = fs::symlink_metadata(&path) {
-                if metadata.file_type().is_file() && metadata.len() <= MAX_META_BYTES as u64 {
-                    if let Ok(modified) = metadata.modified() {
-                        inserts.push((
-                            path,
-                            CachedMeta {
-                                modified,
-                                len: metadata.len(),
-                                meta: meta.clone(),
-                            },
-                        ));
-                    }
-                }
+            #[cfg(test)]
+            if let Some(pause) = self.meta_scan_pause.lock().unwrap().take() {
+                pause.entered.wait();
+                pause.resume.wait();
+            }
+            if let Some((modified, len)) = identity {
+                inserts.push((
+                    path,
+                    CachedMeta {
+                        modified,
+                        len,
+                        meta: meta.clone(),
+                    },
+                ));
             }
             out.push(meta);
         }
@@ -8191,6 +8222,45 @@ mod tests {
             reader.children("stale").is_empty(),
             "no cached entry may claim the old parent"
         );
+    }
+
+    /// A rename that lands between the read and the cache insert must not be
+    /// cached under the new file identity. The old entry would keep serving the
+    /// pre-rename `parent: None` until the file is rewritten again.
+    #[test]
+    fn a_rename_between_the_read_and_the_insert_does_not_poison_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Arc::new(SessionManager::with_root(dir.path()));
+        let writer = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        meta.name = "old".into();
+        writer.write_meta(&meta).unwrap();
+
+        let pause = reader.pause_next_meta_scan();
+        let reader_thread = {
+            let reader = Arc::clone(&reader);
+            std::thread::spawn(move || reader.list())
+        };
+        // The reader has parsed the old bytes but has not cached them yet.
+        pause.wait_until_read();
+
+        let mut updated = meta.clone();
+        updated.name = "a much longer new name".into();
+        updated.parent = Some("lead".into());
+        writer.write_meta(&updated).unwrap();
+        pause.resume();
+
+        let first_seen = reader_thread.join().unwrap();
+        assert_eq!(first_seen.len(), 1, "the first list read the old bytes");
+
+        assert!(
+            reader.list().is_empty(),
+            "the delegated session must not come back through a stale cache"
+        );
+        let children = reader.children("lead");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "a much longer new name");
     }
 
     #[test]
