@@ -1,3 +1,4 @@
+import {basename, join, resolve} from 'node:path'
 import {Context} from '@deepseek-ai/cordis'
 import {expect,it,vi} from 'vitest'
 import {findProjectRoot, loadBaselineInstructionSet} from '../../packages/context/agent-instructions/src/files.ts'
@@ -11,6 +12,10 @@ import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import {executeToolFixture} from '@deepseek-ai/dsh-tool-testkit'
 import {installFilesystem} from './sidecar/fs.mjs'
 
+// Use native absolute paths for the original tools and for host RPC assertions.
+const project = resolve('/project')
+const note = resolve('/note')
+
 it('keeps targets with their session generation and decodes text like dsh-fs-local',async () => {
   const ctx = new Context()
   const signal = new AbortController().signal
@@ -23,7 +28,7 @@ it('keeps targets with their session generation and decodes text like dsh-fs-loc
   })
   try {
     installFilesystem(ctx,() => live,host)
-    const target = await ctx.fs.resolve('file',{cwd:'/project'})
+    const target = await ctx.fs.resolve('file',{cwd:project})
     expect(await ctx.fs.readText(target)).toBe('中\r\n')
     for (const binary of [[0xff],[0x61,0]]) {
       bytes = Buffer.from(binary)
@@ -49,15 +54,15 @@ it('lets the original agent-instructions root search distinguish missing markers
     expect(params.read).toEqual({kind:'stat'})
     probed.push(params.path)
     if (deny) return {error:'denied',code:'FS_PERMISSION_DENIED'}
-    const info = params.path === '/project/.git' ? {type:'directory',size:64,version:'dir-v1'} : null
+    const info = params.path === join(project,'.git') ? {type:'directory',size:64,version:'dir-v1'} : null
     return {base64:Buffer.from(JSON.stringify(info)).toString('base64')}
   }
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal}),host)
-    expect(await findProjectRoot('/project/src',['.git'],ctx.fs,signal)).toBe('/project')
-    expect(probed).toEqual(['/project/src/.git','/project/.git'])
+    expect(await findProjectRoot(join(project,'src'),['.git'],ctx.fs,signal)).toBe(project)
+    expect(probed).toEqual([join(project,'src','.git'),join(project,'.git')])
     deny = true
-    await expect(findProjectRoot('/project/src',['.git'],ctx.fs,signal)).rejects.toHaveProperty('code','FS_PERMISSION_DENIED')
+    await expect(findProjectRoot(join(project,'src'),['.git'],ctx.fs,signal)).rejects.toHaveProperty('code','FS_PERMISSION_DENIED')
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -74,7 +79,7 @@ it('streams approved UTF-8 across decoder boundaries and closes on cancellation 
   })
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',operation,signal}),host)
-    const file = await ctx.fs.resolve('/file')
+    const file = await ctx.fs.resolve(resolve('/file'))
     const open = async (stop?: AbortSignal) => (await ctx.fs.streamText(file,stop))[Symbol.asyncIterator]()
     const unused = await open()
     await unused.return?.()
@@ -103,7 +108,7 @@ it('streams approved UTF-8 across decoder boundaries and closes on cancellation 
 it('loads original agent-instructions baseline content using the bridged stat and text iterator',async () => {
   const ctx = new Context()
   const signal = new AbortController().signal
-  const path = '/project/AGENTS.md'
+  const path = join(project,'AGENTS.md')
   const content = 'Review the 字 fixture before editing.'
   const reads: string[] = []
   const host = async (method, params) => {
@@ -118,7 +123,7 @@ it('loads original agent-instructions baseline content using the bridged stat an
   }
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal}),host)
-    const set = await loadBaselineInstructionSet({cwd:'/project',projectRoot:'/project',dshHome:'/dsh',agentsHome:'/agents',
+    const set = await loadBaselineInstructionSet({cwd:project,projectRoot:project,dshHome:resolve('/dsh'),agentsHome:resolve('/agents'),
       instructionFileCandidates:['AGENTS.md'],localInstructionFileCandidates:[],maxBytes:4096,signal},ctx.fs)
     expect(set?.included).toMatchObject([{absolutePath:path,content,version:'v1'}])
     expect(reads).toEqual([path])
@@ -134,21 +139,21 @@ it('cancels a directory listing between children without returning partial metad
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal:stop.signal}),async (method,params) => {
       if (method === 'fs/resolve') return {displayPath:params.path,targetKey:params.path}
       if (params.read.kind === 'listNames') return encode(['later','first'])
-      if (params.path === '/project') return encode({type:'directory',size:0,version:'dir'})
+      if (params.path === project) return encode({type:'directory',size:0,version:'dir'})
       observed.push(params.path)
       stop.abort()
       return encode({type:'file',size:42,version:'1'})
     })
-    const target = await ctx.fs.resolve('/project')
+    const target = await ctx.fs.resolve(project)
     await expect(ctx.fs.listDir(target,stop.signal)).rejects.toHaveProperty('code','FS_ABORTED')
-    expect(observed).toEqual(['/project/first'])
+    expect(observed).toEqual([join(project,'first')])
   } finally { await ctx.fiber.dispose() }
 })
 
 it('lets the original str_replace_editor traverse two directory levels through bridged targets', async () => {
   const ctx = new Context()
   const signal = new AbortController().signal
-  const dirs = new Map([['/project',['src','.private']],['/project/src',['index.ts']]])
+  const dirs = new Map([[project,['src','.private']],[join(project,'src'),['index.ts']]])
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal}),async (method,params) => {
       if (method === 'fs/resolve') return {displayPath:params.path,targetKey:params.path}
@@ -161,9 +166,9 @@ it('lets the original str_replace_editor traverse two directory levels through b
     await ctx.plugin(NativeExecutor)
     await ctx.plugin(Editor,{})
     const result = await executeToolFixture(ctx,{signal,callId:'directory-view',name:'str_replace_editor',
-      arguments:{command:'view',path:'/project'}})
+      arguments:{command:'view',path:project}})
     expect(result.content).toHaveLength(1)
-    expect(result.content[0].text).toContain('d\t/project/src\nf\t/project/src/index.ts')
+    expect(result.content[0].text).toContain(`d\t${join(project,'src')}\nf\t${join(project,'src','index.ts')}`)
     expect(result.content[0].text).not.toContain('.private')
   } finally { await ctx.fiber.dispose() }
 })
@@ -173,12 +178,12 @@ it('lets original present reject a link and journal only the regular file',async
   const signal = new AbortController().signal
   const saved = []
   const host = async (method,p) => {
-    if (method === 'fact/open') return {seed:[{type:'turn/start',data:{turn:1},time:0}],resume:true,shadowEpoch:'one',workingDirectory:'/project'}
+    if (method === 'fact/open') return {seed:[{type:'turn/start',data:{turn:1},time:0}],resume:true,shadowEpoch:'one',workingDirectory:project}
     if (method === 'fact/commit') { saved.push(p.event); return p.shadowSeq }
-    if (method === 'workingDirectory/ensure') return '/project'
+    if (method === 'workingDirectory/ensure') return project
     if (method === 'fs/resolve') return {targetKey:p.path,displayPath:p.path}
     if (method === 'fs/read') {
-      const kind = p.path.endsWith('/alias') ? 'symlink' : 'file'
+      const kind = basename(p.path) === 'alias' ? 'symlink' : 'file'
       if (kind === 'symlink') expect(p.read.kind).toBe('lstat')
       return {base64:Buffer.from(JSON.stringify({type:kind,version:'one',size:5})).toString('base64')}
     }
@@ -188,7 +193,7 @@ it('lets original present reject a link and journal only the regular file',async
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeExecutor)
-    const factory = await shadowFactory(ctx,'lead',host,false,false,false,'/project',true)
+    const factory = await shadowFactory(ctx,'lead',host,false,false,false,project,true)
     await ctx.plugin(Present,{maxFiles:2})
     await factory.attach('lead')
     const call = path => factory.run({callId:path},() => executeToolFixture(ctx,{
@@ -198,8 +203,8 @@ it('lets original present reject a link and journal only the regular file',async
     expect(link.isError).toBe(true)
     expect(link.content[0].text).toContain('not a regular file')
     const file = await call('report')
-    expect(file.content[0].text).toBe('Presented /project/report')
-    expect(saved.filter(e => e.type === 'deliverables/presented').map(e => e.data.files)).toEqual([[{path:'/project/report'}]])
+    expect(file.content[0].text).toBe(`Presented ${join(project,'report')}`)
+    expect(saved.filter(e => e.type === 'deliverables/presented').map(e => e.data.files)).toEqual([[{path:join(project,'report')}]])
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -212,7 +217,7 @@ it('runs original str_replace_editor create through the negotiated host operatio
       if (method === 'fs/resolve') return {displayPath:p.path,targetKey:p.path}
       if (method === 'fs/read') return {base64:Buffer.from('null').toString('base64')}
       expect(method).toBe('fs/create')
-      expect(p.targetKey).toBe('/project/note')
+      expect(p.targetKey).toBe(join(project,'note'))
       expect(p.content).toBe('Hello')
       creates.push(p)
       if (creates.length > 1) return {error:'occupied',code:'FS_NOT_OBSERVED'}
@@ -223,10 +228,10 @@ it('runs original str_replace_editor create through the negotiated host operatio
     await ctx.plugin(NativeExecutor)
     await ctx.plugin(Editor,{})
     const run = id => executeToolFixture(ctx,{signal,callId:id,name:'str_replace_editor',
-      arguments:{command:'create',path:'/project/note',file_text:'Hello'}})
+      arguments:{command:'create',path:join(project,'note'),file_text:'Hello'}})
     const first = await run('new')
     expect(first.isError).not.toBe(true)
-    expect(first.content[0].text).toContain('/project/note')
+    expect(first.content[0].text).toContain(join(project,'note'))
     const second = await run('collision')
     expect(second.isError).toBe(true)
     expect(second.content[0].text).toContain('already exists')
@@ -258,13 +263,13 @@ it('runs the original editor replacement with its observed version and normalize
     await ctx.plugin(NativeExecutor)
     await ctx.plugin(Editor,{})
     const result = await executeToolFixture(ctx,{signal,callId:'edit',name:'str_replace_editor',
-      arguments:{command:'str_replace',path:'/project/note',old_str:'second',new_str:'changed'}})
+      arguments:{command:'str_replace',path:join(project,'note'),old_str:'second',new_str:'changed'}})
     expect(result.isError).not.toBe(true)
     expect(result.content[0].text).toContain('edited successfully')
     expect(stored).toBe('first\r\nchanged')
     expect(version).toBe('updated')
     const inserted = await executeToolFixture(ctx,{signal,callId:'insert',name:'str_replace_editor',
-      arguments:{command:'insert',path:'/project/note',insert_line:1,new_str:'middle'}})
+      arguments:{command:'insert',path:join(project,'note'),insert_line:1,new_str:'middle'}})
     expect(inserted.isError).not.toBe(true)
     expect(stored).toBe('first\r\nmiddle\nchanged')
     expect(version).toBe('inserted')
@@ -280,9 +285,9 @@ it('rejects an explicit DSH sandbox policy before sending any write or diff requ
       methods.push(method)
       return {displayPath:p.path,targetKey:p.path}
     },true,true)
-    const target = await ctx.fs.resolve('/project/note')
+    const target = await ctx.fs.resolve(join(project,'note'))
     for (const intent of [{kind:'createIfAbsent'},{kind:'replaceIfVersion',version:'one'}]) {
-      await expect(ctx.fs.writeText(target,'data',intent,signal,{mode:'read-only',workspaceRoot:'/project'}))
+      await expect(ctx.fs.writeText(target,'data',intent,signal,{mode:'read-only',workspaceRoot:project}))
         .rejects.toMatchObject({code:'FS_SANDBOX_DENIED'})
     }
     expect(methods).toEqual(['fs/resolve'])
@@ -315,7 +320,7 @@ it('edits and patches one observed version with native result policies and DSH l
       const result = p.read.kind === 'stat' ? Buffer.from(JSON.stringify({type:'file',version:String(revision)})) : bytes
       return {base64:result.toString('base64')}
     },true,true)
-    const target = await ctx.fs.resolve('/note')
+    const target = await ctx.fs.resolve(note)
     const edit = (oldString,replaceAll=false,expected=undefined) =>
       ctx.fs.editText(target,{oldString,newString:'$&',replaceAll},expected,signal)
     const patch = line => ctx.fs.patchText(target,[{lineNumber:1,isEndOfFile:true,oldLines:[line],newLines:['ok']}],undefined,signal)
@@ -327,15 +332,15 @@ it('edits and patches one observed version with native result policies and DSH l
     expect(await edit('x',true)).toEqual({version:'1',before:'x\nx\nend\n',after:'$&\n$&\nend\n'})
     expect(await patch('end')).toEqual({version:'2',before:'$&\n$&\nend\n',after:'$&\n$&\nok\n'})
     expect(bytes.toString()).toBe('$&\r\n$&\r\nok\r\n')
-    ctx.provide('workingDirectory',{defaultDirectory:'/project'})
+    ctx.provide('workingDirectory',{defaultDirectory:project})
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeExecutor)
     await ctx.plugin(FilesystemTools,{read:false,write:false,readImage:false,edit:true,applyPatch:true})
     const call = (name,args) => executeToolFixture(ctx,{name,callId:name,signal,arguments:args})
-    const literal = await call('edit',{file_path:'/note',old_string:'ok',new_string:'updated'})
+    const literal = await call('edit',{file_path:note,old_string:'ok',new_string:'updated'})
     expect(literal.isError,literal.content[0]?.text).not.toBe(true)
-    const patched = await call('apply_patch',{input:'*** Begin Patch\n*** Update File: /note\n@@\n-updated\n+ok\n*** End Patch'})
+    const patched = await call('apply_patch',{input:`*** Begin Patch\n*** Update File: ${note}\n@@\n-updated\n+ok\n*** End Patch`})
     expect(patched.isError,patched.content[0]?.text).not.toBe(true)
     expect(bytes.toString()).toBe('$&\r\n$&\r\nok\r\n')
     deny = true
@@ -374,14 +379,14 @@ it('runs the original write tool without an observation and returns create and o
       return {operation:creating ? 'create' : 'update',version:String(++writes),
         before:p.before,after:stored.replaceAll('\r\n','\n')}
     },false,false,true)
-    ctx.provide('workingDirectory',{defaultDirectory:'/project'})
+    ctx.provide('workingDirectory',{defaultDirectory:project})
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
     await ctx.plugin(NativeExecutor)
     await ctx.plugin(FilesystemTools,{read:false,readImage:false,edit:false,write:true})
     for (const content of ['first\r\n','second']) {
       const result = await executeToolFixture(ctx,{name:'write',callId:'write-'+writes,signal,
-        arguments:{file_path:'/note',content}})
+        arguments:{file_path:note,content}})
       expect(result.isError,result.content[0]?.text).not.toBe(true)
       expect(stored).toBe(content)
     }
@@ -412,7 +417,7 @@ it('closes a ready watch once and discards invalidations still waiting for a lis
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal:lifetime.signal,lifetime:lifetime.signal}),request,
       false,false,false,false,false,dispatch)
-    const target = await ctx.fs.resolve('watched',{cwd:'/project'})
+    const target = await ctx.fs.resolve('watched',{cwd:project})
     const close = await ctx.fs.watch(target,changed,opening.signal)
     opening.abort()
     triggered.resolve()
@@ -450,11 +455,11 @@ it('delivers ready, a versioned change and close to the original WorkspaceChange
   try {
     installFilesystem(ctx,() => ({session:'lead',epoch:'one',signal:lifetime.signal,lifetime:lifetime.signal}),request,
       false,false,false,false,false,(_,run) => run())
-    const feed = new WorkspaceChangeFeed(ctx).follow('/project','absent',lifetime.signal)[Symbol.asyncIterator]()
+    const feed = new WorkspaceChangeFeed(ctx).follow(project,'absent',lifetime.signal)[Symbol.asyncIterator]()
     expect((await feed.next()).value).toEqual({kind:'ready'})
     exists = true
     update.resolve()
-    expect((await feed.next()).value).toEqual({kind:'change',change:{absolutePath:'/project/absent',version:'v1'}})
+    expect((await feed.next()).value).toEqual({kind:'change',change:{absolutePath:join(project,'absent'),version:'v1'}})
     await feed.return?.()
     expect(closed).toBe(1)
   } finally { lifetime.abort(); await ctx.fiber.dispose() }

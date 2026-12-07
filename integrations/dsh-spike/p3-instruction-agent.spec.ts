@@ -1,7 +1,10 @@
+import {join, resolve} from 'node:path'
 import {Context} from '@deepseek-ai/cordis'
 import * as Instructions from '@deepseek-ai/dsh-agent-instructions'
 import {expect,it} from 'vitest'
 import {shadowFactory} from './sidecar/shadow.mjs'
+
+const project = resolve('/project')
 
 it('enters the original workspace instructions once and preserves their provenance across resume',async () => {
   const source = 'Use the original bridge fixture.'
@@ -10,22 +13,22 @@ it('enters the original workspace instructions once and preserves their provenan
   async function start(resume) {
     const ctx = new Context()
     const host = async (method,p) => {
-      if (method === 'fact/open') return {seed,resume,shadowEpoch:'epoch',workingDirectory:'/project'}
+      if (method === 'fact/open') return {seed,resume,shadowEpoch:'epoch',workingDirectory:project}
       if (method === 'fact/commit') return p.shadowSeq
-      if (method === 'workingDirectory/ensure') return '/project'
+      if (method === 'workingDirectory/ensure') return project
       if (method === 'fs/resolve') return {targetKey:p.path,displayPath:p.path}
       if (method === 'fs/read') {
         let value
         if (p.read.kind === 'stat') {
-          const info = p.path === '/project/.git' ? {type:'directory',version:'root',size:64} :
-            p.path === '/project/AGENTS.md' ? {type:'file',version:'v1',size:source.length} : null
+          const info = p.path === join(project,'.git') ? {type:'directory',version:'root',size:64} :
+            p.path === join(project,'AGENTS.md') ? {type:'file',version:'v1',size:source.length} : null
           value = JSON.stringify(info)
-        } else { expect(p.path).toBe('/project/AGENTS.md'); value = source }
+        } else { expect(p.path).toBe(join(project,'AGENTS.md')); value = source }
         return {base64:Buffer.from(value).toString('base64')}
       }
       throw Error('Unexpected request '+method)
     }
-    const factory = await shadowFactory(ctx,'lead',host,false,false,false,'/project',true)
+    const factory = await shadowFactory(ctx,'lead',host,false,false,false,project,true)
     await ctx.plugin(Instructions,{maxBytes:4096}).await()
     await factory.attach('lead')
     return {ctx,factory}
