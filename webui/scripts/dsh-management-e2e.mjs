@@ -94,10 +94,12 @@ try {
     assert.equal(installed.trusted, false);
     const output = join(home, 'dsh/profiles/atomcode/node_modules/dsh-nested-fixture/prepared.txt');
     assert.equal(await readFile(output, 'utf8'), 'prepared by approved Git build');
+    await page.getByText('Manage', {exact:true}).click();
     await page.getByRole('button', {name:'Uninstall', exact:true}).click();
     await page.getByText('No DSH plugins selected.').waitFor();
     console.log('WebUI approved the nested Git build and kept plugin trust separate.');
   }
+  await page.getByText('Choose from a DSH index', {exact:true}).click();
   await page.getByLabel('DSH index URL').fill('https://127.0.0.1:' + index.address().port + '/index.json');
   await page.getByRole('button', {name:'Read index', exact:true}).click();
   await page.getByRole('button', {name:pkg + '@0.3.1 · https://registry.npmjs.org/'}).click();
@@ -107,9 +109,9 @@ try {
   const action = name => page.getByRole('button', {name, exact:true});
   await action('Trust this version').waitFor({ timeout: 120000 });
   assert.equal((await inventory())[0].trusted, false);
-  await page.getByText('No tool cards available from this plugin in the current session.').waitFor();
+  await page.getByText('Verify the source before trusting. The plugin runs with the permissions of the user running AtomCode.').waitFor();
   await action('Trust this version').click();
-  await action('Revoke trust').waitFor();
+  await page.getByText('Trusted', {exact:true}).waitFor();
   assert.equal((await inventory())[0].trusted, true);
   if (archive) {
     const previous = runtime + '-previous';
@@ -150,10 +152,12 @@ try {
       await writeFile(join(dir,'web-install-complete'), '');
       assert.equal(await stopped, 0);
       const extra = page.locator('section').filter({has: page.getByText('dsh-devkit-plugin', {exact:true})}).last();
+      await extra.getByText('Manage', {exact:true}).click();
       await extra.getByRole('button',{name:'Uninstall'}).click();
       await action('Trust this version').waitFor({state:'hidden'});
     } finally { if (probe.exitCode === null) probe.kill(); }
   }
+  await page.getByText('Manage', {exact:true}).click();
   await action('Revoke trust').click();
   await action('Trust this version').waitFor();
   assert.equal((await inventory())[0].trusted, false);

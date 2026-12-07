@@ -451,7 +451,9 @@ export function DshPluginView({assets, sessionId, section, onClose, contributors
     connected.port.postMessage(kind === 'settings.section' ? {type:kind,id:section.id} :
       {type:kind,id:section.id,title:section.label,sessionId,fullscreen,expanded,visible,navigation,ids:overlayIds});
   }, [connected, doc.token, zone, tail, section.id, section.label, kind, sessionId, fullscreen, expanded, visible, navigation, assets, invocation, overlayIds]);
-  const element = <iframe ref={frame} key={doc.token} class={kind === 'shell.overlay' || kind === 'conversation.input.overlay' ? 'dsh-shell-overlay' : undefined} hidden={!visible || shown !== doc.token} title={section.label}
+  const frameClass = kind === 'shell.overlay' || kind === 'conversation.input.overlay' ? 'dsh-shell-overlay' :
+    kind === 'settings.section' ? 'dsh-plugin-settings-frame' : undefined;
+  const element = <iframe ref={frame} key={doc.token} class={frameClass} hidden={!visible || shown !== doc.token} title={section.label}
     style={{width:'100%', border:0, ...((kind === 'shell.overlay' || kind === 'conversation.input.overlay') ? {
       ...(kind === 'shell.overlay' ? {position:'fixed',inset:0,height:'100%'} as const :
         {position:'absolute',bottom:0,left:0,height:'var(--composer-overlay-space, 0px)'} as const), zIndex:20,

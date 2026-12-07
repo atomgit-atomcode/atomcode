@@ -738,13 +738,17 @@ async function verify() {
     await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click();
     await page.getByRole('button', {name:'DSH plugins', exact:true}).click();
     const devkit = page.locator('section').filter({has:page.getByText('dsh-devkit-plugin',{exact:true})});
+    await devkit.getByText('Features and runtime status',{exact:true}).click();
     await devkit.getByText('Tool cards: checks', {exact:true}).waitFor();
     await devkit.getByText('Turn footer: dsh-devkit', {exact:true}).waitFor();
+    const integrationsPackage = page.locator('section').filter({has:page.getByText('dsh-integrations-plugin',{exact:true})});
+    await integrationsPackage.getByRole('button',{name:'Plugin settings',exact:true}).click();
     const integrations = page.frameLocator('iframe[title="Integrations"]');
     await integrations.getByRole('heading', {name:'Integrations',exact:true}).waitFor();
     await integrations.getByRole('button',{name:'Check clock',exact:true}).click();
     await integrations.getByRole('button',{name:'Clock checked',exact:true}).waitFor();
     const clock = page.locator('section').filter({has:page.getByText('web-clock',{exact:true})});
+    await clock.getByText('Features and runtime status',{exact:true}).click();
     await clock.getByText('Above the input: Clock input',{exact:true}).waitFor();
     async function changeTrust(label) {
       const response = page.waitForResponse(r => r.url().endsWith('/plugins/dsh') && r.request().method() === 'POST');
@@ -774,6 +778,7 @@ async function verify() {
         }
       })();
     },oldBinding);
+    await clock.getByText('Manage',{exact:true}).click();
     await changeTrust('Revoke trust');
     assert.match(await page.evaluate(() => window.retiredRoute), /"error"/);
 

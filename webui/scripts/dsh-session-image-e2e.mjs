@@ -203,6 +203,7 @@ try {
   await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click()
   await page.getByRole('button',{name:'DSH plugins',exact:true}).click()
   const pkg = page.locator('section').filter({has:page.getByText('web-clock',{exact:true})})
+  await pkg.getByText('Manage',{exact:true}).click()
   const response = page.waitForResponse(r => r.url().endsWith('/plugins/dsh') && r.request().method() === 'POST')
   await pkg.getByRole('button',{name:'Revoke trust',exact:true}).click()
   assert.equal((await response).status(),204)

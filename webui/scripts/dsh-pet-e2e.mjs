@@ -85,6 +85,10 @@ try {
       await trust.waitFor({timeout:120000})
       assert.equal(await row.getByRole('button',{name:'Allow model access',exact:true}).count(),0)
       await trust.click()
+      await row.getByText('This plugin is waiting for model access. Grant access to enable the features that need it.').waitFor()
+      assert.equal(await row.getByRole('button',{name:'Plugin settings',exact:true}).count(),0)
+    } else {
+      await row.getByText('Manage',{exact:true}).click()
     }
     const operation = enable ? 'allow-model' : 'deny-model'
     const change = page.waitForResponse(reply => reply.url().endsWith('/plugins/dsh') &&
@@ -92,7 +96,13 @@ try {
     await row.getByRole('button',{name:enable ? 'Allow model access' : 'Revoke model access',exact:true}).click()
     const response = await change
     assert.equal(response.status(),204,await response.text())
-    await row.getByRole('button',{name:enable ? 'Revoke model access' : 'Allow model access',exact:true}).waitFor()
+    if (enable) {
+      await row.getByRole('button',{name:'Plugin settings',exact:true}).click()
+      const settings = row.locator('iframe.dsh-plugin-settings-frame')
+      await settings.waitFor()
+      assert.ok((await settings.boundingBox()).height > 150)
+      await settings.contentFrame().locator('.dsh-pet-cfg__tab.is-active').first().waitFor()
+    } else await row.getByRole('button',{name:'Allow model access',exact:true}).waitFor()
     await page.locator('.modal-close:visible').last().click()
   }
   await changeModelAccess(true)

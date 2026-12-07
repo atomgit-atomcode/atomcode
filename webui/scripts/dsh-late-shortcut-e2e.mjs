@@ -153,6 +153,7 @@ try {
       console.log('After reloading a running session, double Escape stopped the turn identified by its original submit receipt.')
       await page.locator('.sidebar-settings-btn:visible, .rail-btn-settings:visible').first().click()
       await page.getByRole('button',{name:'DSH plugins',exact:true}).click()
+      await page.getByText('Manage',{exact:true}).click()
       await page.getByRole('button',{name:'Revoke trust',exact:true}).click()
       await page.getByRole('button',{name:'Trust this version',exact:true}).waitFor()
       await page.locator('.modal-close:visible').last().click()

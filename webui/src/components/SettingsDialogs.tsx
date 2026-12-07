@@ -5,7 +5,7 @@ import { ModalOverlay } from './ModalOverlay';
 // Each is opened on its own from the sidebar settings menu.
 
 import { ComponentChildren } from 'preact';
-import { useEffect, useState, useRef } from 'preact/hooks';
+import { useEffect, useId, useState, useRef } from 'preact/hooks';
 import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
 import { useSettings, Theme, FontScale } from '../settings';
 import { Lang } from '../i18n';
@@ -342,6 +342,9 @@ export function RemoteAccessDialog({ onClose }: { onClose: () => void }) {
 
 export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const { t } = useSettings();
+  const packageInput = useId();
+  const packageHint = useId();
+  const indexInput = useId();
   const browser = useDshBrowserCatalog();
   const browserEntries = browser?.entries;
   const childSlots = new Set(browserEntries?.flatMap(entry => entry.sections.flatMap(section => section.children)));
@@ -353,6 +356,9 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const [buildKey, setBuildKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [installing, setInstalling] = useState(false);
+  const [installed, setInstalled] = useState(false);
+  const [openSettings, setOpenSettings] = useState<string | null>(null);
   const mounted = useRef(true);
   async function refresh(action?: () => Promise<void>) {
     setBusy(true);
@@ -372,68 +378,153 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
     void refresh();
     return () => { mounted.current = false; };
   }, []);
-  return <SettingsModal title={t('plugins.title')} onClose={onClose}>
-    <p>{t('plugins.notice')}</p>
-    <form onSubmit={e => {
+  const generation = browserEntries?.[0]?.assets.generation;
+  useEffect(() => {
+    if (!generation || busy) return;
+    // Discovery can start the new sidecar after the mutation's inventory read.
+    let current = true;
+    void listDshPackages().then(result => { if (current) setRows(result); }, () => {});
+    return () => { current = false; };
+  }, [generation, busy]);
+  const setupError = error.includes('DSH requires Node >=24.9') || error.includes('fetch the pinned DSH runtime with Node 24.9')
+    ? t('plugins.nodeRequired')
+    : error.includes('Runtime download returned HTTP 404') ? t('plugins.runtimeUnavailable') : null;
+  return <SettingsModal title={t('plugins.title')} cardClass="dsh-plugin-dialog" onClose={onClose}>
+    <form class="field-group" onSubmit={e => {
       e.preventDefault();
+      if (!spec.trim() || busy) return;
+      setInstalling(true);
+      setInstalled(false);
       void refresh(async () => {
-        const found = await readDshIndex(indexUrl.trim());
-        if (mounted.current) setTargets(found);
-      });
-    }}>
-      <label>{t('plugins.index')} <input type="url" required value={indexUrl}
-        onInput={e => { setIndexUrl(e.currentTarget.value); setTargets([]); }} /></label>
-      <button class="btn" disabled={busy || !indexUrl.trim()}>{t('plugins.browse')}</button>
-    </form>
-    {targets.map(target => <button type="button" class="btn" disabled={busy} key={target.name+'@'+target.version}
-      onClick={() => { setSpec(target.spec); setRegistry(target.registry ?? undefined); setBuildKey(''); setError(''); }}>
-      {target.name}@{target.version} · {target.registry ?? (target.spec.startsWith('git+') ? target.spec : 'https://registry.npmjs.org/')}
-    </button>)}
-    <form onSubmit={e => {
-      e.preventDefault();
-      if (spec.trim() && !busy) void refresh(async () => {
         await changeDshPackage('install', spec.trim(), buildKey ? [buildKey.trim()] : [], registry);
-        if (mounted.current) { setSpec(''); setBuildKey(''); setRegistry(undefined); }
-      });
+        if (mounted.current) { setSpec(''); setBuildKey(''); setRegistry(undefined); setInstalled(true); }
+      }).finally(() => { if (mounted.current) setInstalling(false); });
     }}>
-      <label>{t('plugins.package')} <input value={spec} onInput={e => {setSpec(e.currentTarget.value); setRegistry(undefined); setBuildKey('');}} placeholder="@scope/package@1.0.0" /></label>
-      {registry && <p>{registry}</p>}
-      {error.includes('Pending build approvals:') && <label>{t('plugins.build')} <input value={buildKey} onInput={e => setBuildKey(e.currentTarget.value)} /></label>}
-      <button class="btn" disabled={busy || !spec.trim()}>{t('plugins.install')}</button>
+      <label class="modal-label" htmlFor={packageInput}>{t('plugins.package')}</label>
+      <div class="field-row">
+        <input id={packageInput} class="menu-input" aria-describedby={packageHint} value={spec}
+          disabled={installing} onInput={e => {setSpec(e.currentTarget.value); setRegistry(undefined); setBuildKey(''); setInstalled(false);}}
+          placeholder={t('plugins.packagePlaceholder')} spellcheck={false} />
+        <button class="btn btn-primary" disabled={busy || !spec.trim()}>{t(installing ? 'plugins.installing' : 'plugins.install')}</button>
+      </div>
+      <p class="field-hint" id={packageHint}>{t('plugins.packageHint')}</p>
+      <p class="field-hint">{t('plugins.installGuide')}</p>
+      {registry && <p class="field-hint">{registry}</p>}
+      {error.includes('Pending build approvals:') && <label class="field-group">{t('plugins.build')} <input class="menu-input" value={buildKey} onInput={e => setBuildKey(e.currentTarget.value)} /></label>}
     </form>
-    {error && <p role="alert">{error}</p>}
+    <div class={installed ? 'field-hint' : 'sr-only'} role="status">
+      {installing ? t('plugins.installing') : installed && t('plugins.installedNext')}
+    </div>
+    {error && <div class="field-group">
+      <p class="modal-error" role="alert">{setupError ?? error}</p>
+      {setupError && <details class="field-hint">
+        <summary>{t('plugins.errorDetails')}</summary>
+        <p>{error}</p>
+      </details>}
+    </div>}
+    <details class="dsh-index-options">
+      <summary>{t('plugins.indexOptions')}</summary>
+      <form class="field-group" onSubmit={e => {
+        e.preventDefault();
+        void refresh(async () => {
+          const found = await readDshIndex(indexUrl.trim());
+          if (mounted.current) setTargets(found);
+        });
+      }}>
+        <label class="modal-label" htmlFor={indexInput}>{t('plugins.index')}</label>
+        <div class="field-row">
+          <input id={indexInput} class="menu-input" type="url" required value={indexUrl}
+            onInput={e => { setIndexUrl(e.currentTarget.value); setTargets([]); }} />
+          <button class="btn" disabled={busy || !indexUrl.trim()}>{t('plugins.browse')}</button>
+        </div>
+      </form>
+      {targets.map(target => <button type="button" class="btn" disabled={busy} key={target.name+'@'+target.version}
+        onClick={() => { setSpec(target.spec); setRegistry(target.registry ?? undefined); setBuildKey(''); setError(''); }}>
+        {target.name}@{target.version} · {target.registry ?? (target.spec.startsWith('git+') ? target.spec : 'https://registry.npmjs.org/')}
+      </button>)}
+    </details>
     {rows?.some(row => row.missing_runtime) && <div>
       <p>{t('plugins.runtimeMissing')}</p>
       <button class="btn" disabled={busy} onClick={() => void refresh(installDshRuntime)}>{t('plugins.installRuntime')}</button>
     </div>}
-    {rows?.length === 0 && <p>{t('plugins.empty')}</p>}
-    {rows?.map(row => <section key={row.name}>
-      <strong>{row.name}</strong> · {t(row.trusted ? 'plugins.trusted' : 'plugins.untrusted')}
-      {!row.missing_runtime && row.has_web_client && !browserEntries?.some(e => e.assets.name === row.name && (e.state !== 'active' || e.tools.length || e.sections.length || e.panels.length || e.inputOverlays.length || e.docks.length || e.tails.length || e.overlays.length || e.unsupported.length)) &&
-        <p>{t('plugins.browserNoCards')}</p>}
-      {browserEntries?.filter(e => e.assets.name === row.name).map(entry =>
-        <div key={entry.assets.name}>
-          {entry.state === 'pending' && <p>{t('plugins.browserPending', {names:entry.missing.join(', ')})}</p>}
-          {entry.state === 'failed' && <p>{t('plugins.browserFailed')}</p>}
-          {browser && entry.sections.map(section => <SessionSettingsSection key={section.id}
-            assets={entry.assets} section={section} onClose={onClose} />)}
-          {entry.tools.length > 0 && <p>{t('plugins.browserTools', {names: entry.tools.join(', ')})}</p>}
-          {entry.panels.length > 0 && <p>{t('plugins.browserPanels', {names: entry.panels.map(panel => panel.label).join(', ')})}</p>}
-          {entry.overlays.length > 0 && <p>{t('plugins.browserOverlays', {names: entry.overlays.map(o => o.label).join(', ')})}</p>}
-          {entry.tails.length > 0 && <p>{t('plugins.browserTails', {names: entry.tails.map(tail => tail.label).join(', ')})}</p>}
-          {entry.inputOverlays.length > 0 && <p>{t('plugins.browserInputOverlays', {names: entry.inputOverlays.map(item => item.label).join(', ')})}</p>}
-          {entry.docks.length > 0 && <p>{t('plugins.browserDocks', {names: entry.docks.map(dock => dock.label).join(', ')})}</p>}
-          {entry.unsupported.some(key => !childSlots.has(key)) && <p>{t('plugins.unsupportedSlots', {names: entry.unsupported.filter(key => !childSlots.has(key)).join(', ')})}</p>}
-        </div>)}
-      {row.trusted_digest && <div>
-        <p>{t('plugins.modelNotice')}</p>
-        <button class="btn" disabled={busy} onClick={() => void refresh(() => changeDshModelAccess(row))}>{t(row.model_allowed ? 'plugins.denyModel' : 'plugins.allowModel')}</button>
-      </div>}
-      {row.error && <p>{row.error}</p>}
-      {row.runtime.map(state => <p key={state}>{state}</p>)}
-      <button class="btn" disabled={busy || !!row.error} onClick={() => void refresh(() => changeDshPackage(row.trusted ? 'untrust' : 'trust', row.name))}>{t(row.trusted ? 'plugins.untrust' : 'plugins.trust')}</button>
-      <button class="btn" disabled={busy} onClick={() => void refresh(() => changeDshPackage('uninstall', row.name))}>{t('plugins.uninstall')}</button>
-    </section>)}
-    <button class="btn" disabled={busy} onClick={() => void refresh()}>{t('plugins.refresh')}</button>
+    {rows?.map(row => {
+      const entries = browserEntries?.filter(entry => entry.assets.name === row.name && entry.assets.digest === row.trusted_digest) ?? [];
+      const waitingForModel = !row.model_allowed && row.runtime.some(state =>
+        state.match(/: pending \(([^)]*)\)$/)?.[1].split(', ').includes('llm'));
+      const settings = entries.flatMap(entry => entry.sections.map(section => ({assets:entry.assets, section})));
+      const settingsKey = JSON.stringify([browser?.session, row.name, row.trusted_digest]);
+      const settingsOpen = openSettings === settingsKey;
+      const needsModel = row.trusted_digest && !row.model_allowed;
+      return <section class="dsh-package-card field-group" key={row.name}>
+        <header class="dsh-package-heading">
+          <strong>{row.name}</strong>
+          <span class="field-hint">{t(row.trusted ? 'plugins.trusted' : 'plugins.untrusted')}</span>
+          {row.model_allowed && <span class="field-hint">{t('plugins.modelGranted')}</span>}
+        </header>
+        {!row.trusted && !row.error && <>
+          <p class="field-hint">{t('plugins.reviewTrust')}</p>
+          <div class="dsh-package-actions"><button class="btn btn-primary" disabled={busy || row.missing_runtime}
+            onClick={() => void refresh(async () => {
+              await changeDshPackage('trust', row.name);
+              if (mounted.current) setInstalled(false);
+            })}>{t('plugins.trust')}</button></div>
+        </>}
+        {needsModel && <div class="field-group">
+          {waitingForModel && <p class="dsh-package-next">{t('plugins.modelRequired')}</p>}
+          <p class="field-hint">{t('plugins.modelNotice')}</p>
+          <div class="dsh-package-actions">
+            <button class={waitingForModel ? 'btn btn-primary' : 'btn'} disabled={busy || row.missing_runtime}
+              onClick={() => void refresh(() => changeDshModelAccess(row))}>{t('plugins.allowModel')}</button>
+          </div>
+        </div>}
+        {!!settings.length && !waitingForModel && !row.missing_runtime && <>
+          <div class="dsh-package-actions"><button class="btn" aria-expanded={settingsOpen}
+            onClick={() => setOpenSettings(settingsOpen ? null : settingsKey)}>{t('plugins.settings')}</button></div>
+          {settingsOpen && settings.map(({assets, section}) => <SessionSettingsSection key={section.id}
+            assets={assets} section={section} onClose={() => setOpenSettings(null)} />)}
+        </>}
+        {row.error && <p class="modal-error">{row.error}</p>}
+        {(row.runtime.length > 0 || row.has_web_client) && <details class="dsh-package-details field-hint">
+          <summary>{t('plugins.capabilities')}</summary>
+          {!row.missing_runtime && row.has_web_client && !entries.some(e => e.state !== 'active' || e.tools.length || e.sections.length || e.panels.length || e.inputOverlays.length || e.docks.length || e.tails.length || e.overlays.length || e.unsupported.length) &&
+            <p>{t('plugins.browserNoCards')}</p>}
+          {entries.map(entry =>
+            <div key={entry.assets.name}>
+              {entry.state === 'pending' && <p>{t('plugins.browserPending', {names:entry.missing.join(', ')})}</p>}
+              {entry.state === 'failed' && <p>{t('plugins.browserFailed')}</p>}
+              {entry.tools.length > 0 && <p>{t('plugins.browserTools', {names: entry.tools.join(', ')})}</p>}
+              {entry.panels.length > 0 && <p>{t('plugins.browserPanels', {names: entry.panels.map(panel => panel.label).join(', ')})}</p>}
+              {entry.overlays.length > 0 && <p>{t('plugins.browserOverlays', {names: entry.overlays.map(o => o.label).join(', ')})}</p>}
+              {entry.tails.length > 0 && <p>{t('plugins.browserTails', {names: entry.tails.map(tail => tail.label).join(', ')})}</p>}
+              {entry.inputOverlays.length > 0 && <p>{t('plugins.browserInputOverlays', {names: entry.inputOverlays.map(item => item.label).join(', ')})}</p>}
+              {entry.docks.length > 0 && <p>{t('plugins.browserDocks', {names: entry.docks.map(dock => dock.label).join(', ')})}</p>}
+              {entry.unsupported.some(key => !childSlots.has(key)) && <p>{t('plugins.unsupportedSlots', {names: entry.unsupported.filter(key => !childSlots.has(key)).join(', ')})}</p>}
+            </div>)}
+          {row.runtime.map(state => <p key={state}>{state}</p>)}
+        </details>}
+        <details class="dsh-package-details field-hint">
+          <summary>{t('plugins.manage')}</summary>
+          <div class="dsh-package-actions">
+            {row.model_allowed && <button class="btn" disabled={busy} onClick={() => {
+              if (settingsOpen) setOpenSettings(null);
+              void refresh(() => changeDshModelAccess(row));
+            }}>{t('plugins.denyModel')}</button>}
+            {row.trusted && <button class="btn" disabled={busy || !!row.error} onClick={() => {
+              if (settingsOpen) setOpenSettings(null);
+              void refresh(() => changeDshPackage('untrust', row.name));
+            }}>{t('plugins.untrust')}</button>}
+            <button class="btn" disabled={busy} onClick={() => {
+              if (settingsOpen) setOpenSettings(null);
+              setInstalled(false);
+              void refresh(() => changeDshPackage('uninstall', row.name));
+            }}>{t('plugins.uninstall')}</button>
+          </div>
+        </details>
+      </section>;
+    })}
+    <div class="field-row dsh-plugin-list-status">
+      {rows?.length === 0 && <p class="field-hint">{t('plugins.empty')}</p>}
+      <button class="btn" disabled={busy} onClick={() => void refresh()}>{t('plugins.refresh')}</button>
+    </div>
   </SettingsModal>;
 }
