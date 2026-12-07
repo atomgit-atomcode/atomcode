@@ -5781,15 +5781,14 @@ async fn chat_stream(
                 }
             };
             let now = atomcode_capabilities::session::now_ms();
-            let mut meta = atomcode_capabilities::session::SessionMeta::new(
-                &id,
-                dir.to_string_lossy(),
-                now,
-            );
+            let mut meta =
+                atomcode_capabilities::session::SessionMeta::new(&id, dir.to_string_lossy(), now);
             meta.owner = atomcode_capabilities::session::StorageOwner::Native;
             let snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
             let presentation = atomcode_capabilities::session::PresentationFile::default();
-            if let Err(e) = manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta) {
+            if let Err(e) =
+                manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
+            {
                 return (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
