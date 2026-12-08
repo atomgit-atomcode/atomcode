@@ -102,11 +102,13 @@ impl SessionContextHook {
 
     /// A fresh, bounded observation for one user input. This deliberately does
     /// not use the cached worktree discovery or alter a resumed system prefix.
-    pub async fn task_worktree_status(&self) -> crate::worktree_status::WorktreeStatus {
+    pub async fn task_worktree_status(&self) -> Option<crate::worktree_status::WorktreeStatus> {
+        // Jujutsu guidance lives in the session snapshot. Sampling live jj
+        // status here would snapshot the working copy on every input.
         if self.jujutsu_workspace().is_some() {
-            return crate::worktree_status::WorktreeStatus::JujutsuUnknown;
+            return None;
         }
-        crate::worktree_status::inspect(&self.working_dir).await
+        Some(crate::worktree_status::inspect(&self.working_dir).await)
     }
 
     /// Re-render environment and instructions on resume, keeping the recorded
@@ -135,6 +137,8 @@ impl SessionContextHook {
             Some(format!("{}{section}", &separator[2..]))
         });
         let snapshot = restored.or_else(|| match jj {
+            // Older sessions can carry a Git section or no VCS section at all.
+            // Pay the prefix-cache miss once to switch them to jj guidance.
             Some(workspace) => Some(self.jujutsu_snapshot(&workspace)),
             // Preserve the prefix for existing sessions that started outside Git.
             None if saved.is_some_and(|text| !text.contains(JJ_SECTION_SEP)) => None,
@@ -511,9 +515,7 @@ mod tests {
         let saved_prompt =
             format!("Persona\n\n{block}\n\nMEMORY{JJ_SECTION_SEP}\nQuoted status{JJ_SECTION_END}");
         assert_eq!(hook.block(Some(&saved_prompt)), block);
-        let reminder = hook.task_worktree_status().await.reminder(1).unwrap();
-        assert!(reminder.contains("Jujutsu working-copy status: unknown"));
-        assert!(!reminder.contains("Git"));
+        assert!(hook.task_worktree_status().await.is_none());
     }
 
     #[test]

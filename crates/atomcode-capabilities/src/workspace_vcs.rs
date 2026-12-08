@@ -167,10 +167,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the jj executable on an absolute PATH entry"]
     fn recorded_jj_metadata_leaves_unsnapshotted_files_alone() {
-        let Some(executable) = jj_executable() else {
-            return;
-        };
+        let executable = jj_executable().expect("this integration test requires jj on PATH");
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("main");
         let linked = temp.path().join("linked");
