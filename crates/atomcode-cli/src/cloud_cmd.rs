@@ -406,7 +406,7 @@ fn enable(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Resu
     let launcher = write_launcher(dirs, &std::env::current_exe()?)?;
     let launcher = launcher
         .to_str()
-        .context("integration path is not UTF-8")?
+        .context(t(Msg::CloudPathNotUtf8).into_owned())?
         .to_string();
     let merged = merge_stdio_mcp_server_into_text(before.as_deref(), SERVER, "node", &[launcher])?;
     let mut value: Value = serde_json::from_str(&merged)?;

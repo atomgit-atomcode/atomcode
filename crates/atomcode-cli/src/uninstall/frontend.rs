@@ -29,7 +29,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let tty = std::io::stdin().is_terminal();
 
     if args.purge && args.keep_data {
-        eprintln!("atomcode uninstall: --purge conflicts with --keep-data");
+        eprintln!("{}", t(Msg::UninstallPurgeConflict));
         std::process::exit(EXIT_BAD_ARGS as i32);
     }
 

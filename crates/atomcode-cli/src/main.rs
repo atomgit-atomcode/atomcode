@@ -5287,10 +5287,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         &s.hash,
                     )?;
                     println!(
-                        "Trusted {} hook(s) from `{}` [{}].",
-                        s.hook_count,
-                        name,
-                        s.events.join(", ")
+                        "{}",
+                        atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginHooksTrusted {
+                            hooks: s.hook_count,
+                            name: &name,
+                            events: &s.events.join(", "),
+                        })
                     );
                 }
                 many => {
@@ -5310,7 +5312,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     &atomcode_coding::config::product_dirs_from_env(),
                     package,
                 )?;
-                println!("Revoked DSH trust for `{package}`.");
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrustRevoked {
+                        package,
+                    })
+                );
                 return Ok(());
             }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(

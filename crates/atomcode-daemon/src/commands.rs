@@ -411,7 +411,11 @@ async fn exec_fork(
                 session_id: result
                     .changed
                     .session_id
-                    .ok_or_else(|| anyhow::anyhow!("fork committed without a session identity"))?,
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(atomcode_i18n::product::t(
+                            atomcode_i18n::product::Msg::ForkSessionIdentityMissing
+                        ))
+                    })?,
                 source_id: source.into(),
                 warning: result
                     .projection_error

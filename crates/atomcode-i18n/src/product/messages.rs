@@ -2681,7 +2681,7 @@ pub enum Msg<'a> {
         version: u32,
     },
     TelemetryStatusSent {
-        segments: usize,
+        segments: u64,
         kb: &'a str,
         last: &'a str,
     },
@@ -2809,6 +2809,16 @@ pub enum Msg<'a> {
     },
     UntrustedHooksUntrusted {
         name: &'a str,
+    },
+    UninstallPurgeConflict,
+    ForkSessionIdentityMissing,
+    PluginHooksTrusted {
+        hooks: usize,
+        name: &'a str,
+        events: &'a str,
+    },
+    PluginDshTrustRevoked {
+        package: &'a str,
     },
 
     // ── daemon startup / fork ──

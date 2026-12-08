@@ -122,9 +122,13 @@ pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
     let report = inspect(&std::env::current_dir()?).await;
     let (active, pending) = atomcode_auth::git_ssh::registration_status(root)?;
     Ok(format!(
-        "SSH agent: {:?}\nGit helper: {:?}\n{}\n{}",
-        report.ssh_agent,
-        report.credential_helper,
+        "{}\n{}\n{}\n{}",
+        atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthSshAgent {
+            agent: &format!("{:?}", report.ssh_agent),
+        }),
+        atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthCredHelper {
+            helper: &format!("{:?}", report.credential_helper),
+        }),
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthRegistered {
             registered: active,
             pending_cleanup: pending,

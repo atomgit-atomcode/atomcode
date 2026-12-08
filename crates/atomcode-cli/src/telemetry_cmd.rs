@@ -111,7 +111,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
             println!(
                 "{}",
                 t(Msg::TelemetryStatusSent {
-                    segments: usize::try_from(h.segments_posted).unwrap_or(0),
+                    segments: h.segments_posted,
                     kb: &skb,
                     last: &last_post,
                 })

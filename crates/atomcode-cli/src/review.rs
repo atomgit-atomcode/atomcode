@@ -466,9 +466,11 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                     .map(|(n, c)| format!("{n}×{c}"))
                     .collect();
                 eprintln!(
-                    "— coverage trace — {} tool call(s): {}",
-                    run2.tool_calls,
-                    profile.join(", ")
+                    "{}",
+                    t(Msg::ReviewTraceSummary {
+                        calls: run2.tool_calls,
+                        profile: &profile.join(", "),
+                    })
                 );
             }
             if let Some(reason) = review_incomplete_reason("coverage pass", &run2) {

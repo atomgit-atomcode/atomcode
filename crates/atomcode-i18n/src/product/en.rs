@@ -2114,7 +2114,11 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::UntrustedHooksHeader => "Untrusted plugin hooks (not loaded):".into(),
         Msg::UntrustedHooksInvalid { plugin, hash } => format!("  {plugin} — incompatible hooks: {hash} · repair the script entry point or disable this plugin").into(),
         Msg::UntrustedHooksLine { plugin, count, events } => format!("  {plugin} — {count} hook(s) [{events}] · run: atomcode plugin trust {plugin}").into(),
-        Msg::UntrustedHooksUntrusted { name } => format!("Untrusted hooks from `{name}`.").into(),
+        Msg::UntrustedHooksUntrusted { name } => format!("No longer trusting hooks from `{name}`.").into(),
+        Msg::UninstallPurgeConflict => "atomcode uninstall: --purge conflicts with --keep-data".into(),
+        Msg::ForkSessionIdentityMissing => "fork committed without a session identity".into(),
+        Msg::PluginHooksTrusted { hooks, name, events } => format!("Trusted {hooks} hook(s) from `{name}` [{events}].").into(),
+        Msg::PluginDshTrustRevoked { package } => format!("Revoked DSH trust for `{package}`.").into(),
 
         Msg::IdleTimeoutMinutes { minutes } => format!("Idle timeout: {minutes} minutes").into(),
         Msg::IdleTimeoutDisabled => "Idle timeout: disabled".into(),
