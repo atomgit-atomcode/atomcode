@@ -48,7 +48,16 @@ pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
     let started = std::time::Instant::now();
 
     // 1. Lock — RAII; released on function exit / panic.
-    let project_dir = opts.dirs.project(&opts.project_root);
+    // `local/` carries only the machine-local lock. setup-state.json and the
+    // .setup-backup dir stay in the project dir itself — their relocation is a
+    // separate, deliberate follow-up (design D2b), so they must not ride along
+    // on this variable.
+    let state_dir = opts.dirs.project(&opts.project_root);
+    let project_dir = state_dir.join("local");
+    // Machine-local state: a wildcard .gitignore must precede the lock file, else
+    // the lock could land in a directory a project could commit. Fail-closed.
+    std::fs::create_dir_all(&project_dir)?;
+    crate::gitignore_sentinel::ensure_gitignore_sentinel(&project_dir)?;
     let _lock = lock::SetupLock::acquire(&project_dir, opts.force).map_err(|e| match e {
         lock::LockError::Held {
             pid,
@@ -68,7 +77,7 @@ pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
     // 3. Install all embedded seeds (skills + commands + hooks + mcp).
     let cache_dir = ensure_seeds_extracted(opts.dirs.user()).map_err(SetupError::Other)?;
 
-    let mut txn = install::InstalledTxn::new(opts.project_root.clone(), &project_dir)
+    let mut txn = install::InstalledTxn::new(opts.project_root.clone(), &state_dir)
         .map_err(SetupError::Io)?;
     let mut summary = InstalledSummary::default();
 
@@ -102,7 +111,7 @@ pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
             })
             .collect(),
     };
-    if let Err(e) = state::save_setup_state(&project_dir, &state_data) {
+    if let Err(e) = state::save_setup_state(&state_dir, &state_data) {
         tracing::warn!("failed to save setup-state.json: {e}");
     }
 

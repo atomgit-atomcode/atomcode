@@ -129,6 +129,13 @@ pub(crate) mod pathutil;
 #[cfg(any(feature = "plugin", feature = "mcp"))]
 pub mod fs;
 
+/// The shared "drop a wildcard `.gitignore` into a machine-local dir" helper.
+/// Its callers sit behind `setup`, `tools` and `memory` respectively, so it is
+/// compiled whenever any of those is on. Uses `tempfile`, which all three of
+/// those features already pull — no new feature dependency.
+#[cfg(any(feature = "setup", feature = "tools", feature = "memory"))]
+pub mod gitignore_sentinel;
+
 /// The execution world: the seam every world-touching tool goes through, so
 /// "read-only" or "in a sandbox" is a property of the world rather than a rule
 /// each tool is asked to respect. See [`world`] for what deliberately does not
