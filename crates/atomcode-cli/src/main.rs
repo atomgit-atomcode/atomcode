@@ -814,8 +814,9 @@ enum Commands {
     /// Show current login status
     Status,
     /// Resume a session by id or name (launches the TUI on it). With no
-    /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
-    /// headless instead. Mirrors `--resume`; the exit hint prints this form.
+    /// argument, resumes the most recent session. This subcommand is
+    /// interactive only: to resume and run headless, use the top-level form
+    /// `-p "<prompt>" --resume <id>`, which is the form the exit hint prints.
     Resume {
         /// Session id or name to resume (default: the most recent session).
         session: Option<String>,
