@@ -1748,6 +1748,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Reasoning effort {previous} → {effort} from the next model request").into()
         },
         Msg::ModelNextTurn { model } => format!("{model} finishes this turn; new model applies next turn (Esc to switch now)").into(),
+        Msg::RuntimeCancellationPending => "The previous turn is still stopping. Try again once it has stopped.".into(),
         Msg::RuntimeBusy => "Busy (a reply, a compaction or a rebuild is under way); try again shortly".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {
             format!("this model does not take {wanted}; it takes {levels}, default (or auto)").into()

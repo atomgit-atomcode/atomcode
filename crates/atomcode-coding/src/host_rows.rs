@@ -537,7 +537,9 @@ impl Waterfall<AgentRequest> for Bridge {
         if first {
             let mut convo = self.conversation(&agent);
             let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("hook_turn_start");
-            self.hook.turn_start(&mut convo).await;
+            self.hook
+                .turn_start_with_cancel(&mut convo, &agent.cancel_token())
+                .await;
             timing.returned();
             drop(timing);
             // Which checkpoint this turn started from, in the log beside it:

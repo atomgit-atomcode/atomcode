@@ -2210,7 +2210,7 @@ impl RunningAgent {
         steer: SteerBuf,
         mut tool_loop_state: Option<&mut ToolLoopState>,
     ) {
-        self.hooks.turn_start(convo).await;
+        self.hooks.turn_start_with_cancel(convo, &cancel).await;
         self.rt.emit(AgentEvent::TurnStarted { turn: None });
         // A turn must execute against the exact same tool set advertised to the
         // provider. Runtime catalog updates become visible on the next turn.

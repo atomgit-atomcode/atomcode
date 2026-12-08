@@ -2636,6 +2636,7 @@ pub enum Msg<'a> {
         model: &'a str,
     },
     RuntimeBusy,
+    RuntimeCancellationPending,
     /// `/effort <level>` with a level this model does not take; `levels` are
     /// the ones it does.
     EffortNotForThisModel {

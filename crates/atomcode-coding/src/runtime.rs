@@ -1169,6 +1169,7 @@ pub enum SubmitReceipt {
 pub enum RuntimeError {
     GoalUnavailable(String),
     Busy,
+    CancellationPending,
     Cancelled,
     SessionInUse { id: String },
     StaleRequest { id: RequestId },
@@ -1192,6 +1193,7 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::GoalUnavailable(message) | Self::CommandRefused(message) => f.write_str(message),
             Self::Busy => f.write_str("coding runtime is busy"),
+            Self::CancellationPending => f.write_str("the previous turn is still stopping"),
             Self::Cancelled => f.write_str("coding runtime operation was cancelled"),
             Self::SessionInUse { id } => {
                 write!(f, "session {id:?} is already in use by another runtime")
@@ -6481,7 +6483,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         if cancel_pending {
                             tracing::warn!(generation, reason = "cancellation_pending", "runtime submit refused");
-                            let _ = done.send(Err(RuntimeError::Busy));
+                            let _ = done.send(Err(RuntimeError::CancellationPending));
                             continue;
                         }
                         if pending_policy_intervention.is_some() {
@@ -17479,7 +17481,7 @@ mod tests {
             handle
                 .submit(UserInput::from("must not become a lost steer"))
                 .await,
-            Err(RuntimeError::Busy)
+            Err(RuntimeError::CancellationPending)
         );
 
         let retained = SessionSnapshot::new(vec![

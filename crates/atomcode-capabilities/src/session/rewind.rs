@@ -15,7 +15,46 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+pub(super) const TURN_CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+
+/// A single budget shared by lock acquisition and all Git commands in a capture.
+pub(super) struct CaptureBudget<'a> {
+    cancel: &'a CancellationToken,
+    deadline: Instant,
+}
+
+impl<'a> CaptureBudget<'a> {
+    pub(super) fn new(cancel: &'a CancellationToken, timeout: Duration) -> Self {
+        Self {
+            cancel,
+            deadline: Instant::now() + timeout,
+        }
+    }
+
+    fn check(&self) -> Result<(), WorkspaceCheckpointError> {
+        if self.cancel.is_cancelled() {
+            Err(WorkspaceCheckpointError::CaptureCancelled)
+        } else if Instant::now() >= self.deadline {
+            Err(WorkspaceCheckpointError::CaptureTimedOut)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait_to_retry(&self) -> Result<(), WorkspaceCheckpointError> {
+        self.check()?;
+        std::thread::sleep(
+            LOCK_RETRY_INTERVAL.min(self.deadline.saturating_duration_since(Instant::now())),
+        );
+        Ok(())
+    }
+}
 
 /// Metadata-only phase timing; slow phases remain visible at the default log level.
 fn checkpoint_phase<T>(phase: &'static str, action: impl FnOnce() -> T) -> T {
@@ -109,13 +148,26 @@ fn disk_floor_ok(available: Option<u64>, floor: u64) -> bool {
 }
 
 pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
+    dir_size_with_budget(path, None).expect("unbounded directory walk cannot be cancelled")
+}
+
+fn dir_size_with_budget(
+    path: &Path,
+    limit: Option<&CaptureBudget<'_>>,
+) -> Result<u64, WorkspaceCheckpointError> {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if let Some(limit) = limit {
+            limit.check()?;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.flatten() {
+            if let Some(limit) = limit {
+                limit.check()?;
+            }
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(entry.path());
@@ -124,7 +176,7 @@ pub(crate) fn dir_size_bytes(path: &Path) -> u64 {
             }
         }
     }
-    total
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -202,6 +254,8 @@ pub struct RewindPoint {
 
 #[derive(Debug)]
 pub enum WorkspaceCheckpointError {
+    CaptureCancelled,
+    CaptureTimedOut,
     Unsupported(String),
     /// Free disk is below the safety floor, so a rewind restore — which must
     /// write a recovery tree before touching the worktree — is refused rather
@@ -227,6 +281,8 @@ pub enum WorkspaceCheckpointError {
 impl fmt::Display for WorkspaceCheckpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CaptureCancelled => f.write_str("workspace checkpoint cancelled"),
+            Self::CaptureTimedOut => f.write_str("workspace checkpoint timed out"),
             Self::Unsupported(reason) => write!(f, "{reason}"),
             Self::InsufficientDisk(reason) => write!(f, "{reason}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
@@ -329,20 +385,32 @@ pub struct WorkspaceCheckpoint {
 pub(super) struct WorkspaceCapturePin {
     checkpoint: std::sync::Arc<WorkspaceCheckpoint>,
     reference: String,
+    published: AtomicBool,
 }
 
 impl WorkspaceCapturePin {
     pub(super) fn capture(&self) -> Result<Option<String>, WorkspaceCheckpointError> {
+        self.capture_with_budget(None)
+    }
+
+    pub(super) fn capture_with_budget(
+        &self,
+        budget: Option<&CaptureBudget<'_>>,
+    ) -> Result<Option<String>, WorkspaceCheckpointError> {
         self.checkpoint.capture_bounded_inner(
             DISK_FLOOR_BYTES,
             STORE_BUDGET_BYTES,
-            Some(&self.reference),
+            Some(self),
+            budget,
         )
     }
 }
 
 impl Drop for WorkspaceCapturePin {
     fn drop(&mut self) {
+        if !self.published.load(Ordering::Acquire) {
+            return;
+        }
         let _guard = self.checkpoint.guard();
         if let Err(error) = self.checkpoint.with_process_lock(|| {
             self.checkpoint
@@ -565,6 +633,7 @@ impl WorkspaceCheckpoint {
             .as_nanos();
         std::sync::Arc::new(WorkspaceCapturePin {
             checkpoint: self.clone(),
+            published: AtomicBool::new(false),
             reference: format!(
                 "refs/atomcode/capture/{}-{at}-{sequence}",
                 std::process::id()
@@ -594,17 +663,21 @@ impl WorkspaceCheckpoint {
         floor: u64,
         budget: u64,
     ) -> Result<Option<String>, WorkspaceCheckpointError> {
-        self.capture_bounded_inner(floor, budget, None)
+        self.capture_bounded_inner(floor, budget, None, None)
     }
 
     fn capture_bounded_inner(
         &self,
         floor: u64,
         budget: u64,
-        pin: Option<&str>,
+        pin: Option<&WorkspaceCapturePin>,
+        limit: Option<&CaptureBudget<'_>>,
     ) -> Result<Option<String>, WorkspaceCheckpointError> {
         // Invariant A: physical disk floor. Unknown free space → skip.
         // This check is read-only and safe to perform outside the lock.
+        if let Some(limit) = limit {
+            limit.check()?;
+        }
         let available = checkpoint_phase("disk_floor", || available_disk_bytes(&self.git_dir));
         if !disk_floor_ok(available, floor) {
             tracing::warn!(
@@ -618,9 +691,9 @@ impl WorkspaceCheckpoint {
         // that evicts loose objects MUST run inside the process lock, at parity
         // with retain_points — an unlocked gc could prune loose objects written
         // by a concurrent capture_locked that has not yet pinned them with a ref.
-        let _guard = checkpoint_phase("thread_lock", || self.guard());
+        let _guard = checkpoint_phase("thread_lock", || self.guard_with_budget(limit))?;
         let process_lock_started = std::time::Instant::now();
-        let tree = self.with_process_lock(|| {
+        let tree = self.with_process_lock_budget(limit, || {
             let lock_ms = process_lock_started.elapsed().as_millis() as u64;
             if lock_ms >= 1_000 {
                 tracing::info!(
@@ -630,11 +703,15 @@ impl WorkspaceCheckpoint {
                     "workspace checkpoint phase finished"
                 );
             }
-            let store_bytes = checkpoint_phase("store_size", || dir_size_bytes(&self.git_dir));
+            let store_bytes =
+                checkpoint_phase("store_size", || dir_size_with_budget(&self.git_dir, limit))?;
             if store_bytes > budget {
-                let _ = checkpoint_phase("gc", || self.gc_prune_now());
-                if checkpoint_phase("store_size_after_gc", || dir_size_bytes(&self.git_dir))
-                    > budget
+                let _ = checkpoint_phase("gc", || {
+                    self.run_git(["gc", "--prune=now", "--quiet"], None, limit)
+                });
+                if checkpoint_phase("store_size_after_gc", || {
+                    dir_size_with_budget(&self.git_dir, limit)
+                })? > budget
                 {
                     tracing::warn!(
                         git_dir = %self.git_dir.display(),
@@ -643,9 +720,10 @@ impl WorkspaceCheckpoint {
                     return Ok(None);
                 }
             }
-            let tree = self.capture_locked()?;
-            if let Some(reference) = pin {
-                self.run_owned(["update-ref".into(), reference.into(), tree.clone()])?;
+            let tree = self.capture_locked_with_budget(limit)?;
+            if let Some(pin) = pin {
+                self.run_git(["update-ref", &pin.reference, &tree], None, limit)?;
+                pin.published.store(true, Ordering::Release);
             }
             Ok(Some(tree))
         })?;
@@ -705,8 +783,17 @@ impl WorkspaceCheckpoint {
         before: &str,
         after: &str,
     ) -> Result<Vec<FileChangeSummary>, WorkspaceCheckpointError> {
-        let _guard = self.guard();
-        self.with_process_lock(|| self.diff_locked(before, after))
+        self.diff_with_budget(before, after, None)
+    }
+
+    pub(super) fn diff_with_budget(
+        &self,
+        before: &str,
+        after: &str,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<Vec<FileChangeSummary>, WorkspaceCheckpointError> {
+        let _guard = self.guard_with_budget(limit)?;
+        self.with_process_lock_budget(limit, || self.diff_locked(before, after, limit))
     }
 
     /// The unified diff of one file between two trees.
@@ -1070,16 +1157,55 @@ impl WorkspaceCheckpoint {
         self.lock.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn guard_with_budget(
+        &self,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<MutexGuard<'_, ()>, WorkspaceCheckpointError> {
+        let Some(limit) = limit else {
+            return Ok(self.guard());
+        };
+        loop {
+            limit.check()?;
+            match self.lock.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+                Err(TryLockError::WouldBlock) => limit.wait_to_retry()?,
+            }
+        }
+    }
+
     fn with_process_lock<T>(
         &self,
         operation: impl FnOnce() -> Result<T, WorkspaceCheckpointError>,
     ) -> Result<T, WorkspaceCheckpointError> {
-        self.process_lock
-            .lock_exclusive()
-            .map_err(|source| WorkspaceCheckpointError::Io {
-                path: self.git_dir.join("operation.lock"),
-                source,
-            })?;
+        self.with_process_lock_budget(None, operation)
+    }
+
+    fn with_process_lock_budget<T>(
+        &self,
+        limit: Option<&CaptureBudget<'_>>,
+        operation: impl FnOnce() -> Result<T, WorkspaceCheckpointError>,
+    ) -> Result<T, WorkspaceCheckpointError> {
+        let lock_error = |source| WorkspaceCheckpointError::Io {
+            path: self.git_dir.join("operation.lock"),
+            source,
+        };
+        if let Some(limit) = limit {
+            loop {
+                limit.check()?;
+                match FileExt::try_lock_exclusive(&self.process_lock) {
+                    Ok(()) => break,
+                    Err(error)
+                        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                    {
+                        limit.wait_to_retry()?;
+                    }
+                    Err(error) => return Err(lock_error(error)),
+                }
+            }
+        } else {
+            self.process_lock.lock_exclusive().map_err(lock_error)?;
+        }
         let result = operation();
         let unlock =
             FileExt::unlock(&self.process_lock).map_err(|source| WorkspaceCheckpointError::Io {
@@ -1167,7 +1293,10 @@ impl WorkspaceCheckpoint {
 
     /// Seed only ordinary indexes. The copied index is a disposable stat cache,
     /// never a published checkpoint; capture reconciles filters before write-tree.
-    fn seed_index(&self) -> Result<(), WorkspaceCheckpointError> {
+    fn seed_index(
+        &self,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<(), WorkspaceCheckpointError> {
         let target = self.git_dir.join("index");
         let source = self.worktree.join(".git/index");
         if target.exists()
@@ -1177,11 +1306,9 @@ impl WorkspaceCheckpoint {
             return Ok(());
         }
         let query = |args: &[&str]| {
-            git_command()
-                .arg("-C")
-                .arg(&self.worktree)
-                .args(args)
-                .output()
+            let mut command = git_command();
+            command.arg("-C").arg(&self.worktree).args(args);
+            self.git_output(command, None, limit)
                 .ok()
                 .filter(|output| output.status.success())
         };
@@ -1240,22 +1367,22 @@ impl WorkspaceCheckpoint {
             return Ok(());
         }
         // Validate that Git can read the copied index in the shadow repository.
-        let valid = git_command()
+        let mut command = git_command();
+        command
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.worktree)
             .env("GIT_INDEX_FILE", &temporary)
-            .args(["ls-files", "-v", "-z"])
-            .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && output
-                        .stdout
-                        .split(|byte| *byte == 0)
-                        .filter(|entry| !entry.is_empty())
-                        .all(|entry| entry.first() == Some(&b'H'))
-            });
+            .args(["ls-files", "-v", "-z"]);
+        let valid = self.git_output(command, None, limit).is_ok_and(|output| {
+            output.status.success()
+                && output
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .filter(|entry| !entry.is_empty())
+                    .all(|entry| entry.first() == Some(&b'H'))
+        });
         if valid && fs::rename(&temporary, &target).is_ok() {
             tracing::info!(
                 phase = "seed_index",
@@ -1273,12 +1400,19 @@ impl WorkspaceCheckpoint {
     }
 
     fn capture_locked(&self) -> Result<String, WorkspaceCheckpointError> {
-        checkpoint_phase("seed_index", || self.seed_index())?;
+        self.capture_locked_with_budget(None)
+    }
+
+    fn capture_locked_with_budget(
+        &self,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<String, WorkspaceCheckpointError> {
+        checkpoint_phase("seed_index", || self.seed_index(limit))?;
         let tracked = checkpoint_phase("list_tracked", || {
-            self.list_user_files(["ls-files", "--cached", "-z"])
+            self.list_user_files(["ls-files", "--cached", "-z"], limit)
         })?;
         let untracked = checkpoint_phase("list_untracked", || {
-            self.list_user_files(["ls-files", "--others", "--exclude-standard", "-z"])
+            self.list_user_files(["ls-files", "--others", "--exclude-standard", "-z"], limit)
         })?;
         let filter_started = std::time::Instant::now();
         let tracked_count = tracked.len();
@@ -1296,6 +1430,9 @@ impl WorkspaceCheckpoint {
             }
         }
         for path in untracked {
+            if let Some(limit) = limit {
+                limit.check()?;
+            }
             validate_relative_path(&path)?;
             if !is_sensitive_path(&path) {
                 if is_excluded_dir(&path) {
@@ -1320,11 +1457,16 @@ impl WorkspaceCheckpoint {
         // Keep Git's stat cache across captures. Listing changes against the
         // shadow index preserves Git's racily-clean checks; hand-written mtime
         // caches would miss same-size edits within the timestamp granularity.
-        let indexed =
-            checkpoint_phase("list_indexed", || self.run(["ls-files", "--cached", "-z"]))?;
+        let indexed = checkpoint_phase("list_indexed", || {
+            self.run_git(["ls-files", "--cached", "-z"], None, limit)
+        })?;
         let indexed = nul_paths(&indexed.stdout)?;
         let changed = checkpoint_phase("list_changed", || {
-            self.run(["diff-files", "--no-ext-diff", "--name-only", "-z"])
+            self.run_git(
+                ["diff-files", "--no-ext-diff", "--name-only", "-z"],
+                None,
+                limit,
+            )
         })?;
         let changed = nul_paths(&changed.stdout)?;
         let selected: BTreeSet<_> = paths.into_iter().collect();
@@ -1343,21 +1485,25 @@ impl WorkspaceCheckpoint {
         );
         if !removed.is_empty() {
             checkpoint_phase("remove_index_paths", || {
-                self.run_with_input(
+                self.run_index_update(
                     ["update-index", "--force-remove", "-z", "--stdin"],
                     &nul_input(&removed),
+                    limit,
                 )
             })?;
         }
         if !updated.is_empty() {
             checkpoint_phase("update_index", || {
-                self.run_with_input(
+                self.run_index_update(
                     ["update-index", "--add", "--remove", "-z", "--stdin"],
                     &nul_input(&updated),
+                    limit,
                 )
             })?;
         }
-        let output = checkpoint_phase("write_tree", || self.run(["write-tree"]))?;
+        let output = checkpoint_phase("write_tree", || {
+            self.run_index_update(["write-tree"], &[], limit)
+        })?;
         let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if tree.is_empty() {
             return Err(WorkspaceCheckpointError::Git {
@@ -1372,18 +1518,23 @@ impl WorkspaceCheckpoint {
         &self,
         before: &str,
         after: &str,
+        limit: Option<&CaptureBudget<'_>>,
     ) -> Result<Vec<FileChangeSummary>, WorkspaceCheckpointError> {
         validate_object_id(before)?;
         validate_object_id(after)?;
-        let output = self.run_owned([
-            "diff".into(),
-            "--numstat".into(),
-            "--no-renames".into(),
-            before.into(),
-            after.into(),
-            "--".into(),
-            ".".into(),
-        ])?;
+        let output = self.run_git(
+            [
+                "diff",
+                "--numstat",
+                "--no-renames",
+                before,
+                after,
+                "--",
+                ".",
+            ],
+            None,
+            limit,
+        )?;
         let mut summaries = Vec::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let mut fields = line.splitn(3, '\t');
@@ -1631,19 +1782,155 @@ impl WorkspaceCheckpoint {
         })
     }
 
+    fn run_index_update<const N: usize>(
+        &self,
+        args: [&str; N],
+        input: &[u8],
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<Output, WorkspaceCheckpointError> {
+        let input = (!input.is_empty()).then_some(input);
+        let result = self.run_git(args, input, limit);
+        if matches!(
+            result,
+            Err(WorkspaceCheckpointError::CaptureCancelled
+                | WorkspaceCheckpointError::CaptureTimedOut)
+        ) {
+            // The operation lock is still held and Git has exited. A killed
+            // update can leave its disposable shadow index lock behind.
+            let path = self.git_dir.join("index.lock");
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "could not clear interrupted shadow index lock");
+                }
+            }
+        }
+        result
+    }
+
+    fn run_git<const N: usize>(
+        &self,
+        args: [&str; N],
+        input: Option<&[u8]>,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<Output, WorkspaceCheckpointError> {
+        if limit.is_none() {
+            return match input {
+                Some(input) => self.run_with_input(args, input),
+                None => self.run(args),
+            };
+        }
+        let mut command = git_command();
+        command
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
+            .arg(&self.worktree)
+            .args(args)
+            .current_dir(&self.worktree);
+        checked(
+            self.git_output(command, input, limit)?,
+            "workspace checkpoint git command",
+        )
+    }
+
+    fn git_output(
+        &self,
+        mut command: Command,
+        input: Option<&[u8]>,
+        limit: Option<&CaptureBudget<'_>>,
+    ) -> Result<Output, WorkspaceCheckpointError> {
+        let io = |source| WorkspaceCheckpointError::Io {
+            path: self.worktree.clone(),
+            source,
+        };
+        let Some(limit) = limit else {
+            debug_assert!(input.is_none());
+            return command.output().map_err(io);
+        };
+        limit.check()?;
+        // A bounded capture runs on the blocking pool so it can keep the store
+        // lock until Git and its I/O have been cancelled and the child reaped.
+        tokio::runtime::Handle::current().block_on(async {
+            use std::process::Stdio;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let mut command = tokio::process::Command::from(command);
+            command
+                .kill_on_drop(true)
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            command.process_group(0);
+            #[cfg(windows)]
+            let (mut child, job) =
+                crate::process_utils::spawn_batch_in_job(&mut command).map_err(io)?;
+            #[cfg(not(windows))]
+            let mut child = command.spawn().map_err(io)?;
+            let stdin = child.stdin.take();
+            let mut stdout = child.stdout.take().expect("piped Git stdout");
+            let mut stderr = child.stderr.take().expect("piped Git stderr");
+            let status = tokio::select! {
+                biased;
+                status = async {
+                    let write = async {
+                        let result = match (stdin, input) {
+                            (Some(mut stdin), Some(input)) => stdin.write_all(input).await,
+                            _ => Ok(()),
+                        };
+                        Ok(result)
+                    };
+                    let mut out = Vec::new();
+                    let mut err = Vec::new();
+                    let (written, _, _) = tokio::try_join!(
+                        write, stdout.read_to_end(&mut out), stderr.read_to_end(&mut err)
+                    )?;
+                    // Keep the process ID reserved until the pipes close. A
+                    // filter can still hold a pipe after Git itself exits.
+                    let status = child.wait().await?;
+                    // Preserve Git's diagnostic on failure and require complete
+                    // input before accepting a successful shadow-index update.
+                    if status.success() {
+                        written?;
+                    }
+                    Ok(Output { status, stdout: out, stderr: err })
+                } => status.map_err(io),
+                _ = limit.cancel.cancelled() => Err(WorkspaceCheckpointError::CaptureCancelled),
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(limit.deadline)) =>
+                    Err(WorkspaceCheckpointError::CaptureTimedOut),
+            };
+            if status.is_err() {
+                #[cfg(windows)]
+                let terminated_tree = job.terminate();
+                // The child was spawned as the leader of this process group.
+                #[cfg(unix)]
+                let terminated_tree = child.id().is_some_and(|pid| unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL) == 0
+                });
+                #[cfg(not(any(unix, windows)))]
+                let terminated_tree = false;
+                if terminated_tree {
+                    child.wait().await.map_err(io)?;
+                } else {
+                    child.kill().await.map_err(io)?;
+                }
+            }
+            status
+        })
+    }
+
     fn list_user_files<const N: usize>(
         &self,
         args: [&str; N],
+        limit: Option<&CaptureBudget<'_>>,
     ) -> Result<Vec<String>, WorkspaceCheckpointError> {
-        let output = git_command()
-            .arg("-C")
-            .arg(&self.worktree)
-            .args(args)
-            .output()
-            .map_err(|source| WorkspaceCheckpointError::Io {
-                path: self.worktree.clone(),
-                source,
-            })?;
+        let mut command = git_command();
+        command.arg("-C").arg(&self.worktree).args(args);
+        let output = self.git_output(command, None, limit)?;
         let output = checked(output, "list workspace files")?;
         Ok(output
             .stdout
@@ -1818,6 +2105,89 @@ mod tests {
         let checkpoint =
             WorkspaceCheckpoint::with_store(worktree.path(), store.path().join("git")).unwrap();
         (worktree, store, checkpoint)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn cancelling_a_git_index_update_releases_the_checkpoint_store() {
+        assert_interrupted_capture_releases_store(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn timing_out_a_git_index_update_releases_the_checkpoint_store() {
+        assert_interrupted_capture_releases_store(false).await;
+    }
+
+    async fn assert_interrupted_capture_releases_store(cancelled: bool) {
+        let (worktree, _store, checkpoint) = fixture();
+        let checkpoint = std::sync::Arc::new(checkpoint);
+        let cancel = CancellationToken::new();
+        let ready = worktree.path().join("slow-filter-started");
+        fs::write(
+            worktree.path().join(".gitattributes"),
+            "tracked.txt filter=slow\n",
+        )
+        .unwrap();
+        fs::write(worktree.path().join("tracked.txt"), "changed content\n").unwrap();
+        checkpoint
+            .run([
+                "config",
+                "filter.slow.clean",
+                ": >slow-filter-started; exec sleep 60",
+            ])
+            .unwrap();
+
+        let capture = {
+            let checkpoint = checkpoint.clone();
+            let cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let budget = CaptureBudget::new(&cancel, TURN_CAPTURE_TIMEOUT);
+                checkpoint.capture_pin().capture_with_budget(Some(&budget))
+            })
+        };
+        let filter_started = tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < until {
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            ready.exists()
+        })
+        .await
+        .unwrap();
+        if !filter_started {
+            cancel.cancel();
+            let result = capture.await.unwrap();
+            panic!("Git never started the slow filter: {result:?}");
+        }
+        assert!(checkpoint.git_dir.join("index.lock").exists());
+        if cancelled {
+            cancel.cancel();
+            assert!(matches!(
+                capture.await.unwrap(),
+                Err(WorkspaceCheckpointError::CaptureCancelled)
+            ));
+        } else {
+            tokio::time::advance(TURN_CAPTURE_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(matches!(
+                capture.await.unwrap(),
+                Err(WorkspaceCheckpointError::CaptureTimedOut)
+            ));
+        }
+        assert!(!checkpoint.git_dir.join("index.lock").exists());
+        let guard = checkpoint
+            .lock
+            .try_lock()
+            .expect("checkpoint released its thread lock");
+        FileExt::try_lock_exclusive(&checkpoint.process_lock)
+            .expect("checkpoint released its process lock");
+        FileExt::unlock(&checkpoint.process_lock).unwrap();
+        drop(guard);
+        checkpoint
+            .run(["config", "--unset", "filter.slow.clean"])
+            .unwrap();
+        assert!(
+            checkpoint.capture().unwrap().is_some(),
+            "a later capture still works"
+        );
     }
 
     #[test]
@@ -2114,7 +2484,7 @@ mod tests {
     #[test]
     fn seed_preserves_index_timestamp_and_split_indexes_use_full_capture() {
         let (worktree, _store, checkpoint) = fixture();
-        checkpoint.seed_index().unwrap();
+        checkpoint.seed_index(None).unwrap();
         assert_eq!(
             fs::metadata(checkpoint.git_dir.join("index"))
                 .unwrap()
@@ -2129,7 +2499,7 @@ mod tests {
         git(worktree.path(), &["update-index", "--split-index"]);
         let split =
             WorkspaceCheckpoint::with_store(worktree.path(), store.path().join("split")).unwrap();
-        split.seed_index().unwrap();
+        split.seed_index(None).unwrap();
         assert!(!split.git_dir.join("index").exists());
         let tree = split.capture().unwrap().unwrap();
         assert_eq!(
