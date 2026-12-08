@@ -832,12 +832,12 @@ enum Commands {
     /// Inspect locally saved sessions.
     #[command(subcommand)]
     Sessions(sessions_cmd::SessionsCli),
-    /// Resume a session by id or name (launches the TUI on it). With no
-    /// argument, resumes the most recent session. This subcommand is
-    /// interactive only: to resume and run headless, use the top-level form
-    /// `-p "<prompt>" --resume <id>`, which is the form the exit hint prints.
+    /// Resume a session in the TUI by ID or name.
+    ///
+    /// Omit the session to resume the most recent session in the current project.
+    /// For headless mode, run `atomcode -p "<prompt>" --resume <id-or-name>`.
     Resume {
-        /// Session id or name to resume (default: the most recent session).
+        /// Session ID or name to resume.
         session: Option<String>,
     },
     /// Upgrade atomcode in-place to the latest released version
