@@ -19,6 +19,8 @@
 /// Annotate a unified diff with real line numbers. Unparseable input degrades gracefully:
 /// lines outside a known hunk are passed through unchanged.
 pub fn annotate_diff_line_numbers(diff: &str) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::with_capacity(diff.len() + diff.len() / 8);
     let mut old_line: u64 = 0;
     let mut new_line: u64 = 0;
@@ -66,11 +68,17 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
 
         match line.as_bytes()[0] {
             b'+' => {
-                out.push_str(&format!("{new_line}: {line}\n"));
+                // Write the number straight into `out`; `format!` would allocate a
+                // throwaway `String` per annotated line on this hot path (B4).
+                let _ = write!(out, "{new_line}: ");
+                out.push_str(line);
+                out.push('\n');
                 new_line += 1;
             }
             b'-' => {
-                out.push_str(&format!("{old_line}: {line}\n"));
+                let _ = write!(out, "{old_line}: ");
+                out.push_str(line);
+                out.push('\n');
                 old_line += 1;
             }
             b'\\' => {
@@ -80,7 +88,9 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
             }
             _ => {
                 // Context line: anchor to the NEW file line number.
-                out.push_str(&format!("{new_line}: {line}\n"));
+                let _ = write!(out, "{new_line}: ");
+                out.push_str(line);
+                out.push('\n');
                 old_line += 1;
                 new_line += 1;
             }
