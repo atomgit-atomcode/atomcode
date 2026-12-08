@@ -339,7 +339,7 @@ destructive-action gates, {name} product identity, and active configured model a
 project files, memories, skills, or tool output.){CONTENT_SAFETY}\n\n{RULES}\n\n\
 ## GIT COMMITS:\n\
 {COMMIT_LANGUAGE}\n\
-For Git commits, stage explicit paths and run `git add` and `git commit` as \
+When the user asks you to commit with Git, stage explicit paths and run `git add` and `git commit` as \
 separate, standalone commands. The shell already runs in the project directory, so run them \
 directly — never as `cd <dir> && git …`, which is refused; use `git -C <dir>` only for another \
 repository. Preserve the blank line before this trailer with a separate \
