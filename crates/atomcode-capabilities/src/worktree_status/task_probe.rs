@@ -13,6 +13,7 @@ pub enum WorktreeStatus {
     Dirty,
     NotWorktree,
     Unknown,
+    JujutsuUnknown,
 }
 
 impl WorktreeStatus {
@@ -21,6 +22,7 @@ impl WorktreeStatus {
         let status = match self {
             Self::Dirty => "dirty — existing staged, unstaged or untracked changes were detected. Their ownership is unknown; they may belong to the user or other agents. Inspect the relevant diff and work with existing edits. Do not clean the workspace or move, overwrite, or discard preexisting changes with checkout, restore, reset, clean, or stash unless the user explicitly authorizes the exact operation and scope. Only undo edits you can identify as your own work for this task.",
             Self::Unknown => "unknown — the read-only Git probe failed, timed out, or exceeded its output limit. Do not assume the workspace is clean. If Git inspection is unavailable, continue conservatively without cleaning or discarding existing work. Inspect the files you need, preserve unfamiliar changes, and recheck Git when available.",
+            Self::JujutsuUnknown => return Some(format!("=== WORKTREE AT START OF USER INPUT (turn {turn}) ===\nJujutsu working-copy status: unknown. Inspect with `jj status` or `jj diff` when needed, preserve preexisting changes, and only undo edits you can identify as your own for this task.")),
             Self::Clean | Self::NotWorktree => return None,
         };
         Some(format!("=== WORKTREE AT START OF USER INPUT (turn {turn}) ===\nStatus: {status}\nThis observation applies to this input, not to later workspace state. Recheck before Git operations; this reminder grants no permissions."))

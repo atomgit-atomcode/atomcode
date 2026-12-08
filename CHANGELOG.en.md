@@ -33,7 +33,7 @@ A security release; everyone should upgrade. Commands that come with a project (
 ### Changes
 
 - **A project's commands need authorization**: `.hooks.json` in a project is not loaded until authorized, in the TUI, `-p`, ACP and the daemon alike. An authorization is for this directory and the file's exact content; a change or another directory needs a new one. A session says when it left hooks out. **If you rely on project hooks to block or audit, authorize them after upgrading.**
-- **Project skills and commands too**: until authorized, `` !`command` `` stays text and `allowed-tools` grants nothing; they can still be read and used. Skills in your user directory and installed plugins are unaffected.
+- **Project skills and commands too**: until authorized, shell snippets stay as text and `allowed-tools` grants nothing; they can still be read and used. Skills in your user directory and installed plugins are unaffected.
 - **New `atomcode trust`**: lists what a project wants to run and asks. `--yes` is for automation that has reviewed the files; `--revoke` takes it back.
 - **Skill shell snippets follow Bash deny rules**: a denied command does not run, and what a command prints is only ever text.
 - **A staged upgrade can no longer downgrade**: at startup only a staged version newer than the running one is applied; anything else is discarded. Before, a leftover package could replace a newer, manually installed version at the next launch.

@@ -801,7 +801,12 @@ export async function getProject(): Promise<ProjectState> {
 }
 
 
-export interface GitBranchState { working_dir: string; branch: string | null }
+export interface GitBranchState {
+  working_dir: string;
+  branch: string | null;
+  vcs?: 'jj';
+  label?: string;
+}
 
 export async function getGitBranch(dir: string, signal?: AbortSignal): Promise<GitBranchState> {
   const response = await apiFetch(`/project/git-branch?dir=${encodeURIComponent(dir)}`, {
@@ -1301,7 +1306,7 @@ export type LiveWireEvent =
   | { type: 'model'; model: string | null }
   | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
-  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
+  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string; turn_id?: number }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'tool_start'; id: string; name: string; arguments: string }

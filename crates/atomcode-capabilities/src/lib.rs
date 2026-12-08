@@ -95,6 +95,9 @@ pub mod dsh;
 /// Bounded symbolic Git HEAD lookup for frontend display.
 pub mod git_branch;
 
+#[cfg(any(feature = "tools", feature = "session"))]
+pub mod workspace_vcs;
+
 /// ONE home for Windows path normalization (native-canonical internally,
 /// forward-slash at the LLM/UI boundary). `pub` so native drivers and L2 crates
 /// (`review`, `clix`, `coding`) can reuse it. Local copy of

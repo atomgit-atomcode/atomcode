@@ -832,11 +832,12 @@ enum Commands {
     /// Inspect locally saved sessions.
     #[command(subcommand)]
     Sessions(sessions_cmd::SessionsCli),
-    /// Resume a session by id or name (launches the TUI on it). With no
-    /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
-    /// headless instead. Mirrors `--resume`; the exit hint prints this form.
+    /// Resume a session in the TUI by ID or name.
+    ///
+    /// Omit the session to resume the most recent session in the current project.
+    /// For headless mode, run `atomcode -p "<prompt>" --resume <id-or-name>`.
     Resume {
-        /// Session id or name to resume (default: the most recent session).
+        /// Session ID or name to resume.
         session: Option<String>,
     },
     /// Upgrade atomcode in-place to the latest released version
@@ -956,6 +957,9 @@ enum Commands {
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
     Hooks(HookCommands),
+    /// Validate skill files and directories, then exit.
+    #[command(subcommand)]
+    Skill(skill_cmd::SkillCli),
     /// Review and authorize the commands this project brought (.hooks.json, skills)
     Trust {
         /// Authorize without asking. For automation that has reviewed the files.
@@ -965,9 +969,6 @@ enum Commands {
         #[arg(long)]
         revoke: bool,
     },
-    /// Validate skill files and directories, then exit.
-    #[command(subcommand)]
-    Skill(skill_cmd::SkillCli),
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -1396,12 +1397,12 @@ fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload
             | Commands::Uninstall { .. }
             | Commands::Setup { .. }
             | Commands::Hooks(_)
+            | Commands::Trust { .. }
             | Commands::Completion(_)
             | Commands::Askpass { .. }
             | Commands::Skill(_)
             | Commands::Schedule(_)
             | Commands::Sessions(_)
-            | Commands::Trust { .. }
             | Commands::AcpLogin,
         ) => Workload::Local,
     }
@@ -4720,6 +4721,9 @@ async fn handle_command(
             unreachable!("completion is handled before runtime startup")
         }
         Commands::Hooks(subcmd) => handle_hooks(subcmd).await,
+        Commands::Skill(_) => {
+            unreachable!("Skill is handled inline in async_main before handle_command")
+        }
         Commands::Trust { yes, revoke } => {
             HEADLESS_MODE.store(true, Ordering::Relaxed);
             let config = Config::load(&Config::default_path()).unwrap_or_default();
@@ -4731,9 +4735,6 @@ async fn handle_command(
                 yes,
                 revoke,
             )
-        }
-        Commands::Skill(_) => {
-            unreachable!("Skill is handled inline in async_main before handle_command")
         }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
