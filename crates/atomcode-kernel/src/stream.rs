@@ -1,6 +1,35 @@
 use crate::tool::ToolCall;
 use serde::{Deserialize, Serialize};
 
+// Older gateways can echo these placeholders in the reasoning channel.
+const REASONING_PLACEHOLDERS: &[&str] = &[
+    "·",
+    "(no reasoning detected)",
+    "(no reasoning recorded)",
+    "no reasoning detected",
+    "no reasoning recorded",
+];
+
+/// Whether the entire reasoning body consists of legacy placeholders.
+pub fn is_reasoning_placeholder(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty()
+        && text
+            .lines()
+            .all(|line| line.trim().is_empty() || REASONING_PLACEHOLDERS.contains(&line.trim()))
+}
+
+/// Number of verified bytes in a possible placeholder prefix. The unfinished
+/// last line is checked again when the next delta arrives.
+pub(crate) fn reasoning_placeholder_prefix(text: &str) -> Option<usize> {
+    let (complete_lines, tail) = text.rsplit_once('\n').unwrap_or(("", text));
+    let possible = (complete_lines.trim().is_empty() || is_reasoning_placeholder(complete_lines))
+        && REASONING_PLACEHOLDERS
+            .iter()
+            .any(|marker| marker.starts_with(tail.trim()));
+    possible.then_some(text.len() - tail.len())
+}
+
 /// Token usage reported by the provider for one LLM call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
