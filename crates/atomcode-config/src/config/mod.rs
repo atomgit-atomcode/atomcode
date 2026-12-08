@@ -86,6 +86,9 @@ pub struct DapAdapterConfig {
     pub args: Vec<String>,
 }
 
+pub const DEFAULT_REASONING_STOP_RETRIES: u32 = 2;
+pub const MAX_REASONING_STOP_RETRIES: u32 = 3;
+
 /// `[coding]` table. Turn-level knobs for the main coding agent. `max_rounds` is
 /// the per-turn round cap (the interactive checkpoint threshold); `0` = unbounded.
 /// Env `ATOMCODE_TURN_MAX_ROUNDS` overrides this.
@@ -103,6 +106,9 @@ pub struct CodingConfig {
     /// waited a minute or more is not counted either way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_stop_rounds: Option<u32>,
+    /// Automatic retries after a reasoning-only response ends with a stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_reasoning_continuations: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +429,7 @@ impl Default for CodingConfig {
             max_rounds: 0,
             shell_guard_policy: ShellGuardPolicy::Prompt,
             repeat_stop_rounds: None,
+            max_reasoning_continuations: None,
         }
     }
 }

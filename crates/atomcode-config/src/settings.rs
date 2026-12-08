@@ -296,6 +296,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         apply: ApplyPolicy::AgentReassemble,
     },
     SettingSpec {
+        id: "coding.max_reasoning_continuations",
+        path: &["coding", "max_reasoning_continuations"],
+        label_en: "Reasoning-only stop retries (0 = off)",
+        label_zh: "纯思考结束后的恢复次数（0 = 关闭）",
+        aliases: &["reasoning", "recovery", "retry", "思考", "恢复", "重试"],
+        kind: SettingKind::Integer {
+            min: 0,
+            max: crate::config::MAX_REASONING_STOP_RETRIES as i64,
+        },
+        apply: ApplyPolicy::AgentReassemble,
+    },
+    SettingSpec {
         id: "coding.shell_guard_policy",
         path: &["coding", "shell_guard_policy"],
         label_en: "Shell safety policy",
@@ -650,6 +662,12 @@ impl SettingSpec {
             "coding.auto_review" => config.coding.auto_review.to_string(),
             "coding.architecture_topology" => config.coding.architecture_topology.to_string(),
             "coding.max_rounds" => config.coding.max_rounds.to_string(),
+            "coding.max_reasoning_continuations" => config
+                .coding
+                .max_reasoning_continuations
+                .unwrap_or(crate::config::DEFAULT_REASONING_STOP_RETRIES)
+                .min(crate::config::MAX_REASONING_STOP_RETRIES)
+                .to_string(),
             "coding.shell_guard_policy" => {
                 format!("{:?}", config.coding.shell_guard_policy).to_lowercase()
             }
@@ -1614,6 +1632,26 @@ model = "model-a"
     }
 
     #[test]
+    fn reasoning_stop_retries_are_editable_and_reset_to_two() {
+        let setting = SETTINGS
+            .iter()
+            .find(|setting| setting.id == "coding.max_reasoning_continuations")
+            .unwrap();
+        let mut document = DocumentMut::new();
+        assert_eq!(setting.value(&Config::default()), "2");
+        for value in ["0", "3"] {
+            setting.patch(&mut document, value).unwrap();
+            let config: Config = toml::from_str(&document.to_string()).unwrap();
+            assert_eq!(setting.value(&config), value);
+        }
+        assert!(setting.patch(&mut document, "4").is_err());
+        assert!(setting.patch(&mut document, "-1").is_err());
+        setting.reset(&mut document);
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(setting.value(&config), "2");
+    }
+
+    #[test]
     fn runtime_owned_settings_require_reprepare() {
         for id in [
             "keep_interrupted_context",
@@ -1621,6 +1659,7 @@ model = "model-a"
             "tools.atomgit.enabled",
             "tools.todo.eager",
             "coding.max_rounds",
+            "coding.max_reasoning_continuations",
             "coding.architecture_topology",
             "coding.shell_guard_policy",
             "subagent.max_concurrent",

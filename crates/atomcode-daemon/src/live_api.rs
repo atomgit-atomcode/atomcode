@@ -391,6 +391,7 @@ pub(crate) fn chat_runtime_config(
             std::env::var("ATOMCODE_AUTO_REVIEW").ok().as_deref(),
         ),
         repeat_stop_rounds: config.coding.repeat_stop_rounds,
+        max_reasoning_continuations: config.coding.max_reasoning_continuations,
         subagent_config: Some(Arc::new(config.clone())),
         // Daemon path has no TUI checkpoint picker; keep the hard round-cap.
         round_cap_checkpoint: false,

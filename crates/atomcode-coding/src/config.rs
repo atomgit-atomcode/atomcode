@@ -122,6 +122,8 @@ pub struct CodingAgentConfig {
     /// `Some(0)` removes the fuse. Rounds that waited a minute or more are not
     /// counted whatever this says — that is a model watching a job.
     pub repeat_stop_rounds: Option<u32>,
+    /// `[coding].max_reasoning_continuations` for reasoning-only stops.
+    pub max_reasoning_continuations: Option<u32>,
     /// Enables the kernel's fixed interactive safety checkpoints (round cap and
     /// exhausted output-limit recovery). Default false; only the TUI sets it.
     pub round_cap_checkpoint: bool,
@@ -380,6 +382,7 @@ pub struct CodingRuntimeConfig {
     pub architecture_topology: bool,
     /// `[coding] repeat_stop_rounds`; see [`CodingAgentConfig::repeat_stop_rounds`].
     pub repeat_stop_rounds: Option<u32>,
+    pub max_reasoning_continuations: Option<u32>,
     pub subagent_config: Option<Arc<atomcode_config::config::Config>>,
     /// Enables TUI-owned interactive safety checkpoints. A `max_rounds` hit
     /// sends `ROUND_CAP_CHECKPOINT_KIND`; exhausted output-limit recovery sends
@@ -586,6 +589,7 @@ pub fn describe_config_file_for(
          - `[quality]` `enabled` (default false), `[[quality.gates]]` with unique `name`, explicit shell `command`, and `timeout_secs` (1–300, default 60). Independent of approval mode; `/quality on|off|status|evidence|waive <reason>` controls ordinary-task checks. No automatic rollback or commit. Commands still obey tool approvals.\n\
          - `[coding]` `auto_review` (default true; false removes automatic pre-handoff review guidance while retaining explicit reviews; `ATOMCODE_AUTO_REVIEW` overrides), \
          `max_rounds` (per turn; 0 = no cap; `ATOMCODE_TURN_MAX_ROUNDS` wins), \
+         `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–3, default 2; configure via /config), \
          `repeat_stop_rounds` (stop a turn after this many rounds of the very same tool \
          calls; default 6, 0 = never; a round that waited a minute or more is not counted) \
          and `shell_guard_policy`: a shell command that reaches for credentials is asked \
@@ -794,6 +798,7 @@ impl CodingRuntimeConfig {
                 std::env::var("ATOMCODE_AUTO_REVIEW").ok().as_deref(),
             ),
             repeat_stop_rounds: config.coding.repeat_stop_rounds,
+            max_reasoning_continuations: config.coding.max_reasoning_continuations,
             subagent_config: Some(Arc::new(config.clone())),
             // Default off; only the interactive TUI opts in (see the CLI's
             // TUI spawn sites and `event_loop::reload_runtime_provider_from`).
@@ -873,6 +878,7 @@ impl CodingRuntimeConfig {
         config.auto_review = self.auto_review;
         config.architecture_topology = self.architecture_topology;
         config.repeat_stop_rounds = self.repeat_stop_rounds;
+        config.max_reasoning_continuations = self.max_reasoning_continuations;
         config.subagent_config = self.subagent_config.clone();
         config.interactive = self.interactive;
         if self.interactive {
@@ -1336,6 +1342,7 @@ impl CodingAgentConfig {
             auto_review: true,
             architecture_topology: false,
             repeat_stop_rounds: None,
+            max_reasoning_continuations: None,
             require_approval_hook: false,
             round_cap_checkpoint: false,
             next_prompt_suggestions: false,
@@ -1382,6 +1389,35 @@ impl CodingAgentConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_configured_reasoning_stop_budget_reaches_the_recovery_row() {
+        let config: atomcode_config::Config =
+            toml::from_str("[coding]\nmax_reasoning_continuations = 0\n").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let runtime = super::CodingRuntimeConfig::from_config(
+            &config,
+            project.path(),
+            super::product_dirs_from_env(),
+            None,
+            None,
+            false,
+            false,
+        );
+        let layer = crate::on_harness::runtime_config_rows(&runtime.agent_config()).unwrap();
+        let recovery = layer
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                atomcode_plexus::Op::Patch { id, config, .. } if id == "truncation-recovery" => {
+                    config.as_ref()
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(recovery["max_reasoning_stop_continuations"], 0);
+        assert!(recovery.get("max_reasoning_continuations").is_none());
+    }
+
     /// The mounted `code_review` row builds its reviewer from
     /// `ReviewToolConfig::default()`, not from this config. Its stream deadlines
     /// used to be a private 120s, so a long-reasoning model the conversation

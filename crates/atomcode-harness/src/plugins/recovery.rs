@@ -946,14 +946,7 @@ impl Waterfall<AgentRequest> for StreamRecovery {
                     origin: crate::session::InjectionOrigin::Continuation,
                 },
             );
-            let mut messages: Vec<Message> = req
-                .messages
-                .iter()
-                .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
-                .cloned()
-                .collect();
-            messages.extend(session.derive_messages());
-            req.messages = messages;
+            super::loop_policy::reproject(req, &session);
             recovered = true;
         }
     }

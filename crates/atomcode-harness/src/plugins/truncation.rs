@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use atomcode_config::config::{DEFAULT_REASONING_STOP_RETRIES, MAX_REASONING_STOP_RETRIES};
 use atomcode_kernel::provider::ReasoningEffort;
 use atomcode_kernel::session::RetryAttempt;
 use atomcode_kernel::tool::ToolResult;
@@ -36,7 +37,7 @@ use crate::events::{
     ToolsExecuteBatch, TurnStart, TurnStarted,
 };
 use crate::seams::SessionSvc;
-use crate::session::{InjectionOrigin, SessionEvent};
+use crate::session::{InjectionOrigin, LoggedEvent, Provenance, SessionEvent, SessionLog};
 
 const RESUME_NUDGE: &str = "\
 Output limit hit — your last response was cut off before finishing. If the task is already \
@@ -56,6 +57,10 @@ concise answer. If the work is large, do only its first part in this response (f
 write the first section of a file and add the rest with later edits) instead of working \
 everything out before acting.";
 
+const SECOND_REASONING_STOP_NUDGE: &str = "\
+Do only one thing now: make the next necessary tool call, or give a one-sentence conclusion. \
+Do not repeat the analysis.";
+
 fn no_visible_progress(response: &ModelResponse) -> bool {
     response.text.trim().is_empty()
         && response
@@ -68,6 +73,62 @@ fn reasoning_only(response: &ModelResponse) -> bool {
     response.text.trim().is_empty()
         && response.tool_calls.is_empty()
         && (!response.reasoning.trim().is_empty() || !response.reasoning_blocks.is_empty())
+}
+
+pub(crate) fn omitted_reasoning_sources(
+    req: &ModelRequest,
+    events: &[LoggedEvent],
+) -> Vec<Provenance> {
+    events
+        .iter()
+        .rev()
+        .take_while(
+            |entry| !matches!(&entry.event, SessionEvent::TurnStart { turn } if *turn == req.turn),
+        )
+        .filter_map(|entry| match &entry.event {
+            SessionEvent::AssistantMessage {
+                turn,
+                round,
+                text,
+                tool_calls,
+                meta,
+                ..
+            } if *turn == req.turn
+                && req.omitted_reasoning_rounds.contains(round)
+                && text.trim().is_empty()
+                && tool_calls.is_empty()
+                && meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.finish_reason == "stop") =>
+            {
+                Some(Provenance::Event(entry.seq))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn omit_reasoning_stops(req: &mut ModelRequest, session: &SessionLog) {
+    session.read_events(|events| {
+        let omitted = omitted_reasoning_sources(req, events);
+        let system_count = req
+            .messages
+            .iter()
+            .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
+            .count();
+        // Remove only the message at its projected position. Earlier listeners
+        // can append request-only material, and it should ride the retry too.
+        for (index, item) in crate::session::derive_traced(events)
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
+            let index = system_count + index;
+            if omitted.contains(&item.source) && req.messages.get(index) == Some(&item.message) {
+                req.messages.remove(index);
+            }
+        }
+    });
 }
 
 fn resume_nudge(response: &ModelResponse) -> &'static str {
@@ -96,9 +157,12 @@ struct Row {
     /// nudging itself becomes the loop.
     #[serde(default = "default_max")]
     max_continuations: u32,
-    /// No visible progress (including hidden reasoning) gets a smaller automatic budget.
-    #[serde(default = "default_reasoning_max")]
-    max_reasoning_continuations: u32,
+    /// Override the budget for responses without visible progress. Defaults
+    /// to two for a reasoning-only stop and one for an output-limit cut.
+    /// Reasoning-only stops are capped at three.
+    max_reasoning_continuations: Option<u32>,
+    /// A host setting for normal reasoning-only stops.
+    max_reasoning_stop_continuations: Option<u32>,
     /// Ask the person before giving up on a cut-off answer: going on resumes it
     /// once more, anything else ends the turn on what it has. For a front end
     /// that draws the question; off, giving up says so as a warning.
@@ -116,7 +180,8 @@ impl Default for Row {
     fn default() -> Self {
         Self {
             max_continuations: default_max(),
-            max_reasoning_continuations: default_reasoning_max(),
+            max_reasoning_continuations: None,
+            max_reasoning_stop_continuations: None,
             checkpoint: false,
             max_reasoning_output_tokens: default_reasoning_output_ceiling(),
         }
@@ -126,10 +191,6 @@ impl Default for Row {
 /// What the person is told when a turn ends with its answer still cut off.
 const LEFT_CUT_OFF: &str =
     "模型这次回复达到了长度上限，内容可能没写完。可以让它「继续」，会接着把剩下的部分补完。";
-
-fn default_reasoning_max() -> u32 {
-    1
-}
 
 /// A provider refusing the request because of its output-token field — the
 /// raised budget exceeds this endpoint's own limit.
@@ -213,6 +274,7 @@ pub(crate) fn truncation_is_redump(prev: &str, curr: &str) -> bool {
 struct RecoveryState {
     seen: u32,
     no_progress_seen: u32,
+    omitted_reasoning_rounds: Vec<u32>,
     next_effort: Option<ReasoningEffort>,
     next_max_tokens: Option<u32>,
     last: Option<String>,
@@ -222,7 +284,8 @@ struct RecoveryState {
 struct OnTruncation {
     ctx: Context,
     max_continuations: u32,
-    max_reasoning_continuations: u32,
+    max_reasoning_continuations: Option<u32>,
+    max_reasoning_stop_continuations: Option<u32>,
     checkpoint: bool,
     max_reasoning_output_tokens: u32,
     states: Mutex<HashMap<String, Arc<Mutex<RecoveryState>>>>,
@@ -353,6 +416,14 @@ impl Waterfall<AgentRequest> for OnTruncation {
             .service::<SessionSvc>()
             .ok_or_else(|| RequestError::message("truncation recovery requires a session"))?;
         let state = self.state(session.id());
+        req.omitted_reasoning_rounds = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .omitted_reasoning_rounds
+            .clone();
+        if !req.omitted_reasoning_rounds.is_empty() {
+            omit_reasoning_stops(req, &session);
+        }
         if let Some(effort) = state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -429,10 +500,15 @@ impl Waterfall<AgentRequest> for OnTruncation {
             state.seen = state.seen.saturating_add(1);
             let (attempt, limit) = if no_visible_progress(&response) {
                 state.no_progress_seen = state.no_progress_seen.saturating_add(1);
-                (
-                    state.no_progress_seen,
-                    self.max_reasoning_continuations.min(self.max_continuations),
-                )
+                let limit = if ended_in_reasoning {
+                    self.max_reasoning_stop_continuations
+                        .or(self.max_reasoning_continuations)
+                        .unwrap_or(DEFAULT_REASONING_STOP_RETRIES)
+                        .min(MAX_REASONING_STOP_RETRIES)
+                } else {
+                    self.max_reasoning_continuations.unwrap_or(1)
+                };
+                (state.no_progress_seen, limit.min(self.max_continuations))
             } else {
                 state.no_progress_seen = 0;
                 (state.seen, self.max_continuations)
@@ -483,6 +559,13 @@ impl Waterfall<AgentRequest> for OnTruncation {
                 .unwrap_or_else(|e| e.into_inner())
                 .next_max_tokens = Some(budget);
         }
+        if ended_in_reasoning {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .omitted_reasoning_rounds
+                .push(req.round);
+        }
 
         if let Some(session) = crate::agent::scoped(&self.ctx).service::<SessionSvc>() {
             // Tell the driver as well as the model. The nudge is model-visible;
@@ -522,6 +605,8 @@ impl Waterfall<AgentRequest> for OnTruncation {
                     turn: session.current_turn(),
                     text: if cut_a_call {
                         TRUNCATED_CALL_COACH.to_string()
+                    } else if ended_in_reasoning && attempt > 1 {
+                        SECOND_REASONING_STOP_NUDGE.to_string()
                     } else {
                         resume_nudge(&response).to_string()
                     },
@@ -649,6 +734,7 @@ impl Plugin for TruncationPlugin {
             ctx: ctx.clone(),
             max_continuations: row.max_continuations,
             max_reasoning_continuations: row.max_reasoning_continuations,
+            max_reasoning_stop_continuations: row.max_reasoning_stop_continuations,
             checkpoint: row.checkpoint,
             max_reasoning_output_tokens: row.max_reasoning_output_tokens,
             states: Mutex::new(HashMap::new()),
@@ -707,6 +793,60 @@ mod redump_tests {
         assert!(!looks_complete(
             r#"{"path": "a.rs", "content": "fn main() {"#
         ));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_stop_tests {
+    use super::{omit_reasoning_stops, ModelRequest, SessionEvent, SessionLog};
+    use atomcode_kernel::message::{Message, MessageMeta};
+
+    #[test]
+    fn recovery_omits_only_the_selected_stop_and_keeps_request_only_messages() {
+        let session = SessionLog::new("review");
+        let response = |turn, text: &str, finish_reason: &str| SessionEvent::AssistantMessage {
+            turn,
+            round: 1,
+            text: text.into(),
+            reasoning: "the same reasoning".into(),
+            tool_calls: vec![],
+            reasoning_blocks: vec![],
+            meta: Some(MessageMeta {
+                finish_reason: finish_reason.into(),
+                ..Default::default()
+            }),
+        };
+        session.append(SessionEvent::TurnStart { turn: 1 });
+        session.append(response(1, "", "stop"));
+        session.append(SessionEvent::TurnStart { turn: 2 });
+        session.append(response(2, "keep this partial output", "error"));
+        session.append(response(2, "", "stop"));
+
+        let active_prompt = session.derive_messages();
+        assert_eq!(active_prompt.len(), 3);
+        let system = Message::system("system prompt");
+        let tail = Message::user("request-only tail");
+        let mut messages = vec![system.clone()];
+        messages.extend(active_prompt.iter().cloned());
+        messages.push(tail.clone());
+        let mut req = ModelRequest {
+            messages,
+            tools: vec![],
+            options: Default::default(),
+            turn: 2,
+            round: 2,
+            answering_a_nudge: false,
+            omitted_reasoning_rounds: vec![1],
+            empty_bad_requests: 0,
+            images: Default::default(),
+        };
+        let canonical_retry = vec![system, active_prompt[0].clone(), active_prompt[1].clone()];
+        omit_reasoning_stops(&mut req, &session);
+        assert_eq!(req.messages, [canonical_retry.clone(), vec![tail]].concat());
+
+        super::super::loop_policy::reproject(&mut req, &session);
+        assert_eq!(req.messages, canonical_retry);
+        assert_eq!(session.derive_messages(), active_prompt);
     }
 }
 

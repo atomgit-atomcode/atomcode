@@ -809,6 +809,8 @@ fn model_rows(cfg: &crate::CodingAgentConfig, provider_effort: bool) -> Result<L
 struct TruncationPatch {
     max_continuations: u32,
     checkpoint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_reasoning_stop_continuations: Option<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -951,13 +953,14 @@ fn config_rows_with_effort(
             serde_json::json!({"max_recoveries": 3}),
         )
         .map_err(|e| e.to_string())?;
-    if cfg.round_cap_checkpoint {
+    if cfg.round_cap_checkpoint || cfg.max_reasoning_continuations.is_some() {
         out = out
             .patch(
                 "truncation-recovery",
                 TruncationPatch {
                     max_continuations: 4,
-                    checkpoint: true,
+                    checkpoint: cfg.round_cap_checkpoint,
+                    max_reasoning_stop_continuations: cfg.max_reasoning_continuations,
                 },
             )
             .map_err(|e| e.to_string())?;
