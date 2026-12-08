@@ -261,7 +261,7 @@ AtomCode CLI can also be installed via the following package managers:
 
 ```bash
 # Install using npm
-npm install -g @atomgit.com/atomcode
+npm install -g "@atomgit.com/atomcode"
 
 # Install using Homebrew
 brew install --cask atomcode

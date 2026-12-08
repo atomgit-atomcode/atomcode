@@ -1,12 +1,14 @@
 //! A loaded skill: a markdown template with optional YAML-ish frontmatter, plus the
 //! argument/variable substitution engine. Ported from production `skill.rs`.
 //!
-//! `expand` runs any `` !`command` `` blocks through a shell — skills are TRUSTED,
-//! user-authored content (the same trust as a slash command the user installed), so this
-//! is by design, not arbitrary remote code.
+//! `expand` runs `` !`command` `` blocks through a shell when the skill has the
+//! authority to ([`super::authority`]). Otherwise the block stays as it is written: the
+//! model reads it, and running it is then an ordinary, approvable tool call.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use super::authority::SkillAuthority;
 
 use atomcode_kernel::agent::ArgsRequirement;
 
@@ -46,6 +48,10 @@ pub struct Skill {
     /// Directory containing the skill file (for `${CLAUDE_SKILL_DIR}`).
     pub skill_dir: PathBuf,
     pub source_path: PathBuf,
+    /// SHA-256 of the file this was parsed from, as read.
+    pub content_hash: String,
+    /// Whether it may run its snippets and preauthorize tools.
+    pub authority: SkillAuthority,
 }
 
 impl Skill {
@@ -63,6 +69,22 @@ impl Skill {
     /// `${CLAUDE_SESSION_ID}`, `${CLAUDE_SKILL_DIR}`, and `` !`cmd` `` (shell pre-exec).
     pub fn expand(&self, arguments: &str, session_id: &str) -> String {
         self.expand_inner(arguments, session_id, true)
+    }
+
+    /// Whether the skill asks for more than being read.
+    pub fn wants_authority(&self) -> bool {
+        !self.allowed_tools.is_empty() || !self.shell_snippets().is_empty()
+    }
+
+    /// The commands its `` !`…` `` blocks would run, for a person to look at.
+    pub fn shell_snippets(&self) -> Vec<&str> {
+        let mut found = Vec::new();
+        let mut rest = self.template.as_str();
+        while let Some((_, command, after)) = next_shell_snippet(rest) {
+            found.push(command);
+            rest = after;
+        }
+        found
     }
 
     fn expand_inner(&self, arguments: &str, session_id: &str, run_shell: bool) -> String {
@@ -86,7 +108,7 @@ impl Skill {
             .replace("${CLAUDE_SESSION_ID}", session_id)
             .replace("${CLAUDE_SKILL_DIR}", skill_dir.as_ref());
         let shell_expanded = if run_shell {
-            expand_shell_injections(&pre)
+            expand_shell_injections(&pre, &self.authority)
         } else {
             pre
         };
@@ -236,23 +258,36 @@ fn match_substitution<'a>(
     None
 }
 
-/// Replace each `` !`cmd` `` with the command's trimmed stdout (sh -c). Stops on an
-/// unclosed backtick.
-fn expand_shell_injections(template: &str) -> String {
-    let mut result = template.to_string();
-    loop {
-        let Some(start) = result.find("!`") else {
-            break;
-        };
-        let search_from = start + 2;
-        let Some(rel_end) = result[search_from..].find('`') else {
-            break; // unclosed — leave as-is
-        };
-        let end = search_from + rel_end;
-        let cmd = result[search_from..end].to_string();
-        let output = run_shell_command(&cmd);
-        result = format!("{}{}{}", &result[..start], output, &result[end + 1..]);
+/// The next `` !`cmd` `` in `text`: what precedes it, the command, what follows.
+/// `None` when there is no more, or the backtick is unclosed.
+fn next_shell_snippet(text: &str) -> Option<(&str, &str, &str)> {
+    let start = text.find("!`")?;
+    let body = &text[start + 2..];
+    let end = body.find('`')?;
+    Some((&text[..start], &body[..end], &body[end + 1..]))
+}
+
+/// Replace each `` !`cmd` `` with the command's trimmed stdout (sh -c). A command
+/// `authority` does not allow stays as written.
+///
+/// One pass, left to right, over the TEMPLATE. A command's output is copied out and
+/// never looked at again: it is whatever the command printed — a file of the
+/// repository, a commit message — and must not be able to supply the next command.
+fn expand_shell_injections(template: &str, authority: &SkillAuthority) -> String {
+    let mut result = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, command, after)) = next_shell_snippet(rest) {
+        result.push_str(before);
+        if authority.may_run(command) {
+            result.push_str(&run_shell_command(command));
+        } else {
+            result.push_str("!`");
+            result.push_str(command);
+            result.push('`');
+        }
+        rest = after;
     }
+    result.push_str(rest);
     result
 }
 
@@ -883,6 +918,9 @@ fn build_skill(
         args_requirement: fm.args_requirement,
         skill_dir: skill_dir.to_path_buf(),
         source_path: source.to_path_buf(),
+        content_hash: crate::project_trust::digest(content.as_bytes()),
+        // The registry decides, knowing where the file came from.
+        authority: SkillAuthority::default(),
     };
     Ok(Parsed {
         skill,
@@ -1018,6 +1056,8 @@ mod tests {
             args_requirement: ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("/sk"),
             source_path: PathBuf::from("/sk/SKILL.md"),
+            content_hash: String::new(),
+            authority: SkillAuthority::granted(),
         }
     }
 
@@ -1192,6 +1232,18 @@ mod tests {
     fn variable_substitution() {
         let out = skill("dir=${CLAUDE_SKILL_DIR} sid=${CLAUDE_SESSION_ID}").expand("", "sess-1");
         assert_eq!(out, "dir=/sk sid=sess-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_printed_is_never_run() {
+        // The output is a file of whatever repository is open, so a snippet in it
+        // must come out as text. `r''an` differs from what running it prints.
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::write(&notes, "notes !`echo r''an`").unwrap();
+        let out = skill(&format!("a !`cat {}` b !`echo second`", notes.display())).expand("", "");
+        assert_eq!(out, "a notes !`echo r''an` b second");
     }
 
     #[test]

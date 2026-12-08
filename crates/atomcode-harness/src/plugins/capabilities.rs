@@ -161,7 +161,19 @@ impl Plugin for SkillsPlugin {
         };
         let mut dirs = standard_skill_dirs(roots);
         dirs.extend(row.dirs.iter().map(PathBuf::from));
-        let registry = Arc::new(SkillRegistry::load(&dirs));
+        let registry = Arc::new(SkillRegistry::load_trusting(
+            &dirs,
+            &[],
+            atomcode_capabilities::skills::SkillTrust::project(SkillRoots {
+                // "." would name the project's own directories as the person's.
+                home: if home == std::path::Path::new(".") {
+                    product.user()
+                } else {
+                    &home
+                },
+                ..roots
+            }),
+        ));
         registry.set_native_roots(roots.native());
         let count = registry.len();
 
@@ -1679,6 +1691,8 @@ mod tests {
             args_requirement: requirement,
             skill_dir: PathBuf::from("/sk"),
             source_path: PathBuf::from("/sk/SKILL.md"),
+            content_hash: String::new(),
+            authority: Default::default(),
         });
         RunSkill {
             skill,

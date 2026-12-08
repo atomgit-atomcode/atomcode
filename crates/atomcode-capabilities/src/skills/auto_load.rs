@@ -733,6 +733,8 @@ mod tests {
             args_requirement: Default::default(),
             skill_dir: "/skills/debug".into(),
             source_path: "/skills/debug/SKILL.md".into(),
+            content_hash: String::new(),
+            authority: Default::default(),
         }
     }
     #[test]

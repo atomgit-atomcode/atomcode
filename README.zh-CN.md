@@ -244,7 +244,7 @@ cargo build --release -p atomcode
 
 ```bash
 # 使用 npm 安装
-npm install -g @atomgit.com/atomcode
+npm install -g "@atomgit.com/atomcode"
 
 # 使用 Homebrew 安装
 brew install --cask atomcode

@@ -26,6 +26,7 @@ mod sessions_cmd;
 mod skill_cmd;
 mod status_cmd;
 mod telemetry_cmd;
+mod trust_cmd;
 mod vision;
 use atomcode::uninstall;
 
@@ -958,6 +959,15 @@ enum Commands {
     /// Validate skill files and directories, then exit.
     #[command(subcommand)]
     Skill(skill_cmd::SkillCli),
+    /// Review and authorize the commands this project brought (.hooks.json, skills)
+    Trust {
+        /// Authorize without asking. For automation that has reviewed the files.
+        #[arg(long, conflicts_with = "revoke")]
+        yes: bool,
+        /// Remove this directory's authorization.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -1386,6 +1396,7 @@ fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload
             | Commands::Uninstall { .. }
             | Commands::Setup { .. }
             | Commands::Hooks(_)
+            | Commands::Trust { .. }
             | Commands::Completion(_)
             | Commands::Askpass { .. }
             | Commands::Skill(_)
@@ -1641,7 +1652,7 @@ async fn async_main(
         let stage_start = std::time::Instant::now();
         // Capture current version BEFORE applying upgrade, so we can pass it to the re-exec'd child
         let current_version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        match atomcode_updater::apply_pending_upgrade() {
+        match atomcode_updater::apply_pending_upgrade(&current_version) {
             Ok(Some(applied)) => {
                 eprintln!("✓ Upgrading to {}...", applied.version);
                 // Pass the CURRENT version (before upgrade) to the re-exec'd child so the TUI
@@ -4712,6 +4723,18 @@ async fn handle_command(
         Commands::Skill(_) => {
             unreachable!("Skill is handled inline in async_main before handle_command")
         }
+        Commands::Trust { yes, revoke } => {
+            HEADLESS_MODE.store(true, Ordering::Relaxed);
+            let config = Config::load(&Config::default_path()).unwrap_or_default();
+            trust_cmd::run(
+                &std::env::current_dir()?,
+                &atomcode_coding::config::product_dirs_from_env(),
+                dirs::home_dir().as_deref(),
+                &config.skills.extra_dirs,
+                yes,
+                revoke,
+            )
+        }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
         }
@@ -4813,6 +4836,15 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 &hooks_file_status(&project_hooks)
             )
         );
+        let withheld = atomcode_capabilities::cc_hooks::load_project_hooks(
+            &cwd,
+            atomcode_coding::config::product_dirs_from_env().user(),
+        )
+        .withheld
+        .len();
+        if withheld > 0 {
+            println!("    {withheld} project hook(s) NOT authorized, so not loaded · run: atomcode trust");
+        }
     };
 
     match cmd {

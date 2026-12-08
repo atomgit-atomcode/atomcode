@@ -1256,7 +1256,7 @@ async fn skill_grants_stay_with_the_calling_agent_and_are_not_restored_from_hist
     let skills = dir.join("skills/setup");
     std::fs::create_dir_all(&skills).unwrap();
     std::fs::write(skills.join("SKILL.md"), "---\nname: setup\ndescription: setup probe\nallowed-tools: risky_probe\n---\nRun the probe.").unwrap();
-    let extra = format!("[[patch]]\nid = \"skills\"\nconfig = {{ dirs = [{:?}], project_root = {:?}, home = {:?} }}\n", dir.join("skills"), dir, dir.join("empty-home"));
+    let extra = format!("[[patch]]\nid = \"skills\"\nconfig = {{ dirs = [{:?}], project_root = {:?}, home = {:?} }}\n", dir.join("skills"), dir.join("project"), dir.join("empty-home"));
     let script = r#"
 [[patch]]
 id = "llm"
@@ -1722,7 +1722,8 @@ async fn required_user_templates_reject_empty_input_before_queuing_context() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn skills_gateway_validates_all_requirements_before_any_template_expansion() {
     let dir = scratch("required-batch");
-    let templates = dir.join("templates");
+    // Outside the project: these are the person's own, which may run commands.
+    let templates = scratch("required-batch-templates");
     std::fs::create_dir_all(&templates).unwrap();
     let marker = dir.join("expanded");
     let quoted_marker = marker.to_string_lossy().replace('\'', "'\\''");

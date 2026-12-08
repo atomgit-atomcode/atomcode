@@ -84,7 +84,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .hud-tr{top:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
 .hud-bl{bottom:calc(var(--fr) + 12px);left:calc(var(--fr) + 12px);color:var(--fg3)}
 .hud-br{bottom:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
-.hud-br[hidden]{display:none}
+.hud-bl[hidden],.hud-br[hidden]{display:none}
 .pill{display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 12px;border:1px solid var(--line2);border-radius:9px;background:rgba(var(--overlay-rgb),.72);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);transition:border-color .25s,color .25s;white-space:nowrap}
 .pill:hover{border-color:var(--line3);color:var(--ink)}
 .brand{gap:10px;padding:0 12px 0 5px;color:var(--ink);font-weight:500}
@@ -897,7 +897,7 @@ footer nav a:hover{color:var(--ph)}
       <div class="sf-b">
         <div class="sf-hd"><span class="sf-z">Wb</span><h3 data-i="u.n2">WebUI · 桌面应用</h3><em>/webui · Chrome / Edge</em></div>
         <p><span data-i="u.d2">有 Node.js 18+ 就能直接启动。在系统终端运行复制的命令，首次运行可能需要确认下载。WebUI 启动后会尝试打开浏览器，也可通过 Chrome / Edge 安装为桌面应用。</span> <a class="lnk" data-doc="webui" href="docs/zh/webui.html" data-i="u.guide2">使用指南 ↗</a></p>
-        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx @atomgit.com/atomcode@latest webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
+        <div class="sf-act sf-act-web"><button type="button" class="btn btn-p sm" data-copy="npx &quot;@atomgit.com/atomcode@latest&quot; webui" data-i="u.a2">复制 npx</button><button type="button" class="lnk" data-copy="atomcode webui" data-i="u.l2">复制 CLI</button></div>
       </div>
     </article>
     <article class="sf">
@@ -1116,8 +1116,10 @@ const visible=new WeakMap();
 const visIO=new IntersectionObserver(es=>es.forEach(e=>{visible.set(e.target,e.isIntersecting);e.target.classList.toggle('off',!e.isIntersecting)}));
 const watch=el=>visIO.observe(el);
 const isVis=el=>visible.get(el)!==false&&!document.hidden;
-const installHud=$('.hud-br');
-new IntersectionObserver(([entry])=>{installHud.hidden=entry.isIntersecting}).observe($('footer'));
+const bottomHud=$$('.hud-bl,.hud-br');
+new IntersectionObserver(([entry])=>{
+  bottomHud.forEach(hud=>{hud.hidden=entry.isIntersecting});
+}).observe($('footer'));
 let toastT;
 function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('on');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('on'),1900)}
 const copyDialog=$('#copyDialog'),copyText=$('#copyText');
@@ -1158,16 +1160,22 @@ const invitePath=location.pathname.match(/^\/invite\/([A-Za-z0-9]{8})\/?$/);
 const inviteCandidate=new URLSearchParams(location.search).get('invite')||invitePath?.[1]||'';
 const INVITE=/^[A-Za-z0-9]{8}$/.test(inviteCandidate)?inviteCandidate:'';
 const binaryUrl=(arch,ext='')=>`${RELEASE_BASE}/atomcode-${VERSION}-${arch}${ext}${INVITE?'?invite='+encodeURIComponent(INVITE):''}`;
+const platform=navigator.userAgentData?.platform||navigator.platform;
+const isWindows=platform?/^Win/i.test(platform):/\bWindows\b/i.test(navigator.userAgent);
+const windowsDownload=['Windows x64','windows-x64','.exe'];
 const DOWNLOADS=[
+  ...(isWindows?[windowsDownload]:[]),
   ['macOS · Apple Silicon','darwin-arm64'],['macOS · Intel','darwin-x64'],
   ['Linux x64','linux-x64'],['Linux arm64','linux-arm64'],
-  ['HarmonyOS PC','ohos-arm64'],['Windows x64','windows-x64','.exe'],
+  ['HarmonyOS PC','ohos-arm64'],
+  ...(!isWindows?[windowsDownload]:[]),
 ];
+const curlInstall={k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'};
+const npmInstall={k:'npm',cmd:'npm install -g "@atomgit.com/atomcode"',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}};
+const brewInstall={k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'};
+const powershellInstall={k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'};
 const INSTALL=[
- {k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'},
- {k:'npm',cmd:'npm install -g @atomgit.com/atomcode',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}},
- {k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'},
- {k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'},
+ ...(isWindows?[powershellInstall,npmInstall,curlInstall,brewInstall]:[curlInstall,npmInstall,brewInstall,powershellInstall]),
  {k:{zh:'源码',en:'source'},cmd:'git clone https://atomgit.com/atomgit_atomcode/atomcode.git\ncd atomcode\nnpm ci --prefix webui\nnpm run build --prefix webui\ncargo build --release -p atomcode',note:{zh:'需要 Rust 1.88+。仅使用终端可跳过 npm 命令；构建 WebUI 需要 Node.js 22.6+。',en:'Requires Rust 1.88+. Skip the npm commands for terminal-only use. WebUI builds require Node.js 22.6+.'}},
  {k:{zh:'二进制',en:'binary'},binary:true,cmd:'',note:{zh:'选择适合你的系统和 CPU 架构',en:'Choose your operating system and CPU architecture'}},
 ];
@@ -1287,10 +1295,8 @@ pIn.addEventListener('keydown',e=>{
 });
 
 /* ==================== 安装选择（Hero / HUD / §05 共享） ==================== */
-const platform=navigator.userAgentData?.platform||navigator.platform;
-const defaultInstall=/^Win/i.test(platform)?3:0;
 const quickInstall=INSTALL.slice(0,4);
-let sel=defaultInstall,miniSel=sel;
+let sel=0,miniSel=0;
 const downloadRow=$('#downloadRow');
 downloadRow.innerHTML=DOWNLOADS.map(([name,arch,ext])=>`<a href="${esc(binaryUrl(arch,ext))}"><span>${esc(name)}<small>${arch}</small></span><em>↓</em></a>`).join('');
 function pick(i){sel=i;if(i<quickInstall.length)miniSel=i;renderInstall()}
@@ -1327,7 +1333,7 @@ $('[data-downloads]').addEventListener('click',()=>{
   downloadRow.focus({preventScroll:true});
 });
 $$('.sf-act a[href="#install"]').forEach(link=>link.addEventListener('click',()=>{
-  pick(defaultInstall);$('#install').focus({preventScroll:true});
+  pick(0);$('#install').focus({preventScroll:true});
 }));
 $('#miniCp').onclick=()=>copy(quickInstall[miniSel].cmd);
 $('#synCp').onclick=$('#hudCopy').onclick=()=>copy(INSTALL[sel].cmd);

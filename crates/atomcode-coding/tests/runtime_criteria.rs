@@ -685,6 +685,15 @@ struct Env {
     project: tempfile::TempDir,
 }
 
+/// What `atomcode trust` records for the project's `.hooks.json`.
+fn authorize_project_hooks(env: &Env) {
+    let project = env.project.path();
+    let hooks = project.join(".hooks.json");
+    let hash = atomcode_capabilities::project_trust::digest(&std::fs::read(&hooks).unwrap());
+    atomcode_capabilities::project_trust::grant(env._home.path(), project, &[(hooks, hash)])
+        .unwrap();
+}
+
 fn env() -> Env {
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("ATOMCODE_HOME", home.path());
@@ -1931,6 +1940,7 @@ async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut start = start(project, &recorder, SessionMode::Fresh);
     start.plugin_hooks = Arc::new(StaticPluginHookSource::new(vec![
@@ -1974,6 +1984,7 @@ async fn a_failed_required_approval_prevents_the_tool_from_writing() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
@@ -2003,6 +2014,7 @@ async fn managed_required_approval_is_checked_on_the_hooks_the_runtime_loads() {
     }}})
     .to_string();
     std::fs::write(project.join(".hooks.json"), &hooks).unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let managed = || {
         let mut input = start(project, &recorder, SessionMode::Fresh);
@@ -2094,6 +2106,7 @@ async fn the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
@@ -2154,6 +2167,7 @@ async fn a_stop_hook_is_pointed_at_the_sessions_log() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
