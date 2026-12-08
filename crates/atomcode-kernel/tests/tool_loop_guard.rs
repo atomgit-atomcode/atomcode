@@ -9,6 +9,8 @@
 use async_trait::async_trait;
 use atomcode_kernel::agent::{Agent, AgentHandle, ToolLoopPolicy};
 use atomcode_kernel::event::{AgentCommand, AgentEvent, StopReason};
+use atomcode_kernel::message::Message;
+use atomcode_kernel::middleware::{AfterOutcome, ToolMiddleware};
 use atomcode_kernel::stream::StreamEvent;
 use atomcode_kernel::testkit::{DeferredSteerProvider, RecordingProvider};
 use atomcode_kernel::tool::{Tool, ToolCall, ToolContext, ToolRegistry, ToolResult};
@@ -272,9 +274,72 @@ async fn intentional_exact_repetition_can_raise_the_policy_threshold() {
 }
 
 #[tokio::test]
-async fn coarse_repeat_fuse_remains_on_when_exact_policy_is_disabled() {
+async fn post_tool_block_preserves_the_complete_batch_in_history_and_the_next_request() {
+    struct BlockFirstResult;
+
+    #[async_trait]
+    impl ToolMiddleware for BlockFirstResult {
+        async fn after(&self, result: &mut ToolResult, _: Option<&Arc<dyn Tool>>) -> AfterOutcome {
+            if result.call_id == "c1-a" {
+                AfterOutcome::Block {
+                    reason: "Post-tool hook feedback".into(),
+                }
+            } else {
+                AfterOutcome::Proceed
+            }
+        }
+    }
+
+    fn assert_batch(messages: &[Message]) {
+        let batch = messages
+            .iter()
+            .position(|message| message.tool_calls.iter().any(|call| call.id == "c1-a"))
+            .expect("the assistant's tool batch");
+        assert_eq!(messages[batch + 1].tool_call_id.as_deref(), Some("c1-a"));
+        assert_eq!(messages[batch + 2].tool_call_id.as_deref(), Some("c1-b"));
+        assert_eq!(messages[batch + 2].text, "probe output");
+        assert_eq!(messages[batch + 3].text, "Post-tool hook feedback");
+        assert!(messages[batch + 3].synthetic);
+    }
+
+    let provider = Arc::new(RecordingProvider::new(vec![
+        tool_batch_round(1),
+        stop_round("done"),
+    ]));
+    let calls = provider.calls();
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(mounted_probe(ReadProbeTool::stable("probe output")))
+        .middleware(Arc::new(BlockFirstResult))
+        .build()
+        .spawn();
+    let events = drive_turn(&mut handle, user("run both probes")).await;
+    assert_eq!(terminal_reason(&events), Some(StopReason::Stopped));
+    assert_batch(&calls.lock().unwrap()[1].0);
+
+    handle.commands.send(AgentCommand::Snapshot).unwrap();
+    let snapshot = tokio::time::timeout(OUTER_GUARD, async {
+        while let Some(event) = handle.events.recv().await {
+            if let AgentEvent::Snapshot { snapshot } = event {
+                return snapshot;
+            }
+        }
+        panic!("agent event channel closed before Snapshot");
+    })
+    .await
+    .unwrap();
+    assert_batch(&snapshot.messages);
+    shutdown(handle).await;
+}
+
+#[tokio::test]
+async fn coarse_repeat_fuse_compares_json_even_when_exact_policy_is_disabled() {
+    let arguments = [
+        r#"{"path":"same","filter":{"b":2,"a":1}}"#,
+        r#"{ "filter": {"a": 1, "b": 2}, "path": "same" }"#,
+    ];
     let mut rounds = (1..=7)
-        .map(|round| tool_round(&format!("c{round}"), r#"{"path":"same"}"#))
+        .map(|round| tool_round(&format!("c{round}"), arguments[round % arguments.len()]))
         .collect::<Vec<_>>();
     rounds.push(stop_round("must never be requested"));
     let provider = Arc::new(RecordingProvider::new(rounds));

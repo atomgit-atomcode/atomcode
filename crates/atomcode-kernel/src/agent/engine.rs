@@ -211,18 +211,6 @@ const REPEAT_LOOP_NUDGE: &str =
      request-user-input tool when available. If the task is done, reply with a short summary \
      and no tool calls. If you are blocked, explain what you need.";
 
-/// Order-independent signature of the model-emitted calls in one round. Call ids
-/// are deliberately excluded because providers commonly mint a new id for every
-/// otherwise-identical retry.
-fn round_tool_signature(calls: &[ToolCall]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|call| format!("{}\u{0}{}", call.name, call.arguments))
-        .collect();
-    parts.sort();
-    parts.join("\u{1}")
-}
-
 /// Two consecutive OUTPUT-truncated responses that share a long identical LEADING prefix
 /// are the model RE-DUMPING the same content (restarting from the top) instead of
 /// resuming incrementally as [`TRUNCATION_RESUME_NUDGE`] asks. Detecting it lets a turn
@@ -290,45 +278,28 @@ const TRUNCATED_TOOLCALL_COACH: &str =
      the first chunk, then append the rest with successive edit_file calls; for a large \
      file, create it then grow it section by section).";
 
-// Provider adapters can emit these placeholder strings when no usable reasoning
-// was captured. Keep the neutral kernel cleanup list aligned with adapter output.
-const REASONING_FILLER_MARKERS: &[&str] = &[
-    "·",
-    "(no reasoning detected)",
-    "(no reasoning recorded)",
-    "no reasoning detected",
-    "no reasoning recorded",
-];
+// A legacy gateway can leave a bare closing tag after a placeholder. Match
+// the assembled reasoning so a closing tag in an individual delta stays intact.
+fn has_legacy_reasoning_tail(reasoning: &str) -> bool {
+    reasoning.split_once('<').is_some_and(|(placeholder, _)| {
+        reasoning[placeholder.len()..]
+            .trim()
+            .eq_ignore_ascii_case("</parameter>")
+            && crate::stream::is_reasoning_placeholder(placeholder)
+    })
+}
 
-// Keep the DSML cleanup helpers below together: they form the kernel's single
-// normalization path for provider reasoning filler.
-fn strip_reasoning_filler(reasoning: &str) -> String {
-    let (mut cleaned, mut changed) = strip_dsml_parameter_fragments(reasoning);
-    for marker in REASONING_FILLER_MARKERS {
-        if cleaned.contains(marker) {
-            cleaned = cleaned.replace(marker, "");
-            changed = true;
-        }
-    }
-
-    if changed {
-        let (tail_cleaned, tail_changed) = strip_leading_parameter_tail(&cleaned);
-        if tail_changed {
-            cleaned = tail_cleaned;
-        }
-    }
-
-    if changed {
-        cleaned.trim().to_string()
+fn strip_reasoning_protocol_fragments(reasoning: String) -> String {
+    if reasoning.contains("DSML") {
+        strip_dsml_parameter_fragments(&reasoning)
     } else {
-        cleaned
+        reasoning
     }
 }
 
-fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
+fn strip_dsml_parameter_fragments(input: &str) -> String {
     let mut rest = input;
     let mut out = String::new();
-    let mut changed = false;
 
     while let Some(dsml_idx) = rest.find("DSML") {
         let before_dsml = &rest[..dsml_idx];
@@ -342,7 +313,6 @@ fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
             if fragment.to_ascii_lowercase().contains("parameter") {
                 out.push_str(&rest[..start]);
                 rest = &rest[end..];
-                changed = true;
                 continue;
             }
         }
@@ -353,24 +323,7 @@ fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
     }
 
     out.push_str(rest);
-    (out, changed)
-}
-
-/// Strip a legacy tail left behind after removing `(no reasoning detected)`.
-/// Keep this deliberately narrow so real XML/code examples using
-/// `<parameter ...>` survive unchanged.
-fn strip_leading_parameter_tail(input: &str) -> (String, bool) {
-    let trimmed = input.trim_start();
-    if !trimmed
-        .get(.."</parameter>".len())
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("</parameter>"))
-    {
-        return (input.to_string(), false);
-    }
-
-    let skipped_ws = input.len() - trimmed.len();
-    let tail_start = skipped_ws + "</parameter>".len();
-    (input[tail_start..].to_string(), true)
+    out
 }
 
 /// Short, human reason for the visible "retrying" advisory. Branches on the
@@ -796,6 +749,14 @@ impl ToolLoopState {
 /// not change call identity; array order and malformed input still do.
 fn tool_call_dedup_key(call: &ToolCall) -> (String, String) {
     (call.name.clone(), canonicalize_tool_args(&call.arguments))
+}
+
+/// Order-independent identity for the calls in one model round. Provider call
+/// IDs may change across retries, but equivalent JSON arguments compare equal.
+pub fn round_tool_signature(calls: &[ToolCall]) -> Vec<(String, String)> {
+    let mut signature: Vec<_> = calls.iter().map(tool_call_dedup_key).collect();
+    signature.sort_unstable();
+    signature
 }
 
 /// Number of DISTINCT tool calls in `calls` by kernel identity (`name` +
@@ -2081,7 +2042,13 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
     ) {
-        let partial_reasoning = strip_reasoning_filler(reasoning);
+        let mut partial_reasoning = strip_reasoning_protocol_fragments(reasoning.to_owned());
+        if reasoning_blocks.is_empty()
+            && (crate::stream::is_reasoning_placeholder(&partial_reasoning)
+                || has_legacy_reasoning_tail(&partial_reasoning))
+        {
+            partial_reasoning.clear();
+        }
         if assistant_text.is_empty() && partial_reasoning.is_empty() && pending_calls.is_empty() {
             return;
         }
@@ -2278,7 +2245,7 @@ impl RunningAgent {
         // Per-turn state for the always-on coarse fuse. Unlike the exact guard's
         // session-owned streak, this only describes consecutive rounds of this
         // running turn.
-        let mut last_round_sig: Option<String> = None;
+        let mut last_round_sig = None;
         let mut repeat_rounds: u32 = 0;
         let mut repeat_nudged = false;
         // Re-armable round cap: on each checkpoint "continue" this grows by the base
@@ -2793,6 +2760,7 @@ impl RunningAgent {
             let mut saw_stream_content = false;
             let mut saw_tool_stream = false;
             let mut saw_suppressed_reasoning_filler = false;
+            let mut reasoning_prefix = Some(0);
             // Did the adapter report dropping an UNPARSEABLE chunk this round (a
             // `StreamEvent::Malformed`)? Only used to flavor the empty-response retry
             // notice (malformed/garbled vs truly empty); it is NOT content.
@@ -3080,7 +3048,7 @@ impl RunningAgent {
                         saw_stream_content = true; // provider streamed reasoning (see TextDelta)
                         self.hooks.on_reasoning_delta(&mut t).await;
                         if !t.is_empty() {
-                            let t = strip_reasoning_filler(&t);
+                            let t = strip_reasoning_protocol_fragments(t);
                             if t.is_empty() {
                                 saw_suppressed_reasoning_filler = true;
                                 continue;
@@ -3094,17 +3062,40 @@ impl RunningAgent {
                             // stored block is transformed consistently with the flat
                             // `reasoning` and the live channel.
                             reasoning_block_text.push_str(&t);
-                            self.rt.emit(AgentEvent::Reasoning(t));
+                            if let Some(verified) = reasoning_prefix {
+                                // A delta containing only "·" may be part of real
+                                // text. Wait until the accumulated prefix resolves.
+                                reasoning_prefix = crate::stream::reasoning_placeholder_prefix(
+                                    &reasoning[verified..],
+                                )
+                                .map(|len| verified + len)
+                                .or_else(|| {
+                                    has_legacy_reasoning_tail(&reasoning).then_some(verified)
+                                });
+                                if reasoning_prefix.is_none() {
+                                    let text = if reasoning.len() == t.len() {
+                                        t
+                                    } else {
+                                        reasoning.clone()
+                                    };
+                                    self.rt.emit(AgentEvent::Reasoning(text));
+                                }
+                            } else {
+                                self.rt.emit(AgentEvent::Reasoning(t));
+                            }
                         }
                     }
                     // FINALIZE one signed reasoning block: the text since the last
                     // boundary, paired with this opaque token + provider. A redacted
-                    // block (no preceding text) yields an empty-text block. Pure storage
-                    // — no live event (the text already streamed via Reasoning above).
+                    // block (no preceding text) yields an empty-text block. A signature
+                    // also confirms any outstanding reasoning prefix belongs to the block.
                     StreamEvent::ReasoningSignature { opaque, provider } => {
                         saw_stream_content = true; // provider streamed a (signed) reasoning block
                         if suppress_internal_stream {
                             continue;
+                        }
+                        if reasoning_prefix.take().is_some() && !reasoning.is_empty() {
+                            self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
                         }
                         reasoning_blocks.push(crate::message::ReasoningBlock {
                             text: std::mem::take(&mut reasoning_block_text),
@@ -3378,12 +3369,25 @@ impl RunningAgent {
             // response, never empty. The two retry tiers in the `match opened` above
             // never catch this: an empty 200 OPENS successfully (`Ok`), so it is
             // neither a retryable `Err` nor a context overflow.
-            let mut cleaned_reasoning = strip_reasoning_filler(&reasoning);
+            let had_reasoning = !reasoning.trim().is_empty();
+            let reasoning = strip_reasoning_protocol_fragments(reasoning);
+            saw_suppressed_reasoning_filler |= had_reasoning && reasoning.trim().is_empty();
+            let is_placeholder = reasoning_blocks.is_empty()
+                && (crate::stream::is_reasoning_placeholder(&reasoning)
+                    || has_legacy_reasoning_tail(&reasoning));
+            if reasoning_prefix.is_some() && !reasoning.is_empty() && !is_placeholder {
+                self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
+            }
+            let mut cleaned_reasoning = if is_placeholder {
+                String::new()
+            } else {
+                reasoning
+            };
             let filler_only_reasoning = saw_stream_content
                 && assistant_text.trim().is_empty()
                 && pending_calls.is_empty()
                 && reasoning_blocks.is_empty()
-                && (saw_suppressed_reasoning_filler || !reasoning.trim().is_empty())
+                && (saw_suppressed_reasoning_filler || is_placeholder)
                 && cleaned_reasoning.trim().is_empty();
             let empty_completion = (!saw_stream_content || filler_only_reasoning) && !truncated;
             if empty_completion {
@@ -4291,6 +4295,7 @@ impl RunningAgent {
             let mut policy_denied = false;
             let mut batch_confirmed = true;
             let mut batch_evidence = Vec::new();
+            let mut post_blocks = Vec::new();
             for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
                 let Some(ExecutedCallResult {
                     reused,
@@ -4415,13 +4420,8 @@ impl RunningAgent {
                 ) {
                     policy_denied = true;
                 }
-                // CC PostToolUse `decision: "block"`: feed the reason back to the
-                // model so it can course-correct. Hard turn-termination (stop before
-                // the next model call) needs a dedicated StopReason and lands with the
-                // CC-bridge producer (M2); no middleware emits `Block` yet, so this is
-                // currently inert.
                 if let Some(reason) = post_block {
-                    convo.push(Message::synthetic_user(reason));
+                    post_blocks.push(reason);
                 }
 
                 // (3) Dedup RECORD is HOISTED to Phase ① classification: the old
@@ -4467,7 +4467,16 @@ impl RunningAgent {
             // block below), so a driver never sees a recovery contract without the
             // matching terminal. The hard block still stands — its paired blocked
             // ToolResult was already persisted above. See `PolicyIntervention`.
-            if cancelled_during_batch || cancel.is_cancelled() {
+            let cancelled = cancelled_during_batch || cancel.is_cancelled();
+            // Post-tool hook feedback follows the entire result batch, including
+            // any cancellation stubs, so every call has a contiguous result.
+            if cancelled && self.keep_interrupted_context && !post_blocks.is_empty() {
+                convo.backfill_cancelled_tool_results();
+            }
+            for reason in post_blocks {
+                convo.push(Message::synthetic_user(reason));
+            }
+            if cancelled {
                 if let Some((batch_id, started_at)) = &batch_start {
                     self.rt.emit(AgentEvent::ToolBatchCompleted {
                         batch_id: batch_id.clone(),
@@ -4562,7 +4571,7 @@ impl RunningAgent {
                 continue;
             }
 
-            if last_round_sig.as_deref() == Some(round_sig.as_str()) {
+            if last_round_sig.as_ref() == Some(&round_sig) {
                 repeat_rounds = repeat_rounds.saturating_add(1);
             } else {
                 last_round_sig = Some(round_sig);

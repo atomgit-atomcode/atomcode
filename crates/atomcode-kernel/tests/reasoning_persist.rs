@@ -99,7 +99,10 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
     let provider = Arc::new(RecordingProvider::new(vec![
         // Turn 1: ONLY reasoning, NO content body, NO tool calls — the misrouted answer.
         vec![
-            StreamEvent::Reasoning("目录下有 2 个文件：a.png 和 b.png。".into()),
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Reasoning(" 目录下有 2 个文件：a.png ".into()),
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Reasoning(" b.png。".into()),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -136,10 +139,7 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
 
     // (1) LIVE: the answer must reach the driver as body text (TextDelta), not stay hidden
     // in the reasoning channel — otherwise the user sees a blank turn.
-    assert!(
-        live_text.contains("目录下有 2 个文件"),
-        "misrouted reasoning must be surfaced as live body text; got {live_text:?}"
-    );
+    assert_eq!(live_text, "· 目录下有 2 个文件：a.png · b.png。");
 
     // (2) STORED: the promoted answer must be the assistant message's CONTENT (persisted
     // for the next turn's context), and no longer dangling in the reasoning channel.
@@ -150,6 +150,7 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
         .find(|m| m.role == Role::Assistant && m.text.contains("目录下有 2 个文件"))
         .expect("the promoted answer must be the stored assistant CONTENT");
     assert!(answer.tool_calls.is_empty());
+    assert_eq!(answer.text, live_text);
     assert_eq!(
         answer.reasoning, None,
         "after promotion the answer is content, not reasoning"
@@ -161,6 +162,11 @@ async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
     let provider = Arc::new(RecordingProvider::new(vec![
         vec![
             StreamEvent::Reasoning("(no reasoning detected)</｜｜DSML｜｜parameter>".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("·\n(no reasoning ".into()),
+            StreamEvent::Reasoning("recorded)".into()),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -204,12 +210,12 @@ async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
         "the retry's real answer must be shown; got {live_text:?}"
     );
     assert!(
-        !live_reasoning.contains("no reasoning detected") && !live_reasoning.contains("DSML"),
+        live_reasoning.is_empty(),
         "legacy reasoning filler must not leak through the live reasoning channel; got {live_reasoning:?}"
     );
     let calls = calls.lock().unwrap().len();
     assert_eq!(
-        calls, 2,
+        calls, 3,
         "filler-only response should be treated like empty and retried"
     );
 }
@@ -217,9 +223,9 @@ async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
 #[tokio::test]
 async fn reasoning_only_parameter_xml_is_promoted_without_tag_loss() {
     let provider = Arc::new(RecordingProvider::new(vec![vec![
-        StreamEvent::Reasoning(
-            r#"Use <parameter name="path">src/main.rs</parameter> in the request."#.into(),
-        ),
+        StreamEvent::Reasoning(r#"Use <parameter name="path">"#.into()),
+        StreamEvent::Reasoning("·</parameter>".into()),
+        StreamEvent::Reasoning(" in the request.".into()),
         StreamEvent::Done { truncated: false },
     ]]));
 
@@ -247,7 +253,7 @@ async fn reasoning_only_parameter_xml_is_promoted_without_tag_loss() {
     let _ = h.task.await;
 
     assert!(
-        live_text.contains(r#"<parameter name="path">src/main.rs</parameter>"#),
+        live_text.contains(r#"<parameter name="path">·</parameter>"#),
         "real parameter XML in a promoted reasoning-only answer must be preserved; got {live_text:?}"
     );
 }

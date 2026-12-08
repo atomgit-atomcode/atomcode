@@ -1250,9 +1250,9 @@ fn guarded_session(ctx: &Context) -> String {
         .unwrap_or_default()
 }
 
-fn digest(text: &str) -> u64 {
+fn digest(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1352,7 +1352,7 @@ impl Waterfall<ToolsExecute> for ToolLoopGuard {
             state.count = 0;
             return result;
         }
-        let key = digest(&format!("{signature}=>{}", result.content));
+        let key = digest(format!("{signature}=>{}", result.content));
         // Only consecutive repetition counts: a call that made progress in
         // between is not a loop, and starting over here keeps it that way.
         if state.count == 0 || state.last != key {
@@ -1445,20 +1445,6 @@ repeating it and change your approach. If you are trying to ask the user somethi
 print it with a shell command — end your turn with a plain-text question. If the task is done, \
 reply with a short summary and no tool calls. If you are blocked, say what you need.";
 
-/// Order-independent signature of one round's calls.
-///
-/// Call ids are excluded on purpose: providers commonly mint a fresh id for an
-/// otherwise identical retry, and keying on them would make every repeat look
-/// like a new call.
-fn round_signature(calls: &[atomcode_kernel::tool::ToolCall]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|call| format!("{}\u{0}{}", call.name, call.arguments))
-        .collect();
-    parts.sort();
-    parts.join("\u{1}")
-}
-
 #[async_trait]
 impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
     async fn handle(
@@ -1472,7 +1458,7 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
         if batch.calls.is_empty() {
             return next.run(batch).await;
         }
-        let signature = digest(&round_signature(&batch.calls));
+        let signature = digest(atomcode_kernel::agent::round_tool_signature(&batch.calls));
         let session_id = guarded_session(&self.ctx);
         let rounds = {
             let mut states = self.state.lock().expect("repeat fuse poisoned");
