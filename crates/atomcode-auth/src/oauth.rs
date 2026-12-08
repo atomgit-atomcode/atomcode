@@ -872,7 +872,10 @@ pub fn open_browser(url: &str) -> Result<()> {
     }
     // `rc` is an HINSTANCE (`*mut c_void`) in this crate's windows-sys — the
     // same reason the success check above casts it; pointers carry no Display.
-    anyhow::bail!("could not open the browser: ShellExecuteW returned {}", rc as isize);
+    anyhow::bail!(
+        "could not open the browser: ShellExecuteW returned {}",
+        rc as isize
+    );
 }
 
 #[cfg(not(any(
