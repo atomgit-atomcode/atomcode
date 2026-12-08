@@ -34,6 +34,11 @@ const GIT_SECTION_SEP: &str = "\n\n=== GIT STATUS";
 /// block sits inside a larger prompt. Must match the tail of `git_snapshot`.
 const GIT_SECTION_END: &str = "run `git status` for live state.)";
 
+/// Start of the machine-resources line. On resume a NEW hook would re-probe the host and
+/// produce different free-memory / disk bytes, drifting the base that the prefix cache
+/// keeps — so the SAVED line (found by this prefix) is spliced back instead of re-probed.
+const RESOURCES_LINE_PREFIX: &str = "Machine (session-start snapshot):";
+
 /// Injects environment + project-instructions + git-status context at session start.
 pub struct SessionContextHook {
     working_dir: PathBuf,
@@ -41,9 +46,10 @@ pub struct SessionContextHook {
     home: PathBuf,
     worktree: std::sync::OnceLock<Result<PathBuf, String>>,
     instructions: std::sync::OnceLock<LoadedInstructions>,
-    /// Machine CPU/RAM/disk, frozen at session start. Cached so a re-render (fresh
-    /// prepare or resume) reuses the same bytes instead of re-probing the host and
-    /// drifting the cached prompt prefix (see the module note on caching).
+    /// Machine CPU/RAM/disk, frozen at session start. Cached so repeated renders within
+    /// this hook reuse the same bytes; on resume a new hook pre-seeds it from the line
+    /// saved in the session block (see [`RESOURCES_LINE_PREFIX`]) instead of re-probing, so
+    /// the cached prompt prefix does not drift (see the module note on caching).
     resources: std::sync::OnceLock<Option<String>>,
     freeze_instructions: bool,
     change_notified: std::sync::atomic::AtomicBool,
@@ -123,6 +129,12 @@ impl SessionContextHook {
         else {
             return self.render();
         };
+        // Reuse the saved resources line so the re-rendered base keeps the same volatile
+        // free-memory / disk bytes (only the git section was frozen before); otherwise the
+        // re-rendered base drifts and the cached prefix is lost on the continued turn.
+        if let Some(line) = saved.lines().find(|l| l.starts_with(RESOURCES_LINE_PREFIX)) {
+            let _ = self.resources.set(Some(line.to_string()));
+        }
         match saved.find(GIT_SECTION_SEP) {
             Some(sep) => {
                 let git = &saved[sep + 2..];
@@ -317,6 +329,14 @@ impl LifecycleHooks for SessionContextHook {
         {
             Some(i) => {
                 let saved = &convo.messages[i].text;
+                // Reuse the saved resources line so the re-rendered base keeps the same
+                // volatile free-memory / disk bytes instead of re-probing the host (a new
+                // hook is built per prepare, so the OnceLock would otherwise be empty and
+                // available_memory / disk free would almost always differ, drifting the
+                // prefix the cache holds — the same reason git is spliced, not re-rendered).
+                if let Some(line) = saved.lines().find(|l| l.starts_with(RESOURCES_LINE_PREFIX)) {
+                    let _ = self.resources.set(Some(line.to_string()));
+                }
                 let refreshed = match saved.rfind(GIT_SECTION_SEP) {
                     // Splice the frozen git bytes (marker → end) onto a freshly rendered base.
                     // `+ 2` skips the "\n\n" the separator carries so the join isn't doubled.
@@ -372,8 +392,9 @@ fn machine_resources_block(working_dir: &std::path::Path) -> Option<String> {
     // refreshes and a sleep, which a session-start probe should not pay.
     system.refresh_cpu_list(CpuRefreshKind::everything());
     let cores = system.cpus().len();
-    // A container / CI cgroup can cap us below the host's totals. The model needs the
-    // limit it actually runs under, so prefer the cgroup's view whenever Linux reports it.
+    // A container / CI cgroup can cap memory below the host's totals. The model needs the
+    // limit it actually runs under, so prefer the cgroup's memory limit whenever Linux
+    // reports it. (`cores` stays the host total: sysinfo exposes no cgroup CPU-quota count.)
     let cgroup = system.cgroup_limits();
     let total_memory = cgroup
         .as_ref()
@@ -397,23 +418,26 @@ fn machine_resources_block(working_dir: &std::path::Path) -> Option<String> {
 }
 
 /// Free bytes on the filesystem that backs `working_dir` — the mount with the longest
-/// path prefix of it, falling back to the first listed disk. `None` when sysinfo reports
-/// no disks at all (some sandboxes), in which case the line simply omits the disk figure.
+/// path prefix of it. `None` when no listed mount covers the directory (a bind mount or
+/// network volume sysinfo did not list) or sysinfo reports no disks at all; the line then
+/// omits the disk figure rather than report an unrelated volume's space.
 fn disk_free_bytes(working_dir: &std::path::Path) -> Option<u64> {
     use sysinfo::Disks;
 
     let disks = Disks::new_with_refreshed_list();
-    let best = disks
+    disks
         .list()
         .iter()
         .filter(|disk| working_dir.starts_with(disk.mount_point()))
         .max_by_key(|disk| disk.mount_point().as_os_str().len())
-        .or_else(|| disks.list().first());
-    best.map(|disk| disk.available_space())
+        .map(|disk| disk.available_space())
 }
 
 /// Render the capacity figures. Split from the probes so the wording and number
-/// formatting are unit-testable with fixed bytes.
+/// formatting are unit-testable with fixed bytes. A field that failed to probe (0 cores,
+/// 0 total memory, no disk) is OMITTED rather than rendered as `0` — "0 CPU core(s), 0.0 GB
+/// RAM" would read as a fact and tell the model the host cannot build anything, which is
+/// worse than saying nothing.
 fn format_machine_resources(
     cores: usize,
     total_memory: u64,
@@ -421,14 +445,21 @@ fn format_machine_resources(
     disk_free: Option<u64>,
 ) -> String {
     let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let mut line = format!(
-        "Machine (session-start snapshot): {cores} CPU core(s), {:.1} GB RAM ({:.1} GB free)",
-        gib(total_memory),
-        gib(free_memory),
-    );
-    if let Some(disk_free) = disk_free {
-        line.push_str(&format!(", {:.1} GB disk free", gib(disk_free)));
+    let mut parts: Vec<String> = Vec::new();
+    if cores > 0 {
+        parts.push(format!("{cores} CPU core(s)"));
     }
+    if total_memory > 0 {
+        parts.push(format!(
+            "{:.1} GB RAM ({:.1} GB free)",
+            gib(total_memory),
+            gib(free_memory),
+        ));
+    }
+    if let Some(disk_free) = disk_free {
+        parts.push(format!("{:.1} GB disk free", gib(disk_free)));
+    }
+    let mut line = format!("Machine (session-start snapshot): {}", parts.join(", "));
     line.push_str(". Size commands for this host: avoid whole-workspace builds/tests or high \
 parallelism when RAM or cores are limited; narrow the scope or lower the job count instead.");
     line
@@ -502,6 +533,20 @@ mod tests {
         let no_disk = format_machine_resources(2, 2 * gib, 1 * gib, None);
         assert!(no_disk.contains("2 CPU core(s)"), "{no_disk}");
         assert!(!no_disk.contains("disk free"), "{no_disk}");
+    }
+
+    #[test]
+    fn machine_resources_omit_probe_failed_fields() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // CPU probe failed (0 cores) but memory succeeded → omit cores, never "0 CPU core(s)".
+        let no_cores = format_machine_resources(0, 8 * gib, 6 * gib, None);
+        assert!(!no_cores.contains("CPU core(s)"), "{no_cores}");
+        assert!(no_cores.contains("8.0 GB RAM (6.0 GB free)"), "{no_cores}");
+        // Memory probe failed but cores + disk succeeded → omit RAM, never "0.0 GB RAM".
+        let no_mem = format_machine_resources(4, 0, 0, Some(10 * gib));
+        assert!(no_mem.contains("4 CPU core(s)"), "{no_mem}");
+        assert!(!no_mem.contains("GB RAM"), "{no_mem}");
+        assert!(no_mem.contains("10.0 GB disk free"), "{no_mem}");
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 ## 本次范围
 
-1. **#1789 方案 A（最小可行）**：会话上下文注入一份机器资源快照（CPU 核数、总/可用内存、工作目录所在磁盘可用空间），并让 Linux cgroup 限制优先于宿主总量；`bash` 工具描述补充“按本机资源规模选择命令”的指引。资源在 hook 实例内用 `OnceLock` 冻结，避免每次重渲染改变提示词缓存前缀。
+1. **#1789 方案 A（最小可行）**：会话上下文注入一份机器资源快照（CPU 核数、总/可用内存、工作目录所在磁盘可用空间），并让 Linux cgroup 内存上限优先于宿主总量；`bash` 工具描述补充“按本机资源规模选择命令”的条件式指引。资源在 hook 实例内用 `OnceLock` 冻结；resume 时新 hook 从保存的会话块中复用该行字节、不重新探测，避免提示词缓存前缀漂移。
 2. **#1874 B4**：`annotate_diff_line_numbers` 每行改用 `write!` 直接写行号，消除逐行 `format!` 的临时分配（行为不变）。
 
 ## 不在本次范围
@@ -17,7 +17,7 @@
 
 ## 验收
 
-- 会话上下文包含 `Machine (session-start snapshot): N CPU core(s), X GB RAM (Y GB free), Z GB disk free`（无法获取的字段省略）。
-- 同一 hook 多次渲染资源行字节一致（`OnceLock` 冻结）。
-- `bash` 工具描述包含基于本机资源规模的命令选择提示。
+- 会话上下文包含 `Machine (session-start snapshot): N CPU core(s), X GB RAM (Y GB free), Z GB disk free`；探测失败的字段逐项省略（不渲染成 `0`）。
+- 同一 hook 多次渲染字节一致；resume 复用保存资源行，重渲染 base 与该行保存字节一致（不重新探测、不破坏前缀缓存）。
+- `bash` 工具描述包含“当资源行存在时”按本机资源规模选择命令的提示。
 - `annotate_diff_line_numbers` 行为与既有单测保持一致（仅去掉临时分配）。

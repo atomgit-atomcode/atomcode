@@ -538,8 +538,8 @@ fn shell_tool_description(
              `cd … && git commit`, `git commit … && git push` are refused before running). \
              Stage explicit paths first (`git add a b`, optionally `&& git diff --cached \
              --stat`), then commit in a separate call; use `git -C <dir>` instead of `cd`.\n\
-             The session context reports this machine's CPU cores, RAM and free disk. Size \
-             commands for that host: avoid whole-workspace builds/tests (`cargo build \
+             When the session context reports this machine's CPU cores, RAM and free disk, \
+             size commands for that host: avoid whole-workspace builds/tests (`cargo build \
              --workspace --all-targets`), `make -j$(nproc)`, or large dependency installs when \
              RAM/cores/disk are limited — narrow the scope or lower the job count instead."
         };
