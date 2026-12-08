@@ -28,19 +28,13 @@ impl PreparedCommandInput {
         agent: &Agent,
         images: Vec<atomcode_kernel::message::ImageContent>,
     ) -> String {
-        if images.is_empty() {
-            // Preserve the established text-only command/injection contract.
-            agent.inject(self.context.0, self.context.1);
-            agent.send(self.text);
-        } else {
-            agent.send_contextual(
-                self.text,
-                crate::agent::MessageOrigin::User,
-                images,
-                None,
-                self.context,
-            );
-        }
+        agent.send_contextual(
+            self.text,
+            crate::agent::MessageOrigin::User,
+            images,
+            None,
+            self.context,
+        );
         self.output
     }
 }

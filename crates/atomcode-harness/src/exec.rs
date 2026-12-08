@@ -454,20 +454,23 @@ async fn execute(
                 std::mem::take(&mut *instances.lock().unwrap_or_else(|e| e.into_inner()));
             instances.iter().any(|tool| policy.applies(tool))
         });
-    if policy_now_applies || !dispatch_is_current(agent_ctx, &expected_dispatch) {
-        return error_result(
+    let result = if policy_now_applies || !dispatch_is_current(agent_ctx, &expected_dispatch) {
+        error_result(
             &original_id,
             "tool policy changed; result withheld, do not retry automatically",
-        );
-    }
-    if !result.is_error {
-        if let (Some(progress), Some(log), Some((tool, call, cwd))) = (
-            recovery,
-            session.as_ref(),
-            proof.lock().unwrap_or_else(|e| e.into_inner()).take(),
-        ) {
-            progress.record(log, round, tool, call, cwd, &result);
-        }
+        )
+    } else {
+        result
+    };
+    // The tool may already have performed the operation when a hook reports an
+    // error or a policy withholds the output. Keep only the proof and account
+    // for the result that can actually be logged.
+    if let (Some(progress), Some(log), Some((tool, call, cwd))) = (
+        recovery,
+        session.as_ref(),
+        proof.lock().unwrap_or_else(|e| e.into_inner()).take(),
+    ) {
+        progress.record(log, round, tool, call, cwd, &result);
     }
     if let Some(log) = session {
         crate::session::commit(

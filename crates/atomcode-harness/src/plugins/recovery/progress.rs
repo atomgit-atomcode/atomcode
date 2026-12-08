@@ -120,7 +120,7 @@ impl Progress {
         }
         calls.iter().all(|call| {
             state.receipts.iter().any(|r| r.round == round && r.call.id == call.id)
-                && events.iter().any(|e| matches!(&e.event, SessionEvent::ToolResultLogged { turn, round: r, call_id, is_error: false, images, .. }
+                && events.iter().any(|e| matches!(&e.event, SessionEvent::ToolResultLogged { turn, round: r, call_id, images, .. }
                     if *turn == state.number && *r == round && call_id == &call.id && retained_images(images)))
         })
     }
@@ -140,7 +140,7 @@ impl Progress {
                 if *turn == state.number => tool_calls.iter().all(|call| {
                     state.receipts.iter().any(|r| r.round == *round && r.call.id == call.id)
                         && events.iter().any(|e| matches!(&e.event,
-                            SessionEvent::ToolResultLogged { turn, round: r, call_id, is_error: false, images, .. }
+                            SessionEvent::ToolResultLogged { turn, round: r, call_id, images, .. }
                             if *turn == state.number && r == round && call_id == &call.id && retained_images(images)))
                 }),
             _ => true,
@@ -177,27 +177,28 @@ impl Progress {
                 && arguments(&r.call.arguments) == arguments(&call.arguments)
         })?;
         // A raw successful execute is insufficient: the result must have committed.
-        let (content, images) = session
-            .events()
-            .into_iter()
-            .rev()
-            .find_map(|e| match e.event {
-                SessionEvent::ToolResultLogged {
-                    turn,
-                    round,
-                    call_id,
-                    content,
-                    is_error: false,
-                    images,
-                } if turn == state.number
-                    && round == receipt.round
-                    && call_id == receipt.call.id
-                    && retained_images(&images) =>
-                {
-                    Some((content, images))
-                }
-                _ => None,
-            })?;
+        let (content, images, is_error) =
+            session
+                .events()
+                .into_iter()
+                .rev()
+                .find_map(|e| match e.event {
+                    SessionEvent::ToolResultLogged {
+                        turn,
+                        round,
+                        call_id,
+                        content,
+                        is_error,
+                        images,
+                    } if turn == state.number
+                        && round == receipt.round
+                        && call_id == receipt.call.id
+                        && retained_images(&images) =>
+                    {
+                        Some((content, images, is_error))
+                    }
+                    _ => None,
+                })?;
         // Batch transforms may cap or redact AFTER execute_one. The committed
         // result is authoritative, never the pre-batch payload from execute.
         let content = format!(
@@ -207,7 +208,7 @@ impl Progress {
         Some(ToolResult {
             call_id: call.id.clone(),
             content,
-            is_error: false,
+            is_error,
             images,
         })
     }

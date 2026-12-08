@@ -238,7 +238,15 @@ impl crate::commands::CatalogCommand for TodoCommand {
         };
         agent
             .commit_between_turns(|log| todo_edit(log, verb, call_args, result.clone()))
-            .map_err(|_| "正在跑一个回合,等它结束再改计划".to_string())?;
+            .map_err(|error| {
+                match error {
+                    crate::agent::BetweenTurns::TurnOpen => "正在跑一个回合,等它结束再改计划",
+                    crate::agent::BetweenTurns::Publishing => {
+                        "正在保存上一项会话修改,请稍后再改计划"
+                    }
+                }
+                .to_string()
+            })?;
         Ok(result)
     }
 }
