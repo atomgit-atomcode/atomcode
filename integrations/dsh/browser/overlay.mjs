@@ -27,6 +27,8 @@ export function observeOverlay(port, mount) {
       // fixed-position control. Only their painted descendants need a region.
       if (style.backgroundColor === 'rgba(0, 0, 0, 0)' &&
           style.backgroundImage === 'none' && style.boxShadow === 'none' &&
+          // Pointer-driven controls can paint nothing over separate artwork.
+          !(style.pointerEvents !== 'none' && style.touchAction === 'none') &&
           !element.matches('button,a,input,textarea,select,svg,canvas,img,video,picture,iframe,object,[tabindex],[role="button"]') &&
           ![style.borderTopWidth,style.borderBottomWidth,style.borderLeftWidth,style.borderRightWidth].some(width => parseFloat(width) > 0) &&
           !['::before','::after'].some(pseudo => !['none','normal'].includes(getComputedStyle(element,pseudo).content)) &&

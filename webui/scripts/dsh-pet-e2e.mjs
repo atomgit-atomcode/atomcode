@@ -79,6 +79,15 @@ try {
     await page.getByRole('button',{name:'DSH plugins',exact:true}).click()
     const row = page.locator('section').filter({has:page.getByText('dsh-pet',{exact:true})}).last()
     if (enable) {
+      const dialog = page.locator('.dsh-plugin-dialog')
+      const bounds = await dialog.boundingBox()
+      const header = await dialog.locator('.modal-header').boundingBox()
+      assert.ok(bounds.width > 560)
+      await page.mouse.move(header.x+header.width/2,header.y+header.height/2)
+      await page.mouse.down()
+      await page.mouse.move(header.x+header.width/2+64,header.y+header.height/2+24,{steps:6})
+      await page.mouse.up()
+      assert.ok((await dialog.boundingBox()).x > bounds.x+40)
       await page.getByLabel('npm package or pinned Git URL').fill('dsh-pet@0.4.9')
       await page.getByRole('button',{name:'Install',exact:true}).click()
       const trust = row.getByRole('button',{name:'Trust this version',exact:true})
@@ -107,6 +116,16 @@ try {
   }
   await changeModelAccess(true)
   const pet = await decodedPet()
+  const hit = pet.locator('.dsh-pet-hit').first()
+  const hitBox = await hit.boundingBox()
+  assert.ok(hitBox)
+  await page.mouse.move(hitBox.x+hitBox.width/2,hitBox.y+hitBox.height/2)
+  await page.mouse.down()
+  try {
+    await pet.locator('.dsh-pet-hit.dragging').first().waitFor()
+    await page.mouse.move(hitBox.x+hitBox.width/2-85,hitBox.y+hitBox.height/2-40,{steps:12})
+    assert.ok((await hit.boundingBox()).x < hitBox.x-15)
+  } finally { await page.mouse.up(); }
   await page.locator('.message-input').press(await page.evaluate(() => /^Mac/.test(navigator.platform)) ? 'Meta+Shift+p' : 'Control+Shift+p')
   const panel = page.frameLocator('iframe[title="Pet chat"]')
   const composer = panel.getByRole('textbox')

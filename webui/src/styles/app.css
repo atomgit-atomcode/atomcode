@@ -2575,6 +2575,10 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .field-hint { font-size: 0.75rem; color: var(--app-secondary-foreground); }
 .field-hint code { font-family: var(--app-monospace-font-family); }
 
+.dsh-plugin-dialog.modal-card { width: min(680px, 100%); }
+@media (min-width: 769px) and (pointer: fine) {
+  .dsh-plugin-dialog .modal-header { cursor: move; user-select: none; }
+}
 .dsh-plugin-dialog summary { cursor: pointer; }
 .dsh-plugin-dialog .field-row { align-items: center; }
 .dsh-plugin-dialog .field-row .menu-input { min-width: 0; }
@@ -2595,8 +2599,8 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 .dsh-package-next { font-size: 0.875rem; }
 .dsh-package-details > :not(summary) { margin-block-start: 6px; }
 .dsh-plugin-settings-frame {
-  height: clamp(220px, 50vh, 460px);
-  height: clamp(220px, 50dvh, 460px);
+  height: clamp(260px, 56vh, 560px);
+  height: clamp(260px, 56dvh, 560px);
 }
 
 /* --- Segmented control (theme / language pickers in settings) --- */

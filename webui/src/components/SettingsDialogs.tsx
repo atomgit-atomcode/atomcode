@@ -21,6 +21,7 @@ import {
 function SettingsModal({
   title,
   wide,
+  movable,
   cardClass,
   hideFooter,
   onClose,
@@ -28,6 +29,7 @@ function SettingsModal({
 }: {
   title: string;
   wide?: boolean;
+  movable?: boolean;
   cardClass?: string;
   // 弹窗自带底部操作（如「添加模型」的 关闭/添加）时隐藏这里的页脚关闭，避免重复。
   hideFooter?: boolean;
@@ -35,10 +37,50 @@ function SettingsModal({
   children: ComponentChildren;
 }) {
   const { t } = useSettings();
+  const card = useRef<HTMLDivElement>(null);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const drag = useRef<{ pointer: number; x: number; y: number; bounds: DOMRect; offset: typeof offset }>();
+  useEffect(() => {
+    if (!movable) return;
+    const reset = () => { drag.current = undefined; setOffset({ x: 0, y: 0 }); };
+    const keepInView = new ResizeObserver(() => {
+      const bounds = card.current?.getBoundingClientRect();
+      if (!bounds) return;
+      const dx = Math.max(0, -bounds.left) - Math.max(0, bounds.right - innerWidth);
+      const dy = Math.max(0, -bounds.top) - Math.max(0, bounds.bottom - innerHeight);
+      if (dx || dy) setOffset(previous => ({ x: previous.x + dx, y: previous.y + dy }));
+    });
+    if (card.current) keepInView.observe(card.current);
+    window.addEventListener('resize', reset);
+    return () => { keepInView.disconnect(); window.removeEventListener('resize', reset); };
+  }, [movable]);
+  const move = movable ? {
+    onPointerDown(event: PointerEvent) {
+      if (drag.current || event.button !== 0 || !event.isPrimary ||
+          !matchMedia('(min-width: 769px) and (pointer: fine)').matches ||
+          (event.target instanceof Element && event.target.closest('button'))) return;
+      const bounds = card.current?.getBoundingClientRect();
+      if (!bounds) return;
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+      drag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, bounds, offset };
+    },
+    onPointerMove(event: PointerEvent) {
+      const start = drag.current;
+      if (start?.pointer !== event.pointerId) return;
+      setOffset({
+        x: start.offset.x + Math.max(-start.bounds.left, Math.min(innerWidth - start.bounds.right, event.clientX - start.x)),
+        y: start.offset.y + Math.max(-start.bounds.top, Math.min(innerHeight - start.bounds.bottom, event.clientY - start.y)),
+      });
+    },
+    onLostPointerCapture(event: PointerEvent) {
+      if (drag.current?.pointer === event.pointerId) drag.current = undefined;
+    },
+  } : undefined;
   return (
     <ModalOverlay>
-      <div class={'modal-card' + (wide ? '' : ' modal-card-sm') + (cardClass ? ` ${cardClass}` : '')}>
-        <div class="modal-header">
+      <div ref={card} class={'modal-card' + (wide ? '' : ' modal-card-sm') + (cardClass ? ` ${cardClass}` : '')}
+        style={movable && (offset.x || offset.y) ? { transform: `translate(${offset.x}px, ${offset.y}px)` } : undefined}>
+        <div class="modal-header" {...move}>
           <span>⚙</span>
           <h3>{title}</h3>
           <button class="ghost-btn modal-close" onClick={onClose} aria-label={t('settings.close')}>
@@ -389,7 +431,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const setupError = error.includes('DSH requires Node >=24.9') || error.includes('fetch the pinned DSH runtime with Node 24.9')
     ? t('plugins.nodeRequired')
     : error.includes('Runtime download returned HTTP 404') ? t('plugins.runtimeUnavailable') : null;
-  return <SettingsModal title={t('plugins.title')} cardClass="dsh-plugin-dialog" onClose={onClose}>
+  return <SettingsModal title={t('plugins.title')} wide movable cardClass="dsh-plugin-dialog" onClose={onClose}>
     <form class="field-group" onSubmit={e => {
       e.preventDefault();
       if (!spec.trim() || busy) return;
