@@ -467,7 +467,7 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                     .collect();
                 eprintln!(
                     "{}",
-                    t(Msg::ReviewTraceSummary {
+                    t(Msg::ReviewCoverageTrace {
                         calls: run2.tool_calls,
                         profile: &profile.join(", "),
                     })

@@ -378,7 +378,7 @@ fn prepare(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Res
             if !std::fs::symlink_metadata(&file)?.file_type().is_file()
                 || std::fs::read(file)? != *bytes
             {
-                bail!("Huawei Cloud integration cache was modified; preserve it and remove the cache directory before retrying");
+                bail!("{}", t(Msg::CloudCacheModified));
             }
         }
         if !dest.join("node_modules/undici/package.json").is_file() {
@@ -400,7 +400,7 @@ fn enable(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Resu
     let skill = skill_path(dirs);
     let prior_skill = read_optional(&skill)?;
     if prior_skill.as_deref().is_some_and(|text| text != SKILL) {
-        bail!("huaweicloud-preview skill already exists with local changes; preserve or rename it before enabling");
+        bail!("{}", t(Msg::CloudSkillExists));
     }
     prepare(dirs, install)?;
     let launcher = write_launcher(dirs, &std::env::current_exe()?)?;
@@ -418,12 +418,10 @@ fn enable(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Resu
     entry["timeout_ms"] = json!(300000);
     // Installation can take a while: do not overwrite edits made in the meantime.
     if read_optional(&config)? != before {
-        bail!("MCP config changed during installation; retry enabling");
+        bail!("{}", t(Msg::CloudMcpChangedDuringInstall));
     }
     if read_optional(&skill)? != prior_skill {
-        bail!(
-            "Huawei Cloud routing skill changed during installation; preserve it before retrying"
-        );
+        bail!("{}", t(Msg::CloudSkillChanged));
     }
     atomic_write(&skill, SKILL.as_bytes())?;
     if let Err(error) = atomic_write(

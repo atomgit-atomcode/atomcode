@@ -2820,6 +2820,17 @@ pub enum Msg<'a> {
     PluginDshTrustRevoked {
         package: &'a str,
     },
+    CloudCacheModified,
+    CloudSkillExists,
+    CloudMcpChangedDuringInstall,
+    CloudSkillChanged,
+    UninstallWebuiServiceFailed {
+        error: &'a str,
+    },
+    ReviewCoverageTrace {
+        calls: usize,
+        profile: &'a str,
+    },
 
     // ── daemon startup / fork ──
     IdleTimeoutMinutes {

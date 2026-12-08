@@ -146,8 +146,10 @@ fn remove_webui_service(lock: &crate::webui_service::OperationLock) {
         Ok(None) => {}
         Err(error) => {
             eprintln!(
-                "atomcode uninstall: WebUI 常驻服务卸载失败，未做其他清理：{error:#}\n\
-                 处理后重试，或先运行 atomcode webui --uninstall-service。"
+                "{}",
+                t(Msg::UninstallWebuiServiceFailed {
+                    error: &format!("{error:#}"),
+                })
             );
             std::process::exit(EXIT_PARTIAL_FAIL as i32);
         }

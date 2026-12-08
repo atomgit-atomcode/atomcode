@@ -2119,6 +2119,12 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::ForkSessionIdentityMissing => "fork committed without a session identity".into(),
         Msg::PluginHooksTrusted { hooks, name, events } => format!("Trusted {hooks} hook(s) from `{name}` [{events}].").into(),
         Msg::PluginDshTrustRevoked { package } => format!("Revoked DSH trust for `{package}`.").into(),
+        Msg::CloudCacheModified => "Huawei Cloud integration cache was modified; preserve it and remove the cache directory before retrying".into(),
+        Msg::CloudSkillExists => "huaweicloud-preview skill already exists with local changes; preserve or rename it before enabling".into(),
+        Msg::CloudMcpChangedDuringInstall => "MCP config changed during installation; retry enabling".into(),
+        Msg::CloudSkillChanged => "Huawei Cloud routing skill changed during installation; preserve it before retrying".into(),
+        Msg::UninstallWebuiServiceFailed { error } => format!("atomcode uninstall: WebUI resident service uninstall failed, nothing else was cleaned up: {error}\nFix it and retry, or run atomcode webui --uninstall-service first.").into(),
+        Msg::ReviewCoverageTrace { calls, profile } => format!("— coverage trace — {calls} tool call(s): {profile}").into(),
 
         Msg::IdleTimeoutMinutes { minutes } => format!("Idle timeout: {minutes} minutes").into(),
         Msg::IdleTimeoutDisabled => "Idle timeout: disabled".into(),

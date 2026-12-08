@@ -2028,6 +2028,12 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::ForkSessionIdentityMissing => "fork 已提交但缺少会话标识".into(),
         Msg::PluginHooksTrusted { hooks, name, events } => format!("已信任 `{name}` 的 {hooks} 个 hook（{events}）。").into(),
         Msg::PluginDshTrustRevoked { package } => format!("已撤销 `{package}` 的 DSH 信任。").into(),
+        Msg::CloudCacheModified => "华为云集成缓存已被修改；请保留它并删除缓存目录后重试".into(),
+        Msg::CloudSkillExists => "huaweicloud-preview skill 已存在且带有本地修改；请先保留或重命名再启用".into(),
+        Msg::CloudMcpChangedDuringInstall => "安装期间 MCP 配置发生变化；请重新启用".into(),
+        Msg::CloudSkillChanged => "安装期间华为云路由 skill 发生变化；请先保留再重试".into(),
+        Msg::UninstallWebuiServiceFailed { error } => format!("atomcode uninstall：WebUI 常驻服务卸载失败，未做其他清理：{error}\n处理后重试，或先运行 atomcode webui --uninstall-service。").into(),
+        Msg::ReviewCoverageTrace { calls, profile } => format!("— coverage 轨迹 — {calls} 次工具调用：{profile}").into(),
 
         Msg::IdleTimeoutMinutes { minutes } => format!("空闲超时：{minutes} 分钟").into(),
         Msg::IdleTimeoutDisabled => "空闲超时：已停用".into(),
