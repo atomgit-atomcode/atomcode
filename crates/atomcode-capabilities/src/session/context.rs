@@ -460,8 +460,10 @@ fn format_machine_resources(
         parts.push(format!("{:.1} GB disk free", gib(disk_free)));
     }
     let mut line = format!("Machine (session-start snapshot): {}", parts.join(", "));
-    line.push_str(". Size commands for this host: avoid whole-workspace builds/tests or high \
-parallelism when RAM or cores are limited; narrow the scope or lower the job count instead.");
+    line.push_str(
+        ". Size commands for this host: avoid whole-workspace builds/tests or high \
+parallelism when RAM or cores are limited; narrow the scope or lower the job count instead.",
+    );
     line
 }
 
@@ -525,9 +527,15 @@ mod tests {
         let gib = 1024_u64 * 1024 * 1024;
         let with_disk = format_machine_resources(4, 8 * gib, 6 * gib, Some(42 * gib));
         assert!(with_disk.contains("4 CPU core(s)"), "{with_disk}");
-        assert!(with_disk.contains("8.0 GB RAM (6.0 GB free)"), "{with_disk}");
+        assert!(
+            with_disk.contains("8.0 GB RAM (6.0 GB free)"),
+            "{with_disk}"
+        );
         assert!(with_disk.contains("42.0 GB disk free"), "{with_disk}");
-        assert!(with_disk.contains("avoid whole-workspace builds"), "{with_disk}");
+        assert!(
+            with_disk.contains("avoid whole-workspace builds"),
+            "{with_disk}"
+        );
 
         // No disk figure (sandbox without a reported mount) still names CPU + RAM.
         let no_disk = format_machine_resources(2, 2 * gib, 1 * gib, None);
