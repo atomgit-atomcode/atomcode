@@ -45,8 +45,8 @@ try {
   console.error(
     `Binary package ${pkgName} not found.\n` +
       "  This can happen when --ignore-scripts was used or the install was interrupted.\n" +
-      "  To fix: npm rebuild @atomgit.com/atomcode\n" +
-      "  Or reinstall: npm install -g @atomgit.com/atomcode\n"
+      "  To fix: npm rebuild \"@atomgit.com/atomcode\"\n" +
+      "  Or reinstall: npm install -g \"@atomgit.com/atomcode\"\n"
   );
   process.exit(1);
 }
@@ -56,7 +56,7 @@ const binPath = path.join(pkgDir, "bin", binName);
 
 if (!existsSync(binPath)) {
   console.error(
-    `Binary not found at ${binPath}.\n  Reinstall: npm install -g @atomgit.com/atomcode\n`
+    `Binary not found at ${binPath}.\n  Reinstall: npm install -g "@atomgit.com/atomcode"\n`
   );
   process.exit(1);
 }

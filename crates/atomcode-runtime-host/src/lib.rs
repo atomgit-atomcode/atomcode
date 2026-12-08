@@ -768,11 +768,16 @@ fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, an
             });
         }
         (Some(command), Err((error, message))) => {
+            // A Busy receipt already contains the user-facing reason.
+            let reason_in_receipt = matches!(
+                &error,
+                CommandError::Busy { reason } if message.as_ref() == Some(reason)
+            );
             let _ = out.send(AgentEvent::Rejected { command, error });
             // 宿主自己的话,当它有的时候。此前这一半被 `_` 丢掉 ——
             // 而它比 `Rejected` 带的分类具体得多:`Unavailable` 把「没登录」、
             // 「正在换 provider」攼成了同一个词,而这两件事该做的是不同的。
-            if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
+            if let Some(message) = message.filter(|m| !reason_in_receipt && !m.trim().is_empty()) {
                 let _ = out.send(said(message.into()));
             }
         }
@@ -886,7 +891,7 @@ mod scope_tests {
 
 #[cfg(test)]
 mod refusal_tests {
-    use super::{refused_words, reply};
+    use super::{command_error, refused_words, reply, tr, RuntimeError, SMsg};
     use atomcode_kernel::event::{AgentEvent, CommandError};
 
     /// A refusal is said even when the command carried no receipt.
@@ -927,20 +932,24 @@ mod refusal_tests {
     #[test]
     fn a_refusal_with_a_receipt_is_answered_with_the_receipt() {
         let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let reason = tr(SMsg::RuntimeCancellationPending).into_owned();
         reply(
             &out,
             Some("c-1".into()),
             Err((
-                CommandError::Busy {
-                    reason: "working".into(),
-                },
-                None,
+                command_error(RuntimeError::CancellationPending),
+                Some(reason.clone()),
             )),
         );
         let event = events.try_recv().expect("the receipt is owed an answer");
         assert!(
-            matches!(event, AgentEvent::Rejected { ref command, .. } if command == "c-1"),
+            matches!(event, AgentEvent::Rejected { ref command, error: CommandError::Busy { reason: ref actual } }
+                if command == "c-1" && actual == &reason),
             "{event:?}"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "the receipt already carries the reason"
         );
     }
 }
@@ -988,6 +997,7 @@ async fn run(
     let refused = |error: RuntimeError| {
         let message = match error {
             RuntimeError::Busy => tr(SMsg::RuntimeBusy).into_owned(),
+            RuntimeError::CancellationPending => tr(SMsg::RuntimeCancellationPending).into_owned(),
             // The same sentence the screen was told when the provider went,
             // in the person's language — not the runtime's English `Display`.
             RuntimeError::ProviderUnavailable(reason) => match readiness_for(Some(reason)) {
@@ -1395,6 +1405,7 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
         {
             None
         }
+        CodingRuntimeEvent::RequestResolved { id, .. } => Some(AgentEvent::RequestWithdrawn { id }),
         CodingRuntimeEvent::Request(request) => Some(AgentEvent::Request {
             id: request.id,
             kind: request.kind,
@@ -1589,6 +1600,9 @@ fn said(message: std::borrow::Cow<'_, str>) -> AgentEvent {
 /// Why the runtime refused a handle-protocol command, in that protocol's words.
 fn command_error(error: RuntimeError) -> CommandError {
     match error {
+        RuntimeError::CancellationPending => CommandError::Busy {
+            reason: tr(SMsg::RuntimeCancellationPending).into_owned(),
+        },
         RuntimeError::Busy => CommandError::Busy {
             reason: tr(SMsg::RuntimeBusy).into_owned(),
         },
@@ -3666,6 +3680,9 @@ pub fn unique_stored_entry<'a>(
 pub fn refused(error: RuntimeError) -> HostError {
     {
         match error {
+            RuntimeError::CancellationPending => HostError::Busy {
+                reason: tr(SMsg::RuntimeCancellationPending).into_owned(),
+            },
             RuntimeError::Busy => HostError::Busy {
                 reason: tr(SMsg::RuntimeBusy).into_owned(),
             },

@@ -1107,6 +1107,17 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginHookUntrustedShort => "hook 未信任".into(),
         Msg::PluginHookIncompatibleShort => "hook 配置不兼容".into(),
         Msg::PluginHooksIncompatible { id } => format!("`{id}` 的 hook 配置不兼容。请更新或修复插件；运行 atomcode hooks list 查看详情，重新授权不能解决。").into(),
+        Msg::DshUserScope => "DSH 软件包安装在用户 profile 中。".into(),
+        Msg::DshUpdateWithVersion => "请用 /plugin install dsh:<包名>@<版本> 安装指定版本。".into(),
+        Msg::DshTrustAction => "信任软件包".into(),
+        Msg::DshUntrustAction => "撤销软件包信任".into(),
+        Msg::DshTrustAbout => "允许此版本在本机运行 Node 代码。撤销对话后，插件对文件或外部服务的修改仍会保留".into(),
+        Msg::DshUntrustAbout => "撤销对此软件包的执行授权".into(),
+        Msg::DshTrusted => "软件包已信任".into(),
+        Msg::DshUntrusted => "需要授权".into(),
+        Msg::DshBrowserInWebUi => "可在 WebUI 的插件设置中查看可用的浏览器界面。".into(),
+        Msg::DshRuntimeMissing => "缺少当前版本的 DSH 运行时。请运行 `atomcode plugin install-dsh-runtime`。".into(),
+        Msg::DshUnavailable => "软件包不可用".into(),
         Msg::PluginActionTrust => "信任 hook".into(),
         Msg::PluginActionUntrust => "取消信任 hook".into(),
         Msg::PluginActionTrustAbout => "允许这个插件当前的 hook 命令运行".into(),
@@ -1636,6 +1647,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("思考强度 {previous} → {effort}，从下一次模型请求起生效").into()
         },
         Msg::ModelNextTurn { model } => format!("本回合仍用 {model}，下回合生效（Esc 可立即切换）").into(),
+        Msg::RuntimeCancellationPending => "正在停止上一轮，停止完成后可重试".into(),
         Msg::RuntimeBusy => "正在忙(回复、压缩或重新装配进行中),稍后再试".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {
             format!("当前模型不支持 {wanted};它支持:{levels}, default(或 auto)").into()

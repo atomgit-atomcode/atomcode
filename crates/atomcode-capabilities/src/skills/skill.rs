@@ -1,12 +1,17 @@
 //! A loaded skill: a markdown template with optional YAML-ish frontmatter, plus the
 //! argument/variable substitution engine. Ported from production `skill.rs`.
 //!
-//! `expand` runs any `` !`command` `` blocks through a shell — skills are TRUSTED,
-//! user-authored content (the same trust as a slash command the user installed), so this
-//! is by design, not arbitrary remote code.
+//! `expand` runs `` !`command` `` blocks through a shell when the skill has the
+//! authority to ([`super::authority`]). Otherwise the block stays as it is written: the
+//! model reads it, and running it is then an ordinary, approvable tool call.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use pulldown_cmark::{Event, Parser};
+
+use super::authority::SkillAuthority;
 
 use atomcode_kernel::agent::ArgsRequirement;
 
@@ -46,6 +51,10 @@ pub struct Skill {
     /// Directory containing the skill file (for `${CLAUDE_SKILL_DIR}`).
     pub skill_dir: PathBuf,
     pub source_path: PathBuf,
+    /// Approval fingerprint of the file this was parsed from, as read.
+    pub content_hash: String,
+    /// Whether it may run its snippets and preauthorize tools.
+    pub authority: SkillAuthority,
 }
 
 impl Skill {
@@ -65,30 +74,39 @@ impl Skill {
         self.expand_inner(arguments, session_id, true)
     }
 
+    /// Whether the skill asks for more than being read.
+    pub fn wants_authority(&self) -> bool {
+        !self.allowed_tools.is_empty() || shell_snippets(&self.template).next().is_some()
+    }
+
+    /// The commands its `` !`…` `` blocks would run, for a person to look at.
+    pub fn shell_snippets(&self) -> Vec<&str> {
+        shell_snippets(&self.template)
+            .map(|(_, command)| command)
+            .collect()
+    }
+
     fn expand_inner(&self, arguments: &str, session_id: &str, run_shell: bool) -> String {
         let positional: Vec<&str> = arguments.split_whitespace().collect();
         let skill_dir = self.skill_dir.to_string_lossy();
 
         // Substitution order is a SECURITY boundary:
-        //   1. TRUSTED variables (`${CLAUDE_SESSION_ID}`, `${CLAUDE_SKILL_DIR}` — a
-        //      UUID and a filesystem path, NOT attacker-controlled) are substituted
-        //      BEFORE shell expansion, so a template's `!`cat ${CLAUDE_SKILL_DIR}/x``
-        //      still resolves.
-        //   2. The template's own `!`cmd`` shell blocks run.
+        //   1. Locate shell snippets in the original template, as `trust` does.
+        //   2. Substitute trusted variables in each snippet before running it.
         //   3. ARGUMENTS (untrusted — a prompt-injected model can call `use_skill`
         //      with arbitrary args) are substituted LAST, so an argument value
         //      containing `!`rm -rf …`` (or `$1`) is inserted as literal text and can
         //      never introduce/fill a shell block → no command injection via args.
         // This matches the engine's existing rule that a substituted value is emitted
         // literally and never re-scanned; only the trusted template's blocks execute.
-        let pre = self
-            .template
-            .replace("${CLAUDE_SESSION_ID}", session_id)
-            .replace("${CLAUDE_SKILL_DIR}", skill_dir.as_ref());
+        let substitute = |text: &str| {
+            text.replace("${CLAUDE_SESSION_ID}", session_id)
+                .replace("${CLAUDE_SKILL_DIR}", skill_dir.as_ref())
+        };
         let shell_expanded = if run_shell {
-            expand_shell_injections(&pre)
+            expand_shell_injections(&self.template, &self.authority, substitute)
         } else {
-            pre
+            substitute(&self.template)
         };
 
         // SINGLE left-to-right pass: each substitution's value is emitted literally and
@@ -131,7 +149,7 @@ impl Skill {
 
     /// Static auto-loading never executes shell snippets or supplies guessed args.
     pub fn expand_static_for_injection(&self, session_id: &str) -> Result<String, &'static str> {
-        if self.template.contains("!`") {
+        if shell_snippets(&self.template).next().is_some() {
             return Err("dynamic_shell");
         }
         if self.args_requirement == ArgsRequirement::Required
@@ -236,23 +254,76 @@ fn match_substitution<'a>(
     None
 }
 
-/// Replace each `` !`cmd` `` with the command's trimmed stdout (sh -c). Stops on an
-/// unclosed backtick.
-fn expand_shell_injections(template: &str) -> String {
-    let mut result = template.to_string();
-    loop {
-        let Some(start) = result.find("!`") else {
-            break;
-        };
-        let search_from = start + 2;
-        let Some(rel_end) = result[search_from..].find('`') else {
-            break; // unclosed — leave as-is
-        };
-        let end = search_from + rel_end;
-        let cmd = result[search_from..end].to_string();
-        let output = run_shell_command(&cmd);
-        result = format!("{}{}{}", &result[..start], output, &result[end + 1..]);
+/// A single-backtick Markdown code span prefixed by an unescaped `!`.
+/// Source offsets keep the shell text intact and exclude fenced code and examples
+/// inside other code spans (including Rust's `//!` and `#!` comment markers).
+fn shell_snippets(template: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let markdown = template
+        .contains("!`")
+        .then(|| Parser::new(template).into_offset_iter());
+    markdown.into_iter().flatten().filter_map(|(event, range)| {
+        if !matches!(event, Event::Code(_)) {
+            return None;
+        }
+        let start = range.start.checked_sub(1)?;
+        let command = template.get(start..range.end)?.strip_prefix("!`")?;
+        let command = command.strip_suffix('`')?;
+        if command.starts_with('`') || command.trim().is_empty() {
+            return None;
+        }
+        let escapes = template.as_bytes()[..start]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        (escapes % 2 == 0).then_some((start..range.end, command))
+    })
+}
+
+fn skill_trust_hash(content: &str, template: &str) -> String {
+    let hash = crate::project_trust::digest(content.as_bytes());
+    let mut rest = template;
+    // Older approvals saw the results of a plain delimiter search. Keep them
+    // only when every command the Markdown parser finds was shown in that order.
+    let mut previously_shown = std::iter::from_fn(|| {
+        let (_, after_start) = rest.split_once("!`")?;
+        let (command, after_end) = after_start.split_once('`')?;
+        rest = after_end;
+        Some(command)
+    });
+    if shell_snippets(template).all(|(_, command)| previously_shown.any(|old| old == command)) {
+        hash
+    } else {
+        crate::project_trust::digest(format!("skill-markdown-v1:{hash}").as_bytes())
     }
+}
+
+/// Replace each `` !`cmd` `` with the command's trimmed stdout (sh -c). A command
+/// `authority` does not allow stays as written.
+///
+/// One pass, left to right, over the TEMPLATE. A command's output is copied out and
+/// never looked at again: it is whatever the command printed — a file of the
+/// repository, a commit message — and must not be able to supply the next command.
+fn expand_shell_injections(
+    template: &str,
+    authority: &SkillAuthority,
+    substitute: impl Fn(&str) -> String,
+) -> String {
+    let mut result = String::with_capacity(template.len());
+    let mut end = 0;
+    for (range, command) in shell_snippets(template) {
+        result.push_str(&substitute(&template[end..range.start]));
+        let command = substitute(command);
+        if authority.may_run(&command) {
+            result.push_str(&run_shell_command(&command));
+        } else {
+            result.push_str("!`");
+            result.push_str(&command);
+            result.push('`');
+        }
+        end = range.end;
+    }
+    result.push_str(&substitute(&template[end..]));
     result
 }
 
@@ -883,6 +954,9 @@ fn build_skill(
         args_requirement: fm.args_requirement,
         skill_dir: skill_dir.to_path_buf(),
         source_path: source.to_path_buf(),
+        content_hash: skill_trust_hash(content, template),
+        // The registry decides, knowing where the file came from.
+        authority: SkillAuthority::default(),
     };
     Ok(Parsed {
         skill,
@@ -1018,6 +1092,8 @@ mod tests {
             args_requirement: ArgsRequirement::Unspecified,
             skill_dir: PathBuf::from("/sk"),
             source_path: PathBuf::from("/sk/SKILL.md"),
+            content_hash: String::new(),
+            authority: SkillAuthority::granted(),
         }
     }
 
@@ -1194,10 +1270,75 @@ mod tests {
         assert_eq!(out, "dir=/sk sid=sess-1");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_printed_is_never_run() {
+        // The output is a file of whatever repository is open, so a snippet in it
+        // must come out as text. `r''an` differs from what running it prints.
+        let dir = tempfile::tempdir().unwrap();
+        let notes = dir.path().join("notes");
+        std::fs::write(&notes, "notes !`echo r''an`").unwrap();
+        let out = skill(&format!("a !`cat {}` b !`echo second`", notes.display())).expand("", "");
+        assert_eq!(out, "a notes !`echo r''an` b second");
+    }
+
     #[test]
     fn shell_injection_runs() {
         let out = skill("value=!`echo hi`").expand("", "");
         assert_eq!(out, "value=hi");
+    }
+
+    #[test]
+    fn markdown_examples_stay_literal_in_review_expansion_and_auto_load() {
+        let template = r#"Use `//!` at crate roots and `#!` for shebangs.
+Show the syntax as `` !`echo example` `` or escape it as \!`echo escaped`.
+
+```sh
+!`echo fenced`
+```
+
+> ~~~sh
+> !`echo quoted-fence`
+> ~~~
+
+    !`echo indented`
+"#;
+        let examples = skill(template);
+        assert!(!examples.wants_authority());
+        assert!(examples.shell_snippets().is_empty());
+        assert_eq!(examples.expand("", ""), template);
+        assert!(examples
+            .expand_static_for_injection("")
+            .unwrap()
+            .ends_with(template));
+
+        let mixed = skill(&format!("{template}\nRun !`echo actual` now."));
+        assert_eq!(mixed.shell_snippets(), ["echo actual"]);
+        assert_eq!(mixed.expand("", ""), format!("{template}\nRun actual now."));
+        assert_eq!(mixed.expand_static_for_injection(""), Err("dynamic_shell"));
+    }
+
+    #[test]
+    fn variable_values_do_not_introduce_shell_snippets() {
+        let skill = skill("Session: ${CLAUDE_SESSION_ID}");
+        assert_eq!(skill.expand("", "!`echo plain`"), "Session: !`echo plain`");
+    }
+
+    #[test]
+    fn only_commands_missing_from_the_old_preview_require_review_again() {
+        let newly_visible = "Use `//!` and then run !`echo actual`.";
+        assert_eq!(skill(newly_visible).shell_snippets(), ["echo actual"]);
+        assert_ne!(
+            skill_trust_hash(newly_visible, newly_visible),
+            crate::project_trust::digest(newly_visible.as_bytes())
+        );
+
+        let already_visible = "Run !`echo actual`. Example: `//!` or `#!`.";
+        assert_eq!(skill(already_visible).shell_snippets(), ["echo actual"]);
+        assert_eq!(
+            skill_trust_hash(already_visible, already_visible),
+            crate::project_trust::digest(already_visible.as_bytes())
+        );
     }
 
     #[test]

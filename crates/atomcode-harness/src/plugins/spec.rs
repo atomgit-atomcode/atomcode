@@ -131,7 +131,10 @@ pub fn execute(agent: &Agent, args: &str) -> Result<Value, String> {
                 } else if !active.contains_key(&seq) {return vec![];}
                 let text=text.unwrap_or_default();
                 vec![SessionEvent::ContextRetention{turn:log.current_turn(),source:seq,active:enabled,bytes:text.len(),sha256:retention::digest(&text)}]
-            }).map_err(|_|"Stop the running turn before changing task specifications".to_string())?;
+            }).map_err(|error| match error {
+                crate::agent::BetweenTurns::TurnOpen => "Stop the running turn before changing task specifications",
+                crate::agent::BetweenTurns::Publishing => "Wait for the current session edit to finish before changing task specifications",
+            }.to_string())?;
             if let Some(error) = failure {
                 return Err(error);
             }

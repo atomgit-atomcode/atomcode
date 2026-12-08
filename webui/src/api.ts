@@ -86,6 +86,7 @@ export type SSEEvent =
   | { type: 'context_compacting'; active: boolean; diagnostic?: string }
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
+  | { type: 'turn_started' }
   | { type: 'session_assigned'; session_id: string }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
@@ -94,6 +95,7 @@ export type SSEEvent =
   | { type: 'tool_progress'; id: string; progress: string }
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
+  | { type: 'permission_resolved'; call_id: string; approval_id: string }
   | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -799,7 +801,12 @@ export async function getProject(): Promise<ProjectState> {
 }
 
 
-export interface GitBranchState { working_dir: string; branch: string | null }
+export interface GitBranchState {
+  working_dir: string;
+  branch: string | null;
+  vcs?: 'jj';
+  label?: string;
+}
 
 export async function getGitBranch(dir: string, signal?: AbortSignal): Promise<GitBranchState> {
   const response = await apiFetch(`/project/git-branch?dir=${encodeURIComponent(dir)}`, {
@@ -1193,7 +1200,12 @@ export function getSessionPage(projectHash: string, sessionId: string, signal?: 
 export interface TranscriptStep {
   text: string;
   reasoning: string;
-  tools: { id: string; name: string; args: string; result: string | null; is_error: boolean | null }[];
+  tools: { id: string; name: string; args: string; result: string | null; is_error: boolean | null; dsh_presentation?: DshPresentation }[];
+}
+interface LogPosition { seq: number; at: number }
+export interface DshPresentation {
+  owner: string; digest: string; meta: unknown;
+  window?: { round: number; start: LogPosition; asked: LogPosition; result: LogPosition; end: LogPosition & {stop: string} } | null;
 }
 export interface TranscriptTurn {
   user_images?: ImageData[];
@@ -1209,8 +1221,9 @@ export interface TranscriptTurn {
   undone: boolean;
 }
 
-export async function getSessionTranscript(projectHash: string, sessionId: string, signal?: AbortSignal, detail?: { turnId?: number; turnIds?: number[]; all?: boolean; index?: boolean }): Promise<{ session_id: string; turns: TranscriptTurn[] }> {
+export async function getSessionTranscript(projectHash: string, sessionId: string, signal?: AbortSignal, detail?: { callId?: string; turnId?: number; turnIds?: number[]; all?: boolean; index?: boolean }): Promise<{ session_id: string; turns: TranscriptTurn[] }> {
   const query = new URLSearchParams();
+  if (detail?.callId) query.set('tool_call_id', detail.callId);
   if (detail?.turnId != null) query.set('turn_id', String(detail.turnId));
   if (detail?.turnIds) query.set('turn_ids', detail.turnIds.join(','));
   if (detail?.all) query.set('detail', 'true');
@@ -1293,7 +1306,7 @@ export type LiveWireEvent =
   | { type: 'model'; model: string | null }
   | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
-  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
+  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string; turn_id?: number }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'tool_start'; id: string; name: string; arguments: string }
@@ -1307,7 +1320,8 @@ export type LiveWireEvent =
   | { type: 'provider_retry'; message: string }
   | { type: 'persistence_warning'; message: string }
   | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset: number | null; auto_resuming: boolean; server_message?: string | null }
-  | { type: 'permission_request'; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_resolved'; request_id: number }
+  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
   | { type: 'user_input_request'; request_id: number; header: string; question: string; mode: 'single' | 'multiple' | 'text'; options: { label: string; description?: string }[] }
   | { type: 'user_input_resolved'; request_id: number }
   | PolicyInterventionEvent
@@ -1340,6 +1354,7 @@ export async function postLiveMessage(
   clientInputId?: string,
 ): Promise<{
   disposition: 'started' | 'steered';
+  binding_id?: string;
   generation: number;
   turn_id: number;
   provider?: string;
@@ -1359,6 +1374,7 @@ export async function postLiveMessage(
   const body = await readJson(resp) as {
     accepted?: boolean;
     disposition?: 'started' | 'steered';
+    binding_id?: string;
     generation?: number;
     turn_id?: number;
     provider?: string;
@@ -1383,6 +1399,7 @@ export async function postLiveMessage(
     disposition: body.disposition,
     generation: body.generation,
     turn_id: body.turn_id,
+    ...(typeof body.binding_id === 'string' && body.binding_id.length > 0 && { binding_id: body.binding_id }),
     ...(typeof body.provider === 'string' ? { provider: body.provider } : {}),
     ...(typeof body.provider_change_applied === 'boolean'
       ? { providerChangeApplied: body.provider_change_applied }
@@ -1390,18 +1407,27 @@ export async function postLiveMessage(
   };
 }
 
-/**
- * Stop the turn this tab is watching.
- *
- * The session is named so the daemon stops **this** session's turn: with more
- * than one session live, "the current one" is whichever the daemon last served,
- * and stopping that would cancel another window's work.
- */
-export async function postLiveStop(sessionId?: string | null): Promise<void> {
-  const resp = await apiFetch('/live/stop', {
+export interface LiveTurnTarget {
+  binding_id: string;
+  generation: number;
+  turn_id: number;
+}
+
+export async function getStoppableTurn(session: string, signal: AbortSignal): Promise<LiveTurnTarget | null> {
+  const response = await apiFetch('/live/stop-turn?' + new URLSearchParams({ session_id: session }), {
+    headers: authHeaders(), signal, cache: 'no-store',
+  });
+  if (!response.ok) throw await failure(response);
+  const turn = await readJson(response) as LiveTurnTarget | null;
+  return turn && typeof turn.binding_id === 'string' && turn.binding_id.length > 0 &&
+    Number.isSafeInteger(turn.generation) && Number.isSafeInteger(turn.turn_id) && turn.turn_id > 0 ? turn : null;
+}
+
+export async function postLiveStop(sessionId?: string | null, turn?: LiveTurnTarget): Promise<void> {
+  const resp = await apiFetch(turn ? '/live/stop-turn' : '/live/stop', {
     method: 'POST',
-    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(turn ? { ...turn, session_id: sessionId } : sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
@@ -2423,6 +2449,59 @@ export async function importPatchFile(session: string, file: File, signal?: Abor
   return value.reference;
 }
 
+export interface PluginCommand { name: string; description: string; usage?: string; instance: string; definitionId?: string; acceptsAttachments?: boolean }
+
+export async function listPluginCommands(session: string, signal: AbortSignal, sync: boolean, menuId?:string | null): Promise<PluginCommand[]> {
+  const query = new URLSearchParams({session_id:session});
+  if (!sync) query.set('target','chat');
+  if (menuId) query.set('menu_id',menuId);
+  const response = await apiFetch('/live/plugin-commands?' + query, {headers: authHeaders(), signal});
+  return readJson<PluginCommand[]>(response);
+}
+
+export async function openPluginCommandMenu(session: string, approvalMode: ApprovalMode, signal:AbortSignal): Promise<{menu_id: string | null; commands: PluginCommand[]}> {
+  const response = await apiFetch('/chat/plugin-command-menu', {method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({session_id:session, approval_mode:approvalMode}), signal});
+  return readJson(response);
+}
+
+export async function closePluginCommandMenu(session: string, menu: string, signal?:AbortSignal): Promise<void> {
+  await apiFetch('/chat/plugin-command-menu', {method:'DELETE', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({session_id:session, menu_id:menu}), signal});
+}
+
+export type MenuApproval = {type:'approval'; approval_id:string; tool_name:string; reason:string; call_id:string; arguments:string};
+export type MenuPrompt = MenuApproval | {type:'question'; approval_id:string; request_id:number; payload:Omit<UserInputRequestEvent,'type'|'request_id'>};
+type MenuInteractionEvent = MenuPrompt | {type:'resolved'; approval_id:string};
+type MenuEvent = MenuInteractionEvent | {type:'result'; text:string} | {type:'error'; error:string};
+
+export async function answerMenuPrompt(session:string, menu:string, approval:string, reply:{allow:boolean} | {question:UserInputAnswer}):Promise<boolean> {
+  const response = await apiFetch('/chat/plugin-command-menu/answer', {
+    method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'},
+    body:JSON.stringify({session_id:session,menu_id:menu,approval_id:approval,...reply}),
+  });
+  if (response.status === 409) return false;
+  return (await readJson<{accepted:boolean}>(response)).accepted;
+}
+
+export async function runPluginCommand(session: string, command: PluginCommand, args: string, sync: boolean, menu?: string, interaction?: {signal:AbortSignal; onEvent:(event:MenuInteractionEvent)=>void}, images:readonly ImageData[] = []): Promise<string> {
+  const response = await apiFetch('/live/plugin-commands', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'},
+    signal:interaction?.signal,
+    body: JSON.stringify({...(sync ? {} : {target: 'chat'}), interactive: Boolean(interaction), menu_id: menu, session_id: session, name: command.name, instance: command.instance, args,
+      ...(images.length && {submittedAttachments:images.map(image => ({type:'image',mediaType:image.media_type,data:image.data}))})}),
+  });
+  if (interaction) {
+    let result: string | undefined;
+    await readEventStream<MenuEvent>(response, event => {
+      if (event.type === 'error') throw new Error(event.error);
+      if (event.type === 'result') result = event.text;
+      else interaction.onEvent(event);
+    }, {signal:interaction.signal});
+    if (result === undefined) throw new ApiStreamInterruptedError();
+    return result;
+  }
+  return (await readJson<{text: string}>(response)).text;
+}
+
 export interface TaskSpecItem { seq:number; turn:number; at:number; bytes:number; preview:string; pinned:boolean }
 export interface TaskSpecView { session_id?:string; items?:TaskSpecItem[]; next_before?:number|null; pinned_count?:number; pinned_bytes:number; budget_bytes:number; seq?:number; text?:string; pinned?:boolean; bytes?:number }
 /** Explicit user action; the server validates bound session and idle mutations. */
@@ -2493,4 +2572,80 @@ export async function getHooks(signal?: AbortSignal): Promise<HookCatalogue> {
 }
 export async function testHook(id: string): Promise<{ item: HookEntry; result: HookTestResult }> {
   return readJson(await apiFetch('/hooks/test', { method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({id}) }));
+}
+
+export interface DshPackage { name: string; trusted_digest: string | null; model_allowed: boolean; has_web_client: boolean; missing_runtime: boolean; trusted: boolean; error: string | null; runtime: string[] }
+
+export interface DshMarketTarget { name: string; version: string; spec: string; registry: string | null }
+export async function readDshIndex(url: string): Promise<DshMarketTarget[]> {
+  return readJson(await apiFetch('/plugins/dsh/index', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body: JSON.stringify({url}),
+  }));
+}
+export async function listDshPackages(): Promise<DshPackage[]> {
+  return readJson(await apiFetch('/plugins/dsh', { headers: authHeaders() }));
+}
+export interface DshBrowserModules {
+  generation?: string;
+  modules: { name: string; source: string; digest?: string }[];
+  script: string;
+  style: string;
+}
+
+export async function callDshBrowserCommand(binding: {session:string; generation:string; packageName:string; digest:string}, action:unknown, signal:AbortSignal) {
+  const res = await apiFetch('/plugins/dsh/browser/command',{
+    method:'POST', headers:{...authHeaders(),'Content-Type':'application/json'}, signal,
+    body:JSON.stringify({...binding,action}),
+  });
+  return readJson<unknown>(res);
+}
+
+export async function openDshCommandHistory(binding: Parameters<typeof callDshBrowserCommand>[0], query: {
+  operation:'page'|'follow'; maxMessages?:number; beforeSeq?:number; throughSeq?:number;
+  turnWindow?:{minMessages:number; minTurns:number};
+}, signal:AbortSignal) {
+  const response = await apiFetch('/plugins/dsh/browser/session',{
+    method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},signal,
+    body:JSON.stringify({...query,...binding}),
+  });
+  if (!response.ok) throw await failure(response);
+  return response;
+}
+
+export async function openDshRoute(request: {session:string; generation:string; packageName:string; digest:string; method:string; path:string; headers:[string,string][]; body?:string}, signal:AbortSignal) {
+  const response = await apiFetch('/plugins/dsh/browser/exchange', {
+    method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify(request), signal,
+  });
+  if (!response.ok) throw await failure(response);
+  return response;
+}
+
+export async function fetchDshBrowserModules(session: string, signal: AbortSignal): Promise<DshBrowserModules> {
+  return readJson(await apiFetch('/plugins/dsh/browser?session=' + encodeURIComponent(session), {
+    signal, headers: authHeaders(), cache: 'no-store',
+  }));
+}
+export async function installDshRuntime(): Promise<void> {
+  const response = await apiFetch('/plugins/dsh/runtime', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body: 'null',
+  });
+  if (!response.ok) throw await failure(response);
+  window.dispatchEvent(new Event('dsh-packages-changed'));
+}
+
+export async function changeDshModelAccess(row: DshPackage): Promise<void> {
+  return postDshChange({operation:row.model_allowed ? 'deny-model' : 'allow-model', package:row.name, digest:row.trusted_digest});
+}
+
+export async function changeDshPackage(operation: 'install' | 'uninstall' | 'trust' | 'untrust', name: string, approvedBuilds: string[] = [], registry?: string): Promise<void> {
+  return postDshChange({ operation, package: name, approved_builds: approvedBuilds, registry });
+}
+
+async function postDshChange(change: object): Promise<void> {
+  const response = await apiFetch('/plugins/dsh', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'},
+    body: JSON.stringify(change),
+  });
+  if (!response.ok) throw await failure(response);
+  window.dispatchEvent(new Event('dsh-packages-changed'));
 }

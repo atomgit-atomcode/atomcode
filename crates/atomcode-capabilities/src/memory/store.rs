@@ -64,17 +64,15 @@ fn path_is_gitignored(store_path: &Path) -> bool {
 }
 
 /// Drop a wildcard-only `.gitignore` next to the store file so the machine-local
-/// memory never reaches version control — even in repos where `atomcode setup` never
-/// appended the repo-root marker. Never clobbers an existing `.gitignore`. Propagates a
-/// genuine write failure: for a local store, "couldn't protect" MUST surface to the
-/// caller rather than silently proceeding to write committable memory (the whole point
-/// of this scope is not-leaking, so leak-prevention wins over write-at-all-costs).
-fn ensure_gitignore_sentinel(store_path: &Path) -> io::Result<()> {
+/// memory never reaches version control. The write itself lives in
+/// [`crate::gitignore_sentinel`] (shared with the artifact store and setup); the
+/// *decision* to call it stays here because it needs [`path_is_gitignored`], which
+/// pulls the `ignore` crate — and `ignore` is not a dependency of the `setup` feature,
+/// so it must not be folded into the shared helper. "Couldn't protect" MUST surface to
+/// the caller rather than silently proceeding to write committable memory.
+fn ensure_local_memory_sentinel(store_path: &Path) -> io::Result<()> {
     if let Some(dir) = store_path.parent() {
-        let sentinel = dir.join(".gitignore");
-        if !sentinel.exists() {
-            fs::write(sentinel, "*\n")?;
-        }
+        crate::gitignore_sentinel::ensure_gitignore_sentinel(dir)?;
     }
     Ok(())
 }
@@ -154,7 +152,7 @@ impl MemoryStore {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            ensure_gitignore_sentinel(&self.path)?;
+            ensure_local_memory_sentinel(&self.path)?;
         }
         document::edit(&self.path, change)
     }
@@ -456,7 +454,7 @@ mod tests {
         fs::write(&parent_as_file, b"x").unwrap();
         let store_path = parent_as_file.join("memory.md");
         assert!(
-            super::ensure_gitignore_sentinel(&store_path).is_err(),
+            super::ensure_local_memory_sentinel(&store_path).is_err(),
             "a failed sentinel write must be propagated, not swallowed"
         );
     }

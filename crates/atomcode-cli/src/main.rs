@@ -26,6 +26,7 @@ mod sessions_cmd;
 mod skill_cmd;
 mod status_cmd;
 mod telemetry_cmd;
+mod trust_cmd;
 mod vision;
 use atomcode::uninstall;
 
@@ -831,11 +832,12 @@ enum Commands {
     /// Inspect locally saved sessions.
     #[command(subcommand)]
     Sessions(sessions_cmd::SessionsCli),
-    /// Resume a session by id or name (launches the TUI on it). With no
-    /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
-    /// headless instead. Mirrors `--resume`; the exit hint prints this form.
+    /// Resume a session in the TUI by ID or name.
+    ///
+    /// Omit the session to resume the most recent session in the current project.
+    /// For headless mode, run `atomcode -p "<prompt>" --resume <id-or-name>`.
     Resume {
-        /// Session id or name to resume (default: the most recent session).
+        /// Session ID or name to resume.
         session: Option<String>,
     },
     /// Upgrade atomcode in-place to the latest released version
@@ -958,6 +960,15 @@ enum Commands {
     /// Validate skill files and directories, then exit.
     #[command(subcommand)]
     Skill(skill_cmd::SkillCli),
+    /// Review and authorize the commands this project brought (.hooks.json, skills)
+    Trust {
+        /// Authorize without asking. For automation that has reviewed the files.
+        #[arg(long, conflicts_with = "revoke")]
+        yes: bool,
+        /// Remove this directory's authorization.
+        #[arg(long)]
+        revoke: bool,
+    },
     /// Manage local scheduled tasks (add/list/remove/enable/disable).
     #[command(subcommand)]
     Schedule(schedule_cmd::ScheduleCli),
@@ -1103,28 +1114,37 @@ enum HookCommands {
 
 #[derive(Subcommand)]
 enum PluginCli {
+    /// Download this build's pinned DSH runtime, preserving installed plugins and trust.
+    InstallDshRuntime,
     /// Marketplace registry operations (add/remove/update/list).
     #[command(subcommand)]
     Marketplace(MarketplaceCli),
-    /// Install a plugin from a registered marketplace.
+    /// Install a marketplace plugin or a DSH npm bundle (dsh:<npm-spec>).
     /// Spec format: `<plugin>@<marketplace>` (matches the slash command).
     Install {
         /// e.g. `ascend-model-agent-plugin@ascend-model-agent-plugin`
         spec: String,
+        /// Explicitly allow one pending DSH package build key reported by pnpm.
+        #[arg(long = "approve-build")]
+        approved_builds: Vec<String>,
     },
     /// Uninstall a previously-installed plugin (does not touch its marketplace).
     Uninstall {
         /// e.g. `ascend-model-agent-plugin@ascend-model-agent-plugin`
         spec: String,
     },
-    /// Trust an installed plugin's hooks so they run (records the current hook-set hash).
+    /// Allow this trusted DSH package version to make billable session-model calls.
+    AllowDshModel { package: String },
+    /// Revoke model access while keeping the package trusted for local execution.
+    DenyDshModel { package: String },
+    /// Allow the installed hook set or a selected DSH package version to run locally.
     Trust {
-        /// Plugin name (as installed), or `plugin@marketplace` for disambiguation.
+        /// Installed hook plugin, `plugin@marketplace`, or `dsh:<npm-name>` for a Node bundle.
         name: String,
     },
-    /// Untrust an installed plugin's hooks (they stop running).
+    /// Revoke local execution trust for an installed hook set or DSH package.
     Untrust {
-        /// Plugin name (as installed), or `plugin@marketplace` for disambiguation.
+        /// Installed hook plugin, `plugin@marketplace`, or `dsh:<npm-name>` for a Node bundle.
         name: String,
     },
     /// List installed plugins.
@@ -1133,6 +1153,11 @@ enum PluginCli {
 
 #[derive(Subcommand)]
 enum MarketplaceCli {
+    /// Read a DSH format-1 plugin index, including exact versions and install sources.
+    DshIndex {
+        /// HTTPS index URL or local file URL.
+        url: String,
+    },
     /// Clone a marketplace git repo and register it locally.
     Add {
         /// Git URL (https or ssh) of a marketplace repo.
@@ -1372,6 +1397,7 @@ fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload
             | Commands::Uninstall { .. }
             | Commands::Setup { .. }
             | Commands::Hooks(_)
+            | Commands::Trust { .. }
             | Commands::Completion(_)
             | Commands::Askpass { .. }
             | Commands::Skill(_)
@@ -1627,7 +1653,7 @@ async fn async_main(
         let stage_start = std::time::Instant::now();
         // Capture current version BEFORE applying upgrade, so we can pass it to the re-exec'd child
         let current_version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        match atomcode_updater::apply_pending_upgrade() {
+        match atomcode_updater::apply_pending_upgrade(&current_version) {
             Ok(Some(applied)) => {
                 eprintln!("✓ Upgrading to {}...", applied.version);
                 // Pass the CURRENT version (before upgrade) to the re-exec'd child so the TUI
@@ -4707,6 +4733,18 @@ async fn handle_command(
         Commands::Skill(_) => {
             unreachable!("Skill is handled inline in async_main before handle_command")
         }
+        Commands::Trust { yes, revoke } => {
+            HEADLESS_MODE.store(true, Ordering::Relaxed);
+            let config = Config::load(&Config::default_path()).unwrap_or_default();
+            trust_cmd::run(
+                &std::env::current_dir()?,
+                &atomcode_coding::config::product_dirs_from_env(),
+                dirs::home_dir().as_deref(),
+                &config.skills.extra_dirs,
+                yes,
+                revoke,
+            )
+        }
         Commands::Schedule(_) => {
             unreachable!("Schedule is handled inline in run() so its exit code survives")
         }
@@ -4808,6 +4846,15 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 &hooks_file_status(&project_hooks)
             )
         );
+        let withheld = atomcode_capabilities::cc_hooks::load_project_hooks(
+            &cwd,
+            atomcode_coding::config::product_dirs_from_env().user(),
+        )
+        .withheld
+        .len();
+        if withheld > 0 {
+            println!("    {withheld} project hook(s) NOT authorized, so not loaded · run: atomcode trust");
+        }
     };
 
     match cmd {
@@ -4961,6 +5008,22 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
 fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
     use atomcode_capabilities::plugin::{installer, marketplace};
     match sub {
+        PluginCli::InstallDshRuntime => {
+            atomcode_capabilities::plugin::dsh_trust::install_runtime(
+                &atomcode_coding::config::product_dirs_from_env(),
+            )?;
+            println!("Pinned DSH runtime is ready.");
+            Ok(())
+        }
+        PluginCli::Marketplace(MarketplaceCli::DshIndex { url }) => {
+            let index = atomcode_capabilities::plugin::dsh_trust::manage(
+                &atomcode_coding::config::product_dirs_from_env(),
+                "index",
+                &url,
+            )?;
+            println!("{index}");
+            Ok(())
+        }
         PluginCli::Marketplace(MarketplaceCli::Add { url }) => {
             let info = marketplace::add_marketplace(
                 &atomcode_coding::config::product_dirs_from_env(),
@@ -5015,7 +5078,25 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             Ok(())
         }
-        PluginCli::Install { spec } => {
+        PluginCli::Install {
+            spec,
+            approved_builds,
+        } => {
+            if let Some(bundle) = spec.strip_prefix("dsh:") {
+                println!(
+                    "{}",
+                    atomcode_capabilities::plugin::dsh_trust::install(
+                        &atomcode_coding::config::product_dirs_from_env(),
+                        bundle,
+                        &approved_builds
+                    )?
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                approved_builds.is_empty(),
+                "--approve-build requires a DSH installation"
+            );
             let installed_plugin_name: String;
             match parse_plugin_spec(&spec)? {
                 PluginSpec::Qualified {
@@ -5089,6 +5170,17 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::Uninstall { spec } => {
+            if let Some(bundle) = spec.strip_prefix("dsh:") {
+                println!(
+                    "{}",
+                    atomcode_capabilities::plugin::dsh_trust::manage(
+                        &atomcode_coding::config::product_dirs_from_env(),
+                        "uninstall",
+                        bundle
+                    )?
+                );
+                return Ok(());
+            }
             match parse_plugin_spec(&spec)? {
                 PluginSpec::Qualified {
                     plugin,
@@ -5152,7 +5244,33 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             Ok(())
         }
+        PluginCli::AllowDshModel { package } => {
+            atomcode_capabilities::plugin::dsh_trust::set_model_access(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &package,
+                true,
+            )?;
+            println!("Allowed session-model calls for the trusted version of `{package}`.");
+            Ok(())
+        }
+        PluginCli::DenyDshModel { package } => {
+            atomcode_capabilities::plugin::dsh_trust::set_model_access(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &package,
+                false,
+            )?;
+            println!("Revoked session-model access for `{package}`.");
+            Ok(())
+        }
         PluginCli::Trust { name } => {
+            if let Some(package) = name.strip_prefix("dsh:") {
+                let digest = atomcode_capabilities::plugin::dsh_trust::trust(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    package,
+                )?;
+                println!("Trusted DSH package `{package}` for local Node execution [{digest}].");
+                return Ok(());
+            }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -5188,6 +5306,14 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::Untrust { name } => {
+            if let Some(package) = name.strip_prefix("dsh:") {
+                atomcode_capabilities::plugin::dsh_trust::untrust(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    package,
+                )?;
+                println!("Revoked DSH trust for `{package}`.");
+                return Ok(());
+            }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -5217,13 +5343,29 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::List => {
-            let items =
-                installer::list_installed(&atomcode_coding::config::product_dirs_from_env())?;
-            if items.is_empty() {
+            let dirs = atomcode_coding::config::product_dirs_from_env();
+            let items = installer::list_installed(&dirs)?;
+            let bundles = atomcode_coding::dsh_packages(&dirs).map_err(anyhow::Error::msg)?;
+            if items.is_empty() && bundles.is_empty() {
                 println!("  no installed plugins");
             } else {
                 for p in items {
                     println!("  {}@{}  {}", p.plugin, p.marketplace, p.plugin_dir);
+                }
+            }
+            for bundle in bundles {
+                let status = match bundle.error {
+                    Some(error) => format!("unavailable ({})", error.escape_debug()),
+                    None if bundle.trusted => "trusted".to_owned(),
+                    None => "requires trust".to_owned(),
+                };
+                println!("  dsh:{}  {status}", bundle.name.escape_debug());
+                if bundle.missing_runtime {
+                    use atomcode_i18n::screen::{t, Msg};
+                    println!("    {}", t(Msg::DshRuntimeMissing));
+                }
+                for state in bundle.runtime {
+                    println!("    {}", state.escape_debug());
                 }
             }
             Ok(())

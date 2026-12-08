@@ -76,6 +76,8 @@ const SCRIPT_COMMANDS: &[&str] = &[
 #[derive(Deserialize)]
 struct BashArgs {
     command: String,
+    #[serde(default)]
+    dsh_batch: Option<serde_json::Value>,
 }
 
 fn command_basename(command: &str) -> String {
@@ -434,6 +436,10 @@ fn credential_bash_decision(
 /// that remembered different scopes would ask the person twice for one decision.
 pub fn grant_scope(args: &str) -> String {
     match serde_json::from_str::<BashArgs>(args) {
+        Ok(a) if a.dsh_batch.is_some() => {
+            use sha2::{Digest, Sha256};
+            format!("dsh-batch:{:x}", Sha256::digest(args.as_bytes()))
+        }
         Ok(a) => super::bash::normalize_command_for_grant(&a.command),
         Err(_) => args.to_string(),
     }
@@ -589,7 +595,18 @@ pub fn credential_shell_verdict(
     // The detected severity (`DenyTurn` vs `DenyCall`) drives only `strict` vs the
     // detection tests; `Prompt` treats every detection the same (prompt / fail-closed,
     // never terminating the turn), so a legitimate sensitive read is not interrupted.
-    if credential_bash_decision(sensitive, arguments, &args.command).is_none() {
+    // stdin and explicit environment values can change what an interpreter
+    // does. Command-text classification alone cannot authorize those inputs.
+    let opaque = args.dsh_batch.as_ref().is_some_and(|spec| {
+        !spec["stdin"].is_null()
+            || ["env", "dshEnv"]
+                .iter()
+                .any(|key| spec[key].as_object().is_some_and(|map| !map.is_empty()))
+    });
+    if opaque && matches!(policy, CredentialShellPolicy::Strict) {
+        return CredentialShellVerdict::Deny;
+    }
+    if !opaque && credential_bash_decision(sensitive, arguments, &args.command).is_none() {
         return CredentialShellVerdict::NotOurs;
     }
     match policy {
@@ -671,6 +688,38 @@ mod tests {
     use atomcode_kernel::event::AgentEvent;
     use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn batch_inputs_require_review_and_stay_out_of_grant_keys() {
+        use serde_json::json;
+        let guard = crate::tools::sensitive_path::test_guard();
+        for batch in [
+            json!({"stdin":"private-value"}),
+            json!({"env":{"NAME":"private-value"}}),
+            json!({"dshEnv":{"DSH_NAME":"private-value"}}),
+        ] {
+            let args = json!({"command":"pwd","dsh_batch":batch}).to_string();
+            let verdict =
+                |mode, human| credential_shell_verdict(&guard, mode, "bash", &args, human);
+            assert!(matches!(
+                verdict(CredentialShellPolicy::Strict, true),
+                CredentialShellVerdict::Deny
+            ));
+            assert!(matches!(
+                verdict(CredentialShellPolicy::Prompt, true),
+                CredentialShellVerdict::Ask
+            ));
+            assert!(matches!(
+                verdict(CredentialShellPolicy::Prompt, false),
+                CredentialShellVerdict::Deny
+            ));
+            assert!(!grant_scope(&args).contains("private-value"));
+            assert_ne!(
+                grant_scope(&args),
+                grant_scope(&args.replace("private-value", "other-value"))
+            );
+        }
+    }
 
     /// Pure detection: is the command credential access, and why (`DenyTurn` =
     /// extraction/exfil, `DenyCall` = literal/config read)?

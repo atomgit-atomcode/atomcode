@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 use atomcode_kernel::message::{Message, Role, SessionSnapshot};
 use atomcode_kernel::session::{
     derive_messages_with_meta, InjectionOrigin, LoggedEvent, NoticeKind, RewindScope, SeqNo,
-    SessionEvent, SessionHeader, SESSION_FORMAT_VERSION,
+    SessionEvent, SessionHeader, BASE_SESSION_FORMAT_VERSION, SESSION_FORMAT_VERSION,
+    TOOL_IMAGE_SIDECAR_FORMAT_VERSION,
 };
 
 use super::manager::{
@@ -41,7 +42,7 @@ const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
 /// well as a prompt as large as a record can be. Each record is held to
 /// `MAX_JSONL_LINE_BYTES` on its own.
 const PROMPT_PROBE_BYTES: u64 = 4 * MAX_JSONL_LINE_BYTES as u64;
-pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = 15;
+pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = TOOL_IMAGE_SIDECAR_FORMAT_VERSION - 1;
 
 /// Read a log's records from the start until `preview` gives a value. Each
 /// record may take up to `record_limit` bytes and all of them together up to
@@ -296,30 +297,60 @@ impl SessionManager {
         if buffer.is_empty() {
             return Ok(());
         }
-        let path = self.events_path(id)?;
-        let mut file = retry_transient_file_access(|| open_append_file(&path))?;
-        // Advisory locks where the filesystem has them, an atomic directory
-        // where it does not: Android's shared storage is FUSE and answers
-        // ENOSYS to `flock`, which used to fail every append.
-        let _held =
-            super::manager::lock_session_file(&file, &path, super::manager::META_LOCK_WAIT_TIMEOUT)
-                .map_err(|e| io_at(&path, e))?;
-        Self::drop_unterminated_tail(&mut file, &path)?;
-        let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
-            .unwrap_or(usize::MAX);
-        let next = current.saturating_add(buffer.len());
-        if next > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session events",
-                limit: MAX_JSONL_BYTES,
-                actual: next,
-            });
+        let extension = events.iter().any(|item| {
+            matches!(
+                item.event,
+                SessionEvent::ExtensionFact { .. }
+                    | SessionEvent::Injected {
+                        origin: InjectionOrigin::Extension { .. },
+                        ..
+                    }
+            )
+        });
+        let append = || {
+            let path = self.events_path(id)?;
+            let mut file = retry_transient_file_access(|| open_append_file(&path))?;
+            // Advisory locks where the filesystem has them, an atomic directory
+            // where it does not: Android's shared storage is FUSE and answers
+            // ENOSYS to `flock`, which used to fail every append.
+            let _held = super::manager::lock_session_file(
+                &file,
+                &path,
+                super::manager::META_LOCK_WAIT_TIMEOUT,
+            )
+            .map_err(|e| io_at(&path, e))?;
+            Self::drop_unterminated_tail(&mut file, &path)?;
+            let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
+                .unwrap_or(usize::MAX);
+            let next = current.saturating_add(buffer.len());
+            if next > MAX_JSONL_BYTES {
+                return Err(SessionStoreError::TooLarge {
+                    kind: "session events",
+                    limit: MAX_JSONL_BYTES,
+                    actual: next,
+                });
+            }
+            // The handle also carries plain write access so a torn tail can be cut
+            // off; anchor the record at the end instead of trusting the cursor.
+            file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
+            if extension {
+                let mut meta = self.read_meta(id)?;
+                if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
+                    meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
+                    self.write_index_unlocked(&meta, meta.format_version)?;
+                }
+            }
+            file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
+            drop(file);
+            Ok(())
+        };
+        // Reserve the reader version after preflight and before exposing any
+        // extension bytes. Keep the index -> journal lock order used by mutations.
+        if extension {
+            self.with_meta_lock(id, append)?;
+        } else {
+            append()?;
         }
-        // The handle also carries plain write access so a torn tail can be cut
-        // off; anchor the record at the end instead of trusting the cursor.
-        file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
-        file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
-        drop(file);
         if project_events {
             self.index_session_title(id, events);
         }
@@ -1349,7 +1380,7 @@ impl SessionManager {
 
     fn write_index_unlocked(&self, meta: &SessionMeta, version: u32) -> SessionResult<()> {
         let mut meta = meta.clone();
-        meta.format_version = version;
+        meta.format_version = meta.format_version.max(version);
         let meta = &meta;
         super::manager::validate_meta(meta)?;
         let bytes = super::manager::serialize_pretty_bounded(
@@ -1357,7 +1388,10 @@ impl SessionManager {
             "session index",
             super::manager::MAX_META_BYTES,
         )?;
-        super::manager::atomic_write(&self.index_path(&meta.id)?, &bytes)
+        let path = self.index_path(&meta.id)?;
+        let result = super::manager::atomic_write(&path, &bytes);
+        self.invalidate_meta_cache_path(&path);
+        result
     }
 
     /// Fork an event session: the new one starts from every fact the source has,
@@ -1373,12 +1407,26 @@ impl SessionManager {
         let source_header = self.read_event_header(source_id)?;
         let events = self.load_events(source_id)?;
         let mut header = source_header;
-        header.version = SESSION_FORMAT_VERSION;
+        let uses_tool_image_sidecars = header.version >= TOOL_IMAGE_SIDECAR_FORMAT_VERSION
+            && events.iter().any(|logged| {
+                matches!(&logged.event, SessionEvent::ToolResultLogged { images, .. } if !images.is_empty())
+            });
+        header.version = if uses_tool_image_sidecars {
+            TOOL_IMAGE_SIDECAR_FORMAT_VERSION
+        } else {
+            BASE_SESSION_FORMAT_VERSION
+        };
         header.id = destination.id().to_string();
         header.parent = Some(source_id.to_string());
         header.inherited = events.len();
         header.created_at = u64::try_from(now_ms).unwrap_or(0);
-        self.create_event_session(destination, &header, meta)?;
+        // Re-encoding the facts into a new journal can remove the v16
+        // requirement. Keep any higher floor the source index recorded.
+        let mut meta = meta.clone();
+        if !uses_tool_image_sidecars && meta.format_version == TOOL_IMAGE_SIDECAR_FORMAT_VERSION {
+            meta.format_version = BASE_SESSION_FORMAT_VERSION;
+        }
+        self.create_event_session(destination, &header, &meta)?;
         let copied = self
             .append_events_inner(destination, &events, false)
             .and_then(|()| self.write_presentation(destination.id(), presentation));
@@ -1894,6 +1942,7 @@ impl SessionManager {
             }
             let aside = self.path_for(id, &format!("{extension}.migrated"))?;
             fs::rename(&path, &aside).map_err(|error| io_at(&path, error))?;
+            self.invalidate_meta_cache_path(&path);
         }
         Ok(())
     }
@@ -3523,6 +3572,16 @@ mod tests {
         LoggedEvent { seq, at, event }
     }
 
+    fn create_v16_image_session(manager: &SessionManager, id: &str) -> SessionLease {
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.version = TOOL_IMAGE_SIDECAR_FORMAT_VERSION;
+        manager
+            .create_event_session(&lease, &header, &meta(id))
+            .unwrap();
+        lease
+    }
+
     /// A tool result's pictures are kept beside the log, not in it: the fact
     /// records how many there were, the bytes live in `tool-images`, and a
     /// reader gets back the fact the model saw. A rollback and a fork move the
@@ -3530,7 +3589,7 @@ mod tests {
     #[test]
     fn a_tool_results_pictures_are_kept_beside_the_log() {
         let (_dir, manager) = store();
-        let lease = created(&manager, "shots");
+        let lease = create_v16_image_session(&manager, "shots");
         let images = vec![atomcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
             data: "c2NyZWVuc2hvdA==".into(),
@@ -3613,6 +3672,8 @@ mod tests {
         let (_, fork) = manager
             .fork_native_session("shots", "shots-fork", 20)
             .unwrap();
+        assert_eq!(manager.read_event_header(fork.id()).unwrap().version, 16);
+        assert_eq!(manager.read_meta(fork.id()).unwrap().format_version, 16);
         let forked = manager.load_events(fork.id()).unwrap();
         let copied = forked
             .iter()
@@ -3669,12 +3730,9 @@ mod tests {
     fn opening_and_appending_to_a_v15_log_keep_pictures_inline() {
         let (_dir, manager) = store();
         let id = "old-shots";
-        let lease = manager.acquire_lease(id).unwrap();
-        let mut header = SessionHeader::new(id);
-        header.version = 15;
-        manager
-            .create_event_session(&lease, &header, &meta(id))
-            .unwrap();
+        let lease = created(&manager, id);
+        let header = manager.read_event_header(id).unwrap();
+        assert_eq!(header.version, 15);
         let user = logged(
             2,
             11,
@@ -3739,16 +3797,29 @@ mod tests {
         assert_eq!(manager.read_meta(id).unwrap().format_version, 15);
 
         let (_, fork) = manager.fork_native_session(id, "new-shots", 20).unwrap();
-        assert_eq!(manager.read_event_header(fork.id()).unwrap().version, 16);
+        assert_eq!(manager.read_event_header(fork.id()).unwrap().version, 15);
+        assert_eq!(manager.read_meta(fork.id()).unwrap().format_version, 15);
         assert_eq!(manager.load_events(fork.id()).unwrap(), events);
-        assert_eq!(
-            manager
-                .read_tool_images(fork.id(), 3)
-                .unwrap()
-                .unwrap()
-                .images,
-            vec![stored_picture()],
-        );
+        assert!(manager.read_tool_images(fork.id(), 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_existing_plain_v16_session_can_be_branched_for_rollback() {
+        let (_dir, manager) = store();
+        let source = create_v16_image_session(&manager, "plain-v16");
+        manager.append_events(&source, &a_turn()).unwrap();
+        let facts = manager.load_events(source.id()).unwrap();
+        let source_path = manager.events_path(source.id()).unwrap();
+        let original = fs::read(&source_path).unwrap();
+
+        let (_, branch) = manager
+            .branch_native_session(&source, "rollback-copy", 20)
+            .unwrap();
+        assert_eq!(manager.read_event_header(branch.id()).unwrap().version, 15);
+        assert_eq!(manager.read_meta(branch.id()).unwrap().format_version, 15);
+        assert_eq!(manager.load_events(branch.id()).unwrap(), facts);
+        assert_eq!(fs::read(source_path).unwrap(), original);
+        assert_eq!(manager.read_meta(source.id()).unwrap().format_version, 16);
     }
 
     #[test]
@@ -3798,7 +3869,7 @@ mod tests {
     #[test]
     fn a_lost_or_mismatched_sidecar_keeps_the_fact_and_says_the_pictures_are_gone() {
         let (_dir, manager) = store();
-        let lease = created(&manager, "broken-shots");
+        let lease = create_v16_image_session(&manager, "broken-shots");
         manager
             .append_event_allocating(&lease, 0, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
             .unwrap();
@@ -4541,7 +4612,7 @@ mod tests {
         // every runtime write after one an older build made.
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
         manager
             .update_meta("current", |meta| meta.format_version = 1)
@@ -4555,8 +4626,101 @@ mod tests {
             .unwrap();
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
+    }
+
+    #[test]
+    fn extension_facts_raise_only_their_own_reader_floor() {
+        for version in [15, 16] {
+            verify_extension_floors(version, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an independently built v15 reader in DSH_V15_READER"]
+    fn v15_reader_resumes_plain_history_and_refuses_extension_sessions() {
+        let reader = std::env::var_os("DSH_V15_READER").expect("set DSH_V15_READER");
+        verify_extension_floors(15, Some(std::path::Path::new(&reader)));
+    }
+
+    #[test]
+    #[ignore = "requires an independently built v16 reader in DSH_V16_READER"]
+    fn v16_reader_resumes_plain_history_and_refuses_extension_sessions() {
+        let reader = std::env::var_os("DSH_V16_READER").expect("set DSH_V16_READER");
+        verify_extension_floors(16, Some(std::path::Path::new(&reader)));
+    }
+
+    fn verify_extension_floors(version: u32, reader: Option<&std::path::Path>) {
+        for fact in [
+            SessionEvent::ExtensionFact {
+                ns: "dsh".into(),
+                turn: 0,
+                agent: "extended".into(),
+                fact_id: "receipt".into(),
+                origin: serde_json::json!({"listener":"startup"}),
+                event_type: "todo/write".into(),
+                data: serde_json::json!({"todos":[]}),
+            },
+            SessionEvent::Injected {
+                turn: 1,
+                text: "clock".into(),
+                origin: InjectionOrigin::Extension {
+                    namespace: "dsh".into(),
+                    id: "clock-msg".into(),
+                    source: serde_json::json!({"kind":"time-context"}),
+                },
+            },
+        ] {
+            check_extension_floor(fact, version, reader);
+        }
+    }
+
+    fn check_extension_floor(fact: SessionEvent, version: u32, reader: Option<&std::path::Path>) {
+        let (dir, manager) = store();
+        let create = |id| {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut header = SessionHeader::new(id);
+            header.version = version;
+            manager
+                .create_event_session(&lease, &header, &meta(id))
+                .unwrap();
+            lease
+        };
+        let plain = create("plain");
+        manager.append_events(&plain, &a_turn()).unwrap();
+        let extended = create("extended");
+        let stale = manager.read_meta("extended").unwrap();
+        manager
+            .append_events(&extended, &[logged(1, 0, fact.clone())])
+            .unwrap();
+        manager.write_meta(&stale).unwrap();
+        for lease in [&plain, &extended] {
+            let snapshot = manager.project_snapshot(lease.id()).unwrap();
+            manager
+                .commit_native_runtime_mutation(lease, &snapshot, |_, _, _| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(manager.read_meta("plain").unwrap().format_version, version);
+        assert_eq!(manager.read_meta("extended").unwrap().format_version, 17);
+        assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        let (_, branch) = manager
+            .branch_native_session(&extended, "extension-copy", 20)
+            .unwrap();
+        assert_eq!(manager.read_meta(branch.id()).unwrap().format_version, 17);
+        assert_eq!(manager.load_events(branch.id()).unwrap()[0].event, fact);
+        drop((plain, extended));
+        if let Some(reader) = reader {
+            let status = std::process::Command::new(reader)
+                .arg(dir.path().join(BUCKET))
+                .arg(version.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let lease = manager.acquire_lease("extended").unwrap();
+            manager.open_for_resume(&lease).unwrap();
+            assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        }
     }
 
     /// A journal an earlier build of this line kept under `sessions/harness/`

@@ -163,6 +163,92 @@ config = {{ root = {path}, project_root = {path} }}
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn reasoning_filter_preserves_real_text_and_drops_placeholder_only_bodies() {
+    let root =
+        std::env::temp_dir().join(format!("atomcode-reasoning-filter-{}", std::process::id()));
+    let provider = Arc::new(Provider {
+        streams: Mutex::new(VecDeque::from([
+            vec![
+                StreamEvent::Reasoning("alpha ".into()),
+                StreamEvent::Reasoning("·".into()),
+                StreamEvent::Reasoning(" beta (no reasoning detected)".into()),
+                StreamEvent::TextDelta("first answer".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::Reasoning("·· · (no reasoning recorded)".into()),
+                StreamEvent::TextDelta("second answer".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("third answer".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+        ])),
+        requests: Mutex::new(Vec::new()),
+        options: Mutex::new(Vec::new()),
+        refuse_output_above: None,
+    });
+    let mut app = app(&root, provider.clone(), false).await;
+    for prompt in ["first", "second", "third"] {
+        run_turn(&app, prompt).await.unwrap();
+    }
+    let requests = provider.requests.lock().unwrap();
+    let assistant = |text| {
+        requests[2]
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.text == text)
+            .unwrap()
+    };
+    assert_eq!(
+        assistant("first answer").reasoning.as_deref(),
+        Some("alpha · beta (no reasoning detected)")
+    );
+    assert_eq!(assistant("second answer").reasoning, None);
+    drop(requests);
+    app.stop();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn repeat_fuse_counts_equivalent_json_as_the_same_batch() {
+    let root = std::env::temp_dir().join(format!("atomcode-repeat-fuse-{}", std::process::id()));
+    let args = [r#"{"a":1,"b":2}"#, r#"{ "b": 2, "a": 1 }"#];
+    let mut streams: VecDeque<_> = (0..6)
+        .map(|round| {
+            vec![
+                StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                    id: format!("repeat-{round}"),
+                    name: "unavailable_tool".into(),
+                    arguments: args[round % args.len()].into(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ]
+        })
+        .collect();
+    streams.push_back(vec![
+        StreamEvent::TextDelta("repeated calls were missed".into()),
+        StreamEvent::Done { truncated: false },
+    ]);
+    let provider = Arc::new(Provider {
+        streams: Mutex::new(streams),
+        requests: Mutex::new(Vec::new()),
+        options: Mutex::new(Vec::new()),
+        refuse_output_above: None,
+    });
+
+    let mut app = app(&root, provider.clone(), false).await;
+    let outcome = run_turn(&app, "repeat the same call").await.unwrap();
+    assert_eq!(
+        outcome.stop,
+        atomcode_kernel::event::StopReason::ToolLoopDetected
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 6);
+    app.stop();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn signed_blocks_and_response_identity_survive_resume_and_reach_the_next_request() {
     let root =
         std::env::temp_dir().join(format!("atomcode-provider-stream-{}", std::process::id()));

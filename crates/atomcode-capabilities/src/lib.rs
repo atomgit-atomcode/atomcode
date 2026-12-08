@@ -60,6 +60,11 @@ pub mod jsonc;
 /// Provider- and UI-neutral contracts shared by Team Agent orchestration and drivers.
 pub mod team;
 
+/// Which files of a project may run commands here: `.hooks.json` and the shell
+/// snippets of project skills, each authorized by content.
+#[cfg(any(feature = "skills", feature = "cc-hooks"))]
+pub mod project_trust;
+
 /// Claude-Code-compatible EXTERNAL hooks ([`cc_hooks::CCExternalHooks`]) — runs the
 /// user's `hooks.json` commands on the kernel's [`LifecycleHooks`]/[`ToolMiddleware`]
 /// seams (the port of core's hook engine onto the native stack). Opt-in: spawns
@@ -84,8 +89,15 @@ pub mod process_env;
 /// `is_running_as_admin` mirror core's copies until core is retired (see module doc).
 pub mod process_utils;
 
+/// Multiplexed transport for the optional Node DSH host.
+#[cfg(feature = "dsh")]
+pub mod dsh;
+
 /// Bounded symbolic Git HEAD lookup for frontend display.
 pub mod git_branch;
+
+#[cfg(any(feature = "tools", feature = "session"))]
+pub mod workspace_vcs;
 
 /// ONE home for Windows path normalization (native-canonical internally,
 /// forward-slash at the LLM/UI boundary). `pub` so native drivers and L2 crates
@@ -131,6 +143,13 @@ pub mod example_mcp;
 /// uses `atomic_write` for the security-sensitive `mcp_trust.json`).
 #[cfg(any(feature = "plugin", feature = "mcp"))]
 pub mod fs;
+
+/// The shared "drop a wildcard `.gitignore` into a machine-local dir" helper.
+/// Its callers sit behind `setup`, `tools` and `memory` respectively, so it is
+/// compiled whenever any of those is on. Uses `tempfile`, which all three of
+/// those features already pull — no new feature dependency.
+#[cfg(any(feature = "setup", feature = "tools", feature = "memory"))]
+pub mod gitignore_sentinel;
 
 /// The execution world: the seam every world-touching tool goes through, so
 /// "read-only" or "in a sandbox" is a property of the world rather than a rule

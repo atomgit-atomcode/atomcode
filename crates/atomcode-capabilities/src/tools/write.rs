@@ -3,6 +3,9 @@
 //! minus the coding enrichments (file_history backup, file_store/read_cache
 //! invalidation, LSP notify).
 
+#[cfg(feature = "dsh")]
+pub mod guarded;
+
 use super::{err, ok, resolve_path, SensitivePaths};
 use crate::world::{FileSystem, LocalFs, PreviousText};
 use async_trait::async_trait;
@@ -29,6 +32,25 @@ impl Default for WriteFileTool {
 }
 
 impl WriteFileTool {
+    /// Whether the host bound this exact call to a guarded filesystem request.
+    /// The native model's overwrite heuristic should leave these operations to
+    /// their own preconditions and the shared approval gates.
+    pub fn has_bound_request(_call: &atomcode_kernel::tool::ToolCall) -> bool {
+        #[cfg(feature = "dsh")]
+        {
+            guarded::matches_request(_call)
+        }
+        #[cfg(not(feature = "dsh"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "dsh")]
+    pub fn uses_world(&self, world: &Arc<dyn FileSystem>) -> bool {
+        Arc::ptr_eq(&self.world, world)
+    }
+
     /// Route this tool's writes through `world` — a fenced root, a read-only
     /// view, a sandbox. The tool cannot tell which, which is the point.
     pub fn with_world(world: Arc<dyn FileSystem>) -> Self {
@@ -49,6 +71,8 @@ impl WriteFileTool {
 struct Args {
     file_path: String,
     content: String,
+    #[serde(default)]
+    write_intent: Option<String>,
 }
 
 #[async_trait]
@@ -80,6 +104,10 @@ impl Tool for WriteFileTool {
         String::new()
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
+        #[cfg(feature = "dsh")]
+        if let Some(result) = guarded::execute(self.world.as_ref(), args, ctx).await {
+            return result;
+        }
         let a: Args = match serde_json::from_str(args) {
             Ok(a) => a,
             Err(e) => {
@@ -89,6 +117,9 @@ impl Tool for WriteFileTool {
                 ))
             }
         };
+        if a.write_intent.is_some() {
+            return err("guarded writes require a bound native request");
+        }
         let path = resolve_path(&a.file_path, &ctx.working_dir);
         let path_lock = super::edit::edit_path_lock(&path);
         let _guard = path_lock.lock().await;

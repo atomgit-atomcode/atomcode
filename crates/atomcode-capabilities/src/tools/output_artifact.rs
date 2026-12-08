@@ -3,7 +3,7 @@
 //! full outputs live on disk, deduplicated by content.
 
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 16 lowercase hex chars of sha256 — deterministic content id (dedup + cache-safe).
@@ -21,43 +21,6 @@ fn is_valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Reduce accidental Git additions without requiring a root ignore rule.
-/// Existing ignore files are preserved. Git force-add and already tracked
-/// files bypass ignore rules; this is not an access-control boundary.
-fn ensure_gitignore_sentinel(dir: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    let sentinel = dir.join(".gitignore");
-    match std::fs::symlink_metadata(&sentinel) {
-        Ok(meta) if meta.file_type().is_file() => return Ok(()),
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "artifact .gitignore must be a regular file",
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    // Publish only complete contents, without overwriting a competing writer.
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    temp.write_all(b"*\n")?;
-    temp.as_file().sync_all()?;
-    match temp.persist_noclobber(&sentinel) {
-        Ok(_) => Ok(()),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if std::fs::symlink_metadata(&sentinel)?.file_type().is_file() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "artifact .gitignore must be a regular file",
-                ))
-            }
-        }
-        Err(e) => Err(e.error),
-    }
 }
 
 /// Content-addressed store for full tool outputs, one directory per session.
@@ -83,7 +46,7 @@ impl ArtifactStore {
     /// Also repairs a missing sentinel on dedup hits and input-only stores.
     fn prepare_dir(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
-        ensure_gitignore_sentinel(&self.dir)
+        crate::gitignore_sentinel::ensure_gitignore_sentinel(&self.dir)
     }
 
     pub fn put(&self, bytes: &[u8]) -> std::io::Result<String> {

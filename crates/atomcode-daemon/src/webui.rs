@@ -71,6 +71,13 @@ const SECURITY_HEADERS: &[(&str, &str)] = &[
 /// Put the browser policy on every public WebUI response, including the
 /// static bundle, the SPA fallback and the `?token=` handoff.
 pub(crate) async fn security_headers(req: Request, next: Next) -> Response {
+    // DSH browser plugins derive their mount prefix from the document path.
+    if req.method() == axum::http::Method::GET
+        && req.uri().path() == "/"
+        && req.uri().query() == Some("dsh-frame")
+    {
+        return serve_dsh_frame();
+    }
     let mut response = next.run(req).await;
     apply_security_headers(&mut response);
     response
@@ -84,6 +91,30 @@ fn apply_security_headers(response: &mut Response) {
             HeaderValue::from_static(value),
         );
     }
+}
+
+/// An inert bootstrap document for opaque-origin DSH plugin frames. The app
+/// sends approved plugin code to the frame after it loads.
+fn serve_dsh_frame() -> Response {
+    let mut response =
+        axum::response::Html(include_str!("../../../webui/public/dsh-frame.html")).into_response();
+    apply_security_headers(&mut response);
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(concat!(
+            "default-src 'none'; base-uri 'none'; form-action 'none'; ",
+            "frame-ancestors 'self'; sandbox allow-scripts; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; ",
+            "font-src data: blob:; img-src data: blob:; media-src data: blob:"
+        )),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    response
 }
 
 /// 取静态资源；未命中时回退 index.html 的内容（SPA）。

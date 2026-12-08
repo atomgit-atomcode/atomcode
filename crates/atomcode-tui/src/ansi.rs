@@ -948,6 +948,26 @@ mod tests {
         }
     }
 
+    /// The NAS browser terminal: `TERM` unset, no palette answered. Metadata
+    /// has to arrive as the classic bright-black code that terminal draws grey,
+    /// not as a 256-colour selector and not as the prose's white.
+    #[test]
+    fn an_unnamed_sixteen_colour_terminal_gets_classic_grey_metadata() {
+        let env = |_: &str| None;
+        let caps = crate::caps::Caps {
+            colors: crate::caps::colors_for(&env, false),
+            ..crate::caps::Caps::default()
+        };
+        let style = Style {
+            fg: Some(Color::Role(crate::theme::Role::Muted)),
+            bg: Some(Color::Ansi(1)),
+            ..Style::default()
+        };
+        let mut out = String::new();
+        assert!(write_sgr(&mut out, &style, caps));
+        assert_eq!(out, "\x1b[90;41m");
+    }
+
     #[test]
     fn a_row_surface_paints_without_printable_padding() {
         let row = Line::raw("abc").with_background(Color::role(crate::theme::Role::PanelBg));

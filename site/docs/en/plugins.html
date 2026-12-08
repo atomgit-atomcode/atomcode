@@ -82,6 +82,22 @@
       <p class="lede">A plugin is a bundle of skills / commands / hooks distributed over a git repository. One <code>/plugin install</code> drops someone else's workflow into AtomCode and you can use it immediately. AtomCode's plugin protocol is compatible with Claude Code — CC-ecosystem plugin repos install and run out of the box.</p>
       <p>To install from your shell, use <code>atomcode plugin install &lt;plugin&gt;@&lt;marketplace&gt;</code> with the name published in the marketplace manifest. A bare plugin name must match exactly one entry across registered marketplaces.</p>
 
+      <h2 id="dsh-plugins">Load a DSH plugin</h2>
+      <p>In a DSH-enabled build, put Node 24 (24.9 or newer in the 24 series) and pnpm on the PATH used to launch AtomCode. Open <strong>Settings → DSH plugins</strong> in the WebUI. On a fresh installation, choose a plugin directly. AtomCode downloads and verifies the matching DSH runtime when you install the plugin. If an existing plugin reports a missing runtime, choose <strong>Install DSH runtime</strong>.</p>
+      <p>If installing the runtime returns HTTP 404, check <code>atomcode --version</code> and ask the release operator to verify that the matching version directory on the update mirror contains <code>dsh-runtime.tar.gz</code>. Install the selected plugin once the runtime download succeeds.</p>
+      <ol>
+        <li>Enter the npm package and version you want, such as <code>dsh-pet@0.4.9</code>, and choose <strong>Install</strong>. For a Git repository, use <code>git+https://host/owner/repo.git#FULL_COMMIT_SHA</code> in the same field. Replace the placeholder after the hash sign with the full 40-character hash from the repository’s commit details. If installation reports <code>Pending build approvals</code>, review the build script at that commit, enter the exact reported key in the build approval field, and choose <strong>Install</strong> again. The v0.4.9 pet repository keeps its package in the <code>dsh-pet/</code> subdirectory and builds its browser entry during packaging. In the macOS Git install check with Node 24.22.3, the plugin reported TS2322 while generating type declarations. To use the verified picker and chat, install the published <code>dsh-pet@0.4.9</code> here. For a plugin in a subdirectory, append <code>&amp;path:/packages/plugin-directory</code> after the full commit hash to select the package relative to the repository root.</li>
+        <li>Choose <strong>Trust this version</strong> to run that package’s Node code with your local user permissions. For Pet chat, also choose <strong>Allow model access</strong>. Calls use your session’s model and can incur charges.</li>
+        <li>In a saved WebUI session, enter <code>/pet</code> to select a pet. Open <strong>Pet chat</strong> in the workspace panel, or press <kbd>⌘⇧P</kbd> from the composer on macOS.</li>
+      </ol>
+      <p>In synchronized chat, if an enabled plugin registers the DSH stop-response shortcut, press <kbd>Esc</kbd> twice in the same composer or message region to stop the current reply. Changing sessions, moving focus or opening an approval clears the first press.</p>
+      <p>The same package can be selected from the command line:</p>
+      <pre><code>atomcode plugin install dsh:dsh-pet@0.4.9
+atomcode plugin trust dsh:dsh-pet
+atomcode plugin allow-dsh-model dsh-pet
+atomcode plugin list</code></pre>
+      <p>Use <strong>Revoke model access</strong> to withdraw the model grant or <strong>Revoke trust</strong> to stop loading that version. The plugin list reports missing services and unsupported browser slots.</p>
+
       <h2 id="core-concepts">Core concepts</h2>
       <ul>
         <li><strong>Marketplace</strong> — a git repository whose root contains <code>.atomcode-plugin/marketplace.json</code> or <code>.claude-plugin/marketplace.json</code>, declaring the plugins it provides.</li>

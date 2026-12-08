@@ -42,7 +42,7 @@ use atomcode_capabilities::tools::request_user_input::{
 };
 use atomcode_kernel::agent::AgentHandle;
 use atomcode_kernel::event::{AgentCommand, AgentEvent, RequestId, ToolBatchCall};
-use atomcode_kernel::message::{CompactTrigger, MessageMeta, SessionSnapshot};
+use atomcode_kernel::message::{CompactTrigger, Message, MessageMeta, SessionSnapshot};
 use atomcode_kernel::tool::{RiskLevel, Tool};
 use atomcode_plexus::{Context, Plugin};
 use serde::Deserialize;
@@ -127,24 +127,27 @@ impl atomcode_plexus::Listener<crate::events::TurnFinishing> for TerminalMetadat
     }
 }
 
+fn measure_compaction_context(messages: &[Message]) -> (usize, usize) {
+    (
+        messages.len(),
+        messages.iter().map(Message::compaction_size).sum(),
+    )
+}
+
 impl Projector {
-    /// Messages and bytes the model saw before and after the compaction fact at
-    /// `seq`. Zeros when there is no log to measure.
+    /// Message counts and estimated context sizes before and after the
+    /// compaction fact at `seq`. Zeros when there is no log to measure.
     fn measure(&self, seq: crate::session::SeqNo) -> (usize, usize, usize, usize) {
         let Some(log) = self.log.as_ref() else {
             return (0, 0, 0, 0);
         };
         let events = log.events();
-        let size = |messages: Vec<atomcode_kernel::message::Message>| {
-            (
-                messages.len(),
-                messages.iter().map(|m| m.text.len()).sum::<usize>(),
-            )
-        };
         let before: Vec<_> = events.iter().filter(|e| e.seq < seq).cloned().collect();
         let after: Vec<_> = events.iter().filter(|e| e.seq <= seq).cloned().collect();
-        let (count_before, bytes_before) = size(crate::session::derive_messages(&before));
-        let (count_after, bytes_after) = size(crate::session::derive_messages(&after));
+        let (count_before, bytes_before) =
+            measure_compaction_context(&crate::session::derive_messages(&before));
+        let (count_after, bytes_after) =
+            measure_compaction_context(&crate::session::derive_messages(&after));
         (count_before, bytes_before, count_after, bytes_after)
     }
 
@@ -553,7 +556,7 @@ impl Projector {
                     source: match origin {
                         In::Peer { from, .. } => Out::Peer { from: from.clone() },
                         In::Memory => Out::Memory,
-                        In::Reminder => Out::Reminder,
+                        In::Reminder | In::Extension { .. } => Out::Reminder,
                         In::Skill { .. } => unreachable!("handled above"),
                         In::Continuation => Out::Continuation,
                         In::InternalNudge => Out::Continuation,
@@ -745,6 +748,8 @@ impl Asker {
             .lock()
             .expect("pending poisoned")
             .insert(id, (asker, tx));
+        let includes_review = kind == APPROVAL_KIND && crate::exec::add_review_reason(&mut payload);
+        let one_time_review = includes_review && payload["requires_explicit_approval"] == true;
         let sent = match self.events.lock().expect("events poisoned").as_ref() {
             Some(events) => events.send(AgentEvent::Request {
                 id,
@@ -760,6 +765,24 @@ impl Asker {
             self.pending.lock().expect("pending poisoned").remove(&id);
             return None;
         }
+        // Dropping a reverse-RPC task or timing out must also retire its
+        // driver prompt. A normal answer already removed the entry.
+        struct Outstanding<'a>(&'a Asker, RequestId);
+        impl Drop for Outstanding<'_> {
+            fn drop(&mut self) {
+                if self
+                    .0
+                    .pending
+                    .lock()
+                    .expect("pending poisoned")
+                    .remove(&self.1)
+                    .is_some()
+                {
+                    self.0.emit(AgentEvent::RequestWithdrawn { id: self.1 });
+                }
+            }
+        }
+        let _outstanding = Outstanding(self, id);
         // Zero is "wait for the answer": a person at the terminal is not auto-denied
         // for stepping away, which is what a host with nobody bounded asks for.
         let wait = async {
@@ -782,11 +805,22 @@ impl Asker {
             None => wait.await,
         };
         match answered {
-            Some(value) => Some(value),
-            None => {
-                self.pending.lock().expect("pending poisoned").remove(&id);
-                None
+            Some(mut value) => {
+                if one_time_review {
+                    use atomcode_capabilities::tools::PermissionDecision;
+                    value = match PermissionDecision::from_value(&value) {
+                        PermissionDecision::AllowOnce | PermissionDecision::AllowAlways => {
+                            serde_json::json!({"decision":"allow"})
+                        }
+                        _ => serde_json::json!({"decision":"deny"}),
+                    };
+                }
+                if includes_review {
+                    crate::exec::record_review_answer(&value);
+                }
+                Some(value)
             }
+            None => None,
         }
     }
 }
@@ -807,7 +841,8 @@ impl ApprovalPolicy for Asker {
         // record, whatever the driver answers. NOT the empty scope, which
         // several tools already use to mean the opposite: a tool-wide grant.
         let scope = tool.always_grant_scope(&call.arguments);
-        let grantable = scope != crate::seams::NEVER_GRANT;
+        let one_call = crate::exec::requires_one_call_review(call);
+        let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
         let key = format!("{}::{scope}", tool.name());
         // A host that keeps the session's grants past this tree (the coding
         // runtime rebuilds it on undo) provides them; otherwise they live here.
@@ -823,7 +858,11 @@ impl ApprovalPolicy for Asker {
         // `GrantsSvc` when present, so it survives an undo rebuild the way per-key
         // grants do), under a reserved `{group}::*` key that no `{tool}::{scope}`
         // grant can collide with. Same shape as `policy_rows::AskingPolicy`.
-        let group = tool.allow_all_group(&call.arguments);
+        let group = if one_call {
+            None
+        } else {
+            tool.allow_all_group(&call.arguments)
+        };
         if let Some(g) = &group {
             let blanket = format!("{g}::*");
             let granted = match &kept {
@@ -1914,13 +1953,7 @@ async fn compact(
     // Measured on what the model sees, which is what a driver reports and what
     // its token estimate is computed from — not on the log, which compaction
     // never shrinks.
-    let measure = |messages: &[atomcode_kernel::message::Message]| {
-        (
-            messages.len(),
-            messages.iter().map(|m| m.text.len()).sum::<usize>(),
-        )
-    };
-    let (count_before, bytes_before) = measure(&log.derive_messages());
+    let (count_before, bytes_before) = measure_compaction_context(&log.derive_messages());
     let ask = crate::seams::CompactionAsk {
         trigger: trigger.clone(),
         window: ctx
@@ -1958,7 +1991,7 @@ async fn compact(
         None => false,
     };
     let after = log.derive_messages();
-    let (count_after, bytes_after) = measure(&after);
+    let (count_after, bytes_after) = measure_compaction_context(&after);
     let _ = events.send(AgentEvent::Compacted {
         diagnostic,
         trigger,
@@ -2409,7 +2442,7 @@ async fn mount_handle(ctx: &Context, config: &Value, approvals: bool) -> Result<
         // Filling the slot is not gating. Every `approval` provider registers
         // the gate that consults it, and one that forgot would leave a tree
         // where the policy exists, resolves, and is never asked.
-        let _ = ctx.on_waterfall::<crate::events::ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<crate::events::ToolsExecute>(
             Arc::new(super::policy::ApprovalGate { ctx: ctx.clone() }),
             false,
         );
@@ -2508,7 +2541,10 @@ mod compaction_tests {
         }
     }
 
-    fn realm(session: &str) -> (atomcode_plexus::App, Context) {
+    fn realm(
+        session: &str,
+        compaction: impl crate::seams::Compaction + 'static,
+    ) -> (atomcode_plexus::App, Context) {
         let app = atomcode_plexus::App::new(
             atomcode_plexus::PluginRegistry::new(),
             atomcode_plexus::ConfigTree::empty(),
@@ -2518,9 +2554,96 @@ mod compaction_tests {
             .provide::<SessionSvc>(Arc::new(crate::session::SessionLog::new(session)))
             .unwrap();
         let _ = ctx
-            .provide::<crate::seams::CompactionSvc>(Arc::new(NeverSummarises))
+            .provide::<crate::seams::CompactionSvc>(Arc::new(compaction))
             .unwrap();
         (app, ctx)
+    }
+
+    #[tokio::test]
+    async fn compacted_events_report_context_relief_when_a_summary_replaces_an_image() {
+        use crate::seams::{Compaction, CompactionAsk, CompactionDecision};
+        use crate::session::SessionLog;
+
+        struct SummarizesImage;
+
+        #[async_trait]
+        impl Compaction for SummarizesImage {
+            fn describe(&self) -> String {
+                "summarizes the second message".into()
+            }
+
+            async fn compact(
+                &self,
+                _log: &SessionLog,
+                _ask: &CompactionAsk,
+            ) -> Option<CompactionDecision> {
+                Some(CompactionDecision {
+                    from: 1,
+                    through: 2,
+                    summary: "The image shows a settings page.".into(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let (_app, ctx) = realm("lead", SummarizesImage);
+        let log = ctx.service::<SessionSvc>().unwrap();
+        log.append(SessionEvent::UserMessage {
+            turn: 1,
+            text: "keep this task".into(),
+            images: Vec::new(),
+        });
+        log.append(SessionEvent::UserMessage {
+            turn: 2,
+            text: String::new(),
+            images: vec![atomcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+            }],
+        });
+
+        let (events, mut heard) = mpsc::unbounded_channel();
+        let reporting = std::sync::atomic::AtomicBool::new(false);
+        compact(&ctx, &events, None, &reporting, &CancellationToken::new()).await;
+        let manual = std::iter::from_fn(|| heard.try_recv().ok())
+            .find_map(committed_context_sizes)
+            .expect("manual compaction must report its context sizes");
+        assert!(manual.1 < manual.0, "{manual:?}");
+
+        let facts = log.events();
+        let fact = facts.last().unwrap();
+        assert!(matches!(fact.event, SessionEvent::Compacted { .. }));
+        let mut projector = Projector {
+            terminal_error: None,
+            tools: None,
+            ctx_window: 0,
+            batch: None,
+            last_prompt_tokens: 0,
+            stepped_this_turn: false,
+            answering_a_nudge: false,
+            usage_round: None,
+            manual_compaction: Default::default(),
+            compacting: None,
+            log: Some(log),
+        };
+        let projected = projector
+            .project_at(fact.seq, &fact.event)
+            .into_iter()
+            .find_map(committed_context_sizes)
+            .expect("the projected compaction must report its context sizes");
+        assert_eq!(projected, manual);
+    }
+
+    fn committed_context_sizes(event: AgentEvent) -> Option<(usize, usize)> {
+        match event {
+            AgentEvent::Compacted {
+                bytes_before,
+                bytes_after,
+                committed: true,
+                ..
+            } => Some((bytes_before, bytes_after)),
+            _ => None,
+        }
     }
 
     /// A summary the person stopped ends, and says so.
@@ -2532,7 +2655,7 @@ mod compaction_tests {
     /// could not even read the stop off its channel).
     #[tokio::test]
     async fn a_summary_the_person_stopped_ends_and_says_so() {
-        let (_app, ctx) = realm("lead");
+        let (_app, ctx) = realm("lead", NeverSummarises);
         let reporting = std::sync::atomic::AtomicBool::new(false);
 
         let (events, mut heard) = mpsc::unbounded_channel();

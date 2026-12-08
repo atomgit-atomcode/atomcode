@@ -631,8 +631,15 @@ fn ascii_for(ch: char) -> Option<&'static str> {
 /// read as a regression of the new one. On Windows this screen only runs once
 /// the console has agreed to execute escape sequences
 /// ([`crate::surface::console_speaks_ansi`]), and every console that can has
-/// 256 colours — so that is the answer there. Elsewhere an empty `TERM` is
-/// still a terminal that has said nothing about itself, and stays uncoloured.
+/// 256 colours — so that is the answer there.
+///
+/// Elsewhere an empty `TERM` is a terminal that said nothing about itself, but
+/// it is still a terminal: this screen only runs on a tty, and the classic
+/// screen colours any tty without `NO_COLOR`. A browser terminal started
+/// through `login` (gotty on a NAS) is the case — it draws `31`/`90` fine, and
+/// read as "no colour" metadata came out as white as the prose. Sixteen, not
+/// 256: the classic codes are the depth nearly every terminal speaks, and
+/// nothing here vouched for more.
 pub fn colors_for(env: &dyn Fn(&str) -> Option<String>, windows: bool) -> Colors {
     let term = env("TERM").unwrap_or_default();
     if env("NO_COLOR").is_some() || term == "dumb" {
@@ -648,12 +655,8 @@ pub fn colors_for(env: &dyn Fn(&str) -> Option<String>, windows: bool) -> Colors
         || (windows && term == "xterm")
     {
         Colors::Ansi256
-    } else if term.is_empty() {
-        if windows {
-            Colors::Ansi256
-        } else {
-            Colors::None
-        }
+    } else if windows && term.is_empty() {
+        Colors::Ansi256
     } else {
         Colors::Ansi16
     }
@@ -1659,7 +1662,8 @@ mod tests {
     /// A Windows console with nothing set — the session Windows Terminal hosts
     /// when PowerShell was started first and handed over, which arrives without
     /// `WT_SESSION` — is coloured, as the classic screen colours it. Elsewhere
-    /// an empty `TERM` still says nothing, and `NO_COLOR` wins everywhere.
+    /// an empty `TERM` gets the sixteen every tty speaks, and `NO_COLOR` wins
+    /// everywhere.
     #[test]
     fn a_windows_console_that_names_no_terminal_is_still_coloured() {
         let with = |vars: &'static [(&'static str, &'static str)]| {
@@ -1671,7 +1675,7 @@ mod tests {
         };
         let bare = with(&[]);
         assert_eq!(colors_for(&bare, true), Colors::Ansi256);
-        assert_eq!(colors_for(&bare, false), Colors::None);
+        assert_eq!(colors_for(&bare, false), Colors::Ansi16);
 
         let wt = with(&[("WT_SESSION", "abc")]);
         assert_eq!(colors_for(&wt, true), Colors::Ansi256);
@@ -1686,6 +1690,7 @@ mod tests {
 
         let refused = with(&[("NO_COLOR", "1")]);
         assert_eq!(colors_for(&refused, true), Colors::None);
+        assert_eq!(colors_for(&refused, false), Colors::None);
 
         let truecolor = with(&[("COLORTERM", "truecolor")]);
         assert_eq!(colors_for(&truecolor, true), Colors::True);

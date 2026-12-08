@@ -53,7 +53,34 @@ That's it — the command runs on the matching event.
 | Global (user) | `$ATOMCODE_HOME/hooks.json` (default `~/.atomcode/hooks.json`) |
 | Project | `<project>/.hooks.json` |
 
-Both load; project hooks are added to the global ones. Each entry:
+The global file always loads. The project file came with the repository, so it
+loads only after you authorize it, and is then added to the global ones.
+
+### Authorizing a project's commands
+
+```bash
+cd <project>
+atomcode trust            # show what the project wants to run, then ask
+atomcode trust --yes      # authorize without asking, for reviewed automation
+atomcode trust --revoke   # take it back
+```
+
+- Nothing in `.hooks.json` runs before that, in any mode: TUI, `-p`, ACP, daemon.
+  A session that left project hooks out says so when it starts. This includes
+  guard hooks, so authorize the project if you rely on them.
+- The authorization is for this directory and the exact content of the file. An
+  edit, a `git pull` that changes it, or another checkout needs a new one.
+- It covers the file that holds the command, **not the scripts that command
+  calls**. Review those yourself.
+- The same command covers project skills and commands (`.claude/`, `.agents/`,
+  `.atomcode/`): until authorized, their `` !`command` `` snippets are left as text
+  and their `allowed-tools` grant nothing. They can still be read and used.
+  Command syntax written inside a Markdown code example stays literal.
+  A session warns when it skips shell snippets. Skills that only request tool
+  grants use normal tool approval and can be reviewed with `atomcode trust`.
+- A `deny` rule for the shell also holds a skill's snippets, authorized or not.
+
+Each entry:
 
 | Field | Required | Meaning |
 |-------|:--:|---------|

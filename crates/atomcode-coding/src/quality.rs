@@ -14,7 +14,7 @@ use atomcode_harness::seams::{SessionSvc, TurnOutcome};
 use atomcode_kernel::message::Role;
 use atomcode_kernel::session::SessionEvent;
 use atomcode_kernel::tool::{ToolCall, ToolResult};
-use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Listener, Next, Plugin, Waterfall};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -821,8 +821,8 @@ impl Waterfall<AgentRequest> for QualityRow {
 // Unsupported concurrent work is refused before approval; supported calls keep
 // their normal pipeline. Only the shell's typed terminal receipt certifies an exit.
 #[async_trait]
-impl Waterfall<ToolsExecute> for QualityRow {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for QualityRow {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let team_work = exec.call.name == "team"
             && serde_json::from_str::<serde_json::Value>(&exec.call.arguments)
                 .ok()
@@ -834,9 +834,9 @@ impl Waterfall<ToolsExecute> for QualityRow {
                     "task" | "bash_start" | "pwsh_start"
                 ))
         {
-            return ToolResult { call_id: exec.call.id.clone(), content: "Quality currently supports foreground ordinary tasks only. Delegation and background execution require disabling quality while idle.".into(), is_error: true, images: vec![] };
+            return Some(ToolResult { call_id: exec.call.id.clone(), content: "Quality currently supports foreground ordinary tasks only. Delegation and background execution require disabling quality while idle.".into(), is_error: true, images: vec![] });
         }
-        next.run(exec).await
+        None
     }
 }
 
@@ -932,7 +932,7 @@ impl Plugin for QualityPlugin {
             evidence_root: self.evidence_root.clone(),
         });
         let _ = ctx.on_waterfall::<AgentRequest>(row.clone(), true);
-        let _ = ctx.on_waterfall::<ToolsExecute>(row.clone(), true);
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(row.clone(), true);
         let _ = ctx.on_parallel::<TurnFinishing>(row);
         atomcode_harness::plugins::self_knowledge::describes_live(
             ctx,

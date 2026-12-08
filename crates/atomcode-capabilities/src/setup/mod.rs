@@ -47,9 +47,9 @@ use crate::setup::seeds::ensure_seeds_extracted;
 pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
     let started = std::time::Instant::now();
 
-    // 1. Lock — RAII; released on function exit / panic.
-    let project_dir = opts.dirs.project(&opts.project_root);
-    let _lock = lock::SetupLock::acquire(&project_dir, opts.force).map_err(|e| match e {
+    // 1. Guard both lock locations while old and new releases share setup state.
+    let state_dir = opts.dirs.project(&opts.project_root);
+    let _lock = lock::acquire_project_change(&state_dir, opts.force).map_err(|e| match e {
         lock::LockError::Held {
             pid,
             start_time,
@@ -68,7 +68,7 @@ pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
     // 3. Install all embedded seeds (skills + commands + hooks + mcp).
     let cache_dir = ensure_seeds_extracted(opts.dirs.user()).map_err(SetupError::Other)?;
 
-    let mut txn = install::InstalledTxn::new(opts.project_root.clone(), &project_dir)
+    let mut txn = install::InstalledTxn::new(opts.project_root.clone(), &state_dir)
         .map_err(SetupError::Io)?;
     let mut summary = InstalledSummary::default();
 
@@ -102,7 +102,7 @@ pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
             })
             .collect(),
     };
-    if let Err(e) = state::save_setup_state(&project_dir, &state_data) {
+    if let Err(e) = state::save_setup_state(&state_dir, &state_data) {
         tracing::warn!("failed to save setup-state.json: {e}");
     }
 

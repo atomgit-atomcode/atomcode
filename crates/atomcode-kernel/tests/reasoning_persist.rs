@@ -99,7 +99,10 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
     let provider = Arc::new(RecordingProvider::new(vec![
         // Turn 1: ONLY reasoning, NO content body, NO tool calls — the misrouted answer.
         vec![
-            StreamEvent::Reasoning("目录下有 2 个文件：a.png 和 b.png。".into()),
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Reasoning(" 目录下有 2 个文件：a.png ".into()),
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Reasoning(" b.png。".into()),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -136,10 +139,7 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
 
     // (1) LIVE: the answer must reach the driver as body text (TextDelta), not stay hidden
     // in the reasoning channel — otherwise the user sees a blank turn.
-    assert!(
-        live_text.contains("目录下有 2 个文件"),
-        "misrouted reasoning must be surfaced as live body text; got {live_text:?}"
-    );
+    assert_eq!(live_text, "· 目录下有 2 个文件：a.png · b.png。");
 
     // (2) STORED: the promoted answer must be the assistant message's CONTENT (persisted
     // for the next turn's context), and no longer dangling in the reasoning channel.
@@ -150,17 +150,39 @@ async fn reasoning_only_turn_is_promoted_to_the_answer() {
         .find(|m| m.role == Role::Assistant && m.text.contains("目录下有 2 个文件"))
         .expect("the promoted answer must be the stored assistant CONTENT");
     assert!(answer.tool_calls.is_empty());
+    assert_eq!(answer.text, live_text);
     assert_eq!(
         answer.reasoning, None,
         "after promotion the answer is content, not reasoning"
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
     let provider = Arc::new(RecordingProvider::new(vec![
         vec![
             StreamEvent::Reasoning("(no reasoning detected)</｜｜DSML｜｜parameter>".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("·\n(no reasoning ".into()),
+            StreamEvent::Reasoning("recorded)".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Reasoning("·".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("· ·".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("(no reasoning detected)".into()),
+            StreamEvent::Reasoning("</par".into()),
+            StreamEvent::Reasoning("ameter>· ".into()),
+            StreamEvent::Reasoning("·".into()),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -204,12 +226,12 @@ async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
         "the retry's real answer must be shown; got {live_text:?}"
     );
     assert!(
-        !live_reasoning.contains("no reasoning detected") && !live_reasoning.contains("DSML"),
+        live_reasoning.is_empty(),
         "legacy reasoning filler must not leak through the live reasoning channel; got {live_reasoning:?}"
     );
     let calls = calls.lock().unwrap().len();
     assert_eq!(
-        calls, 2,
+        calls, 6,
         "filler-only response should be treated like empty and retried"
     );
 }
@@ -217,9 +239,9 @@ async fn legacy_reasoning_filler_only_turn_is_retried_not_promoted() {
 #[tokio::test]
 async fn reasoning_only_parameter_xml_is_promoted_without_tag_loss() {
     let provider = Arc::new(RecordingProvider::new(vec![vec![
-        StreamEvent::Reasoning(
-            r#"Use <parameter name="path">src/main.rs</parameter> in the request."#.into(),
-        ),
+        StreamEvent::Reasoning(r#"Use <parameter name="path">"#.into()),
+        StreamEvent::Reasoning("·</parameter>".into()),
+        StreamEvent::Reasoning(" in the request.".into()),
         StreamEvent::Done { truncated: false },
     ]]));
 
@@ -247,7 +269,129 @@ async fn reasoning_only_parameter_xml_is_promoted_without_tag_loss() {
     let _ = h.task.await;
 
     assert!(
-        live_text.contains(r#"<parameter name="path">src/main.rs</parameter>"#),
+        live_text.contains(r#"<parameter name="path">·</parameter>"#),
         "real parameter XML in a promoted reasoning-only answer must be preserved; got {live_text:?}"
     );
+}
+
+#[tokio::test]
+async fn pending_reasoning_is_delivered_before_the_answer() {
+    let provider = Arc::new(RecordingProvider::new(vec![
+        vec![
+            StreamEvent::Reasoning("(no reasoning detected)".into()),
+            StreamEvent::Reasoning("</PAR".into()),
+            StreamEvent::Reasoning("AMETER>\n".into()),
+            StreamEvent::Reasoning(" real · reasoning ".into()),
+            StreamEvent::Reasoning("continues".into()),
+            StreamEvent::TextDelta("answer".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::Reasoning("no".into()),
+            StreamEvent::TextDelta("second answer".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let calls = provider.calls();
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[]))
+        .build()
+        .spawn();
+
+    for (prompt, expected_reasoning, expected_answer) in [
+        ("first", "real · reasoning continues", "answer"),
+        ("second", "no", "second answer"),
+    ] {
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: prompt.into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut reasoning = String::new();
+        let mut answer = String::new();
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::Reasoning(delta) => {
+                    assert!(answer.is_empty(), "reasoning must precede the answer");
+                    reasoning.push_str(&delta);
+                }
+                AgentEvent::TextDelta(delta) => answer.push_str(&delta),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, expected_reasoning);
+        assert_eq!(answer, expected_answer);
+    }
+    drive(&mut handle, "inspect history").await;
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    handle.task.await.unwrap();
+
+    let calls = calls.lock().unwrap();
+    let history = &calls[2].0;
+    let reasoning_for = |answer| {
+        history
+            .iter()
+            .find(|message| message.role == Role::Assistant && message.text == answer)
+            .and_then(|message| message.reasoning.as_deref())
+    };
+    assert_eq!(reasoning_for("answer"), Some("real · reasoning continues"));
+    assert_eq!(reasoning_for("second answer"), Some("no"));
+}
+
+#[tokio::test]
+async fn cancelling_a_stream_delivers_buffered_real_reasoning_before_cancelled() {
+    use atomcode_kernel::hook::LifecycleHooks;
+    use tokio_util::sync::CancellationToken;
+
+    struct CancelOnReasoning(CancellationToken);
+
+    #[async_trait::async_trait]
+    impl LifecycleHooks for CancelOnReasoning {
+        async fn on_reasoning_delta(&self, _: &mut String) {
+            self.0.cancel();
+        }
+    }
+
+    let cancel = CancellationToken::new();
+    let provider = Arc::new(RecordingProvider::new(vec![vec![
+        StreamEvent::Reasoning("no".into()),
+        StreamEvent::TextDelta("must not be reached".into()),
+    ]]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(ToolRegistry::new().mount(&[]))
+        .hooks(Arc::new(CancelOnReasoning(cancel.clone())))
+        .cancel_token(cancel)
+        .build()
+        .spawn();
+    handle
+        .commands
+        .send(AgentCommand::SendMessage {
+            text: "start".into(),
+            images: vec![],
+        })
+        .unwrap();
+    let mut reasoning = String::new();
+    while let Some(event) = handle.events.recv().await {
+        match event {
+            AgentEvent::Reasoning(delta) => reasoning.push_str(&delta),
+            AgentEvent::Cancelled => assert_eq!(reasoning, "no"),
+            AgentEvent::TextDelta(text) => panic!("unexpected text: {text}"),
+            AgentEvent::TurnComplete { reason, .. } => {
+                assert_eq!(reason, atomcode_kernel::event::StopReason::Cancelled);
+                break;
+            }
+            _ => {}
+        }
+    }
+    handle.commands.send(AgentCommand::Shutdown).unwrap();
+    handle.task.await.unwrap();
 }

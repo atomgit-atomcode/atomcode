@@ -55,6 +55,15 @@ pub struct LiveBinding {
     pub provider_fingerprint: String,
 }
 
+impl LiveBinding {
+    /// A browser may retain a receipt across daemon restarts. The numeric
+    /// binding counter starts at one again in the replacement process.
+    pub fn receipt_id(&self) -> String {
+        static INSTANCE: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+        format!("{}:{}", INSTANCE.get_or_init(uuid::Uuid::new_v4), self.id)
+    }
+}
+
 /// One MCP server of the live runtime, as [`LiveViewHub::mcp_servers`] reports it.
 #[derive(Clone, Debug)]
 pub struct LiveMcpServer {
@@ -69,6 +78,8 @@ pub enum LiveViewEvent {
     InputAccepted {
         input: UserInput,
         client_input_id: Option<String>,
+        /// The turn opened by this input. Steers keep their own input identity.
+        turn_id: Option<u64>,
     },
     /// Browser-facing correlation for a kernel steer acknowledgement. The raw
     /// runtime event is still published for embedded drivers such as the TUI;
@@ -347,14 +358,10 @@ impl Default for LiveViewHub {
     }
 }
 
-// A normal turn boundary retires transient waits, but not unanswered
-// questions whose tool already continued. Runtime replacement still clears all.
-fn retain_goal_questions(state: &mut HubState) {
+// Session approvals and continued questions can span foreground turns.
+fn retain_session_requests(state: &mut HubState) {
     state.pending_requests.retain(|_, request| {
-        atomcode_capabilities::tools::request_user_input::is_continued_question(
-            &request.kind,
-            &request.payload,
-        )
+        atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload)
     });
     state.replay.retain(|observation| {
         matches!(&observation.event,
@@ -963,7 +970,7 @@ impl LiveViewHub {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         Self::dispatch_locked(&state, DriverCommand::Submit(input.clone()))?;
         if !state.turn_active {
-            retain_goal_questions(&mut state);
+            retain_session_requests(&mut state);
             state.pending_web_steers.clear();
         }
         state.turn_active = true;
@@ -972,6 +979,7 @@ impl LiveViewHub {
             LiveViewEvent::InputAccepted {
                 input,
                 client_input_id: None,
+                turn_id: None,
             },
             true,
         );
@@ -1074,7 +1082,7 @@ impl LiveViewHub {
             });
         }
         if matches!(receipt, SubmitReceipt::Started { .. }) {
-            retain_goal_questions(&mut state);
+            retain_session_requests(&mut state);
             if correlation_registered {
                 remove_pending_web_steer_locked(&mut state, client_input_id.as_deref());
             }
@@ -1093,6 +1101,10 @@ impl LiveViewHub {
                 LiveViewEvent::InputAccepted {
                     input: echo_input,
                     client_input_id,
+                    turn_id: match &receipt {
+                        SubmitReceipt::Started { turn_id, .. } => Some(*turn_id),
+                        _ => None,
+                    },
                 },
                 true,
             );
@@ -1117,12 +1129,13 @@ impl LiveViewHub {
             state.pending_web_steers.clear();
         }
         state.turn_active = true;
-        retain_goal_questions(&mut state);
+        retain_session_requests(&mut state);
         self.publish_view_locked(
             &mut state,
             LiveViewEvent::InputAccepted {
                 input,
                 client_input_id: None,
+                turn_id: None,
             },
             true,
         );
@@ -1667,15 +1680,58 @@ impl LiveViewHub {
         Self::dispatch_locked(&state, DriverCommand::Cancel)
     }
 
-    pub async fn cancel_confirmed(&self) -> Result<(), HubError> {
+    pub async fn stoppable_turn(
+        &self,
+        session: &str,
+    ) -> Result<Option<(LiveBinding, u64)>, HubError> {
+        let (binding, handle) = self.bound_handle()?;
+        if binding.session_id != session {
+            return Err(HubError::StaleBinding);
+        }
+        let turn = handle
+            .stoppable_turn(binding.generation)
+            .await
+            .map_err(|e| HubError::RuntimeRejected(e.to_string()))?;
+        self.bound_handle_for(&binding)?;
+        Ok(turn.map(|turn| (binding, turn)))
+    }
+
+    pub async fn cancel_turn(
+        &self,
+        session: &str,
+        binding_id: &str,
+        generation: u64,
+        turn: u64,
+    ) -> Result<(), HubError> {
+        let (binding, handle) = self.bound_handle()?;
+        if binding.session_id != session
+            || binding.receipt_id() != binding_id
+            || binding.generation != generation
         {
+            return Err(HubError::StaleBinding);
+        }
+        handle
+            .cancel_turn(generation, turn)
+            .await
+            .map_err(|e| HubError::RuntimeRejected(e.to_string()))
+    }
+
+    pub async fn cancel_confirmed(&self, session: Option<&str>) -> Result<(), HubError> {
+        let binding = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if !state.turn_active {
                 return Err(HubError::NoActiveTurn);
             }
-        }
-        self.bound_handle()?
-            .1
+            if let Some(error) = &state.snapshot_error {
+                return Err(HubError::SnapshotUnavailable(error.clone()));
+            }
+            let binding = &state.binding.as_ref().ok_or(HubError::Unbound)?.identity;
+            if session.is_some_and(|session| session != binding.session_id) {
+                return Err(HubError::StaleBinding);
+            }
+            binding.clone()
+        };
+        self.bound_handle_for(&binding)?
             .cancel()
             .await
             .map_err(|error| HubError::RuntimeRejected(error.to_string()))
@@ -1834,10 +1890,8 @@ impl LiveViewHub {
                 replay = true;
             }
             CodingRuntimeEvent::Request(request) => {
-                if !atomcode_capabilities::tools::request_user_input::is_continued_question(
-                    &request.kind,
-                    &request.payload,
-                ) {
+                if !atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload)
+                {
                     state.turn_active = true;
                 }
                 state.pending_requests.insert(
@@ -1887,7 +1941,7 @@ impl LiveViewHub {
                 };
                 state.snapshot = Some(snapshot.clone());
                 state.snapshot_error = None;
-                retain_goal_questions(&mut state);
+                retain_session_requests(&mut state);
                 state.replay.extend(terminal_intervention);
                 state.pending_web_steers.clear();
                 state.turn_active = false;
@@ -2160,6 +2214,20 @@ impl LiveViewHub {
             .map_err(|e| HubError::RuntimeRejected(e.to_string()))?;
         self.bound_handle_for(&binding)?;
         Ok(context.persona)
+    }
+
+    pub(crate) fn plugin_command_target(
+        &self,
+        session: &str,
+    ) -> Result<(atomcode_coding::RuntimeGeneration, CodingRuntimeHandle), HubError> {
+        let (binding, handle) = self.bound_handle()?;
+        if binding.session_id != session {
+            return Err(HubError::StaleBinding);
+        }
+        Ok((
+            atomcode_coding::RuntimeGeneration(binding.generation),
+            handle,
+        ))
     }
 
     pub async fn task_specs(
@@ -2958,7 +3026,25 @@ mod tests {
         }
         assert_eq!(reading.entered(), 1, "the picture is being read");
 
-        hub.cancel_confirmed().await.expect("the stop is taken");
+        let binding = &watch.binding;
+        let previous_process = format!("{}:{}", uuid::Uuid::nil(), binding.id);
+        for (session, binding_id) in [
+            ("session-1", previous_process),
+            ("another-session", binding.receipt_id()),
+        ] {
+            assert!(matches!(
+                hub.cancel_turn(session, &binding_id, binding.generation, 1)
+                    .await,
+                Err(HubError::StaleBinding)
+            ));
+        }
+        assert!(matches!(
+            hub.cancel_confirmed(Some("another-session")).await,
+            Err(HubError::StaleBinding)
+        ));
+        hub.cancel_confirmed(Some("session-1"))
+            .await
+            .expect("the stop is taken");
         let receipt = submitting
             .await
             .expect("the submit task")
@@ -3153,9 +3239,27 @@ mod tests {
         );
 
         let input = UserInput::from("only for B");
-        hub.submit_confirmed_with_echo_for(&view.binding, input.clone(), input, None)
+        let receipt = hub
+            .submit_confirmed_with_echo_for(
+                &view.binding,
+                input.clone(),
+                input,
+                Some("B-send".into()),
+            )
             .await
             .unwrap();
+        let atomcode_coding::SubmitReceipt::Started { turn_id, .. } = receipt else {
+            panic!("the idle session must start a turn: {receipt:?}");
+        };
+        assert!(
+            std::iter::from_fn(|| view.receiver.try_recv().ok()).any(|observation| {
+                matches!(observation.event, LiveViewEvent::InputAccepted {
+                client_input_id: Some(id),
+                turn_id: Some(echoed),
+                ..
+            } if id == "B-send" && echoed == turn_id)
+            })
+        );
         assert!(matches!(runtime.commands.recv().await,
             Some(atomcode_kernel::event::AgentCommand::SendMessage { text, .. }) if text == "only for B"));
         runtime.handle.shutdown().await.unwrap();

@@ -2799,7 +2799,7 @@ fn render_hooks_json_section() -> String {
     out.push_str("\n# Lifecycle hooks — configure in separate JSON files:\n");
     let home = crate::distribution::HOME_DIR_NAME;
     out.push_str(&format!("#   ~/{home}/hooks.json       (global hooks)\n"));
-    out.push_str("#   <project>/.hooks.json         (project hooks — loaded as well; both files' hooks run)\n");
+    out.push_str("#   <project>/.hooks.json         (project hooks — loaded too, once authorized with `atomcode trust`)\n");
     out.push_str("#\n");
     out.push_str("# Example hooks.json:\n");
     out.push_str("#   {\n");

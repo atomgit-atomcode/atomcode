@@ -472,6 +472,42 @@ async fn scoped_app() -> App {
     app
 }
 
+// Removing a wrapping policy from a before-gate affects only later dispatches.
+struct RemoveWrapper(std::sync::Mutex<Option<atomcode_plexus::Disposable>>);
+
+#[async_trait]
+impl atomcode_plexus::BeforeWaterfall<Scoped> for RemoveWrapper {
+    async fn before(&self, req: &mut Request) -> Option<String> {
+        if let Some(wrapper) = self.0.lock().unwrap().take() {
+            wrapper.dispose();
+        }
+        req.tags.push("checked".into());
+        None
+    }
+}
+
+#[tokio::test]
+async fn result_wrappers_are_bound_to_the_running_dispatch() {
+    let app = scoped_app().await;
+    let ctx = app.context();
+    let wrapper = ctx.on_waterfall::<Scoped>(Arc::new(Tag("policy")), false);
+    let _gate = ctx.on_before_waterfall::<Scoped>(
+        Arc::new(RemoveWrapper(std::sync::Mutex::new(Some(wrapper)))),
+        true,
+    );
+    for (has_wrapper, expected) in [(true, "policy(output)"), (false, "output")] {
+        let mut req = request();
+        let result = ctx
+            .waterfall_with_result_wrappers::<Scoped, _>(&mut req, |args, wraps| {
+                assert_eq!(wraps, has_wrapper);
+                assert_eq!(args.tags, ["checked"]);
+                Box::pin(async { "output".into() })
+            })
+            .await;
+        assert_eq!(result, expected);
+    }
+}
+
 async fn dispatch(ctx: &Context) -> String {
     let mut req = request();
     ctx.waterfall::<Scoped, _>(&mut req, |_| Box::pin(async { "core".to_string() }))

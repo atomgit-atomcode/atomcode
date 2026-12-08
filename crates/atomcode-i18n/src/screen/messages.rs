@@ -1791,6 +1791,17 @@ pub enum Msg<'a> {
     PluginHooksIncompatible {
         id: &'a str,
     },
+    DshUserScope,
+    DshUpdateWithVersion,
+    DshTrustAction,
+    DshUntrustAction,
+    DshTrustAbout,
+    DshUntrustAbout,
+    DshTrusted,
+    DshUntrusted,
+    DshBrowserInWebUi,
+    DshRuntimeMissing,
+    DshUnavailable,
     PluginActionTrust,
     PluginActionUntrust,
     PluginActionTrustAbout,
@@ -2626,6 +2637,7 @@ pub enum Msg<'a> {
         model: &'a str,
     },
     RuntimeBusy,
+    RuntimeCancellationPending,
     /// `/effort <level>` with a level this model does not take; `levels` are
     /// the ones it does.
     EffortNotForThisModel {

@@ -1,19 +1,19 @@
 //! `SessionContextHook` — injects the per-session "context block" (environment + project
-//! instructions + git snapshot) as ONE leading `Role::System` message at session start,
+//! instructions + VCS snapshot) as ONE leading `Role::System` message at session start,
 //! replacing the former core runtime-injected prompt sections.
 //!
 //! Cache-safe: the block is read ONCE at session start and frozen — a SNAPSHOT of where
-//! the session began, not a live view (the git section says so explicitly). The wire
+//! the session began, not a live view (the VCS section says so explicitly). The wire
 //! adapter then coalesces persona + this block + memory into a single system message
 //! (commit `3956f9fc`), so a model never sees more than one system message.
 //!
 //! Identified by [`CONTEXT_HEADER`] so `--resume` can locate it; lands after the
 //! leading-system run (persona). On resume env + project instructions are re-rendered (edits to
-//! AGENTS.md apply, the shell label refreshes), but the saved GIT section is FROZEN — its bytes
+//! AGENTS.md apply, the shell label refreshes), but the saved VCS section is frozen — its bytes
 //! drift on every commit and rewriting them would invalidate prefix caching for the whole
 //! resumed conversation on its first turn. When env/instructions are unchanged the re-rendered
-//! block is byte-identical, so the cache still holds. A full fresh block is inserted only when a
-//! legacy session carries none. `/cd` is a NEW SESSION (the driver re-prepares in the new dir),
+//! block stays byte-identical while the VCS stays the same. A legacy session without a context
+//! block gets a fresh one. `/cd` is a NEW SESSION (the driver re-prepares in the new dir),
 //! so `session_start` runs fresh there.
 
 use crate::instructions::{load_instructions, LoadedInstructions};
@@ -33,8 +33,10 @@ const GIT_SECTION_SEP: &str = "\n\n=== GIT STATUS";
 /// The sentence the git section ends with — where a saved section stops when the
 /// block sits inside a larger prompt. Must match the tail of `git_snapshot`.
 const GIT_SECTION_END: &str = "run `git status` for live state.)";
+const JJ_SECTION_SEP: &str = "\n\n=== JUJUTSU WORKSPACE";
+const JJ_SECTION_END: &str = "\nUse `jj status` and `jj diff` to check live state.";
 
-/// Injects environment + project-instructions + git-status context at session start.
+/// Injects environment, project instructions and VCS context at session start.
 pub struct SessionContextHook {
     working_dir: PathBuf,
     /// The user tree (`~/.atomcode`) — the GLOBAL instructions tier's base.
@@ -100,53 +102,89 @@ impl SessionContextHook {
 
     /// A fresh, bounded observation for one user input. This deliberately does
     /// not use the cached worktree discovery or alter a resumed system prefix.
-    pub async fn task_worktree_status(&self) -> crate::worktree_status::WorktreeStatus {
-        crate::worktree_status::inspect(&self.working_dir).await
+    pub async fn task_worktree_status(&self) -> Option<crate::worktree_status::WorktreeStatus> {
+        // Jujutsu guidance lives in the session snapshot. Sampling live jj
+        // status here would snapshot the working copy on every input.
+        if self.jujutsu_workspace().is_some() {
+            return None;
+        }
+        Some(crate::worktree_status::inspect(&self.working_dir).await)
     }
 
-    /// The context block for a session, as a host that holds the prompt itself
-    /// (rather than a conversation this hook inserts into) needs it.
-    ///
-    /// `stored` is text a continued session was saved with — a leading system
-    /// message, or a whole rendered system prompt with this block somewhere in
-    /// it. When it carries a block with a git section, that section is kept
-    /// verbatim and the rest re-rendered: the same freeze [`LifecycleHooks::session_start`]
-    /// applies on resume, for the same prefix-cache reason. Otherwise the block
-    /// is rendered fresh.
+    /// Re-render environment and instructions on resume, keeping the recorded
+    /// VCS snapshot in the cached prefix when the VCS has not changed.
     pub fn block(&self, stored: Option<&str>) -> String {
-        let Some(saved) = stored.and_then(|text| text.find(CONTEXT_HEADER).map(|at| &text[at..]))
-        else {
-            return self.render();
+        let jj = self.jujutsu_workspace();
+        let saved = stored.and_then(|text| text.find(CONTEXT_HEADER).map(|at| &text[at..]));
+        let (separator, end) = if jj.is_some() {
+            (JJ_SECTION_SEP, JJ_SECTION_END)
+        } else {
+            (GIT_SECTION_SEP, GIT_SECTION_END)
         };
-        match saved.find(GIT_SECTION_SEP) {
-            Some(sep) => {
-                let git = &saved[sep + 2..];
-                // Inside a whole system prompt the block is followed by other
-                // fragments; the git section ends at its own closing sentence.
-                let git = match git.find(GIT_SECTION_END) {
-                    Some(end) => &git[..end + GIT_SECTION_END.len()],
-                    None => git,
-                };
-                format!("{}\n\n{}", self.render_base(), git)
+        let restored = saved.and_then(|text| {
+            let complete = text
+                .split(separator)
+                .skip(1)
+                .find_map(|section| section.find(end).map(|at| &section[..at + end.len()]));
+            // Older standalone Git blocks can omit the closing sentence.
+            let legacy = || {
+                if jj.is_none() && stored.is_some_and(|prompt| prompt.starts_with(CONTEXT_HEADER)) {
+                    return text.split_once(separator).map(|(_, tail)| tail);
+                }
+                None
+            };
+            let section = complete.or_else(legacy)?;
+            Some(format!("{}{section}", &separator[2..]))
+        });
+        let snapshot = restored.or_else(|| match jj {
+            // Older sessions can carry a Git section or no VCS section at all.
+            // Pay the prefix-cache miss once to switch them to jj guidance.
+            Some(workspace) => Some(self.jujutsu_snapshot(&workspace)),
+            // Preserve the prefix for existing sessions that started outside Git.
+            None if saved.is_some_and(|text| !text.contains(JJ_SECTION_SEP)) => None,
+            None => self.git_snapshot(),
+        });
+        let base = self.render_base();
+        match snapshot {
+            Some(snapshot) => format!("{base}\n\n{snapshot}"),
+            None => base,
+        }
+    }
+
+    fn jujutsu_workspace(&self) -> Option<crate::workspace_vcs::JujutsuWorkspace> {
+        crate::workspace_vcs::JujutsuWorkspace::discover(&self.working_dir)
+    }
+
+    fn jujutsu_snapshot(&self, workspace: &crate::workspace_vcs::JujutsuWorkspace) -> String {
+        let kind = if workspace.colocated {
+            "Jujutsu (jj) with colocated Git. Use jj for working-copy changes and bookmarks."
+        } else {
+            "Jujutsu (jj). Use jj for working-copy changes and bookmarks."
+        };
+        let mut out = format!(
+            "=== JUJUTSU WORKSPACE (snapshot at session start, not live) ===\n{kind}\nWorkspace root: {}",
+            crate::pathnorm::to_display(&workspace.root)
+        );
+        match workspace.recorded_change() {
+            Some(change) => {
+                out.push_str(&format!(
+                    "\nRecorded working-copy change (@): {}",
+                    change.id
+                ));
+                if !change.bookmarks.is_empty() {
+                    out.push_str(&format!(
+                        "\nLocal bookmarks on @: {}",
+                        change.bookmarks.join(", ")
+                    ));
+                }
             }
-            None => self.render_base(),
+            None => out.push_str("\nRecorded change and bookmarks unavailable."),
         }
+        out.push_str("\nThe current file status was not sampled.");
+        out.push_str(JJ_SECTION_END);
+        out
     }
 
-    /// Render the full context block. Always non-empty (the env sub-section is
-    /// unconditional), so the session always carries a context message.
-    fn render(&self) -> String {
-        match self.git_snapshot() {
-            Some(git) => format!("{}\n\n{}", self.render_base(), git),
-            None => self.render_base(),
-        }
-    }
-
-    /// The NON-git portion — header + env + project instructions. Split from the git snapshot
-    /// because on resume we RE-RENDER this (the user may have edited AGENTS.md, or the shell
-    /// changed) while KEEPING the saved git section: git bytes drift on every commit and would
-    /// otherwise break the cached prefix (see `session_start`). `GIT_SECTION_SEP` assumes this
-    /// base carries no `=== GIT STATUS` marker of its own.
     fn render_base(&self) -> String {
         let mut out = vec![CONTEXT_HEADER.to_string(), self.env_block()];
         let instr = self.instruction_text();
@@ -275,23 +313,11 @@ impl LifecycleHooks for SessionContextHook {
                 .iter()
                 .take_while(|m| m.role == Role::System)
                 .count();
-            convo.messages.insert(at, Message::system(self.render()));
+            convo.messages.insert(at, Message::system(self.block(None)));
             return;
         }
-        // RESUME (same project): re-render env + project instructions (the user may have edited
-        // AGENTS.md, or the shell changed), but FREEZE the saved git section.
-        //
-        // The block lives in the leading, cached prefix (it coalesces into the persona system
-        // message on the wire). The one part that drifts on nearly every resume is the git
-        // section — a new HEAD after a commit, `git status` after edits — and rewriting it
-        // changes the prefix, invalidating the gateway's prefix cache for the WHOLE resumed
-        // conversation on its first turn (observed: HEAD `fcf0b5b6` → `dd526cb4` across a resume
-        // forcing a full re-prefill). Git is a session-start snapshot by design — its header
-        // says "run `git status` for live state" — so freezing it is the intended contract.
-        // Env/instructions, by contrast, are stable-or-rarely-edited and SHOULD apply on resume:
-        // when they are unchanged the re-rendered base is byte-identical and the cache still
-        // holds; when a rule genuinely changed, a one-turn re-prefill is the correct cost.
-        //
+        // Refresh environment and instructions. Keeping the session-start VCS
+        // snapshot stable preserves the cached prompt prefix on continuation.
         // Detection is scoped to the leading system run (where the block lives and is inserted)
         // so a stray later message echoing the header can't suppress insertion.
         let leading = convo
@@ -305,19 +331,13 @@ impl LifecycleHooks for SessionContextHook {
         {
             Some(i) => {
                 let saved = &convo.messages[i].text;
-                let refreshed = match saved.rfind(GIT_SECTION_SEP) {
-                    // Splice the frozen git bytes (marker → end) onto a freshly rendered base.
-                    // `+ 2` skips the "\n\n" the separator carries so the join isn't doubled.
-                    Some(sep) => format!("{}\n\n{}", self.render_base(), &saved[sep + 2..]),
-                    // Saved block carried no git section (not a repo at save time) — just refresh.
-                    None => self.render_base(),
-                };
+                let refreshed = self.block(Some(saved));
                 convo.messages[i] = Message::system(refreshed);
             }
             // Legacy/pre-upgrade session that never carried the block — insert a full fresh one.
             None => convo
                 .messages
-                .insert(leading, Message::system(self.render())),
+                .insert(leading, Message::system(self.block(None))),
         }
     }
 }
@@ -479,6 +499,25 @@ mod tests {
         assert!(!hook.block(None).contains("=== GIT STATUS"));
     }
 
+    #[tokio::test]
+    async fn colocated_jj_replaces_saved_git_and_freezes_its_own_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".jj/repo")).unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let hook = SessionContextHook::new(dir.path(), dir.path().join("nohome"));
+        let saved =
+            format!("{CONTEXT_HEADER}{GIT_SECTION_SEP}\nBranch: old-branch\n{GIT_SECTION_END}");
+
+        let block = hook.block(Some(&saved));
+        assert!(block.contains("Jujutsu (jj) with colocated Git"));
+        assert!(block.contains(JJ_SECTION_END));
+        assert!(!block.contains("old-branch"));
+        let saved_prompt =
+            format!("Persona\n\n{block}\n\nMEMORY{JJ_SECTION_SEP}\nQuoted status{JJ_SECTION_END}");
+        assert_eq!(hook.block(Some(&saved_prompt)), block);
+        assert!(hook.task_worktree_status().await.is_none());
+    }
+
     #[test]
     fn a_block_inside_a_saved_prompt_keeps_its_git_section_and_nothing_after_it() {
         let d = tempfile::tempdir().unwrap();
@@ -510,8 +549,7 @@ mod tests {
         );
 
         // Nothing saved, or a saved prompt with no block: fresh.
-        assert_eq!(hook.block(None), hook.render());
-        assert_eq!(hook.block(Some("You are AtomCode")), hook.render());
+        assert_eq!(hook.block(Some("You are AtomCode")), hook.block(None));
     }
 
     #[test]
@@ -578,7 +616,7 @@ mod tests {
         let bare = tempfile::tempdir().unwrap();
         let h1 = SessionContextHook::new(bare.path(), bare.path().join("nohome"));
         assert!(
-            !h1.render().contains("GIT STATUS"),
+            !h1.block(None).contains("GIT STATUS"),
             "no git section outside a repo"
         );
 
@@ -587,7 +625,7 @@ mod tests {
         git_init(repo.path());
         let h2 = SessionContextHook::new(repo.path(), repo.path().join("nohome"));
         assert!(
-            h2.render().contains("=== GIT STATUS"),
+            h2.block(None).contains("=== GIT STATUS"),
             "git section inside a repo"
         );
     }
@@ -597,8 +635,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("AGENTS.md"), "project rule X").unwrap();
         let hook = SessionContextHook::new(d.path(), d.path().join("nohome"));
-        assert!(hook.render().contains("PROJECT INSTRUCTIONS"));
-        assert!(hook.render().contains("project rule X"));
+        assert!(hook.block(None).contains("PROJECT INSTRUCTIONS"));
+        assert!(hook.block(None).contains("project rule X"));
     }
 
     fn git_commit(dir: &std::path::Path, msg: &str) {
@@ -655,8 +693,8 @@ mod tests {
         std::fs::write(repo.path().join("a.txt"), "1").unwrap();
         git_commit(repo.path(), "first");
         let hook = SessionContextHook::new(repo.path(), repo.path().join("nohome"));
-        let saved = hook.render(); // captures HEAD #1
-                                   // HEAD moves after the save.
+        let saved = hook.block(None); // captures HEAD #1
+                                      // HEAD moves after the save.
         std::fs::write(repo.path().join("b.txt"), "2").unwrap();
         git_commit(repo.path(), "second");
         let mut convo = Conversation::new();

@@ -29,7 +29,7 @@ use atomcode_capabilities::session::{
     SnapshotHook, StorageOwner,
 };
 use atomcode_capabilities::skills::{
-    register_skill_tools, standard_skill_dirs, SkillRegistry, SkillRoots,
+    register_skill_tools, standard_skill_dirs, SkillRegistry, SkillRoots, SkillTrust,
 };
 use atomcode_capabilities::tools::{
     register_coding_tools_with_vision, ApprovalMiddleware, WebFetchTool, WebSearchTool,
@@ -788,6 +788,28 @@ pub struct CodingParts {
     rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
 }
 
+/// What a project brought that will not run until the person authorizes it.
+/// Said rather than left out: a guard hook that silently stopped guarding
+/// looks exactly like one that passed.
+fn project_code_warning(hooks: usize, skills_with_shell: usize) -> Option<String> {
+    let mut what = Vec::new();
+    if hooks > 0 {
+        what.push(format!("{hooks} hook(s) in .hooks.json"));
+    }
+    if skills_with_shell > 0 {
+        what.push(format!(
+            "the shell snippets of {skills_with_shell} project skill(s) or command(s)"
+        ));
+    }
+    (!what.is_empty()).then(|| {
+        format!(
+            "[trust] Not authorized, so not active: {}. Review and authorize them with \
+             `atomcode trust` in this directory, then start a new session.",
+            what.join("; ")
+        )
+    })
+}
+
 /// Phase 1 — gather + connect everything the agent needs (async: MCP connect,
 /// snapshot load, skill-dir scans). Errors only on a broken EXPLICIT persistent
 /// session request whose native aggregate is invalid; everything optional degrades
@@ -1068,7 +1090,19 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // `<namespace>:<skill-name>`, matching the slash-menu's core registry
     // convention. Empty when the driver saw no installed plugins (the L1
     // capabilities crate cannot reach the core plugin loader by design).
-    let skills = SkillRegistry::load_with_explicit(&skill_dirs, &explicit_skill_dirs);
+    // What came with the project may be read; it acts only once authorized. With
+    // no home directory the product's own tree stands in: "." would name the
+    // project's skill directories as the person's.
+    let home = dirs::home_dir();
+    let skills = SkillRegistry::load_trusting(
+        &skill_dirs,
+        &explicit_skill_dirs,
+        SkillTrust::project(SkillRoots {
+            home: home.as_deref().unwrap_or_else(|| cfg.dirs.user()),
+            project: &cfg.working_dir,
+            dirs: &cfg.dirs,
+        }),
+    );
     // Our own trees rank first in the catalog, whatever they are named — the
     // host handed them in, so this is the one place that knows. Set whether or
     // not the driver named its own dirs: a skill under our tree is ours either
@@ -1087,6 +1121,16 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // leading system message by SkillCatalogHook below (without it the model never
     // learns which skills exist — only the use_skill/list_skills tools were mounted).
     startup_warnings.extend(skills.take_new_warnings());
+    // Without tool grants, a skill's tool calls follow the usual approval flow.
+    // Reserve startup warnings for hooks and snippets that actually stop running.
+    startup_warnings.extend(project_code_warning(
+        cc_hooks.withheld_project_hooks(),
+        skills
+            .withheld()
+            .iter()
+            .filter(|skill| !skill.shell_snippets().is_empty())
+            .count(),
+    ));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {
         registry: Arc::clone(&skills),
@@ -3829,13 +3873,78 @@ mod tests {
             proj.path(),
             crate::config::product_dirs_from_env(),
         );
-        let parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        // Not authorized → not wired, and said.
+        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(
+            parts.cc_external_hooks.is_none(),
+            "an unauthorized project .hooks.json must not be wired"
+        );
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(warnings.contains("atomcode trust"), "{warnings}");
+
+        let hooks = proj.path().join(".hooks.json");
+        let hash = atomcode_capabilities::project_trust::digest(&std::fs::read(&hooks).unwrap());
+        atomcode_capabilities::project_trust::grant(home.path(), proj.path(), &[(hooks, hash)])
+            .unwrap();
+        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(!parts
+            .take_startup_warnings()
+            .join("\n")
+            .contains("atomcode trust"));
         assert!(
             parts.cc_external_hooks.is_some(),
             "project .hooks.json ⇒ wired"
         );
         // One instance serves both seams: the `cc-hooks-host` row mounts it as a
         // lifecycle hook and as tool middleware.
+    }
+
+    #[tokio::test]
+    async fn prepare_warns_for_withheld_skill_shell_but_not_tool_grants_or_examples() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = CodingAgentConfig::new(
+            "k",
+            "http://localhost",
+            "m",
+            project.path(),
+            atomcode_capabilities::ProductDirs::new(home.path().to_path_buf(), ".test-product"),
+        );
+        let skills = project.path().join(".agents/skills");
+        let write_skill = |name: &str, frontmatter: &str, body: &str| {
+            let dir = skills.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test skill\n{frontmatter}---\n{body}\n"),
+            )
+            .unwrap();
+        };
+        let prepare_skills = || {
+            prepare(
+                &cfg,
+                PrepareOptions {
+                    skill_dirs: Some(vec![skills.clone()]),
+                    ..io_free_opts()
+                },
+            )
+        };
+        write_skill("examples", "", "Use `//!` or `#!`.");
+        write_skill("grants", "allowed-tools: Read\n", "Read the file.");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(!warnings.contains("[trust]"), "{warnings}");
+        let withheld = parts.skill_registry().unwrap().registry.withheld();
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(withheld[0].name, "grants");
+
+        write_skill("dynamic", "", "Output: !`echo actual`");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(
+            warnings.contains("shell snippets of 1 project skill"),
+            "{warnings}"
+        );
     }
 
     /// A canned provider that reports usage then ends — enough for a telemetry

@@ -181,6 +181,11 @@ fn origin_label(origin: &InjectionOrigin) -> String {
         InjectionOrigin::Peer { .. } => t(Msg::InjectedFromLead).into_owned(),
         InjectionOrigin::Memory => "memory".into(),
         InjectionOrigin::Reminder => "reminder".into(),
+        InjectionOrigin::Extension {
+            namespace, source, ..
+        } => source["kind"]
+            .as_str()
+            .map_or_else(|| namespace.clone(), |kind| format!("{namespace}/{kind}")),
         InjectionOrigin::Skill { name } => format!("skill:{name}"),
         InjectionOrigin::Continuation => "continuation".into(),
         InjectionOrigin::InternalNudge => "nudge".into(),
@@ -206,7 +211,7 @@ pub(crate) fn origin_kind(origin: &InjectionOrigin) -> &'static str {
         InjectionOrigin::Peer { outside: true, .. } => "injected:background",
         InjectionOrigin::Peer { .. } => "injected:peer",
         InjectionOrigin::Memory => "injected:memory",
-        InjectionOrigin::Reminder => "injected:reminder",
+        InjectionOrigin::Reminder | InjectionOrigin::Extension { .. } => "injected:reminder",
         InjectionOrigin::Skill { .. } => "injected:skill",
         InjectionOrigin::Continuation => "injected:continuation",
         InjectionOrigin::InternalNudge => "injected:nudge",

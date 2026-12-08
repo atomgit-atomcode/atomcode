@@ -986,3 +986,48 @@ html[data-theme="dark"] .workbench {
     min-height: 36px;
   }
 }
+
+.dsh-pane-divider {
+  order: 1;
+  flex: 0 0 var(--dsh-divider-width);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(to right, transparent 3px, var(--app-border-subtle, #888) 3px 5px, transparent 5px);
+}
+/* Keep the pointer in the host document as it crosses a plugin iframe. */
+.dsh-workbench-panes:has(> .dsh-pane-divider[data-dragging]) iframe {
+  pointer-events: none;
+}
+.dsh-pane-divider:hover,
+.dsh-pane-divider:focus-visible {
+  background: var(--app-accent-color, #d97757);
+}
+
+.dsh-split-guide {
+  order: 2;
+  flex: var(--dsh-pane-right, 1) 1 0;
+  min-width: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: .5rem;
+  padding-block: .75rem;
+}
+
+/* Floating plugin documents stay in their original DOM seat when the dock closes. */
+.workbench[data-collapsed] { display: contents; }
+.workbench[data-collapsed] > :not(.dsh-workbench-panes) { display: none; }
+
+.dsh-workbench-panes { display:flex; position:relative; isolation:isolate; z-index:19; }
+.dsh-workbench-panes[data-overlay-only] { display:block; position:absolute; width:0; height:0; }
+.dsh-panel-frame { flex-direction: column; min-width: 0; min-height: 0; }
+.dsh-panel-frame > iframe { flex: 1; min-height: 0; }
+.dsh-panel-frame[data-floating] {
+  background: var(--app-primary-background);
+  box-shadow: 0 3px 18px #0004;
+}
+.dsh-float-title, .dsh-float-resize { touch-action: none; user-select: none; }
+.dsh-float-title { cursor: move; text-align: start; padding: 4px 10px; }
+.dsh-float-resize { cursor: nwse-resize; align-self: flex-end; line-height: 1; }

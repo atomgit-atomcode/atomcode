@@ -17,6 +17,7 @@ zstd = "0.13"
 tar = "0.4"
 
 [dependencies]
+fs-notify = { package = "notify", version = "8.2", optional = true }
 # L0 only. NEVER add atomcode-core or any L2/L3 crate here (layering is compile-enforced).
 atomcode-kernel = { path = "../atomcode-kernel" }
 
@@ -31,6 +32,7 @@ atomcode-auth = { path = "../atomcode-auth", optional = true }
 atomcode-config = { path = "../atomcode-config", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 futures = "0.3"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
@@ -119,6 +121,7 @@ url = { version = "2", optional = true }
 # dirs replaces core's home-dir helper. Optional — a non-MCP embedder pulls none of this.
 anyhow = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
+ring = { version = "0.17", optional = true }
 # base64 is non-optional: `read_file` always needs it to hand an image file to a
 # vision model (encode bytes → data URL). Also used by the `mcp` OAuth PKCE flow.
 base64 = { version = "0.22" }
@@ -152,6 +155,7 @@ zstd = { version = "0.13", optional = true }
 tar = { version = "0.4", optional = true }
 
 [features]
+dsh = ["dep:uuid", "dep:tracing", "dep:anyhow", "dep:tokio-util", "dep:fs-notify", "tokio/fs", "tokio/process", "tokio/io-util"]
 default = ["provider", "tools"]
 
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
@@ -194,8 +198,9 @@ notify = ["dep:atomcode-config"]
 # Pulls the config leaf (i18n + Config) + the light serde/anyhow/sha2/chrono/thiserror/fs2
 # stack. Opt-in (NOT default) — only CLI/TUI hosts that run `atomcode setup` enable it.
 setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:tracing", "dep:zstd", "dep:tar"]
-# Skills: markdown/frontmatter skill loader + use_skill / list_skills tools. No new deps.
-skills = []
+# Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
+# sha2/tempfile: the project trust store that decides which project skills run commands.
+skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile"]
 # CC-compatible external hooks: run the user's hooks.json commands on the kernel
 # seams (LifecycleHooks + ToolMiddleware). Spawns subprocesses, so it pulls the
 # process/io tokio features; `dirs` resolves $ATOMCODE_HOME. Opt-in (NOT default).
@@ -236,7 +241,7 @@ instructions = ["dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []
-session = ["dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2"]
+session = ["dep:tokio-util", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
 # User-driven persistent memory: the production memory.md store (global
 # $ATOMCODE_HOME/memory.md + per-project <root>/.atomcode/memory.md + machine-local
 # <root>/.atomcode/local/memory.md) and derived selection diagnostics.
@@ -252,6 +257,7 @@ offline = ["dep:atomcode-config"]
 # via std::process — no async runtime). Opt-in (NOT default). Enables `skills` so the
 # loader can build a SkillRegistry, plus the auth/config leaves and fs/home helpers.
 plugin = [
+    "dep:fs2", "dep:tar", "dep:ring",
     "dep:anyhow", "dep:sha2", "dep:url", "dep:toml", "dep:dirs", "dep:tempfile",
     "dep:chrono",
     "dep:atomcode-auth", "dep:atomcode-config",
@@ -296,7 +302,7 @@ zeroize = "1"
 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION embeds): the Bash tool assigns each shell
 # child to a kill-on-close Job Object so timeout/cancel reaps the WHOLE process tree.
 # WinSock supports bounded loopback probes with explicit connection-error readiness.
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
 # Preserve a Windows probe socket so SO_ERROR can disambiguate polling timeouts.
 # Already present in Cargo.lock through the HTTP stack; only the provider needs it.
 socket2 = { version = "0.6", optional = true }

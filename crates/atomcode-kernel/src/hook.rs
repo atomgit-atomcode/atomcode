@@ -224,6 +224,15 @@ pub trait LifecycleHooks: Send + Sync {
     /// Mutate the conversation. PERMANENT (stored).
     async fn turn_start(&self, _convo: &mut Conversation) {}
 
+    /// Start the turn with its cancellation token for work that can outlive the hook.
+    async fn turn_start_with_cancel(
+        &self,
+        convo: &mut Conversation,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        self.turn_start(convo).await;
+    }
+
     /// The workspace checkpoint this hook took as the turn now starting began,
     /// when it took one — for the host to record beside the turn
     /// (`docs/adr/0024` §17). Read after [`Self::turn_start`].
@@ -422,6 +431,16 @@ impl LifecycleHooks for HookChain {
     async fn turn_start(&self, convo: &mut Conversation) {
         for h in &self.hooks {
             h.turn_start(convo).await;
+        }
+    }
+
+    async fn turn_start_with_cancel(
+        &self,
+        convo: &mut Conversation,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        for hook in &self.hooks {
+            hook.turn_start_with_cancel(convo, cancel).await;
         }
     }
 

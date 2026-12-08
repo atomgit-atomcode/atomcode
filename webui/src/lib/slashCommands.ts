@@ -169,6 +169,7 @@ export interface SlashMenuItem {
   name: string;
   description: string;
   kind: 'command' | 'skill';
+  usage?: string;
   display_name?: string;
 }
 
@@ -181,6 +182,7 @@ export function buildSlashMenuItems(
   // dropped so the list is unambiguously skills. Uses the `kind` split rather than
   // a name prefix so plugin skills (their own namespace, not `skills:`) still show.
   skillsOnly = false,
+  plugins: {name: string; description: string; usage?: string}[] = [],
 ): SlashMenuItem[] {
   const q = query.toLowerCase();
   const nameMatches: SlashMenuItem[] = [];
@@ -196,6 +198,12 @@ export function buildSlashMenuItems(
     for (const command of commands) {
       add({ name: command.name, description: t(command.descKey), kind: 'command' },
         [command.name, ...(command.aliases ?? [])]);
+    }
+  }
+  if (!skillsOnly && plugins.length) {
+    const reserved = new Set([...buildCommandMap(commands).keys(), ...skills.map(s => s.name)]);
+    for (const plugin of plugins) {
+      if (!reserved.has(plugin.name)) add({ ...plugin, kind: 'command' }, [plugin.name]);
     }
   }
   for (const skill of [...skills].sort((a, b) => a.name.localeCompare(b.name))) {

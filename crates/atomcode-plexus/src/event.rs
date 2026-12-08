@@ -70,7 +70,8 @@ pub trait Event: Send + Sync + 'static {
 /// listeners below it, which is the same semantics as calling `next()` twice in
 /// cordis.
 pub struct Next<'a, E: Event> {
-    rest: &'a [Arc<dyn Waterfall<E>>],
+    rest: &'a [Stage<E>],
+    has_wrappers: bool,
     terminal: &'a Terminal<'a, E>,
 }
 
@@ -84,7 +85,7 @@ impl<E: Event> Clone for Next<'_, E> {
 
 impl<E: Event> Copy for Next<'_, E> {}
 
-type Terminal<'a, E> = dyn for<'b> Fn(&'b mut <E as Event>::Args) -> BoxFuture<'b, <E as Event>::Output>
+type Terminal<'a, E> = dyn for<'b> Fn(&'b mut <E as Event>::Args, bool) -> BoxFuture<'b, <E as Event>::Output>
     + Send
     + Sync
     + 'a;
@@ -102,13 +103,27 @@ impl<'a, E: Event> Next<'a, E> {
         Box::pin(async move {
             match self.rest.split_first() {
                 Some((head, rest)) => {
-                    let next = Next {
-                        rest,
-                        terminal: self.terminal,
-                    };
-                    head.handle(args, next).await
+                    let next = Next { rest, ..self };
+                    match head {
+                        Stage::Around(listener) if listener.should_wrap(args) => {
+                            listener
+                                .handle(
+                                    args,
+                                    Next {
+                                        has_wrappers: true,
+                                        ..next
+                                    },
+                                )
+                                .await
+                        }
+                        Stage::Around(_) => next.run(args).await,
+                        Stage::Before(listener) => match listener.before(args).await {
+                            Some(output) => output,
+                            None => next.run(args).await,
+                        },
+                    }
                 }
-                None => (self.terminal)(args).await,
+                None => (self.terminal)(args, self.has_wrappers).await,
             }
         })
     }
@@ -117,7 +132,34 @@ impl<'a, E: Event> Next<'a, E> {
 /// A waterfall listener.
 #[async_trait]
 pub trait Waterfall<E: Event>: Send + Sync + 'static {
+    /// Evaluated at this stage, after earlier listeners may have changed the input.
+    /// A skipped listener never receives the continuation or the result.
+    fn should_wrap(&self, _args: &E::Args) -> bool {
+        true
+    }
+
     async fn handle(&self, args: &mut E::Args, next: Next<'_, E>) -> E::Output;
+}
+
+/// A waterfall gate that can change the input or return an early decision.
+/// On delegation the dispatcher passes the downstream result straight through.
+#[async_trait]
+pub trait BeforeWaterfall<E: Event>: Send + Sync + 'static {
+    async fn before(&self, args: &mut E::Args) -> Option<E::Output>;
+}
+
+pub(crate) enum Stage<E: Event> {
+    Before(Arc<dyn BeforeWaterfall<E>>),
+    Around(Arc<dyn Waterfall<E>>),
+}
+
+impl<E: Event> Clone for Stage<E> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Before(listener) => Self::Before(listener.clone()),
+            Self::Around(listener) => Self::Around(listener.clone()),
+        }
+    }
 }
 
 /// An async observer (`Parallel`) or decider (`Serial`).
@@ -151,7 +193,7 @@ struct Registration {
     /// policy that must inspect the exact bytes a later listener will act on.
     prepend: bool,
     seq: u64,
-    /// One of `Arc<dyn Waterfall<E>>`, `AsyncListener<E>`, `SyncListener<E>`.
+    /// One of `Stage<E>`, `AsyncListener<E>`, `SyncListener<E>`.
     handler: Box<dyn Any + Send + Sync>,
 }
 
@@ -204,12 +246,7 @@ impl EventBus {
         }
     }
 
-    pub fn on_waterfall<E: Event>(
-        &self,
-        listener: Arc<dyn Waterfall<E>>,
-        realm: RealmId,
-        prepend: bool,
-    ) -> u64 {
+    pub fn on_waterfall<E: Event>(&self, listener: Stage<E>, realm: RealmId, prepend: bool) -> u64 {
         assert_eq!(
             E::MODE,
             Mode::Waterfall,
@@ -301,11 +338,12 @@ impl EventBus {
     ) -> E::Output
     where
         E: Event,
-        F: for<'b> Fn(&'b mut E::Args) -> BoxFuture<'b, E::Output> + Send + Sync,
+        F: for<'b> Fn(&'b mut E::Args, bool) -> BoxFuture<'b, E::Output> + Send + Sync,
     {
-        let chain = self.collect::<Arc<dyn Waterfall<E>>>(TypeId::of::<E>(), realm);
+        let chain = self.collect::<Stage<E>>(TypeId::of::<E>(), realm);
         let next = Next {
             rest: &chain,
+            has_wrappers: false,
             terminal: &terminal,
         };
         next.run(args).await

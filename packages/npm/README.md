@@ -8,7 +8,7 @@
 ## 安装
 
 ```bash
-npm install -g @atomgit.com/atomcode
+npm install -g "@atomgit.com/atomcode"
 ```
 
 安装完成后即可使用：
@@ -41,7 +41,7 @@ atomcode --continue
 ## 卸载
 
 ```bash
-npm uninstall -g @atomgit.com/atomcode
+npm uninstall -g "@atomgit.com/atomcode"
 
 # 或使用内置卸载命令（会保留配置文件）
 atomcode uninstall

@@ -339,6 +339,21 @@ fn listed_line(
             if let Some(trust) = row.hook_trust {
                 about.push(
                     t(match trust {
+                        crate::plugins::HookTrust::Trusted
+                            if row.marketplace == crate::plugins::DSH_SOURCE =>
+                        {
+                            Msg::DshTrusted
+                        }
+                        crate::plugins::HookTrust::Untrusted
+                            if row.marketplace == crate::plugins::DSH_SOURCE =>
+                        {
+                            Msg::DshUntrusted
+                        }
+                        crate::plugins::HookTrust::Incompatible
+                            if row.marketplace == crate::plugins::DSH_SOURCE =>
+                        {
+                            Msg::DshUnavailable
+                        }
                         crate::plugins::HookTrust::Trusted => Msg::PluginHookTrustedShort,
                         crate::plugins::HookTrust::Untrusted => Msg::PluginHookUntrustedShort,
                         crate::plugins::HookTrust::Incompatible => Msg::PluginHookIncompatibleShort,

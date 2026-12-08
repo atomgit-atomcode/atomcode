@@ -419,7 +419,7 @@ impl Message {
     pub fn estimate_wire_tokens(&self, replays_reasoning: bool) -> u32 {
         // Images dominate when present (vision ≈ 1600 tok each).
         if !self.images.is_empty() {
-            return ((self.text.len() / 4).max(1) + self.images.len() * 1600 + 4) as u32;
+            return ((self.text.len() / 4).max(1) + self.estimated_image_tokens() + 4) as u32;
         }
         let byte_count = if self.role == Role::Tool {
             self.text.len() + 10 // tool result + small wrapper overhead
@@ -439,6 +439,25 @@ impl Message {
             self.text.len()
         };
         ((byte_count / 4).max(1) + 4) as u32
+    }
+
+    fn estimated_image_tokens(&self) -> usize {
+        self.images.len() * 1600
+    }
+
+    /// Relative context size for compaction. Text and tool data count by byte,
+    /// with each image weighted at four bytes per estimated vision token.
+    pub fn compaction_size(&self) -> usize {
+        let tool_calls: usize = self
+            .tool_calls
+            .iter()
+            .map(|call| call.id.len() + call.name.len() + call.arguments.len())
+            .sum();
+        self.text.len()
+            + self.reasoning.as_ref().map_or(0, String::len)
+            + tool_calls
+            + self.tool_call_id.as_ref().map_or(0, String::len)
+            + self.estimated_image_tokens() * 4
     }
 }
 
@@ -464,15 +483,8 @@ impl Conversation {
         self.messages.push(m);
     }
 
-    /// For any assistant message whose `tool_calls` lack a matching tool-result
-    /// (identified by `tool_call_id`), APPEND a synthetic `(cancelled)` tool
-    /// result. This keeps the API valid (every tool_use paired with a
-    /// tool_result) after a cancel mid-turn.
-    ///
-    /// Carried faithfully from production
-    /// (`conversation::Conversation::backfill_cancelled_tool_results`). It is
-    /// APPEND-ONLY — existing messages are never mutated or reordered — so it
-    /// preserves the prefix-cache invariant guarded by `tests/cache_prefix.rs`.
+    /// Append a synthetic `(cancelled)` result for each unresolved call in
+    /// the trailing assistant batch, preserving the existing cache prefix.
     pub fn backfill_cancelled_tool_results(&mut self) {
         self.backfill_missing_tool_results("(cancelled)");
     }
@@ -485,32 +497,26 @@ impl Conversation {
     }
 
     fn backfill_missing_tool_results(&mut self, content: &str) {
-        // Collect call_ids that already have results.
-        let mut seen_result_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        for m in &self.messages {
-            if let Some(id) = &m.tool_call_id {
-                seen_result_ids.insert(id.clone());
-            }
+        // Only the open, trailing batch can be completed by appending. An
+        // earlier batch may have already used the same provider call IDs.
+        let Some(batch) = self.messages.iter().rposition(|m| m.role != Role::Tool) else {
+            return;
+        };
+        let assistant = &self.messages[batch];
+        if assistant.role != Role::Assistant || assistant.tool_calls.is_empty() {
+            return;
         }
-
-        // Find assistant tool_calls with no matching result.
-        let mut missing: Vec<String> = Vec::new();
-        let mut seen_missing_ids = std::collections::HashSet::new();
-        for m in &self.messages {
-            if m.role == Role::Assistant {
-                for tc in &m.tool_calls {
-                    if !seen_result_ids.contains(&tc.id) && seen_missing_ids.insert(tc.id.clone()) {
-                        missing.push(tc.id.clone());
-                    }
-                }
-            }
-        }
-
-        // Append one synthetic result per unique dangling call id (append-only).
-        for id in missing {
-            self.messages.push(Message::tool_result(id, content, true));
-        }
+        let mut resolved: std::collections::HashSet<&str> = self.messages[batch + 1..]
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        let missing: Vec<_> = assistant
+            .tool_calls
+            .iter()
+            .filter(|call| resolved.insert(call.id.as_str()))
+            .map(|call| Message::tool_result(call.id.clone(), content, true))
+            .collect();
+        self.messages.extend(missing);
     }
 
     /// Make a message vec API-VALID in place: every assistant `tool_call` is
@@ -732,23 +738,8 @@ impl Conversation {
         plan: CompactionPlan,
         sacred_floor: usize,
     ) -> PreparedCompaction {
-        // Deterministic size proxy: the bytes that ride the wire for a message — NOT just
-        // `text`. Dropping a text-light, TOOL-CALL-heavy message (big JSON arguments) must
-        // count as a reduction, else the strictly-smaller net-loss guard below would
-        // REFUSE a genuinely shrinking plan and tool-heavy histories could never compact.
-        fn size(m: &Message) -> usize {
-            let tool_calls: usize = m
-                .tool_calls
-                .iter()
-                .map(|c| c.id.len() + c.name.len() + c.arguments.len())
-                .sum();
-            m.text.len()
-                + m.reasoning.as_ref().map_or(0, |r| r.len())
-                + tool_calls
-                + m.tool_call_id.as_ref().map_or(0, |id| id.len())
-        }
         let epoch_before = self.cache_epoch;
-        let bytes_before: usize = self.messages.iter().map(size).sum();
+        let bytes_before: usize = self.messages.iter().map(Message::compaction_size).sum();
         let len_before = self.messages.len();
 
         // 1. Clamp the drain range against the protected prefix and current bounds.
@@ -830,7 +821,7 @@ impl Conversation {
         // original, which was valid).
         Self::repair_pairing(&mut candidate);
 
-        let bytes_after: usize = candidate.iter().map(size).sum();
+        let bytes_after: usize = candidate.iter().map(Message::compaction_size).sum();
 
         // 3. Decide commit FIRST; prepare the next epoch only for a real commit.
         let committed = bytes_after < bytes_before;
@@ -1438,6 +1429,34 @@ mod tests {
         assert!(results[0].is_error);
     }
 
+    #[test]
+    fn backfill_pairs_reused_ids_with_the_trailing_batch() {
+        let mut history = Conversation::new();
+        history.push(Message::assistant("", vec![call("same", "echo")]));
+        history.push(Message::tool_result("same", "earlier result", false));
+        history.push(Message::user("again"));
+        history.push(Message::assistant("", vec![call("same", "echo")]));
+
+        for (backfill, expected) in [
+            (
+                Conversation::backfill_cancelled_tool_results as fn(&mut Conversation),
+                "(cancelled)",
+            ),
+            (
+                Conversation::backfill_interrupted_tool_results,
+                "(interrupted before execution)",
+            ),
+        ] {
+            let mut convo = history.clone();
+            backfill(&mut convo);
+            assert_eq!(&convo.messages[..history.messages.len()], &history.messages);
+            assert_eq!(
+                convo.messages.last(),
+                Some(&Message::tool_result("same", expected, true))
+            );
+        }
+    }
+
     // Mirrors production
     // `cancel_preserves_completed_tool_pairs_and_backfills_incomplete`: an
     // assistant with 2 tool_calls where ONE already has a real result → backfill
@@ -1817,6 +1836,43 @@ mod tests {
             "dropping a tool-call-heavy message for a short summary must be a net reduction (tool_call bytes counted), not refused by a text-only proxy"
         );
         assert!(report.bytes_before > report.bytes_after);
+    }
+
+    #[test]
+    fn apply_plan_counts_image_context_for_commit_and_pressure() {
+        let image = ImageContent {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        };
+        let mut convo = Conversation::new();
+        convo.push(Message::user_with_images("task", vec![image.clone()]));
+        convo.push(Message::user_with_images("", vec![image]));
+        let mut answer = Message::assistant("answer", vec![]);
+        answer.meta = Some(MessageMeta {
+            used_tokens: 10_000,
+            utilization: 0.8,
+            ..Default::default()
+        });
+        convo.push(answer);
+
+        let report = convo.apply_plan(
+            CompactionPlan {
+                diagnostic: None,
+                drain_from: 1,
+                drain_to: 2,
+                summary: Some("S".repeat(100)),
+                rewrites: vec![],
+                resume_note: None,
+            },
+            1,
+        );
+
+        assert!(report.committed);
+        assert_eq!((report.bytes_before, report.bytes_after), (12_810, 6_510));
+        assert_eq!(convo.messages[0].images.len(), 1);
+        let meta = convo.messages[2].meta.as_ref().unwrap();
+        assert_eq!(meta.used_tokens, 5_082);
+        assert!((meta.utilization - 0.40655738).abs() < 0.00001);
     }
 
     // A plan whose result is NOT smaller (summary longer than what it replaces, or

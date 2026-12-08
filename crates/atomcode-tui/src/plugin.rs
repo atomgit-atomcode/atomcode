@@ -4106,7 +4106,7 @@ impl UserInterface for Tui {
                     match route_ask_key(holds, !composer_on_screen, &press) {
                         AskKeyRoute::Composer(c) => {
                             // Through `act`, so the insert keeps its side
-                            // effects (draft history, suggestion dismissal).
+                            // effects, including resetting draft history.
                             quit = self.act(Action::Insert(c), &client);
                             stale = true;
                         }
@@ -6988,14 +6988,28 @@ impl Tui {
                 plugin,
                 marketplace,
             } => (
-                format!("{} {plugin}@{marketplace}…", t(Msg::PluginActionTrust)),
+                format!(
+                    "{} {plugin}@{marketplace}…",
+                    t(if marketplace == crate::plugins::DSH_SOURCE {
+                        Msg::DshTrustAction
+                    } else {
+                        Msg::PluginActionTrust
+                    })
+                ),
                 format!("trust:{plugin}@{marketplace}"),
             ),
             Step::Untrust {
                 plugin,
                 marketplace,
             } => (
-                format!("{} {plugin}@{marketplace}…", t(Msg::PluginActionUntrust)),
+                format!(
+                    "{} {plugin}@{marketplace}…",
+                    t(if marketplace == crate::plugins::DSH_SOURCE {
+                        Msg::DshUntrustAction
+                    } else {
+                        Msg::PluginActionUntrust
+                    })
+                ),
                 format!("untrust:{plugin}@{marketplace}"),
             ),
             Step::AddMarket { url } => (
@@ -8028,7 +8042,7 @@ impl Tui {
             // to the review page — is that question declined, not the batch.
             let n = questions.len();
             let (ask, answer) = self.host.asks.push_batch_with_id(questions);
-            self.remember_ask(ask, &payload, call);
+            self.remember_ask(id, ask, &payload, call);
             let client = self.client.clone();
             tokio::spawn(async move {
                 // Taken down — answered elsewhere, or its turn is over: nothing
@@ -8059,7 +8073,16 @@ impl Tui {
             return;
         };
         let (ask, answer) = self.host.asks.push_with_id(asked);
-        self.remember_ask(ask, &payload, call);
+        if kind == atomcode_capabilities::tools::APPROVAL_KIND
+            && payload["request_scope"] == "session"
+        {
+            self.asks_ledger
+                .lock()
+                .expect("asks poisoned")
+                .bind_request(id, ask);
+        } else {
+            self.remember_ask(id, ask, &payload, call);
+        }
         let client = self.client.clone();
         let kind = kind.to_string();
         tokio::spawn(async move {
@@ -8072,16 +8095,15 @@ impl Tui {
         });
     }
 
-    fn remember_ask(&self, ask: u64, payload: &Value, call: Option<String>) {
+    fn remember_ask(&self, id: RequestId, ask: u64, payload: &Value, call: Option<String>) {
         // The words of the (first) question: what pairs it with its `Asked`.
         let prompt = payload
             .get("question")
             .or_else(|| payload.pointer("/questions/0/question"))
             .and_then(Value::as_str);
-        self.asks_ledger
-            .lock()
-            .expect("asks poisoned")
-            .shown(ask, prompt, call);
+        let mut ledger = self.asks_ledger.lock().expect("asks poisoned");
+        ledger.shown(ask, prompt, call);
+        ledger.bind_request(id, ask);
     }
 
     /// Take down the questions that stopped waiting without this screen
@@ -8107,6 +8129,7 @@ impl Tui {
         let gone = {
             let mut ledger = self.asks_ledger.lock().expect("asks poisoned");
             match event {
+                AgentEvent::RequestWithdrawn { id } => ledger.withdrawn(*id),
                 AgentEvent::Fact(committed) => match &committed.event {
                     SessionEvent::Asked { question, .. } => {
                         ledger.asked(&committed.session, question);
@@ -9417,19 +9440,14 @@ impl Tui {
             }
             _ => {}
         }
-        // A guess at what to say next is put away by any gesture on the field
-        // other than the two that take it (→ and Tab, handled where they land).
-        // It is drawn on the field's own line, in its own place, so a guess that
-        // outlived a Backspace or a ← read as words already accepted — words no
-        // key could delete, because they were never text. The reference front
-        // end drops it on every key but the one that takes it; so does this.
-        // Esc spends itself on this, the way it does on a selection — but only on
-        // a guess that is on screen with nothing running. A guess is drawn only
-        // on an idle, empty field (`modules::input::suggested`), and one can be
-        // held unseen while something runs (a member's turn on screen, a turn
-        // that started without a submit and has not said so yet): an Esc there
-        // is a stop, and it must not be spent putting away what nobody can see.
-        if m.suggestion.is_some() && dismisses_suggestion(&action) {
+        // The renderer hides the suggestion while a draft is present. Editing
+        // that draft leaves the suggestion available when the field is empty again.
+        // Escape discards it even while hidden, but consumes the key only when
+        // it was visible and there is no turn to stop.
+        if m.suggestion.is_some()
+            && (matches!(action, Action::Escape)
+                || (m.input.is_empty() && dismisses_suggestion(&action)))
+        {
             let shown = m.input.is_empty()
                 && m.secret.is_none()
                 && m.activity == crate::moment::Activity::Idle
@@ -9468,7 +9486,6 @@ impl Tui {
                     m.input.replace_range(at - 1..at, "\n");
                     m.caret = at;
                     m.history_at = None;
-                    m.suggestion = None;
                     drop(m);
                     self.refresh_menu();
                     return false;
@@ -12630,17 +12647,12 @@ fn pages_the_conversation(press: crate::surface::KeyPress) -> bool {
     press.mods == Mods::NONE && matches!(press.key, Key::PageUp | Key::PageDown)
 }
 
-/// Whether this action puts a pending guess away: every gesture on the field
-/// but the ones that take it. → takes it (`accept_ghost`), Tab takes it
-/// (`complete_with_tab`), and a submit clears it on its own — what is left here is
-/// editing, moving the caret, and Esc. Scrolling, selecting and folding are
-/// about the conversation, not the field, and leave it where it is.
+/// Editing gestures that dismiss a suggestion when the field is already empty.
+/// Inserting text creates a draft and hides the suggestion through rendering.
 fn dismisses_suggestion(action: &Action) -> bool {
     matches!(
         action,
-        Action::Insert(_)
-            | Action::Paste(_)
-            | Action::Backspace
+        Action::Backspace
             | Action::DeleteForward
             | Action::DeleteWord
             | Action::DeleteToStart
@@ -12651,8 +12663,6 @@ fn dismisses_suggestion(action: &Action) -> bool {
             | Action::CaretEnd
             | Action::CaretUp
             | Action::CaretDown
-            | Action::Newline
-            | Action::Escape
     )
 }
 
@@ -13740,6 +13750,43 @@ mod suggestion_tests {
             viewing: session.into(),
             ..Moment::default()
         })
+    }
+
+    #[test]
+    fn a_guess_returns_when_the_draft_is_erased() {
+        use crate::keymap::Action;
+
+        let (host, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        host.modules
+            .add_view(std::sync::Arc::new(crate::module::Mounted::<
+                crate::modules::input::Input,
+            >::new()))
+            .unwrap();
+        let guess = "Review the login change";
+        assert!(took_suggestion(&host.moment, "", guess));
+        let composer = || {
+            host.compose((80, 24))
+                .part("input")
+                .unwrap()
+                .lines
+                .iter()
+                .map(|line| line.plain())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert!(composer().contains(guess));
+        for (edit, erase) in [
+            (Action::Insert('字'), Action::Backspace),
+            (Action::Paste("draft".into()), Action::Clear),
+        ] {
+            tui.act(edit, &tui.client);
+            assert!(!composer().contains(guess));
+
+            tui.act(erase, &tui.client);
+            assert!(host.moment.read().unwrap().input.is_empty());
+            assert!(composer().contains(guess));
+        }
     }
 
     /// A turn that stopped to wait for work it started — a member, a background

@@ -198,6 +198,93 @@ async fn a_message_produces_the_turn_a_driver_expects() {
     assert!(seen.contains(&"Usage"), "{seen:?}");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn withdrawing_one_queued_turn_preserves_the_next_request() {
+    let dir = scratch("queued-turn");
+    let app = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[])).await;
+    let agents = app
+        .context()
+        .service::<atomcode_harness::seams::AgentsSvc>()
+        .unwrap();
+    let agent = agents.list().into_iter().next().unwrap();
+    let withdrawn = agent.request_turn("withdrawn".into());
+    let kept = agent.request_turn("kept".into());
+    // No yield before dropping the receipt, so both inputs are still queued.
+    drop(withdrawn);
+    assert_eq!(
+        kept.wait(Default::default()).await.unwrap(),
+        StopReason::Stopped
+    );
+    let inputs: Vec<_> = agent
+        .session()
+        .events()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            atomcode_harness::session::SessionEvent::UserMessage { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, ["kept"]);
+}
+
+#[tokio::test]
+async fn dropping_a_steer_withdraws_only_unclaimed_input() {
+    use atomcode_harness::session::SessionEvent;
+    let dir = scratch("drop-steer");
+    let script = replay(
+        r#"{ calls = [{name="write_file",args={file_path="a",content="a"}}] },
+        { calls = [{name="write_file",args={file_path="b",content="b"}}] },
+        { text="finished" }"#,
+    );
+    let app = start(tree(&dir, &script, &[])).await;
+    let mut handle = handle_of(&app);
+    let agent = app
+        .context()
+        .service::<atomcode_harness::seams::AgentsSvc>()
+        .unwrap()
+        .list()
+        .pop()
+        .unwrap();
+    handle.commands.send(message("original")).unwrap();
+    let (first, _, _) = next_request(&mut handle).await;
+    let withdrawn = agent.request_steer("withdrawn".into());
+    let claimed = agent.request_steer("folded".into());
+    drop(withdrawn);
+    let allow = |id| AgentCommand::Respond {
+        id,
+        value: serde_json::json!({"decision":"allow"}),
+    };
+    handle.commands.send(allow(first)).unwrap();
+    let (second, _, _) = next_request(&mut handle).await;
+    drop(claimed);
+    handle.commands.send(allow(second)).unwrap();
+    let events = drain_turn(&mut handle).await;
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::TurnComplete {
+            reason: StopReason::Stopped,
+            ..
+        })
+    ));
+    let users: Vec<_> = agent
+        .session()
+        .events()
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            SessionEvent::UserMessage { turn, text, .. } => Some((turn, text)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(
+        users,
+        [
+            (users[0].0, "original".into()),
+            (users[0].0, "folded".into())
+        ]
+    );
+}
+
 #[tokio::test]
 async fn tool_calls_arrive_started_then_resulted() {
     let dir = scratch("tools");
@@ -2317,6 +2404,237 @@ async fn a_subscription_starts_with_the_agent_described_and_where_it_stands() {
         "then where it stands, before any fact: {events:#?}"
     );
     assert!(matches!(events.get(2), Some(AgentEvent::Fact(_))));
+}
+
+#[tokio::test]
+async fn describing_an_agent_can_commit_during_subscription_and_refresh() {
+    use atomcode_harness::{events::DescribeAgent, feed::Feed, session::InjectionOrigin};
+
+    let dir = scratch("describe-commit");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let ctx = app.context();
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&ctx, &session).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let feed = Feed::new(tx);
+    let _attached = feed.attach(&ctx);
+    let _describe = agent.ctx().on_emit::<DescribeAgent>({
+        let agent = agent.clone();
+        move |_| agent.note("from describe", InjectionOrigin::Reminder)
+    });
+
+    let before = agent.session().last_seq();
+    feed.subscribe(&ctx, &agent, before + 1);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::Described { .. })));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AgentEvent::StatusChanged { .. })
+    ));
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::Fact(fact)) if fact.seq == before + 1));
+    assert!(rx.try_recv().is_err());
+
+    feed.redescribe(&ctx);
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::Fact(fact)) if fact.seq == before + 2));
+    assert!(matches!(rx.try_recv(), Ok(AgentEvent::Described { .. })));
+    assert!(rx.try_recv().is_err());
+
+    let _unsubscribe = agent.ctx().on_emit::<DescribeAgent>({
+        let feed = feed.clone();
+        let session = session.clone();
+        move |_| feed.unsubscribe(&session)
+    });
+    feed.subscribe(&ctx, &agent, 1);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn an_idle_edit_listener_can_leave_a_note_without_interleaving_edits() {
+    use atomcode_harness::{
+        agent::BetweenTurns, events::SessionEventCommitted, feed::Feed, session::InjectionOrigin,
+    };
+
+    let dir = scratch("idle-note-reentry");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&app.context(), &session).unwrap();
+    let _listen = agent.ctx().on_emit::<SessionEventCommitted>({
+        let agent = agent.clone();
+        move |_| {
+            agent.cancel();
+            agent.end_turn();
+            agent.note("nested", InjectionOrigin::Reminder);
+            assert_eq!(
+                agent.commit_between_turns(|_| unreachable!("nested edit must be refused")),
+                Err(BetweenTurns::Publishing)
+            );
+        }
+    });
+    let before = agent.session().last_seq();
+    agent.note("original", InjectionOrigin::Reminder);
+
+    assert_eq!(agent.session().last_seq(), before + 1);
+    assert_eq!(
+        agent.claim_injections(),
+        [("nested".into(), InjectionOrigin::Reminder)]
+    );
+}
+
+#[tokio::test]
+async fn a_status_listener_can_cancel_the_turn_it_observes() {
+    use atomcode_harness::{events::AgentStatusChanged, feed::Feed};
+    use atomcode_kernel::agent::AgentStatus;
+
+    let dir = scratch("status-reentry");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&app.context(), &session).unwrap();
+    let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _cancel = agent.ctx().on_emit::<AgentStatusChanged>({
+        let agent = agent.clone();
+        move |change| {
+            if change.status != AgentStatus::Idle {
+                agent.cancel();
+            }
+        }
+    });
+    let _observe = agent.ctx().on_emit::<AgentStatusChanged>({
+        let changes = changes.clone();
+        move |change| changes.lock().unwrap().push(change.status)
+    });
+    let token = agent.begin_turn();
+    assert!(token.is_cancelled());
+    agent.end_turn();
+    assert_eq!(
+        *changes.lock().unwrap(),
+        [
+            AgentStatus::Working,
+            AgentStatus::Stopping,
+            AgentStatus::Idle
+        ]
+    );
+    assert!(!agent.cancelled());
+}
+
+#[tokio::test]
+async fn cancelling_an_idle_agent_does_not_wait_for_an_idle_edit() {
+    use atomcode_harness::feed::Feed;
+    use std::sync::{mpsc, Arc, Barrier};
+
+    let dir = scratch("idle-cancel");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&app.context(), &session).unwrap();
+    let editing = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let edit = std::thread::spawn({
+        let agent = agent.clone();
+        let editing = editing.clone();
+        let release = release.clone();
+        move || {
+            agent
+                .commit_between_turns(|_| {
+                    editing.wait();
+                    release.wait();
+                    Vec::new()
+                })
+                .unwrap()
+        }
+    });
+    editing.wait();
+    let (stopped, stop) = mpsc::channel();
+    let cancel = std::thread::spawn(move || {
+        agent.cancel();
+        stopped.send(()).unwrap();
+    });
+    let completed = stop.recv_timeout(Duration::from_secs(2));
+    release.wait();
+    edit.join().unwrap();
+    cancel.join().unwrap();
+    assert_eq!(completed, Ok(()));
+}
+
+#[tokio::test]
+async fn a_new_turn_waits_for_the_previous_idle_announcement() {
+    use atomcode_harness::{events::AgentStatusChanged, feed::Feed};
+    use atomcode_kernel::agent::AgentStatus;
+    use std::sync::{mpsc, Arc, Barrier};
+
+    let dir = scratch("ordered-status");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&app.context(), &session).unwrap();
+    agent.begin_turn();
+
+    let idle_reached = Arc::new(Barrier::new(2));
+    let release_idle = Arc::new(Barrier::new(2));
+    let slow_listener = agent.ctx().on_emit::<AgentStatusChanged>({
+        let idle_reached = idle_reached.clone();
+        let release_idle = release_idle.clone();
+        move |change| {
+            if change.status == AgentStatus::Idle {
+                idle_reached.wait();
+                release_idle.wait();
+            }
+        }
+    });
+    let closing = std::thread::spawn({
+        let agent = agent.clone();
+        move || agent.end_turn()
+    });
+    idle_reached.wait();
+
+    let (started, start) = mpsc::channel();
+    let (opened, open) = mpsc::channel();
+    let opening = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        agent.begin_turn();
+        opened.send(()).unwrap();
+    });
+    start.recv().unwrap();
+    let premature = open.recv_timeout(Duration::from_millis(100));
+    release_idle.wait();
+    closing.join().unwrap();
+    opening.join().unwrap();
+    slow_listener.dispose();
+    assert_eq!(premature, Err(mpsc::RecvTimeoutError::Timeout));
+    assert_eq!(open.try_recv(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_panicking_status_listener_leaves_no_old_notifications() {
+    use atomcode_harness::{events::AgentStatusChanged, feed::Feed};
+    use atomcode_kernel::agent::AgentStatus;
+    use std::sync::{Arc, Mutex};
+
+    let dir = scratch("status-listener-panic");
+    let app = start(tree(&dir, &replay(r#"{ text = "one" }"#), &[])).await;
+    let (session, _) = only_session(&app);
+    let agent = Feed::find(&app.context(), &session).unwrap();
+    let panicking = agent.ctx().on_emit::<AgentStatusChanged>({
+        let agent = agent.clone();
+        move |change| {
+            if change.status == AgentStatus::Working {
+                agent.cancel();
+                panic!("fixture listener");
+            }
+        }
+    });
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent.begin_turn())).is_err());
+    panicking.dispose();
+    assert_eq!(agent.status(), AgentStatus::Stopping);
+    assert!(agent.cancelled());
+
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let _observe = agent.ctx().on_emit::<AgentStatusChanged>({
+        let changes = changes.clone();
+        move |change| changes.lock().unwrap().push(change.status)
+    });
+    agent.end_turn();
+    agent.begin_turn();
+    assert_eq!(
+        *changes.lock().unwrap(),
+        [AgentStatus::Idle, AgentStatus::Working]
+    );
 }
 
 #[tokio::test]

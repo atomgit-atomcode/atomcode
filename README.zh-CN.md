@@ -244,7 +244,7 @@ cargo build --release -p atomcode
 
 ```bash
 # 使用 npm 安装
-npm install -g @atomgit.com/atomcode
+npm install -g "@atomgit.com/atomcode"
 
 # 使用 Homebrew 安装
 brew install --cask atomcode
@@ -567,6 +567,8 @@ WebUI 历史在滚动接近顶部或底部时自动补载，不再显示前后�
 
 > **AtomGit Issue**：`/issue` 已移除。执行 `/login` 后，直接用自然语言提出需求即可，例如“为这个 Bug 创建一个 AtomGit Issue”，AtomCode 会调用内置的 `atomgit_issue` 工具。读取 Issue 可直接执行；创建 Issue，以及新增、编辑或删除评论仍需权限确认。
 >
+包含 DSH 支持的构建可以在 WebUI 或命令行选择插件。[查看安装、授信和使用步骤](site/docs/zh/plugins.html#dsh-plugins)。
+
 > **插件命令**：除了上面的内置命令，插件还能注册自己的斜杠命令。例如安装官方频道插件后即可使用 `/wechat`（显示 AtomCode 微信用户群二维码）：
 >
 > ```text

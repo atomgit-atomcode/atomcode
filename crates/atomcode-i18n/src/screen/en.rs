@@ -1167,6 +1167,17 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginHookUntrustedShort => "hooks not trusted".into(),
         Msg::PluginHookIncompatibleShort => "hooks incompatible".into(),
         Msg::PluginHooksIncompatible { id } => format!("Hooks from `{id}` are incompatible. Update or repair the plugin; run atomcode hooks list for details. Reauthorization cannot fix this.").into(),
+        Msg::DshUserScope => "DSH bundles are installed in your user profile.".into(),
+        Msg::DshUpdateWithVersion => "Install the desired version with /plugin install dsh:<package>@<version>.".into(),
+        Msg::DshTrustAction => "trust package".into(),
+        Msg::DshUntrustAction => "revoke package trust".into(),
+        Msg::DshTrustAbout => "allow this version to run Node code. Its external changes persist after conversation rewind".into(),
+        Msg::DshUntrustAbout => "revoke approval for this installed package".into(),
+        Msg::DshTrusted => "package trusted".into(),
+        Msg::DshUntrusted => "approval required".into(),
+        Msg::DshBrowserInWebUi => "Check WebUI plugin settings for available browser views.".into(),
+        Msg::DshRuntimeMissing => "Pinned DSH runtime unavailable. Run `atomcode plugin install-dsh-runtime`.".into(),
+        Msg::DshUnavailable => "package unavailable".into(),
         Msg::PluginActionTrust => "trust hooks".into(),
         Msg::PluginActionUntrust => "untrust hooks".into(),
         Msg::PluginActionTrustAbout => "allow this plugin's current hook commands to run".into(),
@@ -1738,6 +1749,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Reasoning effort {previous} → {effort} from the next model request").into()
         },
         Msg::ModelNextTurn { model } => format!("{model} finishes this turn; new model applies next turn (Esc to switch now)").into(),
+        Msg::RuntimeCancellationPending => "The previous turn is still stopping. Try again once it has stopped.".into(),
         Msg::RuntimeBusy => "Busy (a reply, a compaction or a rebuild is under way); try again shortly".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {
             format!("this model does not take {wanted}; it takes {levels}, default (or auto)").into()

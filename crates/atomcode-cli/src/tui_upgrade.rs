@@ -135,7 +135,10 @@ impl UpdateCheck for Latest {
         // A download already staged by an earlier run is news without asking
         // anyone; the network is only asked when there is none, and never when
         // offline.
-        let version = match atomcode_updater::read_pending().ok().flatten() {
+        let version = match atomcode_updater::read_pending_newer_than(&current())
+            .ok()
+            .flatten()
+        {
             Some(pending) => pending.version,
             None if atomcode_config::config::offline::is_offline_active() => return None,
             None => {

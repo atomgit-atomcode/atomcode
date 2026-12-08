@@ -83,13 +83,45 @@ test('gitDiff encodes the path and requested area', async () => {
   }
 });
 
+test('a refused live stop keeps its session scope and does not retry', async () => {
+  const requests: unknown[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url), JSON.parse(String(init?.body))]);
+    return Response.json({ accepted: false });
+  };
+  try {
+    const { postLiveStop } = await import('./api.ts');
+    await assert.rejects(postLiveStop('session/A&B'), /rejected/);
+    assert.deepEqual(requests, [['/live/stop', {session_id:'session/A&B'}]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a stop bound to a turn never falls back to the current turn', async () => {
+  const requests: Array<[string, unknown]> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url),JSON.parse(String(init?.body))]);
+    return Response.json({accepted:false});
+  };
+  try {
+    const {postLiveStop} = await import('./api.ts');
+    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /rejected/);
+    assert.deepEqual(requests,[['/live/stop-turn',{session_id:'s',binding_id:'process:3',generation:1,turn_id:9}]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('postLiveMessage does not send approval_mode because live mode is global', async () => {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
     calls.push({ url: String(url), init });
     return new Response(
-      '{"accepted":true,"disposition":"steered","generation":3,"turn_id":7}',
+      '{"accepted":true,"disposition":"steered","generation":3,"turn_id":7,"binding_id":"process:9"}',
       { status: 200 },
     );
   }) as typeof fetch;
@@ -107,7 +139,7 @@ test('postLiveMessage does not send approval_mode because live mode is global', 
       session_id: 'session-1',
       client_input_id: 'input-1',
     });
-    assert.deepEqual(receipt, { disposition: 'steered', generation: 3, turn_id: 7 });
+    assert.deepEqual(receipt, { disposition: 'steered', generation: 3, turn_id: 7, binding_id: 'process:9' });
   } finally {
     globalThis.fetch = originalFetch;
   }

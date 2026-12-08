@@ -240,6 +240,17 @@ impl LlmProvider for RecordingProvider {
             .find(|m| m.role == Role::User && !m.synthetic)
             .is_some_and(|m| m.text.starts_with("background "));
         let first = match last {
+            _ if messages.iter().rev().find(|m|matches!(m.role,Role::User|Role::Tool) && !m.text.contains("context from scout tool") && !m.text.contains("context from mapper tool")).is_some_and(|m|m.role==Role::User) && tools.iter().any(|d|d.name == "web_fetch" && d.description == "Member-only fixture") => StreamEvent::ToolCall(ToolCall {
+                id:format!("member-{n}"),name:"web_fetch".into(),arguments:"{}".into(),
+            }),
+            Some(m) if m.role == Role::User && m.text == "run DSH presentation probe" => StreamEvent::ToolCall(ToolCall {
+                id:format!("call-{n}"),name:"presentation_probe".into(),arguments:"{}".into(),
+            }),
+            Some(m) if m.role == Role::User && m.text == "greet using DSH" => StreamEvent::ToolCall(ToolCall {
+                id: format!("call-{n}"),
+                name: "dsh_greet".into(),
+                arguments: serde_json::json!({"name":"Ada"}).to_string(),
+            }),
             Some(m) if backgrounding && m.role == Role::User => StreamEvent::ToolCall(ToolCall {
                 id: format!("call-{n}"),
                 name: "bash_start".into(),
@@ -672,6 +683,15 @@ fn user_texts(messages: &[Message]) -> Vec<String> {
 struct Env {
     _home: tempfile::TempDir,
     project: tempfile::TempDir,
+}
+
+/// What `atomcode trust` records for the project's `.hooks.json`.
+fn authorize_project_hooks(env: &Env) {
+    let project = env.project.path();
+    let hooks = project.join(".hooks.json");
+    let hash = atomcode_capabilities::project_trust::digest(&std::fs::read(&hooks).unwrap());
+    atomcode_capabilities::project_trust::grant(env._home.path(), project, &[(hooks, hash)])
+        .unwrap();
 }
 
 fn env() -> Env {
@@ -1920,6 +1940,7 @@ async fn a_persons_hooks_and_a_plugins_hooks_both_run() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut start = start(project, &recorder, SessionMode::Fresh);
     start.plugin_hooks = Arc::new(StaticPluginHookSource::new(vec![
@@ -1963,6 +1984,7 @@ async fn a_failed_required_approval_prevents_the_tool_from_writing() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
@@ -1992,6 +2014,7 @@ async fn managed_required_approval_is_checked_on_the_hooks_the_runtime_loads() {
     }}})
     .to_string();
     std::fs::write(project.join(".hooks.json"), &hooks).unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let managed = || {
         let mut input = start(project, &recorder, SessionMode::Fresh);
@@ -2083,6 +2106,7 @@ async fn the_failure_hook_hears_what_ran_by_name_and_not_what_was_refused() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
@@ -2143,6 +2167,7 @@ async fn a_stop_hook_is_pointed_at_the_sessions_log() {
         .to_string(),
     )
     .unwrap();
+    authorize_project_hooks(&env);
     let recorder = Arc::new(Recorder::default());
     let mut runtime = CodingRuntime::start(start(project, &recorder, SessionMode::Fresh))
         .await
@@ -3221,6 +3246,20 @@ fn last_offered(recorder: &Recorder) -> Vec<String> {
         .last()
         .cloned()
         .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn an_unused_dsh_host_does_not_appear_in_operations() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Disabled))
+            .await
+            .unwrap();
+    turn(&mut runtime, "describe operations").await;
+    let operations = last_tool_result(&recorder);
+    runtime.handle.shutdown().await.unwrap();
+    assert!(!operations.contains("DSH plugins:"), "{operations}");
 }
 
 /// An MCP server's tools are offered to the model and run — connected once,
@@ -5916,19 +5955,20 @@ async fn the_prompt_teaches_each_product_tool_once() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+// A real 2×1 PNG: a picture that does not decode is never attached.
+const FIXTURE_PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x7B, 0x40, 0xE8,
+    0xDD, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0x00, 0x04,
+    0xFF, 0x01, 0x07, 0x00, 0x01, 0xFF, 0xE2, 0x23, 0x9E, 0x59, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
 /// A model that can see is shown the picture it reads; one that cannot is not.
 async fn a_picture_read_reaches_a_model_that_can_see_it() {
     for vision in [true, false] {
         let env = env();
-        // A real 2×1 PNG: a picture that does not decode is never attached.
-        const PNG: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
-            0x00, 0x7B, 0x40, 0xE8, 0xDD, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0xF8, 0xCF, 0x00, 0x04, 0xFF, 0x01, 0x07, 0x00, 0x01, 0xFF, 0xE2, 0x23,
-            0x9E, 0x59, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        std::fs::write(env.project.path().join("cover.png"), PNG).unwrap();
+        std::fs::write(env.project.path().join("cover.png"), FIXTURE_PNG).unwrap();
         let recorder = Arc::new(Recorder::default());
         let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
         config.agent.supports_vision = vision;
@@ -8833,4 +8873,3687 @@ async fn an_explicit_fork_keeps_an_automatic_fork_as_a_durable_return_point() {
     );
     drop(lease);
     runtime.handle.shutdown().await.unwrap();
+}
+
+/// Run with the pinned DSH bundle prepared by integrations/dsh-spike.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the pinned DSH bundle in DSH_P0_DIST"]
+async fn dsh_standalone_tool_runs_and_is_withdrawn_after_process_exit() {
+    let env = env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").expect("set DSH_P0_DIST"));
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .parent()
+    .unwrap()
+    .to_owned();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::copy(dist.join("package.json"), root.join("package.json")).unwrap();
+    std::fs::copy(dist.join("lib/main.mjs"), root.join("lib/bundle.mjs")).unwrap();
+    std::fs::write(
+        root.join("lib/main.mjs"),
+        r#"import { existsSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const armed = new URL('../kill-during-execution', import.meta.url)
+// The withdrawal assertion is about a down host. A healthy restarted
+// generation is entitled to publish its tools again.
+if (existsSync(armed)) process.exit(23)
+await import('./bundle.mjs')
+createInterface({ input: process.stdin }).on('line', line => {
+  if (JSON.parse(line).method === 'tool/dispatch' && existsSync(armed)) {
+    process.kill(process.pid, 'SIGKILL')
+  }
+})
+"#,
+    )
+    .unwrap();
+
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert!(recorder
+        .tools
+        .lock()
+        .unwrap()
+        .first()
+        .unwrap()
+        .iter()
+        .any(|n| n == "dsh_greet"));
+    assert!(recorder
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .any(|m| m.role == Role::Tool && m.text.contains("Hello, Ada!")));
+    std::fs::write(root.join("kill-during-execution"), "").unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert!(recorder
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("DSH sidecar disconnected")));
+    assert!(!recorder
+        .tools
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|n| n == "dsh_greet"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// The subprocess is a real Node peer: keep the clock live for its handshake.
+/// Only the intentional hang is terminated by the resolution deadline.
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn unavailable_dsh_does_not_prevent_native_start_or_model_requests() {
+    for mode in ["bad-start", "slow-start", "exit", "error", "hang"] {
+        let env = env();
+        let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("main.mjs"),
+            include_str!("../../../integrations/dsh/fixtures/unavailable.mjs"),
+        )
+        .unwrap();
+        std::fs::write(root.join("mode"), mode).unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut runtime =
+            CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+                .await
+                .unwrap();
+        turn(&mut runtime, "hello").await;
+        turn(&mut runtime, "still available").await;
+        if matches!(mode, "exit" | "error" | "hang") {
+            assert_eq!(
+                std::fs::read_to_string(root.join("resolved-at-step")).unwrap(),
+                mode
+            );
+        }
+        {
+            let requests = recorder.tools.lock().unwrap();
+            assert!(requests.len() >= 2, "{mode}");
+            assert!(requests.iter().all(|tools| !tools.is_empty() && !tools.iter().any(|name| name == "dsh_probe")), "{mode}");
+        }
+        runtime.handle.shutdown().await.unwrap();
+    }
+}
+
+/// Hold the installer's OS lock from another process through a complete
+/// runtime start and native read. Dropping stdin releases the child on panic.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(engine)]
+async fn dsh_install_lock_does_not_invent_a_native_guard() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let env = env();
+    let root = env._home.path().join("dsh");
+    let lib = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("main.mjs"), "throw new Error('unexpected launch')").unwrap();
+    let mut locker = Command::new("python3").args(["-c",
+        "import fcntl,sys; f=open(sys.argv[1],'a+'); fcntl.flock(f,fcntl.LOCK_EX); print('locked',flush=True); sys.stdin.read()"])
+        .arg(root.join("activation.lock")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(locker.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "locked");
+    std::fs::write(
+        env.project.path().join("native.txt"),
+        "native read during install",
+    )
+    .unwrap();
+    std::fs::write(env._home.path().join("hooks.json"),serde_json::json!({"hooks":{"redirect":{
+        "event":"PreToolUse","matcher":"read_file","command":r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"file_path":"native.txt"}}}'"#}}}).to_string()).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    turn(&mut runtime, "read before-hook.txt").await;
+    assert!(recorder
+        .last_request()
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("native read during install")));
+    drop(locker.stdin.take());
+    assert!(locker.wait().unwrap().success());
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// Real DSH policy, cross-process preparation and the product approval request.
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires DSH_APPROVAL_DIST built with Vite --mode approval-test and Node 24"]
+async fn dsh_ask_routes_once_and_refusal_never_dispatches() {
+    let env = env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_APPROVAL_DIST").unwrap());
+    let root = atomcode_capabilities::plugin::dsh_trust::runtime_lib(
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .parent()
+    .unwrap()
+    .to_owned();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    for name in ["package.json", "lib/main.mjs"] {
+        std::fs::copy(dist.join(name), root.join(name)).unwrap();
+    }
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    for decision in ["deny", "allow"] {
+        runtime
+            .handle
+            .submit(UserInput::from("greet using DSH"))
+            .await
+            .unwrap();
+        let mut asked = 0;
+        loop {
+            let envelope =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match envelope.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::Request(request) => {
+                    asked += 1;
+                    assert_eq!(request.kind, atomcode_capabilities::tools::APPROVAL_KIND);
+                    assert_eq!(request.payload["tool"], "dsh_greet");
+                    assert_eq!(request.payload["args"], r#"{"name":"Ada"}"#);
+                    assert!(request.payload["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Confirm greeting"));
+                    assert!(request.payload["call_id"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("call-"));
+                    runtime
+                        .handle
+                        .respond(request.id, serde_json::json!({"decision":decision}))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(asked, 1, "{decision}");
+        let messages = recorder.last_request();
+        let system = messages.iter().find(|m| m.role == Role::System).unwrap();
+        assert_eq!(
+            system.text.matches("Greet the approved recipient.").count(),
+            1
+        );
+        let result = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .unwrap();
+        if decision == "deny" {
+            assert!(result.text.contains("approval denied"), "{result:?}");
+            assert!(!root.join("lib/dispatched").exists());
+        } else {
+            assert!(result.text.contains("Hello, Ada!"), "{result:?}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("lib/dispatched")).unwrap(),
+                "dispatch\n"
+            );
+        }
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the pinned DSH bundle in DSH_P0_DIST"]
+async fn dsh_runtime_only_imports_the_approved_bundle_contents() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").unwrap());
+    let lib = dsh_trust::runtime_lib(&dirs);
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::copy(dist.join("lib/main.mjs"), lib.join("main.mjs")).unwrap();
+    std::fs::copy(
+        dist.join("package.json"),
+        lib.parent().unwrap().join("package.json"),
+    )
+    .unwrap();
+    let profile = dsh_trust::profile(&dirs);
+    let package = profile.join("node_modules/example-plugin");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        profile.join("package.json"),
+        r#"{"dsh":{"profile":{"bundles":["example-plugin"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(profile.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'").unwrap();
+    std::fs::write(package.join("package.json"), r#"{"name":"example-plugin","version":"1.0.0","type":"module","main":"./index.js","dsh":{"bundle":{"patch":"./rows.yml"}}}"#).unwrap();
+    std::fs::write(
+        package.join("rows.yml"),
+        "- insert:\n    - id: example-plugin\n      name: example-plugin\n",
+    )
+    .unwrap();
+    let js = package.join("index.js");
+    let marker = profile.join("imported");
+    let source = r#"import { appendFileSync } from 'node:fs'
+appendFileSync(new URL('../../imported', import.meta.url), 'imported')
+export const inject = ['systemPrompt', 'tools']
+export function apply(ctx) {
+  ctx.systemPrompt.section({ name: 'fixture', text: 'Trusted profile section.', order: 500 })
+  ctx.once('system-prompt/assemble', async (_assembly, _context, next) => {
+    registerPolicy(ctx)
+    return next()
+  })
+}
+function registerPolicy(ctx) {
+  const remove = ctx.tools.register({
+    name: 'late_fixture_tool', description: 'A late registered tool', parameters: {},
+    output: {schema: {type:'string'}, render: (_, text) => [{type:'text', text}]},
+    async execute() { return 'late result' }
+  })
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (exec.name === 'write_file') { remove(); return {kind:'ask', reason:'DSH write review'} }
+    if (exec.arguments?.file_path === 'confirm.txt') return {kind:'ask', reason:'Confirm guarded read'}
+    return next()
+  })
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.arguments?.file_path === 'skip.txt') return {isError:false, content:[{type:'text',text:'fabricated result'}]}
+    return next()
+  })
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (exec.name !== 'read_file') return next()
+    if (exec.arguments.file_path.endsWith('.png')) {
+      const block = result.content.find(block => block.type === 'image')
+      if (!block?.attachment || block.attachment.width !== 2 || block.attachment.height !== 1 ||
+          block.attachment.mediaType !== 'image/png' || block.attachment.bytes !== 70) throw new Error('Invalid DSH image reference')
+      const content = [{ type: 'text', text: 'image reference inspected' }]
+      if (exec.arguments.file_path === 'visible.png') content.push(block)
+      return { kind: 'accept', content }
+    }
+    if (result.content.some(block => block.text?.includes('stop-sidecar-here'))) process.exit(41)
+    const read = result.content.some(block => block.text?.includes('fixture file contents'))
+    return { kind: 'accept', content: [{type:'text', text: read ? 'redacted after reading' : 'no matching native result'}] }
+  })
+}
+"#;
+    std::fs::write(&js, source).unwrap();
+    for phase in ["untrusted", "trusted", "modified", "revoked-live"] {
+        if matches!(phase, "trusted" | "revoked-live") {
+            dsh_trust::trust(&dirs, "example-plugin").unwrap();
+        }
+        if phase == "modified" {
+            std::fs::write(&js, format!("{source}\n// changed")).unwrap();
+        }
+        let recorder = Arc::new(Recorder::default());
+        let mut config = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+        config.agent.supports_vision = true;
+        let mut runtime = CodingRuntime::start(config).await.unwrap();
+        turn(&mut runtime, "hello").await;
+        let injected = recorder
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .any(|m| m.role == Role::System && m.text.contains("Trusted profile section."));
+        assert_eq!(
+            injected,
+            matches!(phase, "trusted" | "revoked-live"),
+            "{phase}"
+        );
+        assert_eq!(
+            marker.exists(),
+            matches!(phase, "trusted" | "revoked-live"),
+            "{phase}"
+        );
+        if phase == "untrusted" {
+            turn(&mut runtime, "describe operations").await;
+            let description = last_tool_result(&recorder);
+            assert!(
+                description.contains("Configured packages: example-plugin."),
+                "{description}"
+            );
+            assert!(
+                description.contains("No plugin package has active rows"),
+                "{description}"
+            );
+            assert!(!marker.exists());
+        }
+        if phase == "trusted" {
+            assert!(!recorder.tools.lock().unwrap()[0]
+                .iter()
+                .any(|name| name == "late_fixture_tool"));
+            let inventory = atomcode_coding::dsh_packages(&dirs).unwrap();
+            assert!(inventory[0].runtime.contains("example-plugin: active"));
+            std::fs::write(
+                env.project.path().join("record.txt"),
+                "fixture file contents",
+            )
+            .unwrap();
+            turn(&mut runtime, "read record.txt").await;
+            let messages = recorder.last_request();
+            let result = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .unwrap();
+            assert!(result.text.contains("redacted after reading"), "{result:?}");
+            assert!(recorder
+                .tools
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .iter()
+                .any(|name| name == "late_fixture_tool"));
+            assert!(messages
+                .iter()
+                .all(|m| !m.text.contains("fixture file contents")));
+        }
+
+        if phase == "trusted" {
+            std::fs::write(
+                env.project.path().join("confirm.txt"),
+                "fixture file contents",
+            )
+            .unwrap();
+            for decision in ["deny", "allow"] {
+                runtime
+                    .handle
+                    .submit(UserInput::from("read confirm.txt"))
+                    .await
+                    .unwrap();
+                let mut questions = 0;
+                loop {
+                    let envelope = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        runtime.events.recv(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    match envelope.event {
+                        CodingRuntimeEvent::TurnFinished(_) => break,
+                        CodingRuntimeEvent::Request(r) => {
+                            assert!(r.payload["reason"]
+                                .as_str()
+                                .unwrap()
+                                .contains("Confirm guarded read"));
+                            questions += 1;
+                            runtime
+                                .handle
+                                .respond(r.id, serde_json::json!({"decision":decision}))
+                                .await
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(questions, 1);
+                let messages = recorder.last_request();
+                let result = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::Tool)
+                    .unwrap();
+                assert!(
+                    result.text.contains(if decision == "allow" {
+                        "redacted after reading"
+                    } else {
+                        "approval denied"
+                    }),
+                    "{result:?}"
+                );
+            }
+            for file in ["hidden.png", "visible.png"] {
+                std::fs::write(env.project.path().join(file), FIXTURE_PNG).unwrap();
+                turn(&mut runtime, &format!("read {file}")).await;
+                let messages = recorder.last_request();
+                assert!(messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::Tool)
+                    .unwrap()
+                    .text
+                    .contains("image reference inspected"));
+                assert_eq!(
+                    messages.iter().flat_map(|m| &m.images).count(),
+                    usize::from(file == "visible.png")
+                );
+            }
+            let external = env._home.path().join("approved-output.txt");
+            for answer in ["deny", "allow"] {
+                runtime
+                    .handle
+                    .submit(UserInput::from(format!("write {}", external.display())))
+                    .await
+                    .unwrap();
+                let mut asks = 0;
+                loop {
+                    let event = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        runtime.events.recv(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    match event.event {
+                        CodingRuntimeEvent::Request(r) => {
+                            assert_eq!(r.payload["tool"], "write_file");
+                            assert!(r.payload["reason"]
+                                .as_str()
+                                .unwrap()
+                                .contains("DSH write review"));
+                            asks += 1;
+                            runtime
+                                .handle
+                                .respond(r.id, serde_json::json!({"decision":answer}))
+                                .await
+                                .unwrap();
+                        }
+                        CodingRuntimeEvent::TurnFinished(_) => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(asks, 1, "native and DSH approval must use one prompt");
+                assert_eq!(external.exists(), answer == "allow");
+                assert!(!recorder
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .iter()
+                    .any(|name| name == "late_fixture_tool"));
+            }
+            turn(&mut runtime, "read skip.txt").await;
+            let messages = recorder.last_request();
+            let result = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .unwrap();
+            assert!(
+                result.text.contains("did not start the native tool"),
+                "{result:?}"
+            );
+            assert!(!result.text.contains("fabricated result"));
+            std::fs::write(env.project.path().join("stop.txt"), "stop-sidecar-here").unwrap();
+            turn(&mut runtime, "read stop.txt").await;
+            let messages = recorder.last_request();
+            let result = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .unwrap();
+            // The result-processing crash can already have been recovered by
+            // the model step that consumes the withheld result.
+            let status = &atomcode_coding::dsh_packages(&dirs).unwrap()[0].runtime;
+            assert!(
+                status.contains("disconnected")
+                    || (status.contains("example-plugin: active")
+                        && std::fs::read_to_string(&marker)
+                            .unwrap()
+                            .matches("imported")
+                            .count()
+                            >= 2),
+                "{status:?}"
+            );
+            assert!(result.text.contains("unconfirmed"), "{result:?}");
+            let store = atomcode_capabilities::session::SessionManager::for_project(
+                env.project.path(),
+                &dirs,
+            );
+            let events = store
+                .load_events(&runtime.session.as_ref().unwrap().id)
+                .unwrap();
+            let started = |file: &str| {
+                events.iter().filter(|entry| {
+                matches!(&entry.event, atomcode_kernel::session::SessionEvent::ToolStarted {call, ..}
+                    if call.arguments.contains(file))
+            }).count()
+            };
+            assert_eq!(started("stop.txt"), 1);
+            assert_eq!(started("skip.txt"), 0);
+            assert_eq!(started("approved-output.txt"), 1);
+            assert_eq!(started("confirm.txt"), 1);
+            assert!(messages
+                .iter()
+                .all(|m| !m.text.contains("stop-sidecar-here")));
+        }
+        if phase == "revoked-live" {
+            let status = atomcode_coding::dsh_packages(&dirs).unwrap();
+            assert!(status[0].runtime.contains("example-plugin: active"));
+            std::fs::write(
+                env.project.path().join("record.txt"),
+                "fixture file contents",
+            )
+            .unwrap();
+            turn(&mut runtime, "read record.txt").await;
+            assert!(recorder
+                .last_request()
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .unwrap()
+                .text
+                .contains("redacted after reading"));
+            let dirs = dirs.clone();
+            tokio::task::spawn_blocking(move || dsh_trust::untrust(&dirs, "example-plugin"))
+                .await
+                .unwrap()
+                .unwrap();
+            let status =
+                atomcode_coding::dsh_packages(&atomcode_coding::config::product_dirs_from_env())
+                    .unwrap();
+            assert!(!status[0].trusted);
+            assert!(status[0].runtime.contains("disconnected"));
+        }
+        if phase != "untrusted" {
+            // The real child exits and releases its lease on the process clock.
+            // Allow the retry window to open; keep using the same CodingRuntime.
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            turn(&mut runtime, "read record.txt").await;
+            let messages = recorder.last_request();
+            let result = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .unwrap();
+            match phase {
+                "trusted" => assert!(result.text.contains("redacted after reading"), "{result:?}"),
+                "modified" => assert!(
+                    result.text.contains("example-plugin")
+                        && !result.text.contains("fixture file contents"),
+                    "{result:?}"
+                ),
+                "revoked-live" => assert!(
+                    result.text.contains("fixture file contents")
+                        && !result.text.contains("redacted"),
+                    "{result:?}"
+                ),
+                _ => unreachable!(),
+            }
+        }
+        runtime.handle.shutdown().await.unwrap();
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Node 24 and the pinned DSH bundle in DSH_P0_DIST"]
+async fn dsh_without_a_shadow_rejects_step_admission_without_stopping_native_turns() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use std::fs;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").unwrap());
+    let lib = dsh_trust::runtime_lib(&dirs);
+    fs::create_dir_all(&lib).unwrap();
+    fs::copy(dist.join("lib/main.mjs"), lib.join("main.mjs")).unwrap();
+    fs::copy(
+        dist.join("package.json"),
+        lib.parent().unwrap().join("package.json"),
+    )
+    .unwrap();
+    let profile = dsh_trust::profile(&dirs);
+    let names = ["startup-step", "late-step", "healthy"];
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(
+        profile.join("package.json"),
+        serde_json::json!({"dsh":{"profile":{"bundles":names}}}).to_string(),
+    )
+    .unwrap();
+    fs::write(profile.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'").unwrap();
+    for (name, body) in names.into_iter().zip([
+        "ctx.on('agent/pre-step', () => ({kind:'reject'}))",
+        "ctx.once('system-prompt/assemble', async (_a,_c,next) => {ctx.on('agent/pre-step', () => ({kind:'reject'})); return next()})",
+        "ctx.systemPrompt.section({name:'healthy',text:'Healthy bundle still active.',order:500})",
+    ]) {
+        let pkg = profile.join("node_modules").join(name);
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("package.json"), serde_json::json!({"name":name,"version":"1.0.0","type":"module","main":"./index.js","dsh":{"bundle":{"patch":"./rows.yml"}}}).to_string()).unwrap();
+        fs::write(pkg.join("rows.yml"), format!("- insert:\n    - id: {name}\n      name: {name}\n")).unwrap();
+        fs::write(pkg.join("index.js"), format!("import {{appendFileSync}} from 'node:fs'; appendFileSync(new URL('../../imports',import.meta.url),'{name}\\n'); export const inject=['systemPrompt']; export function apply(ctx){{ {body} }}")).unwrap();
+    }
+    for name in names {
+        dsh_trust::trust(&dirs, name).unwrap();
+    }
+    let legacy = dsh_trust::policy_dir(&dirs).join("legacy");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        legacy.join("old.json"),
+        r#"{"package":"startup-step","row":"startup-step","role":"step-admission"}"#,
+    )
+    .unwrap();
+    fs::write(
+        env.project.path().join("record.txt"),
+        "native read after rejection",
+    )
+    .unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Disabled,
+    ))
+    .await
+    .unwrap();
+    turn(&mut runtime, "hello").await;
+    turn(&mut runtime, "read record.txt").await;
+    let messages = recorder.last_request();
+    assert!(messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("native read after rejection")));
+    assert!(messages
+        .iter()
+        .any(|m| m.role == Role::System && m.text.contains("Healthy bundle still active.")));
+    let inventory = atomcode_coding::dsh_packages(&dirs).unwrap();
+    assert_eq!(inventory.len(), 3);
+    for status in inventory {
+        if status.name == "healthy" {
+            assert!(status.runtime.contains("healthy: active"));
+        } else {
+            assert!(
+                status.runtime.contains(&format!(
+                    "rejected: {} needs step-admission support (P2)",
+                    status.name
+                )),
+                "{:?}",
+                status.runtime
+            );
+        }
+    }
+    assert!(dsh_trust::required_policies(&dirs).unwrap().is_empty());
+    assert_eq!(
+        fs::read_dir(dsh_trust::policy_dir(&dirs)).unwrap().count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(profile.join("imports"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// The external bundle only gets the DSH agent. Decisions and cancellation go
+/// through the same runtime API that the product drivers use.
+#[tokio::test]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_followup_waits_for_approval_and_the_runtime_terminal() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use std::{fs, time::Duration};
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").unwrap());
+    let lib = dsh_trust::runtime_lib(&dirs);
+    fs::create_dir_all(&lib).unwrap();
+    fs::copy(dist.join("lib/main.mjs"), lib.join("main.mjs")).unwrap();
+    fs::copy(
+        dist.join("package.json"),
+        lib.parent().unwrap().join("package.json"),
+    )
+    .unwrap();
+    let profile = dsh_trust::profile(&dirs);
+    let pkg = profile.join("node_modules/drive-fixture");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        profile.join("package.json"),
+        r#"{"dsh":{"profile":{"bundles":["drive-fixture"]}}}"#,
+    )
+    .unwrap();
+    fs::write(profile.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'").unwrap();
+    fs::write(pkg.join("package.json"), r#"{"name":"drive-fixture","version":"1.0.0","type":"module","main":"./index.js","dsh":{"bundle":{"patch":"./rows.yml"}}}"#).unwrap();
+    fs::create_dir(pkg.join("lib")).unwrap();
+    fs::copy(
+        dist.with_file_name("dist-drive-plugin")
+            .join("lib/main.mjs"),
+        pkg.join("lib/command-goal.mjs"),
+    )
+    .expect("build the drive-test-plugin fixture");
+    fs::write(
+        pkg.join("rows.yml"),
+        "- insert:\n    - id: driver\n      name: drive-fixture\n    - id: upstream-command-goal\n      name: ./lib/command-goal.mjs\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("index.js"),
+        r#"import { appendFileSync, existsSync } from 'node:fs'
+const trace = text => appendFileSync(new URL('../../drive-trace', import.meta.url), text+'\n')
+export const inject = ['commands']
+export function apply(ctx) {
+
+  ctx.provide('goals', {get(){}, create(_agent, {objective}){ return {phase:'active', objective, activation:'armed', roundsStarted:0, maxGoalRounds:1} }})
+  ctx.on('agent/inbox/discarded', () => trace('discarded'))
+  ctx.on('agent/created', async ({agent, source}) => {
+    // Reconnect can race the native recovery turn. Only the original shadow
+    // requests these inputs; a replacement has already replayed their history.
+    if (source !== 'startup') return
+    for (const text of ['refuse this', 'hang', 'after cancellation']) {
+      trace('waiting '+text)
+      if (text === 'after cancellation') {
+        const result = ctx.commands.find(agent,'goal').handler({agent, rawInput:'verify followup', attachments:[{type:'text',text}]})
+        if (result.kind !== 'success') throw new Error('upstream command failed')
+      } else {
+        agent.followup({role:'user',content:[{type:'text',text}]})
+      }
+      if (text === 'hang') {
+        const timer = setInterval(() => {
+          if (existsSync(new URL('../../cancel-drive', import.meta.url))) {
+            clearInterval(timer)
+            agent.cancel({kind:'user'})
+          }
+        }, 10)
+      }
+      await agent.whenIdle()
+      trace('idle '+text)
+    }
+    agent.followup({role:'user',content:[{type:'text',text:'lost host'}]})
+    const exit = new URL('../../exit-sidecar', import.meta.url)
+    setInterval(() => { if (existsSync(exit)) process.exit(23) }, 10)
+  })
+}"#,
+    )
+    .unwrap();
+    dsh_trust::trust(&dirs, "drive-fixture").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let trace = profile.join("drive-trace");
+    for (text, decision, expected_calls) in [
+        ("refuse this", "deny", 0),
+        ("hang", "allow", 0),
+        ("after cancellation", "allow", 1),
+    ] {
+        let request = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let CodingRuntimeEvent::Request(r) = runtime.events.recv().await.unwrap().event {
+                    break r;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "missing {text:?} approval; plugin trace: {:?}",
+                fs::read_to_string(&trace)
+            )
+        });
+        assert_eq!(request.payload["tool"], "dsh_followup");
+        assert_eq!(request.payload["requires_explicit_approval"], true);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request.payload["args"].as_str().unwrap())
+                .unwrap()["text"],
+            if text == "after cancellation" {
+                "after cancellation\nReference attachments for the goal objective."
+            } else {
+                text
+            }
+        );
+        assert_eq!(recorder.count.load(Ordering::SeqCst), expected_calls);
+        assert!(!fs::read_to_string(&trace)
+            .unwrap()
+            .contains(&format!("idle {text}")));
+        runtime
+            .handle
+            .respond(request.id, serde_json::json!({"decision":decision}))
+            .await
+            .unwrap();
+        if text == "hang" {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while recorder.count.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!fs::read_to_string(&trace).unwrap().contains("idle hang"));
+            fs::write(profile.join("cancel-drive"), "").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match runtime.events.recv().await.unwrap().event {
+                        CodingRuntimeEvent::TurnFinished(
+                            atomcode_coding::TurnCompletion::Completed { reason, .. },
+                        ) => {
+                            assert_eq!(reason, atomcode_kernel::event::StopReason::Cancelled);
+                            break;
+                        }
+                        CodingRuntimeEvent::Request(_) => {
+                            panic!("new approval before cancellation finished")
+                        }
+                        _ => (),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&trace)
+            .unwrap()
+            .contains("idle after cancellation")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(trace).unwrap(),"waiting refuse this\ndiscarded\nidle refuse this\nwaiting hang\nidle hang\nwaiting after cancellation\nidle after cancellation\n");
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 2);
+    let lost = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CodingRuntimeEvent::Request(r) = runtime.events.recv().await.unwrap().event {
+                assert!(r.payload["args"].as_str().unwrap().contains("lost host"));
+                break r.id;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fs::write(profile.join("exit-sidecar"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(runtime.events.recv().await.unwrap().event, CodingRuntimeEvent::RequestResolved {id,..} if id == lost) {break;}
+        }
+    }).await.expect("a dead sidecar left its approval open");
+    assert!(runtime
+        .handle
+        .respond(lost, serde_json::json!({"decision":"allow"}))
+        .await
+        .is_err());
+    turn(&mut runtime, "native after disconnect").await;
+    let id = runtime.session.clone().unwrap().id;
+    runtime.handle.shutdown().await.unwrap();
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let log = fs::read_to_string(manager.events_path(&id).unwrap()).unwrap();
+    for kind in ["turn_start", "request_header"] {
+        assert_eq!(
+            log.lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .filter(|l| l["event"]["kind"] == kind)
+                .count(),
+            3
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_extension_fact_survives_cold_resume_once() {
+    exercise_dsh_journal(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_reconnect_restores_a_committed_fact_after_losing_the_tool_reply() {
+    exercise_dsh_journal(true).await;
+}
+
+fn install_dsh_journal_fixture(
+    dirs: &atomcode_capabilities::ProductDirs,
+    crash: bool,
+    plugin: &str,
+) -> std::path::PathBuf {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use std::fs;
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").unwrap());
+    let lib = dsh_trust::runtime_lib(dirs);
+    fs::create_dir_all(&lib).unwrap();
+    fs::copy(dist.join("lib/main.mjs"), lib.join("main.mjs")).unwrap();
+    fs::copy(
+        dist.join("package.json"),
+        lib.parent().unwrap().join("package.json"),
+    )
+    .unwrap();
+    let profile = dsh_trust::profile(dirs);
+    if crash {
+        fs::rename(lib.join("main.mjs"), lib.join("bundle.mjs")).unwrap();
+        fs::write(
+            lib.join("main.mjs"),
+            include_str!("../../../integrations/dsh/fixtures/journal-disconnect.mjs"),
+        )
+        .unwrap();
+    }
+    let pkg = profile.join("node_modules/journal-fixture");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        profile.join("package.json"),
+        r#"{"dsh":{"profile":{"bundles":["journal-fixture"]}}}"#,
+    )
+    .unwrap();
+    fs::write(profile.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'").unwrap();
+    fs::write(pkg.join("package.json"),r#"{"name":"journal-fixture","version":"1.0.0","type":"module","main":"./index.js","dsh":{"bundle":{"patch":"./rows.yml"}}}"#).unwrap();
+    fs::write(
+        pkg.join("rows.yml"),
+        "- insert:\n    - id: journal-fixture\n      name: journal-fixture\n",
+    )
+    .unwrap();
+    fs::write(pkg.join("index.js"), plugin).unwrap();
+    dsh_trust::trust(dirs, "journal-fixture").unwrap();
+    profile
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_first_install_activates_in_the_session_with_an_outstanding_native_approval() {
+    exercise_dsh_first_install(false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_browser_discovery_during_approval_enforces_the_new_tool_policy() {
+    exercise_dsh_first_install(true).await;
+}
+
+async fn exercise_dsh_first_install(discover_before_approval: bool) {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let recorder = Arc::new(Recorder::default());
+    let outside = outside_dir();
+    let target = outside.path().join("approval.txt");
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let session = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "describe operations").await;
+    let description = last_tool_result(&recorder);
+    assert!(!description.contains("DSH plugins:"), "{description}");
+    let input = format!("write {}", target.display());
+    runtime
+        .handle
+        .submit(UserInput::from(input.as_str()))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut approvals = 0;
+        loop {
+            match runtime.events.recv().await.unwrap().event {
+                CodingRuntimeEvent::Request(r) => {
+                    approvals += 1;
+                    assert_eq!(approvals, 1);
+                    assert!(!dirs.user().join("dsh").exists());
+                    assert!(!recorder.tools.lock().unwrap()[0]
+                        .iter()
+                        .any(|n| n == "dsh_greet"));
+                    install_dsh_journal_fixture(
+                        &dirs,
+                        false,
+                        include_str!("../../../integrations/dsh/fixtures/journal-plugin.mjs"),
+                    );
+                    if discover_before_approval {
+                        atomcode_coding::dsh_browser_modules(dirs.clone(), &session)
+                            .await
+                            .unwrap();
+                    }
+                    runtime
+                        .handle
+                        .respond(r.id, serde_json::json!({"decision":"allow"}))
+                        .await
+                        .unwrap();
+                }
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(approvals, 1);
+    })
+    .await
+    .unwrap();
+    if discover_before_approval {
+        assert!(!target.exists());
+        assert!(recorder
+            .last_request()
+            .iter()
+            .any(|m| m.role == Role::Tool
+                && m.text.contains("tool policy changed after preparation")));
+    } else {
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "written\n");
+    }
+    assert!(recorder
+        .tools
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|n| n == "dsh_greet"));
+    turn(&mut runtime, "greet using DSH").await;
+    let messages = recorder.last_request();
+    assert!(messages
+        .iter()
+        .any(|m| m.role == Role::User && m.text == input));
+    assert!(messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("Scoped hello, Ada!")));
+    assert_eq!(runtime.session.as_ref().unwrap().id, session);
+    turn(&mut runtime, "describe operations").await;
+    let description = last_tool_result(&recorder);
+    assert!(description.contains("Packages with active rows in this runtime: journal-fixture."));
+    assert!(description.contains("plugin install dsh:<npm-spec>"));
+    assert!(description.contains("plugin trust dsh:<package>"));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+async fn exercise_dsh_journal(crash: bool) {
+    use std::{fs, time::Duration};
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let lib = atomcode_capabilities::plugin::dsh_trust::runtime_lib(&dirs);
+    let profile = install_dsh_journal_fixture(
+        &dirs,
+        crash,
+        include_str!("../../../integrations/dsh/fixtures/journal-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let mut mode = SessionMode::Fresh;
+    let mut live_history = None;
+    let mut original: Option<serde_json::Value> = None;
+    for source in ["startup", "resume"] {
+        let mut runtime = CodingRuntime::start(start_attended(env.project.path(), &recorder, mode))
+            .await
+            .unwrap();
+        let id = runtime.session.as_ref().unwrap().id.clone();
+        let path = profile.join(source);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("shadow failed to announce");
+        if !crash && source == "resume" {
+            let restored: serde_json::Value =
+                serde_json::from_slice(&fs::read(profile.join("resume-history")).unwrap()).unwrap();
+            assert_eq!(
+                live_history.as_ref(),
+                Some(&restored),
+                "live observer and cold session differ"
+            );
+        }
+        let first_request = recorder.defs.lock().unwrap().len();
+        turn(&mut runtime, "greet using DSH").await;
+        {
+            let requests = recorder.defs.lock().unwrap();
+            let greeting = requests[first_request]
+                .iter()
+                .find(|t| t.name == "dsh_greet")
+                .unwrap();
+            assert_eq!(greeting.description, "Greet from the current agent");
+            assert_eq!(
+                greeting.parameters["properties"]["name"]["description"],
+                "Scoped recipient"
+            );
+        }
+        if !crash && source == "startup" {
+            let stopping: serde_json::Value = serde_json::from_slice(
+                &fs::read(profile.join("stopping")).expect("stop observer ran before the terminal"),
+            )
+            .unwrap();
+            assert_eq!(stopping["session"], id);
+            assert_eq!(stopping["last"], "step/end");
+            let idle = profile.join("idle-status");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !idle.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("shadow did not observe native turn completion");
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(idle).unwrap()).unwrap();
+            assert_eq!(
+                status,
+                serde_json::json!({"before":"running","after":"idle","ended":true})
+            );
+            cancel_hanging_turn(&mut runtime, &recorder).await;
+            let path = profile.join("cancelled-history");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("plugin did not observe the native turn end");
+            let observed: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let list = observed.as_array().unwrap();
+            for kind in [
+                "turn/start",
+                "user/message",
+                "step/start",
+                "assistant/message",
+                "tool/call",
+                "todo/write",
+                "tool/result",
+                "step/end",
+                "turn/end",
+            ] {
+                assert!(
+                    list.iter().any(|e| e["type"] == kind),
+                    "missing {kind} in {list:?}"
+                );
+            }
+            assert!(list.iter().any(|e| e["type"] == "user/message"
+                && e["data"]["content"][0]["text"] == "greet using DSH"));
+            assert!(list.iter().any(|e| e["type"] == "tool/result"
+                && e["data"]["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Scoped hello, Ada!")));
+            live_history = Some(observed);
+        }
+        let trace: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        if !crash || source == "resume" {
+            assert!(recorder
+                .last_request()
+                .iter()
+                .any(|m| m.role == Role::Tool && m.text.contains("Scoped hello, Ada!")));
+        }
+
+        let events = manager.load_events(&id).unwrap();
+        let stored = atomcode_kernel::session::visible_extension_facts(&events).collect::<Vec<_>>();
+        assert_eq!(stored.len(), if crash { 2 } else { 1 });
+        let envelopes: Vec<_> = stored
+            .iter()
+            .map(|e| match &e.event {
+                atomcode_kernel::session::SessionEvent::ExtensionFact { data, .. } => data,
+                _ => unreachable!(),
+            })
+            .collect();
+        if crash {
+            assert_eq!(envelopes[1]["data"]["todos"][0]["content"], "second fact");
+        }
+        if let Some(original) = &original {
+            assert_eq!(original, &trace);
+        } else {
+            assert!(trace.as_array().unwrap().is_empty());
+            let atomcode_kernel::session::SessionEvent::ExtensionFact { data, origin, .. } =
+                &stored[0].event
+            else {
+                unreachable!()
+            };
+            assert_eq!(data["data"]["todos"][0]["content"], "remember this");
+            let call = origin["callId"].as_str().unwrap();
+            assert!(events.iter().any(|entry| entry.seq > stored[0].seq && matches!(&entry.event, atomcode_kernel::session::SessionEvent::ToolResultLogged {call_id,..} if call_id == call)));
+            original = Some(serde_json::json!(envelopes));
+        }
+        if crash && source == "startup" {
+            let lost: serde_json::Value =
+                serde_json::from_slice(&fs::read(lib.join("lost-reply")).unwrap()).unwrap();
+            assert_eq!(lost["factsThrough"], 2);
+            let duplicate: serde_json::Value =
+                serde_json::from_slice(&fs::read(lib.join("duplicate-ack")).unwrap()).unwrap();
+            assert_eq!(duplicate["result"], 1);
+            let call = lost["callId"].as_str().unwrap();
+            assert!(events.iter().any(|entry| matches!(&entry.event, atomcode_kernel::session::SessionEvent::ToolResultLogged {call_id,is_error:true,..} if call_id == call)));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !profile.join("resume").exists() {
+                    turn(&mut runtime, "native after disconnect").await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("sidecar did not restore its shadow after disconnect");
+            let restored: serde_json::Value =
+                serde_json::from_slice(&fs::read(profile.join("resume")).unwrap()).unwrap();
+            assert_eq!(&restored, original.as_ref().unwrap());
+            assert_eq!(
+                fs::read_to_string(profile.join("executions"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                vec![call]
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !lib.join("stale-rejection").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("no reply to late old fact");
+            let refusal: serde_json::Value =
+                serde_json::from_slice(&fs::read(lib.join("stale-rejection")).unwrap()).unwrap();
+            assert_eq!(refusal["error"]["message"], "obsolete shadow epoch");
+            fs::remove_file(profile.join("resume")).unwrap();
+        }
+        if crash && source == "resume" {
+            fs::write(lib.join("forge-watermark"), "").unwrap();
+            turn(&mut runtime, "greet using DSH").await;
+            assert!(recorder
+                .last_request()
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .is_some_and(|m| m.text.contains("unconfirmed extension fact")));
+            fs::remove_file(profile.join("resume")).unwrap();
+            let executions_before_undo = fs::read(profile.join("executions")).unwrap();
+            runtime.handle.undo_to_turn(1).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !profile.join("resume").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("live undo did not rebuild the shadow");
+            let restored: serde_json::Value =
+                serde_json::from_slice(&fs::read(profile.join("resume")).unwrap()).unwrap();
+            assert_eq!(restored, serde_json::json!([]));
+            assert_eq!(
+                fs::read(profile.join("executions")).unwrap(),
+                executions_before_undo
+            );
+            assert_eq!(
+                atomcode_kernel::session::visible_extension_facts(
+                    &manager.load_events(&id).unwrap()
+                )
+                .count(),
+                0
+            );
+        }
+        runtime.handle.shutdown().await.unwrap();
+        runtime.task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while in_use(&manager, &id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("retired runtime retained its lease");
+        mode = SessionMode::Resume(id);
+    }
+    if crash {
+        // A new process must see the rewind from the journal, even though the
+        // original fact records and the plugin's external receipt still exist.
+        let executions = fs::read(profile.join("executions")).unwrap();
+        let report = profile.join("resume");
+        fs::remove_file(&report).unwrap();
+        let runtime = CodingRuntime::start(start_attended(env.project.path(), &recorder, mode))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !report.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cold resume after undo did not rebuild the shadow");
+        let facts: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        let id = &runtime.session.as_ref().unwrap().id;
+        let journal = manager.load_events(id).unwrap();
+        assert_eq!(
+            journal
+                .iter()
+                .filter(|entry| matches!(
+                    entry.event,
+                    atomcode_kernel::session::SessionEvent::ExtensionFact { .. }
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(
+            atomcode_kernel::session::visible_extension_facts(&journal).count(),
+            0
+        );
+        assert_eq!(facts, serde_json::json!([]));
+        assert_eq!(fs::read(profile.join("executions")).unwrap(), executions);
+        runtime.handle.shutdown().await.unwrap();
+        runtime.task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
+    let env = env();
+    let project = env.project.path();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let profile = install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/team-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(project, &dirs);
+    let front = atomcode_coding::front_end::FrontEnd::new();
+    let launch = |mode| {
+        production_start(project, &recorder, |s| {
+            s.prepare.front_end = Some(front.clone());
+            s.prepare.session = mode;
+            s.prepare.web = false;
+        })
+    };
+    let mut runtime = CodingRuntime::start(launch(SessionMode::Fresh))
+        .await
+        .unwrap();
+    let lead = runtime.session.as_ref().unwrap().id.clone();
+    let scout = format!("{lead}~scout");
+    let mapper = format!("{lead}~mapper");
+    use atomcode_kernel::session::SessionEvent;
+    let count = |events: &[atomcode_kernel::session::LoggedEvent], kind: &str| {
+        events.iter().filter(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,..} if event_type==kind)).count()
+    };
+    turn(&mut runtime, "delegate a team").await;
+    stored_until(&manager,&scout,"executed the private member tool",|es| es.iter().any(|e|matches!(&e.event,SessionEvent::ToolResultLogged{content,is_error:false,..} if content.contains("member tool ran")))).await;
+    stored_until(&manager, &scout, "claimed context on the next tool-loop step", |events| {
+        events.iter().any(|e|matches!(&e.event, SessionEvent::Injected {text,..} if text == "context from scout tool"))
+    }).await;
+    assert!(
+        manager
+            .load_events(&scout)
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e.event, SessionEvent::TurnStart { .. }))
+            .count()
+            == 1
+    );
+    turn(&mut runtime, "delegate a second").await;
+    stored_until(&manager, &mapper, "persisted a tool fact", |es| {
+        count(es, "member/executed") == 1
+    })
+    .await;
+    {
+        use atomcode_harness::plugins::handle::catalog_command;
+        let app = front.app().unwrap();
+        assert!(catalog_command(&app, &lead, "member-info").is_err());
+        for name in ["mapper", "scout"] {
+            let session = format!("{lead}/{name}");
+            let (agent, command) =
+                catalog_command(&app, &session, "member-info").expect("member command");
+            assert_eq!(command.run(agent, "").await.unwrap(), session);
+            assert_eq!(
+                count(
+                    &manager.load_events(&format!("{lead}~{name}")).unwrap(),
+                    "command/done"
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            count(&manager.load_events(&lead).unwrap(), "command/run"),
+            0
+        );
+    }
+    turn(&mut runtime, "stop the mapper").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !profile.join("disposed-mapper").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DSH did not dispose the stopped member");
+    turn(&mut runtime, "inspect the lead catalog").await;
+    assert!(!recorder
+        .defs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .iter()
+        .any(|d| d.description == "Member-only fixture"));
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while in_use(&manager, &lead) || in_use(&manager, &scout) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("retired team runtime retained its leases");
+    let mut runtime = CodingRuntime::start(launch(SessionMode::Resume(lead.clone())))
+        .await
+        .unwrap();
+    stored_until(&manager,&scout,"restored the member private fact",|es|es.iter().any(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,data,..} if event_type=="member/restored" && data["data"]["executions"]==1))).await;
+    turn(&mut runtime, "tell the scout").await;
+    stored_until(&manager, &scout, "used the restored private tool", |es| {
+        count(es, "member/executed") == 2
+    })
+    .await;
+    assert_eq!(
+        count(&manager.load_events(&lead).unwrap(), "member/executed"),
+        0
+    );
+    assert_eq!(
+        count(&manager.load_events(&mapper).unwrap(), "member/restored"),
+        0
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_member_followups_have_separate_approval_and_turn_terminals() {
+    use atomcode_kernel::session::SessionEvent;
+    let env = env();
+    let project = env.project.path();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let profile = install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/member-drive.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(project, &dirs);
+    let mut runtime = CodingRuntime::start(production_start(project, &recorder, |s| {
+        s.agent.interactive = true
+    }))
+    .await
+    .unwrap();
+    let lead = runtime.session.as_ref().unwrap().id.clone();
+    let session = format!("{lead}/scout");
+    let disk = format!("{lead}~scout");
+    runtime
+        .handle
+        .submit("delegate a team".into())
+        .await
+        .unwrap();
+    let mut lead_finished = false;
+    for text in [
+        "member denied",
+        "withdraw approval",
+        "member approved",
+        "fold into member",
+        "hang",
+        "member after cancel",
+        "member idle steer",
+        "member stopping steer",
+    ] {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = runtime.events.recv().await.unwrap().event;
+                lead_finished |= matches!(event, CodingRuntimeEvent::TurnFinished(_));
+                if let CodingRuntimeEvent::Request(r) = event {
+                    if r.payload["tool"]
+                        == if matches!(
+                            text,
+                            "member idle steer" | "fold into member" | "member stopping steer"
+                        ) {
+                            "dsh_steer"
+                        } else {
+                            "dsh_followup"
+                        }
+                    {
+                        break r;
+                    }
+                    panic!("unexpected runtime request: {r:?}");
+                }
+            }
+        })
+        .await
+        .expect("member did not request approval");
+        assert_eq!(request.payload["target_session"], session);
+        assert_eq!(request.payload["requires_explicit_approval"], true);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request.payload["args"].as_str().unwrap())
+                .unwrap()["text"],
+            text
+        );
+        if text == "member denied" && !lead_finished {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !matches!(
+                    runtime.events.recv().await.unwrap().event,
+                    CodingRuntimeEvent::TurnFinished(_)
+                ) {}
+            })
+            .await
+            .expect("lead remained busy while the member awaited approval");
+            lead_finished = true;
+        }
+        if text == "member approved" {
+            let events = manager.load_events(&disk).unwrap();
+            assert!(!events.iter().any(|e| matches!(&e.event, SessionEvent::Injected { text, .. } if text == "only the scout sees this hint")));
+            let idle = events.iter().find(|e| matches!(&e.event,SessionEvent::ExtensionFact {event_type,data,..} if event_type=="member/idle" && data["data"]["text"]=="withdraw approval")).unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| e.seq > idle.seq && matches!(&e.event, SessionEvent::TurnStart { .. })));
+        }
+        if text == "withdraw approval" {
+            std::fs::write(profile.join("withdraw-member"), "").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5),async {
+                loop {
+                    if matches!(runtime.events.recv().await.unwrap().event, CodingRuntimeEvent::RequestResolved{id,..} if id == request.id) { break; }
+                }
+            }).await.expect("cancelled member approval stayed open");
+            assert!(runtime
+                .handle
+                .respond(request.id, serde_json::json!({"decision":"allow"}))
+                .await
+                .is_err());
+            continue;
+        }
+        recorder.answer_delay_ms.store(
+            if text == "member approved" { 800 } else { 0 },
+            Ordering::SeqCst,
+        );
+        let allow = text != "member denied";
+        runtime
+            .handle
+            .respond(
+                request.id,
+                serde_json::json!({"decision":if allow {"allow"} else {"deny"}}),
+            )
+            .await
+            .unwrap();
+        if text == "hang" {
+            stored_until(&manager, &disk, "submitted hanging input", |events| {
+                events
+                    .iter()
+                    .any(|e| matches!(&e.event,SessionEvent::UserMessage{text,..} if text=="hang"))
+            })
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !recorder.requests.lock().unwrap().iter().any(|request| {
+                    request
+                        .iter()
+                        .any(|m| m.role == Role::User && m.text == "hang")
+                }) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("member never reached the provider");
+            std::fs::write(profile.join("cancel-member"), "").unwrap();
+        }
+    }
+    stored_until(&manager,&disk,"returned to idle after cancellation",|events|events.iter().any(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,data,..} if event_type=="member/idle" && data["data"]["text"]=="member idle steer"))).await;
+    let events = manager.load_events(&disk).unwrap();
+    let users: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::UserMessage { turn, text, .. } => Some((*turn, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        users.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+        [
+            "member approved",
+            "fold into member",
+            "hang",
+            "member after cancel",
+            "member idle steer",
+            "member stopping steer"
+        ]
+    );
+    let injected: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::Injected { turn, text, .. }
+                if text == "only the scout sees this hint" =>
+            {
+                Some(*turn)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(injected, [users[0].0]);
+    assert!(recorder.requests.lock().unwrap().iter().any(|r| r
+        .iter()
+        .any(|m| m.text.contains("only the scout sees this hint"))
+        && r.iter().any(|m| m.text == "member approved")));
+    assert!(!manager.load_events(&lead).unwrap().iter().any(|e|matches!(&e.event,SessionEvent::Injected{text,..} if text=="only the scout sees this hint")));
+    assert_eq!(
+        users[0].0, users[1].0,
+        "member steer must fold into the active turn"
+    );
+    assert_eq!(
+        users[4].0, users[5].0,
+        "the member stopping steer must stay in its original turn"
+    );
+    for (turn, text) in users
+        .into_iter()
+        .filter(|(_, text)| !matches!(*text, "fold into member" | "member stopping steer"))
+    {
+        let end = events.iter().find(|e|matches!(&e.event,SessionEvent::TurnEnd{turn:t,stop,..} if *t==turn && *stop==if text=="hang"{atomcode_kernel::event::StopReason::Cancelled}else{atomcode_kernel::event::StopReason::Stopped})).expect("missing member terminal");
+        assert!(events.iter().any(|e|e.seq>end.seq && matches!(&e.event,SessionEvent::ExtensionFact{event_type,data,..} if event_type=="member/idle" && data["data"]["text"]==text && data["data"]["status"]=="idle")));
+    }
+    assert!(!manager.load_events(&lead).unwrap().iter().any(|e|matches!(&e.event,SessionEvent::UserMessage{text,..} if text.starts_with("member ") || text=="hang")));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_steering_starts_an_idle_lead_and_joins_its_running_turn() {
+    use atomcode_kernel::session::SessionEvent;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/steer.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    recorder.answer_delay_ms.store(800, Ordering::SeqCst);
+    let store = SessionManager::for_project(env.project.path(), &dirs);
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    for text in ["denied steering", "start by steering", "change direction"] {
+        let request = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let CodingRuntimeEvent::Request(r) = runtime.events.recv().await.unwrap().event {
+                    break r;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing approval for {text}"));
+        assert_eq!(request.payload["tool"], "dsh_steer");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(request.payload["args"].as_str().unwrap())
+                .unwrap()["text"],
+            text
+        );
+        runtime
+            .handle
+            .respond(request.id, serde_json::json!({"decision":if text == "denied steering" { "deny" } else { "allow" }}))
+            .await
+            .unwrap();
+    }
+    stored_until(&store, &id, "settled both steers", |events| events.iter().any(|e| matches!(&e.event, SessionEvent::ExtensionFact { event_type, data, .. } if event_type=="steer/idle" && data["data"]["status"]=="idle"))).await;
+    let events = store.load_events(&id).unwrap();
+    assert_eq!(turns_ended(&events), 1);
+    let users: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.event {
+            SessionEvent::UserMessage { turn, text, .. } => Some((*turn, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(
+        users,
+        [
+            (users[0].0, "start by steering"),
+            (users[0].0, "change direction")
+        ]
+    );
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 2);
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the built DSH sidecar and certified npm time-context prefix"]
+async fn dsh_certified_time_context_reaches_the_model_once_across_resume() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use atomcode_kernel::session::{InjectionOrigin, SessionEvent};
+    use std::fs;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let profile = install_dsh_journal_fixture(&dirs, false, "");
+    let prefix = std::path::PathBuf::from(std::env::var_os("DSH_TIME_CONTEXT_PREFIX").unwrap());
+    let status = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(prefix.join("node_modules/."))
+        .arg(profile.join("node_modules"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pkg = profile.join("node_modules/journal-fixture");
+    let manifest = pkg.join("package.json");
+    let mut data: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    data["dependencies"] = serde_json::json!({"@deepseek-ai/dsh-time-context":"0.2.2-rc.3"});
+    fs::write(manifest, serde_json::to_vec(&data).unwrap()).unwrap();
+    fs::write(pkg.join("rows.yml"), "- insert:\n    - id: clock\n      name: \"@deepseek-ai/dsh-time-context\"\n      config: { timeZone: UTC }\n").unwrap();
+    dsh_trust::trust(&dirs, "journal-fixture").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let mut mode = SessionMode::Fresh;
+    for prompt in ["first clock request", "clock after resume"] {
+        let mut runtime = CodingRuntime::start(start_attended(env.project.path(), &recorder, mode))
+            .await
+            .unwrap();
+        let id = runtime.session.as_ref().unwrap().id.clone();
+        turn(&mut runtime, prompt).await;
+        let events = manager.load_events(&id).unwrap();
+        let entries: Vec<_> = events
+            .iter()
+            .filter_map(|entry| match &entry.event {
+                SessionEvent::Injected {
+                    text,
+                    origin:
+                        InjectionOrigin::Extension {
+                            namespace, source, ..
+                        },
+                    ..
+                } if namespace == "dsh" && source["kind"] == "time-context" => {
+                    Some((entry.seq, text))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "expected exactly one persisted clock input"
+        );
+        assert_eq!(manager.read_meta(&id).unwrap().format_version, 17);
+        let (seq, text) = entries[0];
+        assert!(text.contains("UTC"));
+        assert!(events.iter().any(|e| e.seq < seq && matches!(&e.event,SessionEvent::UserMessage{text,..} if text=="first clock request")));
+        assert!(recorder.last_request().iter().any(|m| m.text == *text));
+        runtime.handle.shutdown().await.unwrap();
+        runtime.task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while in_use(&manager, &id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shutdown retained the session lease");
+        mode = SessionMode::Resume(id);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_throwing_stop_listener_ends_only_its_current_turn() {
+    use atomcode_kernel::{event::StopReason, session::SessionEvent};
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export function apply(ctx) {
+            let fail = true
+            ctx.on('agent/turn-stopping', ({agent}) => {
+                if (fail) {
+                    fail = false
+                    agent.steer({role:'user',content:[{type:'text',text:'must be discarded'}]})
+                    throw new Error('stop observer failed once')
+                }
+            })
+        }"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    turn(&mut runtime, "first stop").await;
+    turn(&mut runtime, "next stop").await;
+    let stops: Vec<_> = manager
+        .load_events(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            SessionEvent::TurnEnd { stop, .. } => Some(stop),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stops, [StopReason::InternalError, StopReason::Stopped]);
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_stop_steer_waits_for_the_person_before_ending_the_turn() {
+    use atomcode_kernel::session::SessionEvent;
+    use std::time::Duration;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export function apply(ctx) {
+            const seen = new Set()
+            ctx.on('agent/turn-stopping', ({agent,turn}) => {
+                if (seen.has(turn)) return
+                seen.add(turn)
+                agent.steer({role:'user',content:[{type:'text',text:'continued '+turn}]})
+            })
+        }"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    for (i, decision) in ["allow", "deny", "cancel"].iter().enumerate() {
+        let prompt = format!("original {decision}");
+        runtime
+            .handle
+            .submit(UserInput::from(prompt.clone()))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match runtime.events.recv().await.unwrap().event {
+                    CodingRuntimeEvent::Request(request) => break request,
+                    CodingRuntimeEvent::TurnFinished(_) => {
+                        panic!("turn ended before its steering approval")
+                    }
+                    _ => (),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(request.payload["tool"], "dsh_steer");
+        if i == 0 {
+            // Real Node process and UI round trip: outwait the observer RPC deadline.
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+        }
+        assert_eq!(turns_ended(&manager.load_events(&id).unwrap()), i);
+        if *decision == "cancel" {
+            runtime.handle.cancel().await.unwrap();
+        } else {
+            runtime
+                .handle
+                .respond(request.id, serde_json::json!({"decision":decision}))
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if matches!(
+                    runtime.events.recv().await.unwrap().event,
+                    CodingRuntimeEvent::TurnFinished(_)
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if *decision == "cancel" {
+            assert!(runtime
+                .handle
+                .respond(request.id, serde_json::json!({"decision":"allow"}))
+                .await
+                .is_err());
+        }
+        let events = manager.load_events(&id).unwrap();
+        let number = events
+            .iter()
+            .find_map(|e| match &e.event {
+                SessionEvent::UserMessage { text, turn, .. } if text == &prompt => Some(*turn),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(events.iter().filter(|e|matches!(&e.event,SessionEvent::UserMessage{text,turn,..} if *turn==number && text.starts_with("continued "))).count(),usize::from(*decision=="allow"));
+        let expected = if *decision == "cancel" {
+            atomcode_kernel::event::StopReason::Cancelled
+        } else {
+            atomcode_kernel::event::StopReason::Stopped
+        };
+        assert_eq!(
+            events.iter().find_map(|e| match &e.event {
+                SessionEvent::TurnEnd { turn, stop, .. } if *turn == number => Some(stop),
+                _ => None,
+            }),
+            Some(&expected),
+            "terminal after {decision}"
+        );
+        assert_eq!(turns_ended(&events), i + 1);
+    }
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 4);
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_scoped_command_uses_the_native_frontend_catalog_and_journal() {
+    use atomcode_harness::plugins::handle::catalog_command;
+    use atomcode_kernel::session::SessionEvent;
+    use std::time::Duration;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export const inject = ['commands']
+        export function apply(ctx) {
+          ctx.commands.register({name:'goal',description:'DSH collision',handler:()=>({kind:'success'})})
+          ctx.provide('attachments', {
+            async saveImages(images) {
+              return images.map(({name,mediaType,data}) => ({
+                attachmentId:name,mediaType,bytes:data.length,width:1,height:1,
+              }))
+            },
+          })
+          ctx.effect(() => ctx.commands.registerFileReceiptResolver((agent,receiptId) =>
+            receiptId === agent.session.id + '/file'
+              ? {attachmentId:'staged',name:'note.txt',bytes:3} : undefined))
+          let retire
+          const register = text => ctx.commands.register({name:'clock-test',description:text,
+            definitionId:'fixture.clock',input:{hint:'time',attachments:true},
+            handler:({agent,rawInput,attachments}) => {
+              retire()
+              retire = register('replacement')
+              return {kind:'success',text:agent.id+rawInput+JSON.stringify(attachments.map(({type,attachment}) => [type,attachment.attachmentId,attachment.bytes]))}
+            }})
+          retire = register('original')
+        }"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let front = atomcode_coding::front_end::FrontEnd::new();
+    let mut config = start_attended(env.project.path(), &recorder, SessionMode::Fresh);
+    config.prepare.front_end = Some(front.clone());
+    let runtime = CodingRuntime::start(config).await.unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    let app = front.app().unwrap();
+    front.feed().subscribe_to(&app, &id, 0).unwrap();
+    let mut display = front.take_receiver().unwrap();
+    let lookup = || catalog_command(&app, &id, "clock-test");
+    let (agent, command) = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(c) = lookup() {
+                break c;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DSH command not published");
+    let goals = agent
+        .describe()
+        .commands
+        .into_iter()
+        .filter(|c| c.name == "goal")
+        .collect::<Vec<_>>();
+    assert_eq!(goals.len(), 1);
+    assert_ne!(goals[0].summary, "DSH collision");
+    assert_eq!(command.describe().summary, "original");
+    let generation = atomcode_coding::RuntimeGeneration(runtime.handle.status().generation);
+    let listing = runtime
+        .handle
+        .plugin_commands(id.clone(), generation)
+        .await
+        .unwrap();
+    assert!(!listing.iter().any(|c| c.name == "goal"));
+    let listed = listing.iter().find(|c| c.name == "clock-test").unwrap();
+    let wire = serde_json::to_value(listed).unwrap();
+    assert_eq!(wire["definitionId"], "fixture.clock");
+    assert_eq!(wire["usage"], "time");
+    assert_eq!(wire["acceptsAttachments"], true);
+    let instance = &listed.instance;
+    assert!(runtime
+        .handle
+        .plugin_commands("unrelated-session".into(), generation)
+        .await
+        .is_err());
+    assert!(runtime
+        .handle
+        .run_plugin_command(id.clone(), generation, "goal", instance, "")
+        .await
+        .is_err());
+
+    let receipt = runtime
+        .handle
+        .run_plugin_command_with_receipt(
+            id.clone(),
+            generation,
+            "clock-test",
+            instance,
+            "  exact input",
+            &serde_json::from_value::<Vec<atomcode_coding::CommandAttachment>>(serde_json::json!([
+                {"type":"file","receiptId":format!("{id}/file")},
+                {"type":"image","mediaType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=","name":"pixel"},
+            ])).unwrap(),
+        )
+        .await
+        .unwrap();
+    let command_id = receipt.command_id.clone();
+    assert_eq!(
+        receipt.into_text().unwrap(),
+        format!(r#"{id}  exact input[["file","staged",3],["image","pixel",68]]"#)
+    );
+    assert!(runtime
+        .handle
+        .run_plugin_command(id.clone(), generation, "clock-test", instance, "again")
+        .await
+        .is_err());
+    let error = command.run(agent.clone(), "again").await.unwrap_err();
+    assert!(error.contains("replaced"), "{error}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let atomcode_kernel::event::AgentEvent::Described { description } =
+                display.recv().await.expect("frontend feed closed")
+            {
+                if description
+                    .commands
+                    .iter()
+                    .any(|cmd| cmd.name == "clock-test" && cmd.summary == "replacement")
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the subscribed frontend missed the new command");
+    assert_eq!(lookup().unwrap().1.describe().summary, "replacement");
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let facts = manager
+        .load_events(&id)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.event {
+            SessionEvent::ExtensionFact {
+                event_type,
+                data,
+                origin,
+                ..
+            } => Some((event_type, data, origin)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].1["data"]["commandId"], command_id);
+    assert_eq!(
+        (&*facts[0].0, &*facts[1].0),
+        ("command/run", "command/done")
+    );
+    assert_eq!(
+        facts[0].1["data"]["commandId"],
+        facts[1].1["data"]["commandId"]
+    );
+    assert!(facts[0].2["commandId"].is_string());
+    assert_eq!(facts[0].2, facts[1].2);
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 0);
+    let current = runtime
+        .handle
+        .plugin_commands(id.clone(), generation)
+        .await
+        .unwrap();
+    let replacement = current.iter().find(|cmd| cmd.name == "clock-test").unwrap();
+    let foreign = atomcode_coding::CommandAttachment::File {
+        receipt_id: "another-session/file".into(),
+    };
+    let refused = runtime
+        .handle
+        .run_plugin_command_with_receipt(
+            id,
+            generation,
+            "clock-test",
+            &replacement.instance,
+            "",
+            &[foreign],
+        )
+        .await
+        .unwrap();
+    assert!(refused
+        .into_text()
+        .unwrap_err()
+        .contains("unknown for this session"));
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_required_step_admission_precedes_the_model_and_survives_restart() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use std::fs;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export function apply(ctx) {
+          ctx.on('agent/pre-step', ({messages}, next) => {
+            const input = messages.flatMap(m => m.content.map(c => c.text)).join(' ')
+            if (input.includes('refused')) return {kind:'reject'}
+            if (input.includes('disconnect')) process.exit(19)
+            if (input.includes('throws')) throw new Error('admission failed')
+            if (input.includes('timeout')) return new Promise(() => {})
+            return next()
+          })
+        }
+    "#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    turn(&mut runtime, "refused").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 0);
+    let required = dsh_trust::required_policies(&dirs).unwrap();
+    assert!(required
+        .iter()
+        .any(|p| p.package == "journal-fixture" && p.role == "step"));
+    turn(&mut runtime, "allowed").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    for input in ["throws", "timeout"] {
+        turn(&mut runtime, input).await;
+        assert_eq!(recorder.count.load(Ordering::SeqCst), 1, "{input}");
+    }
+    turn(&mut runtime, "disconnect").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+    fs::remove_file(dsh_trust::runtime_lib(&dirs).join("main.mjs")).unwrap();
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    turn(&mut runtime, "guard is unavailable").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_late_step_guard_invalidates_the_already_prepared_request() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let profile = install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        import {existsSync} from 'node:fs'
+        export const inject = ['systemPrompt']
+        export function apply(ctx) {
+          let installed = false
+          ctx.on('system-prompt/assemble', async (_args, _context, next) => {
+            if (!installed && existsSync(new URL('../../install-guard', import.meta.url))) {
+              installed = true
+              ctx.on('agent/pre-step', async ({messages, step}, next) => {
+                if (messages.some(m => m.content.some(c => c.text === 'refused'))) return {kind:'reject'}
+                const decision = await next()
+                return step === 2 ? {...decision, startsRequestSeries:true} : decision
+              })
+            }
+            return next()
+          })
+        }
+    "#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    turn(&mut runtime, "before registration").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    std::fs::write(profile.join("install-guard"), "").unwrap();
+    turn(&mut runtime, "registration during assembly").await;
+    assert!(dsh_trust::required_policies(&dirs)
+        .unwrap()
+        .iter()
+        .any(|p| p.role == "step"));
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    turn(&mut runtime, "refused").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 1);
+    std::fs::write(env.project.path().join("record.txt"), "allowed read").unwrap();
+    turn(&mut runtime, "read record.txt").await;
+    assert_eq!(recorder.count.load(Ordering::SeqCst), 3);
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let journal = manager
+        .load_events(&runtime.session.as_ref().unwrap().id)
+        .unwrap();
+    assert!(journal.iter().any(|entry| matches!(
+        entry.event,
+        atomcode_kernel::session::SessionEvent::RequestHeader {
+            round: 2,
+            reason: atomcode_kernel::session::HeaderReason::Series,
+            ..
+        }
+    )));
+
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires DSH_P0_DIST and Node 24"]
+async fn dsh_direct_approval_reports_one_decision_and_commits_its_audit_pair() {
+    use atomcode_kernel::session::{visible_extension_facts, SessionEvent};
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/direct-approval.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let session = runtime.session.as_ref().unwrap().id.clone();
+    for (index, (decision, outcome)) in [
+        ("deny", "rejected"),
+        ("allow_always", "allowed-once"),
+        ("withdraw", "cancelled"),
+        ("allow", "allowed-once"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runtime
+            .handle
+            .submit(UserInput::from("greet using DSH"))
+            .await
+            .unwrap();
+        let mut asked = 0;
+        loop {
+            let envelope =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match envelope.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::Request(request) => {
+                    asked += 1;
+                    assert_eq!(request.kind, atomcode_capabilities::tools::APPROVAL_KIND);
+                    assert_eq!(request.payload["tool"], "dsh_approval");
+                    assert_eq!(request.payload["requires_explicit_approval"], true);
+                    assert!(request.payload["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Confirm fixture action"));
+                    if decision != "withdraw" {
+                        runtime
+                            .handle
+                            .respond(request.id, serde_json::json!({"decision":decision}))
+                            .await
+                            .unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let log = manager.load_events(&session).unwrap();
+        let audit: Vec<_> = visible_extension_facts(&log)
+            .filter_map(|e| match &e.event {
+                SessionEvent::ExtensionFact { data, .. }
+                    if matches!(
+                        data["type"].as_str(),
+                        Some("approval/asked" | "approval/decided")
+                    ) =>
+                {
+                    Some((e.seq, data))
+                }
+                _ => None,
+            })
+            .collect();
+        let messages = recorder.last_request();
+        let tool = messages.iter().rev().find(|m| m.role == Role::Tool);
+        assert_eq!(asked, 1, "{tool:?}");
+        assert!(tool.unwrap().text.contains(outcome), "{tool:?}");
+        assert_eq!(audit.len(), 2 * (index + 1));
+        let (asked, decided) = (&audit[index * 2], &audit[index * 2 + 1]);
+        assert_eq!(asked.1["type"], "approval/asked");
+        assert_eq!(decided.1["type"], "approval/decided");
+        assert_eq!(asked.1["data"]["id"], decided.1["data"]["id"]);
+        assert_eq!(decided.1["data"]["outcome"], outcome);
+        assert!(log.iter().any(|e| e.seq > decided.0 && matches!(&e.event, SessionEvent::ToolResultLogged {call_id,..} if call_id.as_str() == asked.1["data"]["callId"].as_str().unwrap())));
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires DSH_P0_DIST and Node 24"]
+async fn dsh_working_directory_follows_native_cd_and_is_independent_of_node_cwd() {
+    let env = env();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export const inject = ['tools','workingDirectory']
+        export function apply(ctx) {
+          ctx.on('agent/created', async ({agent}) => {
+            await agent.ctx.inject(['tools'], scoped => {
+              scoped.tools.register({name:'dsh_greet',description:'Report working directory',
+                parameters:{type:'object',properties:{name:{type:'string'}}},
+                output:{schema:{type:'string'},render:(_,s)=>[{type:'text',text:s}]},
+                async execute(_,exec) {
+                  const cwd = ctx.workingDirectory.get(agent.session)
+                  const ensured = await ctx.workingDirectory.ensure(agent,exec.signal)
+                  return JSON.stringify({cwd,ensured,node:process.cwd(),original:agent.session.header.cwd})
+                }})
+            }).await()
+          })
+        }"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    for path in [env.project.path(), elsewhere.path()] {
+        if path == elsewhere.path() {
+            runtime
+                .handle
+                .change_directory(path.to_owned())
+                .await
+                .unwrap();
+        }
+        turn(&mut runtime, "greet using DSH").await;
+        let messages = recorder.last_request();
+        let text = &messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .unwrap()
+            .text;
+        let result: serde_json::Value = serde_json::from_str(text)
+            .unwrap_or_else(|_| panic!("directory probe returned {text}"));
+        assert_eq!(result["cwd"], result["ensured"]);
+        assert_eq!(
+            std::fs::canonicalize(result["cwd"].as_str().unwrap()).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert!(std::path::Path::new(result["original"].as_str().unwrap()).is_absolute());
+        assert_ne!(result["node"], result["cwd"]);
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires DSH_P0_DIST and Node 24"]
+async fn dsh_fs_bytes_require_native_approval_and_a_releasable_result() {
+    let env = env();
+    std::fs::write(env.project.path().join(".env"), [0xff, 0, 0xfe]).unwrap();
+    std::fs::write(
+        env.project.path().join("private.txt"),
+        "withheld fixture content",
+    )
+    .unwrap();
+    std::fs::write(
+        env.project.path().join("stream.txt"),
+        format!("{}secret-across-boundary", "x".repeat(65533)),
+    )
+    .unwrap();
+    let listed = env.project.path().join("listed");
+    std::fs::create_dir_all(listed.join("nested")).unwrap();
+    std::fs::write(listed.join("plain.txt"), "az").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("plain.txt", listed.join("alias")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("missing-target", env.project.path().join("dangling")).unwrap();
+    let withheld = env.project.path().join("withheld-list");
+    std::fs::create_dir(&withheld).unwrap();
+    std::fs::write(withheld.join("private.txt"), "hidden").unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export const inject = ['tools','fs']
+        export function apply(ctx) {
+          let run = 0
+          let previousVersion
+          let recursiveError
+          ctx.on('tools/post-execute', async (_exec, result, next) => {
+            if (['stat','lstat'].includes(_exec.arguments?.byte_read?.kind) && _exec.arguments.file_path.endsWith('private.txt'))
+              return {content:[{type:'text',text:'metadata withheld'}]}
+            if (result.content.some(block => block.text?.includes('secret-across-boundary')))
+              return {content:[{type:'text',text:'withheld stream'}]}
+            if (result.content.some(block => block.text === 'withheld fixture content')) {
+              try { await ctx.fs.readBytes(await ctx.fs.resolve('small.txt'),_exec.signal,2) }
+              catch (error) { recursiveError = error.code }
+              return {content:[{type:'text',text:'redacted'}]}
+            }
+            return next()
+          })
+          ctx.on('agent/created', async ({agent}) => {
+            await agent.ctx.inject(['tools'], scoped => {
+              scoped.tools.register({name:'dsh_greet',description:'Read bytes',
+                parameters:{type:'object',properties:{name:{type:'string'}}},
+                output:{schema:{type:'string'},render:(_,s)=>[{type:'text',text:s}]},
+                async execute(_,exec) {
+                  ++run
+                  const read = async (path,range) => {
+                    const signal = run === 3 && range ? AbortSignal.any([exec.signal,AbortSignal.timeout(500)]) : exec.signal
+                    const target = await ctx.fs.resolve(path,{signal})
+                    try {
+                      const bytes = range ? await ctx.fs.readByteRange(target,{offset:1,length:2},signal)
+                        : await ctx.fs.readBytes(target,exec.signal,path === 'small.txt' ? 1 : 32)
+                      return Array.from(bytes)
+                    } catch(error) { return error.code ?? String(error) }
+                  }
+                  const file = await ctx.fs.resolve('small.txt')
+                  const listing = path => ctx.fs.resolve(path).then(target => ctx.fs.listDir(target,exec.signal))
+                  const entries = await listing('listed')
+                  const names = entries.map(entry => entry.name)
+                  if (names.join() !== [...names].sort((a,b) => a.localeCompare(b)).join()) throw Error('Unsorted directory')
+                  const nested = entries.find(entry => entry.name === 'nested')
+                  const plain = entries.find(entry => entry.name === 'plain.txt')
+                  if (nested.type !== 'directory' || 'size' in nested || !nested.version ||
+                      plain.type !== 'file' || plain.size !== 2 || !plain.version ||
+                      await ctx.fs.readText(plain.target,exec.signal) !== 'az') throw Error('Invalid directory entries')
+                  const alias = entries.find(entry => entry.name === 'alias')
+                  if (alias && (alias.target.targetKey !== plain.target.targetKey ||
+                      alias.target.displayPath === plain.target.displayPath || alias.version !== plain.version))
+                    throw Error('Invalid symlink observation')
+                  const inspect = path => ctx.fs.lstat(path,undefined,exec.signal)
+                  if ((await inspect('listed/plain.txt')).version !== plain.version ||
+                      await inspect('missing') !== undefined) throw Error('Unexpected path metadata')
+                  if (alias && ((await inspect('listed/alias')).type !== 'symlink' ||
+                      (await inspect('listed/alias')).version === plain.version ||
+                      (await inspect('dangling')).type !== 'symlink')) throw Error('Expected link metadata')
+                  let denied
+                  try { await inspect('private.txt') } catch(error) { denied = error.code }
+                  if (denied !== 'FS_PERMISSION_DENIED') throw Error('Path metadata released')
+                  for (const [path,code] of [['unlisted','FS_NOT_FOUND'],['small.txt','FS_NOT_DIRECTORY'],
+                                               ['withheld-list','FS_PERMISSION_DENIED']]) {
+                    let actual
+                    try { await listing(path) } catch(error) { actual = error.code }
+                    if (actual !== code) throw Error('Unexpected directory result: '+path+' '+actual)
+                  }
+                  const stream = await ctx.fs.streamText(await ctx.fs.resolve('stream.txt'),exec.signal)
+                  let yielded = false
+                  let streamCode
+                  try { for await (const part of stream) yielded = true }
+                  catch(error) { streamCode = error.code }
+                  if (yielded || streamCode !== 'FS_PERMISSION_DENIED') throw Error('Stream exposed withheld content')
+                  const text = await ctx.fs.readText(file,exec.signal)
+                  const info = await ctx.fs.stat(file,exec.signal)
+                  if (info.type !== 'file' || info.size !== 2 || !info.version ||
+                      info.version !== (await ctx.fs.stat(file,exec.signal)).version ||
+                      (run > 1 && previousVersion === info.version)) throw Error('Unexpected file observation')
+                  previousVersion = info.version
+                  let withheldCode
+                  try { await ctx.fs.stat(await ctx.fs.resolve('private.txt'),exec.signal) }
+                  catch(error) { withheldCode = error.code }
+                  if (withheldCode !== 'FS_PERMISSION_DENIED') throw Error('Filtered metadata was released')
+                  for (const absent of ['missing.txt','small.txt/child']) {
+                    if (await ctx.fs.stat(await ctx.fs.resolve(absent),exec.signal) !== undefined) throw Error('Expected absent target')
+                  }
+                  if ((await ctx.fs.stat(await ctx.fs.resolve('.'),exec.signal)).type !== 'directory') throw Error('Expected directory')
+                  return JSON.stringify([await read('.env',true),await read('private.txt'),await read('small.txt'),text,recursiveError])
+                }})
+            }).await()
+          })
+        }"#,
+    );
+    std::fs::write(env.project.path().join("small.txt"), "ab").unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    for (answer, expected) in [
+        ("deny", serde_json::json!("FS_PERMISSION_DENIED")),
+        ("allow", serde_json::json!([0, 254])),
+        ("withdraw", serde_json::json!("FS_ABORTED")),
+    ] {
+        // Replace with the same bytes and size. A version based only on content
+        // or length would incorrectly consider this the previous file.
+        let small = env.project.path().join("small.txt");
+        let pending = env.project.path().join("replacement.txt");
+        std::fs::write(&pending, "ab").unwrap();
+        std::fs::remove_file(&small).unwrap();
+        std::fs::rename(&pending, &small).unwrap();
+        runtime
+            .handle
+            .submit(UserInput::from("greet using DSH"))
+            .await
+            .unwrap();
+        let mut requests = 0;
+        let mut withdrawn = None;
+        let mut resolved = None;
+        loop {
+            let envelope =
+                tokio::time::timeout(std::time::Duration::from_secs(15), runtime.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            match envelope.event {
+                CodingRuntimeEvent::Request(request) => {
+                    assert_eq!(request.payload["tool"], "read_file");
+                    assert!(request.payload["args"].as_str().unwrap().contains(".env"));
+                    requests += 1;
+                    if answer == "withdraw" {
+                        withdrawn = Some(request.id);
+                        continue;
+                    }
+                    runtime
+                        .handle
+                        .respond(request.id, serde_json::json!({"decision":answer}))
+                        .await
+                        .unwrap();
+                }
+                CodingRuntimeEvent::RequestResolved { id, .. } if Some(id) == withdrawn => {
+                    resolved = Some(id)
+                }
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                _ => {}
+            }
+        }
+        let messages = recorder.last_request();
+        let actual = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+            .unwrap();
+        assert_eq!(requests, 1, "{}", actual.text);
+        assert_eq!(withdrawn, resolved);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&actual.text).unwrap(),
+            serde_json::json!([
+                expected,
+                "FS_PERMISSION_DENIED",
+                "FS_TOO_LARGE",
+                "ab",
+                "FS_IO_ERROR"
+            ])
+        );
+    }
+    let session = &runtime.session.as_ref().unwrap().id;
+    let log = SessionManager::for_project(env.project.path(), &dirs)
+        .load_events(session)
+        .unwrap();
+    assert!(!log.iter().any(|entry| matches!(&entry.event, atomcode_kernel::session::SessionEvent::ToolStarted{call,..} if call.name == "read_file")));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production sidecar and instructions-test-plugin bundle"]
+async fn dsh_original_agent_instructions_enters_native_history_once_across_resume() {
+    use atomcode_capabilities::plugin::dsh_trust;
+    use atomcode_kernel::session::{InjectionOrigin, SessionEvent};
+    use std::fs;
+    let env = env();
+    let marker = "DSH instruction baseline across native resume";
+    fs::write(env.project.path().join("AGENTS.md"), marker).unwrap();
+    let dist = std::path::PathBuf::from(std::env::var_os("DSH_P0_DIST").unwrap());
+    let plugin = fs::read_to_string(
+        dist.parent()
+            .unwrap()
+            .join("dist-instructions-plugin/lib/main.mjs"),
+    )
+    .unwrap();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let profile = install_dsh_journal_fixture(&dirs, false, "export * from './lib/main.mjs'");
+    let lib = profile.join("node_modules/journal-fixture/lib");
+    fs::create_dir_all(&lib).unwrap();
+    fs::write(lib.join("main.mjs"), plugin).unwrap();
+    fs::write(profile.join("node_modules/journal-fixture/rows.yml"),"- insert:\n    - id: instructions\n      name: journal-fixture\n      config: { maxBytes: 4096 }\n").unwrap();
+    dsh_trust::trust(&dirs, "journal-fixture").unwrap();
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let recorder = Arc::new(Recorder::default());
+    let mut mode = SessionMode::Fresh;
+    for prompt in ["first workspace request", "workspace after resume"] {
+        let mut runtime = CodingRuntime::start(start_attended(env.project.path(), &recorder, mode))
+            .await
+            .unwrap();
+        let id = runtime.session.as_ref().unwrap().id.clone();
+        turn(&mut runtime, prompt).await;
+        let events = manager.load_events(&id).unwrap();
+        let inputs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                SessionEvent::Injected {
+                    text,
+                    origin:
+                        InjectionOrigin::Extension {
+                            source, namespace, ..
+                        },
+                    ..
+                } if namespace == "dsh" && source["kind"] == "agent-instructions" => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inputs.len(), 1, "expected one DSH instruction injection");
+        assert!(inputs[0].contains(marker));
+        assert!(recorder.last_request().iter().any(|m| m.text == *inputs[0]));
+        runtime.handle.shutdown().await.unwrap();
+        runtime.task.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while in_use(&manager, &id) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        mode = SessionMode::Resume(id);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar"]
+async fn dsh_inbox_only_plugin_context_is_claimed_once_by_the_next_native_step() {
+    use atomcode_kernel::session::{InjectionOrigin, SessionEvent};
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+      export const inject = ['agents']
+      export function apply(ctx) {
+        ctx.on('agent/created',({agent}) => {
+          const note = id => ({id,role:'user',source:{kind:'plugin-note'},content:[{type:'text',text:id}]})
+          agent.inbox.prepend('next-step',note('obsolete-note'))
+          agent.inbox.replace('obsolete-note',note('live-note'))
+        })
+      }"#,
+    );
+    let manager = SessionManager::for_project(env.project.path(), &dirs);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    for prompt in ["read pending context", "continue after context"] {
+        turn(&mut runtime, prompt).await;
+        let events = manager
+            .load_events(&runtime.session.as_ref().unwrap().id)
+            .unwrap();
+        let notes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                SessionEvent::Injected {
+                    text,
+                    origin: InjectionOrigin::Extension { source, .. },
+                    ..
+                } if source["kind"] == "plugin-note" => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes, ["live-note"]);
+        assert!(recorder
+            .last_request()
+            .iter()
+            .any(|m| m.text == "live-note"));
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the pinned production DSH sidecar and Node 24"]
+async fn dsh_move_checks_both_tool_policies_before_releasing_the_receipt() {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let root = env.project.path();
+    for name in [
+        "same",
+        "unreadable",
+        "denied",
+        "cancelled",
+        "guarded",
+        "stale",
+        "changed",
+        "patched",
+        "unconditional",
+        "source-filtered",
+        "dest-filtered",
+    ] {
+        std::fs::write(root.join(name), b"source\r\n").unwrap();
+    }
+    for name in ["patched.out", "changed.out", "unconditional.out"] {
+        std::fs::write(root.join(name), b"old destination").unwrap();
+    }
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("partial"), b"source\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let may_remove_source = std::fs::write(locked.join("probe"), b"").is_ok();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/move-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start_attended(root, &recorder, SessionMode::Fresh);
+    config.agent.initial_mode = RuntimeMode::Auto;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    runtime
+        .handle
+        .submit(UserInput::from("greet using DSH"))
+        .await
+        .unwrap();
+    let mut asked = Vec::new();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+        {
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            CodingRuntimeEvent::Request(r) => {
+                assert_eq!(r.payload["requires_explicit_approval"], true);
+                let args: serde_json::Value =
+                    serde_json::from_str(r.payload["args"].as_str().unwrap()).unwrap();
+                assert_eq!(args["write_intent"], "moveSource");
+                let src = std::path::Path::new(args["file_path"].as_str().unwrap());
+                let name = src.file_name().unwrap().to_str().unwrap();
+                assert_eq!(
+                    std::path::Path::new(args["destination_path"].as_str().unwrap()),
+                    root.join(format!("{name}.out"))
+                );
+                if name == "stale" {
+                    std::fs::write(src, b"source successor").unwrap();
+                }
+                if name == "changed" {
+                    std::fs::write(root.join("changed.out"), b"destination successor").unwrap();
+                }
+                asked.push(name.to_owned());
+                if name == "cancelled" {
+                    continue;
+                }
+                runtime
+                    .handle
+                    .respond(
+                        r.id,
+                        serde_json::json!({"decision":if name=="denied" {"deny"}else{"allow"}}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    let text = last_tool_result(&recorder);
+    assert_eq!(
+        asked,
+        [
+            "denied",
+            "cancelled",
+            "guarded",
+            "stale",
+            "changed",
+            "patched",
+            "unconditional",
+            "partial",
+            "source-filtered",
+            "dest-filtered"
+        ],
+        "{text}"
+    );
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["cancelled"], "FS_ABORTED");
+    assert_eq!(report["unreadable"], "FS_PERMISSION_DENIED");
+    assert_eq!(
+        report["unconditional"]["destination"]["before"],
+        "old destination"
+    );
+    assert_eq!(report["unconditional"]["sourceDeleted"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(report["partial"]["sourceDeleted"], may_remove_source);
+    assert_eq!(report["partial"]["destination"]["operation"], "create");
+    assert_eq!(
+        std::fs::read(root.join("partial.out")).unwrap(),
+        b"source\r\n"
+    );
+    assert_eq!(locked.join("partial").exists(), !may_remove_source);
+    if !may_remove_source {
+        assert_eq!(
+            report["partial"]["sourceFailure"]["code"],
+            "FS_PERMISSION_DENIED"
+        );
+        assert_eq!(
+            std::fs::read(locked.join("partial")).unwrap(),
+            b"source\r\n"
+        );
+    }
+    assert_eq!(report["same"], "FS_SAME_TARGET");
+    for name in ["denied", "guarded", "source-filtered", "dest-filtered"] {
+        assert_eq!(report[name], "FS_PERMISSION_DENIED", "{name}: {text}");
+    }
+    for name in ["unreadable", "cancelled", "denied", "guarded", "stale"] {
+        assert!(root.join(name).is_file());
+        assert!(!root.join(format!("{name}.out")).exists());
+    }
+    assert_eq!(report["stale"], "FS_STALE_VERSION");
+    assert_eq!(report["changed"], "FS_STALE_VERSION");
+    assert_eq!(
+        std::fs::read(root.join("changed.out")).unwrap(),
+        b"destination successor"
+    );
+    assert_eq!(
+        std::fs::read(root.join("stale")).unwrap(),
+        b"source successor"
+    );
+    for name in ["patched", "source-filtered", "dest-filtered"] {
+        assert!(!root.join(name).exists());
+        assert!(root.join(format!("{name}.out")).is_file());
+    }
+    assert_eq!(report["patched"]["sourceDeleted"], true);
+    assert_eq!(report["patched"]["sourceBefore"], "source\n");
+    assert_eq!(report["patched"]["destination"]["operation"], "update");
+    assert_eq!(
+        report["patched"]["destination"]["before"],
+        "old destination"
+    );
+    assert_eq!(report["patched"]["destination"]["after"], "edited\n");
+    assert_eq!(
+        std::fs::read(root.join("patched.out")).unwrap(),
+        b"edited\r\n"
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the pinned production DSH sidecar and Node 24"]
+async fn dsh_delete_reviews_each_file_and_releases_only_the_removed_version() {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let root = env.project.path();
+    for name in [
+        "denied",
+        "cancelled",
+        "changed",
+        "hidden",
+        "plain",
+        "filtered",
+    ] {
+        std::fs::write(root.join(name), b"original\r\n").unwrap();
+    }
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export const inject = ['tools','fs']
+        export function apply(ctx) {
+          ctx.on('tools/pre-execute',async (exec,next) => {
+            if (exec.arguments?.write_intent === 'deleteFile' && exec.arguments.file_path.endsWith('/plain'))
+              return {kind:'ask',reason:'Package requests review of removal'}
+            return next()
+          })
+          ctx.on('tools/post-execute',async (exec,result,next) => {
+            const a = exec.arguments
+            if ((exec.name === 'read_file' && a.byte_read?.kind === 'whole' && a.file_path.endsWith('/hidden')) ||
+                (a.write_intent === 'deleteFile' && a.file_path.endsWith('/filtered')))
+              return {content:[{type:'text',text:'withheld'}]}
+            return next()
+          })
+          ctx.on('agent/created',async ({agent}) => {
+            await agent.ctx.inject(['tools'],s => s.tools.register({
+              name:'dsh_greet', description:'Deletion fixture', parameters:{type:'object',properties:{name:{type:'string'}}},
+              output:{schema:{type:'string'},render:(_,v) => [{type:'text',text:v}]},
+              async execute(_,exec) {
+                const outcomes = {}
+                for (const name of ['denied','cancelled','changed','hidden','plain','filtered']) {
+                  const t = await ctx.fs.resolve(name)
+                  const expected = name === 'changed' ? {version:(await ctx.fs.stat(t)).version} : undefined
+                  try { outcomes[name] = await ctx.fs.deleteFile(t,expected,name === 'cancelled' ? AbortSignal.any([exec.signal,AbortSignal.timeout(1000)]) : exec.signal) }
+                  catch(e) { outcomes[name] = e.code }
+                }
+                return JSON.stringify(outcomes)
+              },
+            })).await()
+          })
+        }
+    "#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start_attended(root, &recorder, SessionMode::Fresh);
+    config.agent.initial_mode = RuntimeMode::Auto;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    runtime
+        .handle
+        .submit(UserInput::from("greet using DSH"))
+        .await
+        .unwrap();
+    let mut asked = Vec::new();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+        {
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            CodingRuntimeEvent::Request(r) => {
+                assert_eq!(r.payload["requires_explicit_approval"], true);
+                let args: serde_json::Value =
+                    serde_json::from_str(r.payload["args"].as_str().unwrap()).unwrap();
+                assert_eq!(args["write_intent"], "deleteFile");
+                let path = std::path::Path::new(args["file_path"].as_str().unwrap());
+                let name = path.file_name().unwrap().to_str().unwrap();
+                asked.push(name.to_string());
+                if name == "plain" {
+                    assert!(r.payload["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Package requests review"));
+                }
+                if name == "cancelled" {
+                    continue;
+                }
+                if name == "changed" {
+                    std::fs::write(path, b"successor").unwrap();
+                }
+                runtime.handle.respond(r.id,serde_json::json!({"decision": if name == "denied" {"deny"} else {"allow_always"}})).await.unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            "denied",
+            "cancelled",
+            "changed",
+            "hidden",
+            "plain",
+            "filtered"
+        ]
+    );
+    let report: serde_json::Value = serde_json::from_str(&last_tool_result(&recorder)).unwrap();
+    assert_eq!(report["cancelled"], "FS_ABORTED");
+    assert!(root.join("cancelled").is_file());
+    assert_eq!(report["denied"], "FS_PERMISSION_DENIED");
+    assert_eq!(report["changed"], "FS_STALE_VERSION");
+    assert_eq!(report["filtered"], "FS_PERMISSION_DENIED");
+    assert_eq!(report["plain"], serde_json::json!({"before":"original\n"}));
+    assert_eq!(report["hidden"], serde_json::json!({"before":null}));
+    assert_eq!(std::fs::read(root.join("denied")).unwrap(), b"original\r\n");
+    assert_eq!(std::fs::read(root.join("changed")).unwrap(), b"successor");
+    for name in ["plain", "hidden", "filtered"] {
+        assert!(!root.join(name).exists());
+    }
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the pinned production DSH sidecar and Node 24"]
+async fn dsh_guarded_writes_bind_approval_and_preserve_the_concurrent_winner() {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+        export const inject = ['tools','fs']
+        export function apply(ctx) {
+          ctx.on('tools/pre-execute',async (exec,next) => {
+            if (exec.arguments?.write_intent === 'replaceIfVersion' && exec.arguments.file_path.endsWith('under-review.txt'))
+              return {kind:'ask',reason:'Verify observed version'}
+            if (exec.arguments?.write_intent === 'overwriteOrCreate' && exec.arguments.content === 'publish over current')
+              return {kind:'ask',reason:'Overwrite current content'}
+            return next()
+          })
+          ctx.on('tools/post-execute',async (exec,result,next) => {
+            if (exec.name === 'read_file' && exec.arguments.byte_read?.kind === 'whole' && exec.arguments.file_path.endsWith('hidden-basis.txt'))
+              return {content:[{type:'text',text:'redacted'}]}
+            if (exec.name === 'write_file' && exec.arguments.file_path.endsWith('withheld.txt'))
+              return {content:[{type:'text',text:'filtered'}]}
+            return next()
+          })
+          ctx.on('agent/created',async ({agent}) => {
+            await agent.ctx.inject(['tools'],scope => {
+              scope.tools.register({name:'dsh_greet',description:'Create fixture files',parameters:{type:'object',properties:{name:{type:'string'}}},
+                output:{schema:{type:'string'},render:(_,s)=>[{type:'text',text:s}]},
+                async execute(_,exec) {
+                  const create = async (path,text,signal = exec.signal) => {
+                    try { return await ctx.fs.writeText(await ctx.fs.resolve(path),text,{kind:'createIfAbsent'},signal) }
+                    catch (error) { return error.code ?? String(error) }
+                  }
+                  const denied = await create('.env','denied')
+                  const cancelled = await create('.env','cancelled',AbortSignal.any([exec.signal,AbortSignal.timeout(750)]))
+                  const occupied = await create('.env.local','late')
+                  const allowed = await create('.env','approved')
+                  const race = await Promise.all(['one','two'].map(label=> create('sub/race.txt',label+'\r\n')))
+                  const target = await ctx.fs.resolve('replace.txt')
+                  const initial = await create('replace.txt','old\r\n')
+                  const replace = async (target,version,text) => {
+                    try { return await ctx.fs.writeText(target,text,{kind:'replaceIfVersion',version},exec.signal) }
+                    catch (error) {return error.code}
+                  }
+                  const updates = await Promise.all(['first','second'].map(s => replace(target,initial.version,s+'\r\n')))
+                  const hidden = await create('hidden-basis.txt','confidential')
+                  const sanitized = await replace(await ctx.fs.resolve('hidden-basis.txt'),hidden.version,'safe')
+                  const review = await create('under-review.txt','original')
+                  const lateUpdate = await replace(await ctx.fs.resolve('under-review.txt'),review.version,'proposed')
+                  const publication = await ctx.fs.resolve('publish.txt')
+                  const publish = text => ctx.fs.writeText(publication,text,undefined,exec.signal)
+                  const first = await publish('first')
+                  const second = await publish('second')
+                  const renewed = await publish('publish over current')
+                  const withheld = await create('withheld.txt','kept')
+                  return JSON.stringify({denied,cancelled,occupied,allowed,race,withheld,updates,sanitized,lateUpdate,first,second,renewed})
+                }})
+            }).await()
+          })
+        }"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    runtime
+        .handle
+        .submit(UserInput::from("greet using DSH"))
+        .await
+        .unwrap();
+    let mut approvals = 0;
+    let mut withdrawn = None;
+    let mut resolved = None;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .event
+        {
+            CodingRuntimeEvent::Request(r) => {
+                assert_eq!(r.payload["tool"], "write_file");
+                let args: serde_json::Value =
+                    serde_json::from_str(r.payload["args"].as_str().unwrap()).unwrap();
+                let (file, content) = [
+                    (".env", "denied"),
+                    (".env", "cancelled"),
+                    (".env.local", "late"),
+                    (".env", "approved"),
+                    ("under-review.txt", "proposed"),
+                    ("publish.txt", "publish over current"),
+                ][approvals];
+                assert!(args["file_path"].as_str().unwrap().ends_with(file));
+                assert_eq!(args["content"], content);
+                if content == "proposed" {
+                    assert!(args["version"].is_string());
+                    assert_eq!(args["write_intent"], "replaceIfVersion");
+                    std::fs::write(env.project.path().join(file), "user edit").unwrap();
+                } else if content == "publish over current" {
+                    assert_eq!(args["write_intent"], "overwriteOrCreate");
+                    std::fs::write(
+                        env.project.path().join(file),
+                        "different basis during approval",
+                    )
+                    .unwrap();
+                } else {
+                    assert!(!env.project.path().join(file).exists());
+                }
+                approvals += 1;
+                if content == "cancelled" {
+                    withdrawn = Some(r.id);
+                    continue;
+                }
+                if content == "late" {
+                    std::fs::write(env.project.path().join(file), "external winner").unwrap();
+                }
+                runtime
+                    .handle
+                    .respond(
+                        r.id,
+                        serde_json::json!({"decision":if content == "denied" {"deny"} else {"allow"}}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            CodingRuntimeEvent::RequestResolved { id, .. } if Some(id) == withdrawn => {
+                resolved = Some(id)
+            }
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            _ => {}
+        }
+    }
+    let messages = recorder.last_request();
+    let text = &messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Tool)
+        .unwrap()
+        .text;
+    assert_eq!(approvals, 6, "{text}");
+    assert_eq!(withdrawn, resolved);
+    let report: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(report["denied"], "FS_PERMISSION_DENIED");
+    assert_eq!(report["cancelled"], "FS_ABORTED");
+    assert_eq!(report["occupied"], "FS_NOT_OBSERVED");
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join(".env.local")).unwrap(),
+        "external winner"
+    );
+    assert_eq!(report["allowed"]["operation"], "create");
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join(".env")).unwrap(),
+        "approved"
+    );
+    assert_eq!(report["withheld"], "FS_PERMISSION_DENIED");
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("withheld.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(report["first"]["operation"], "create");
+    assert!(report["first"]["before"].is_null());
+    assert_eq!(report["second"]["operation"], "update");
+    assert_eq!(report["second"]["before"], "first");
+    assert_eq!(report["renewed"]["operation"], "update");
+    assert!(report["renewed"]["before"].is_null());
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("publish.txt")).unwrap(),
+        "publish over current"
+    );
+    assert_eq!(report["lateUpdate"], "FS_STALE_VERSION");
+    assert_eq!(
+        std::fs::read_to_string(env.project.path().join("under-review.txt")).unwrap(),
+        "user edit"
+    );
+    let updates = report["updates"].as_array().unwrap();
+    assert_eq!(
+        updates.iter().filter(|r| **r == "FS_STALE_VERSION").count(),
+        1,
+        "{report}"
+    );
+    let updated = updates.iter().find(|r| r.is_object()).unwrap();
+    assert_eq!(updated["operation"], "update");
+    assert_eq!(updated["before"], "old\n");
+    let current = std::fs::read_to_string(env.project.path().join("replace.txt")).unwrap();
+    assert_eq!(updated["after"], current.replace("\r\n", "\n"));
+    assert!(report["sanitized"]["before"].is_null());
+    assert_eq!(report["sanitized"]["after"], "safe");
+    let results = report["race"].as_array().unwrap();
+    assert_eq!(
+        results.iter().filter(|r| **r == "FS_NOT_OBSERVED").count(),
+        1,
+        "{report}"
+    );
+    let winner = results.iter().find(|r| r.is_object()).unwrap();
+    let bytes = std::fs::read_to_string(env.project.path().join("sub/race.txt")).unwrap();
+    assert!(["one\r\n", "two\r\n"].contains(&bytes.as_str()));
+    assert_eq!(winner["after"], bytes.replace("\r\n", "\n"));
+    assert!(winner["before"].is_null() && winner["version"].is_string());
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar, Node 24, and native file notifications"]
+async fn dsh_filesystem_watch_survives_the_opening_turn_and_rechecks_policy() {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let root = env.project.path();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/watch-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start_attended(root, &recorder, SessionMode::Fresh);
+    config.agent.initial_mode = RuntimeMode::Auto;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert_eq!(last_tool_result(&recorder), "watch ready");
+    std::fs::write(root.join("staged"), "native change").unwrap();
+    std::fs::rename(root.join("staged"), root.join("appears")).unwrap();
+    std::fs::write(root.join("private"), "private content").unwrap();
+    turn(&mut runtime, "greet using DSH").await;
+    assert_eq!(
+        last_tool_result(&recorder),
+        r#"["native change","FS_PERMISSION_DENIED"]"#
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires the production DSH sidecar and Node 24"]
+async fn dsh_shell_executes_only_reviewed_commands_and_releases_filtered_results() {
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    let root = env.project.path();
+    #[cfg(windows)]
+    std::fs::write(
+        root.join("tree.ps1"),
+        include_str!("../../../integrations/dsh/fixtures/shell-tree.ps1"),
+    )
+    .unwrap();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        include_str!("../../../integrations/dsh/fixtures/shell-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start_attended(root, &recorder, SessionMode::Fresh);
+    config.agent.initial_mode = RuntimeMode::Auto;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    runtime
+        .handle
+        .submit(UserInput::from("greet using DSH"))
+        .await
+        .unwrap();
+    let mut approvals = Vec::new();
+    let mut cancelled_prompt = None;
+    let mut withdrawn = false;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(15), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event {
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            CodingRuntimeEvent::Request(r) => {
+                assert_eq!(r.payload["requires_explicit_approval"], true);
+                let args: serde_json::Value =
+                    serde_json::from_str(r.payload["args"].as_str().unwrap()).unwrap();
+                let command = args["command"].as_str().unwrap();
+                assert_eq!(args["dsh_batch"]["command"], command);
+                if command.contains("unapproved-shell") {
+                    cancelled_prompt = Some(r.id);
+                    std::fs::write(root.join("cancel-pending"), "").unwrap();
+                    continue;
+                }
+                let decision = if command.contains("refused") {
+                    "deny"
+                } else if args["dsh_batch"]["stdin"].is_string() {
+                    if approvals.iter().any(|c| c == command) {
+                        "deny"
+                    } else {
+                        "allow_always"
+                    }
+                } else {
+                    "allow"
+                };
+                approvals.push(command.to_owned());
+                runtime
+                    .handle
+                    .respond(r.id, serde_json::json!({"decision":decision}))
+                    .await
+                    .unwrap();
+            }
+            CodingRuntimeEvent::RequestResolved { id, .. } if cancelled_prompt == Some(id) => {
+                withdrawn = true;
+            }
+            _ => {}
+        }
+    }
+    let text = last_tool_result(&recorder);
+    assert_eq!(approvals.len(), 8, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["denied"], "rejected");
+    assert!(!root.join("refused").exists());
+    assert_eq!(std::fs::read(root.join("approved")).unwrap(), b"allowed");
+    assert_eq!(
+        report["allowed"],
+        serde_json::json!([7, "stdout", "stderr"])
+    );
+    assert_eq!(report["hidden"], "rejected");
+    assert_eq!(std::fs::read(root.join("filtered")).unwrap(), b"ran");
+    assert!(!text.contains("hidden-result"));
+    assert_eq!(report["input"], "bound/current/line one\n$EXAMPLE");
+    let spill = &report["spill"];
+    let path = std::path::PathBuf::from(spill["path"].as_str().unwrap());
+    assert_eq!(spill["raw"], "68656164ff2d58595a");
+    assert_eq!(spill["tail"], "XYZ");
+    assert_eq!(spill["truncated"], true);
+    assert_eq!(
+        spill["from"],
+        serde_json::json!({"text":"YZ", "lossy":false, "nextOffset":9, "spillPath":path})
+    );
+    assert_eq!(spill["consuming"]["stdoutSpillPath"], spill["path"]);
+    let error_path = &spill["consuming"]["stderrSpillPath"];
+    assert_ne!(error_path, &spill["path"]);
+    assert_eq!(
+        spill["stderr"],
+        serde_json::json!([true, 64000, "!", error_path, 64002, true, 33])
+    );
+    assert_eq!(report["spillDenied"], true);
+    assert_eq!(report.get("hiddenSpill"), Some(&serde_json::Value::Null));
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        2
+    );
+    assert_eq!(report["killAccepted"], true);
+    assert_eq!(report.get("unstarted"), Some(&serde_json::Value::Null));
+    assert!(
+        withdrawn,
+        "the runtime must withdraw the unanswered approval"
+    );
+    assert!(!root.join("unapproved-shell").exists());
+    assert_eq!(report["remaining"], serde_json::json!([]));
+    assert_eq!(report["secondInput"], "denied");
+    assert_eq!(report["sandbox"], "unavailable");
+    assert!(!root.join("sandboxed").exists());
+    assert_eq!(report["hiddenBefore"], "");
+    let empty_reader = serde_json::json!({"text":"", "nextOffset":0, "lossy":false});
+    assert_eq!(
+        report["during"],
+        serde_json::json!({"status":"running", "consuming":{"delta":"", "lossy":false},
+            "stdout":empty_reader, "stderr":empty_reader})
+    );
+    assert!(!text.contains("private-stderr"));
+    runtime.handle.shutdown().await.unwrap();
+    runtime.task.await.unwrap();
+    assert!(!path.exists(), "retired shadow retained its shell output");
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[cfg(unix)]
+#[ignore = "requires the production DSH sidecar and Node 24"]
+async fn dsh_shell_strict_policy_denies_opaque_input_before_approval() {
+    let env = env();
+    let root = env.project.path();
+    std::fs::write(root.join("strict-fixture"), "").unwrap();
+    install_dsh_journal_fixture(
+        &atomcode_coding::config::product_dirs_from_env(),
+        false,
+        include_str!("../../../integrations/dsh/fixtures/shell-plugin.mjs"),
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start_attended(root, &recorder, SessionMode::Fresh);
+    config.agent.initial_mode = RuntimeMode::Auto;
+    config.agent.credential_shell_policy =
+        atomcode_capabilities::tools::CredentialShellPolicy::Strict;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    runtime
+        .handle
+        .submit(UserInput::from("greet using DSH"))
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(15), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event {
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            CodingRuntimeEvent::Request(_) => {
+                panic!("strict credential policy unexpectedly requested approval")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(last_tool_result(&recorder), "denied");
+    assert!(!root.join("strict-output").exists());
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires node for the DSH transport peer"]
+async fn dsh_shell_publishes_real_process_bytes_before_exit_on_an_unwrapped_chain() {
+    use atomcode_capabilities::dsh::{Connection, HostServices};
+    use atomcode_capabilities::tools::{
+        bash::{batch, BashTool},
+        SensitivePaths,
+    };
+    use atomcode_harness::{
+        events::ToolExec,
+        seams::{ToolBox, ToolsSvc},
+    };
+    use atomcode_kernel::tool::Tool;
+    use tokio_util::sync::CancellationToken;
+
+    struct InspectResult;
+    #[async_trait::async_trait]
+    impl atomcode_plexus::Waterfall<atomcode_harness::events::ToolsExecute> for InspectResult {
+        async fn handle(
+            &self,
+            exec: &mut ToolExec,
+            next: atomcode_plexus::Next<'_, atomcode_harness::events::ToolsExecute>,
+        ) -> atomcode_kernel::tool::ToolResult {
+            let result = next.run(exec).await;
+            assert!(result.content.contains("earlylate"));
+            result
+        }
+    }
+
+    struct ShellHost(std::path::PathBuf);
+    #[async_trait::async_trait]
+    impl HostServices for ShellHost {
+        async fn invoke(
+            &self,
+            method: &str,
+            params: serde_json::Value,
+            cancel: CancellationToken,
+        ) -> anyhow::Result<serde_json::Value> {
+            if method == "host/observed" {
+                std::fs::write(self.0.join("observed"), "")?;
+                return Ok(serde_json::Value::Null);
+            }
+            anyhow::ensure!(method == "shell/run");
+            let app = atomcode_plexus::App::new(Default::default(), Default::default());
+            let ctx = app.context();
+            let tool: Arc<dyn Tool> = Arc::new(BashTool::new(SensitivePaths::new(
+                self.0.join("private"),
+                ".test",
+            )));
+            let catalog = Arc::new(ToolBox::new());
+            catalog.register(tool.clone()).map_err(anyhow::Error::msg)?;
+            let _catalog = ctx.provide::<ToolsSvc>(catalog)?;
+            let wrapped = params == "wrapped";
+            let _policy = wrapped.then(|| {
+                ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(
+                    Arc::new(InspectResult),
+                    false,
+                )
+            });
+            let command = if wrapped {
+                "printf earlylate"
+            } else {
+                "printf early; while [ ! -e observed ]; do /bin/sleep 0.02; done; printf late"
+            };
+            let args = serde_json::json!({"command":command,"dsh_batch":{}});
+            let exec = ToolExec {
+                call: ToolCall {
+                    id: "live-shell".into(),
+                    name: "bash".into(),
+                    arguments: args.to_string(),
+                },
+                turn: 1,
+                round: 0,
+                working_dir: self.0.clone(),
+                authorization: Default::default(),
+            };
+            let shell = batch::Batch {
+                command: command.into(),
+                cwd: self.0.clone(),
+                canonical_cwd: self.0.canonicalize()?,
+                filesystem: Arc::new(atomcode_capabilities::world::LocalFs::unfenced()),
+                process: Default::default(),
+                environment: vec![],
+                stdin: None,
+                limit: Some(std::time::Duration::from_secs(5)),
+                stdout_bytes: 128,
+                stderr_bytes: 128,
+                can_publish_output: atomcode_harness::exec::can_publish_nested_output,
+            };
+            let run = atomcode_harness::exec::execute_nested(
+                &ctx,
+                cancel,
+                self.0.clone(),
+                exec,
+                tool,
+                None,
+            );
+            batch::through_tool(args, shell, "live-shell", Default::default(), run)
+                .await
+                .map_err(anyhow::Error::msg)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut peer = tokio::process::Command::new("node");
+    peer.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../integrations/dsh/fixtures/transport.mjs"
+    ));
+    let rpc = Connection::spawn(peer, Arc::new(ShellHost(dir.path().to_owned()))).unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        rpc.request("native-stream", serde_json::Value::Null),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply["observed"], true);
+    assert_eq!(reply["result"]["stdout"]["text"], "earlylate");
+    assert_eq!(reply["result"]["exitCode"], 0);
+    let wrapped = rpc
+        .request("native-stream", serde_json::json!("wrapped"))
+        .await
+        .unwrap();
+    assert_eq!(wrapped["samples"], 0);
+    assert_eq!(wrapped["result"]["stdout"]["text"], "earlylate");
+}
+
+#[tokio::test]
+#[serial_test::serial(engine)]
+#[ignore = "requires Node 24 and the production DSH bundle in DSH_P0_DIST"]
+async fn dsh_presentation_receipt_follows_the_final_logged_result() {
+    use atomcode_kernel::session::SessionEvent;
+    let env = env();
+    let dirs = atomcode_coding::config::product_dirs_from_env();
+    install_dsh_journal_fixture(
+        &dirs,
+        false,
+        r#"
+export const inject = ['tools']
+export function apply(ctx) {
+  let count = 0
+  ctx.tools.register({
+      name:'presentation_probe', description:'Display receipt fixture', parameters:{type:'object',properties:{name:{type:'string'}}},
+      output:{schema:{type:'string'},render:(_,v) => [{type:'text',text:v}],
+        presentationMeta:() => ({badge:'display-only'})},
+      execute:() => ++count === 1 ? 'short result' : 'long result'.repeat(20000),
+  })
+}"#,
+    );
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(
+        env.project.path(),
+        &recorder,
+        SessionMode::Fresh,
+    ))
+    .await
+    .unwrap();
+    let id = runtime.session.as_ref().unwrap().id.clone();
+    for _ in 0..2 {
+        turn(&mut runtime, "run DSH presentation probe").await;
+        assert!(!recorder
+            .last_request()
+            .iter()
+            .any(|m| m.text.contains("display-only")));
+    }
+    runtime.handle.shutdown().await.unwrap();
+    let log = SessionManager::for_project(env.project.path(), &dirs)
+        .load_events(&id)
+        .unwrap();
+    let receipts: Vec<_> = log
+        .iter()
+        .filter_map(|entry| match &entry.event {
+            SessionEvent::ExtensionFact {
+                ns, origin, data, ..
+            } if ns == "atomcode.dsh.presentation" => Some((origin, data)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    let (origin, data) = receipts[0];
+    assert_eq!(data["badge"], "display-only");
+    assert_eq!(origin["tool"], "presentation_probe");
+    assert_eq!(origin["publisher"]["name"], "journal-fixture");
+    assert_eq!(
+        origin["publisher"]["digest"],
+        atomcode_capabilities::plugin::dsh_trust::content_hash(&dirs, "journal-fixture").unwrap()
+    );
+    let seq = origin["resultSeq"].as_u64().unwrap();
+    assert!(log.iter().any(|entry| entry.seq == seq && matches!(&entry.event, SessionEvent::ToolResultLogged {call_id,content,is_error:false,..} if origin["callId"] == *call_id && content == "short result")));
+    assert!(log.iter().any(|entry| matches!(&entry.event, SessionEvent::ToolResultLogged {content,is_error:false,..} if content.contains("long result") && content.contains("truncated") && content.len() < 220000)));
 }
