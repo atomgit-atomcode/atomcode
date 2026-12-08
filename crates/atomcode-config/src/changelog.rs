@@ -58,7 +58,10 @@ pub fn localized(zh: &str, en: &str, locale: crate::locale::Locale) -> Vec<Relea
         }
         let issues = twin.parts().issues;
         if release.parts().issues.is_empty() && !issues.is_empty() {
-            release.body = format!("{}\n\n### Issues\n\n{issues}", release.body.trim_end());
+            release.body = match splice_issues(&release.body, &issues) {
+                Some(body) => body,
+                None => format!("{}\n\n### Issues\n\n{issues}", release.body.trim_end()),
+            };
         }
     }
     for release in chinese {
@@ -162,6 +165,30 @@ fn part_named(name: &str) -> Option<Part> {
 
 fn is_item(line: &str) -> bool {
     line.starts_with("- ") || line.starts_with("* ")
+}
+
+/// Put `issues` under the section's own `### Issues` heading when one is
+/// already there but empty, so the fallback never writes a second heading.
+/// `None` when there is no such heading (the caller appends a fresh one). The
+/// heading is matched the way [`part_named`] reads it, so detection and
+/// rendering cannot disagree.
+fn splice_issues(body: &str, issues: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut spliced = false;
+    for line in body.lines() {
+        out.push_str(line);
+        out.push('\n');
+        if !spliced {
+            if let Some(name) = line.strip_prefix("### ") {
+                if part_named(name) == Some(Part::Issues) {
+                    out.push_str(issues);
+                    out.push('\n');
+                    spliced = true;
+                }
+            }
+        }
+    }
+    spliced.then(|| out.trim_end().to_string())
 }
 
 impl Release {
@@ -736,5 +763,26 @@ mod tests {
             "- [#1 QR](https://example.com/1)",
             "an English Issues part of its own wins"
         );
+    }
+
+    /// An English section that wrote the Issues heading but ported no items gets
+    /// the Chinese items under that same heading — one heading, one count.
+    #[test]
+    fn an_empty_english_issues_heading_does_not_double_up() {
+        use crate::locale::Locale;
+        let zh = "## v5.2.1\n### 更新内容\n- **一点**\n### Issues\n- [#1 二维码](https://example.com/1)\n";
+        let en = "## v5.2.1\n### Changes\n- **A point**\n\n### Issues\n";
+        let english = &localized(zh, en, Locale::En)[0];
+        assert_eq!(
+            english.body.matches("### Issues").count(),
+            1,
+            "{:?}",
+            english.body
+        );
+        assert_eq!(
+            english.parts().issues,
+            "- [#1 二维码](https://example.com/1)"
+        );
+        assert_eq!(english.parts().issue_count(), 1);
     }
 }

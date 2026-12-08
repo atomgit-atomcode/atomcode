@@ -661,6 +661,7 @@ fn said(error: BookError) -> String {
         BookError::LegacyNoDisplayName(id) => {
             tr(SMsg::LegacyHasNoDisplayName { id: &id }).into_owned()
         }
+        BookError::InvalidHeader(why) => why,
         BookError::Write(why) => why,
     }
 }

@@ -162,6 +162,7 @@ fn refused(error: BookError) -> axum::response::Response {
             "legacy_display_name",
             format!("'{id}' is a legacy entry and has no display name; add a model to upgrade it"),
         ),
+        BookError::InvalidHeader(why) => (StatusCode::BAD_REQUEST, "invalid_header", why),
         BookError::Write(why) => (StatusCode::INTERNAL_SERVER_ERROR, "write_failed", why),
     };
     coded_json_error(status, code, message, false).into_response()
@@ -1425,6 +1426,10 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             (BookError::NotFound("a".into()), StatusCode::NOT_FOUND),
+            (
+                BookError::InvalidHeader("Bad Name".into()),
+                StatusCode::BAD_REQUEST,
+            ),
             (
                 BookError::Write("x".into()),
                 StatusCode::INTERNAL_SERVER_ERROR,

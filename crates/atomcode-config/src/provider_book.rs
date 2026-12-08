@@ -53,7 +53,44 @@ pub enum BookError {
     LegacyNoDisplayName(String),
     /// The file could not be read or written.
     Write(String),
+    /// A header change is malformed (a name or value that cannot be sent).
+    InvalidHeader(String),
 }
+
+impl std::fmt::Display for BookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BookError::NameRules => write!(f, "the name has nothing an id can be made from"),
+            BookError::ProtocolNeedsEndpoint => write!(f, "this protocol needs an endpoint"),
+            BookError::ModelNameEmpty => write!(f, "the model name is empty"),
+            BookError::ManagedAccountEdit(id) => {
+                write!(f, "'{id}' is managed by /login and cannot be edited")
+            }
+            BookError::ManagedAccountDelete(id) => {
+                write!(f, "'{id}' is managed by /login and cannot be deleted")
+            }
+            BookError::ManagedAccountModels(id) => {
+                write!(f, "'{id}' is managed by /login; its models are not yours")
+            }
+            BookError::ManagedModelEdit(id) => {
+                write!(f, "'{id}' is managed by /login and cannot be edited")
+            }
+            BookError::ManagedModelDelete(id) => {
+                write!(f, "'{id}' is managed by /login and cannot be deleted")
+            }
+            BookError::NotFound(id) => write!(f, "'{id}' is not in the configuration"),
+            BookError::IdTaken(id) => write!(f, "'{id}' is already in the configuration"),
+            BookError::ModelExists(model) => write!(f, "'{model}' is already under this account"),
+            BookError::LegacyNoDisplayName(id) => {
+                write!(f, "'{id}' is a legacy entry and has no display name")
+            }
+            BookError::Write(why) => write!(f, "the configuration could not be written: {why}"),
+            BookError::InvalidHeader(why) => write!(f, "invalid HTTP header: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for BookError {}
 
 /// A new account.
 #[derive(Clone, Debug, Default)]
@@ -145,38 +182,34 @@ impl ProviderBook {
         Config::load(&self.path).unwrap_or_default()
     }
 
-    /// One patch, under the lock every config transaction takes. Returns the
-    /// configuration as written.
-    fn write<F>(&self, mutate: F) -> Result<Config, BookError>
-    where
-        F: FnOnce(&mut toml_edit::DocumentMut) -> anyhow::Result<()>,
-    {
-        ConfigStore::new(self.path.clone())
-            .update_document(mutate)
-            .map(|commit| commit.snapshot.config)
-            .map_err(|error| BookError::Write(format!("{error:#}")))
-    }
-
     /// One patch whose decisions are made **inside** the lock, against the
-    /// document as it is then: an id picked from a read taken before the lock
-    /// is an id a concurrent write may already have taken, and the second
-    /// writer would patch over the first. A refusal decided in there comes
-    /// back as itself.
+    /// configuration as it is then. An id picked from a read taken before the
+    /// lock is an id a concurrent write may already have taken, and the second
+    /// writer would patch over the first. The typed snapshot the lock itself
+    /// read is handed to the closure, so classifying against it and patching
+    /// the document cannot disagree.
+    ///
+    /// The refusal travels back by value through the `anyhow` channel and is
+    /// downcast: the lock runs the closure once, but nothing here relies on
+    /// that, and a non-[`BookError`] failure keeps its own message instead of
+    /// being flattened into a placeholder.
     fn write_deciding<F>(&self, mutate: F) -> Result<Config, BookError>
     where
-        F: FnOnce(&mut toml_edit::DocumentMut) -> Result<(), BookError>,
+        F: FnOnce(&mut toml_edit::DocumentMut, &Config) -> Result<(), BookError>,
     {
-        let mut refused: Option<BookError> = None;
-        let result = ConfigStore::new(self.path.clone()).update_document(|document| {
-            mutate(document).map_err(|error| {
-                refused = Some(error);
-                anyhow::anyhow!("refused")
-            })
-        });
-        match (result, refused) {
-            (_, Some(error)) => Err(error),
-            (Ok(commit), None) => Ok(commit.snapshot.config),
-            (Err(error), None) => Err(BookError::Write(format!("{error:#}"))),
+        let result = ConfigStore::new(self.path.clone()).update_document_with_snapshot(
+            |document, snapshot| {
+                let config = snapshot
+                    .map(|snapshot| snapshot.config.clone())
+                    .unwrap_or_default();
+                mutate(document, &config).map_err(anyhow::Error::new)
+            },
+        );
+        match result {
+            Ok(commit) => Ok(commit.snapshot.config),
+            Err(error) => Err(error
+                .downcast::<BookError>()
+                .unwrap_or_else(|error| BookError::Write(format!("{error:#}")))),
         }
     }
 
@@ -212,6 +245,11 @@ impl ProviderBook {
         models: &[ModelInput<'_>],
         disable_api_key_fallback: bool,
     ) -> Result<(String, Vec<String>), BookError> {
+        if let Some(headers) = input.headers {
+            headers
+                .validate()
+                .map_err(|why| BookError::InvalidHeader(why.to_string()))?;
+        }
         let preset = provider_preset::preset_or_compatible(input.protocol);
         if input.endpoint.trim().is_empty() && preset.default_base_url.is_none() {
             return Err(BookError::ProtocolNeedsEndpoint);
@@ -229,7 +267,7 @@ impl ProviderBook {
         let wire = preset.provider_type.wire();
         let exact = input.exact_id;
         let mut made: (String, Vec<String>) = Default::default();
-        self.write_deciding(|document| {
+        self.write_deciding(|document, _config| {
             let mut taken = table_keys(document, "provider_accounts");
             taken.extend(table_keys(document, "providers"));
             let id = if exact {
@@ -257,7 +295,7 @@ impl ProviderBook {
             )
             .map_err(written)?;
             if disable_api_key_fallback {
-                provider_edit::disable_account_api_key_fallback(document, &id);
+                provider_edit::disable_account_api_key_fallback(document, &id).map_err(written)?;
             }
             write_planned(document, &id, &planned).map_err(written)?;
             made = (id, planned.into_iter().map(|p| p.id).collect());
@@ -267,75 +305,70 @@ impl ProviderBook {
     }
 
     pub fn edit_account(&self, id: &str, edit: &AccountEdit<'_>) -> Result<(), BookError> {
-        let config = self.load();
-        if config.account_is_codingplan_managed(id) {
-            return Err(BookError::ManagedAccountEdit(id.to_string()));
-        }
-        let legacy =
-            !config.provider_accounts.contains_key(id) && config.providers.contains_key(id);
-        if !legacy && !config.provider_accounts.contains_key(id) {
-            return Err(BookError::NotFound(id.to_string()));
+        if let Some(headers) = edit.headers {
+            headers
+                .validate()
+                .map_err(|why| BookError::InvalidHeader(why.to_string()))?;
         }
         let wanted = provider_preset::preset_or_compatible(edit.protocol);
-        let stored = if legacy {
-            config
-                .providers
-                .get(id)
-                .map(|p| p.provider_type.clone())
-                .unwrap_or_default()
-        } else {
-            config
-                .provider_accounts
-                .get(id)
-                .map(|a| a.provider.clone())
-                .unwrap_or_else(|| id.to_string())
-        };
-        // A stored account may name a vendor preset (`deepseek`) that speaks the
-        // protocol asked for. Leaving the protocol where it was must not rewrite
-        // `deepseek` into `openai-compatible`, so the wire is compared rather
-        // than the id.
-        let moved =
-            provider_preset::preset_or_compatible(&stored).provider_type != wanted.provider_type;
         let key = written_key(edit.key);
         let endpoint = edit.endpoint.trim();
-        if legacy {
-            if matches!(edit.display_name, Edit::Set(_)) {
-                return Err(BookError::LegacyNoDisplayName(id.to_string()));
-            }
-            let wire = moved.then(|| wanted.provider_type.wire());
-            // The flat table's writer takes what to set, or nothing: there is no
-            // keyless legacy protocol to clear one for.
-            let key = match key {
-                KeyWrite::Set(key) => Some(key),
-                KeyWrite::Keep | KeyWrite::Clear => None,
-            };
-            let endpoint = (!endpoint.is_empty()).then_some(endpoint);
-            let id = id.to_string();
-            return self
-                .write(move |document| {
-                    provider_edit::patch_legacy_provider(document, &id, wire, endpoint, key)?;
-                    provider_edit::put_headers(document, "providers", &id, edit.headers)
-                })
-                .map(|_| ());
-        }
-        let provider = if moved { wanted.id.to_string() } else { stored };
-        let endpoint = endpoint_override(edit.endpoint, &provider).map(str::to_string);
-        // A protocol with no endpoint of its own, and none stored: every model
-        // on the account would stop resolving.
-        if endpoint.is_none()
-            && provider_preset::preset_or_compatible(&provider)
-                .default_base_url
-                .is_none()
-        {
-            return Err(BookError::ProtocolNeedsEndpoint);
-        }
-        // A protocol with no credential of its own drops a key left over from
-        // the one before it: a local Ollama carrying an OpenAI key is a file
-        // holding a secret nothing will ever send.
-        let clears = moved && matches!(wanted.auth_kind, AuthKind::None);
-        let display_name = edit.display_name;
         let id = id.to_string();
-        self.write(move |document| {
+        self.write_deciding(|document, config| {
+            if config.account_is_codingplan_managed(&id) {
+                return Err(BookError::ManagedAccountEdit(id.clone()));
+            }
+            let legacy =
+                !config.provider_accounts.contains_key(&id) && config.providers.contains_key(&id);
+            if !legacy && !config.provider_accounts.contains_key(&id) {
+                return Err(BookError::NotFound(id.clone()));
+            }
+            let stored = if legacy {
+                config
+                    .providers
+                    .get(&id)
+                    .map(|p| p.provider_type.clone())
+                    .unwrap_or_default()
+            } else {
+                config
+                    .provider_accounts
+                    .get(&id)
+                    .map(|a| a.provider.clone())
+                    .unwrap_or_else(|| id.clone())
+            };
+            // A stored account may name a vendor preset (`deepseek`) that speaks
+            // the protocol asked for. Leaving the protocol where it was must not
+            // rewrite `deepseek` into `openai-compatible`, so the wire is
+            // compared rather than the id.
+            let moved = provider_preset::preset_or_compatible(&stored).provider_type
+                != wanted.provider_type;
+            if legacy {
+                if matches!(edit.display_name, Edit::Set(_)) {
+                    return Err(BookError::LegacyNoDisplayName(id.clone()));
+                }
+                let wire = moved.then(|| wanted.provider_type.wire());
+                let endpoint = (!endpoint.is_empty()).then_some(endpoint);
+                provider_edit::patch_legacy_provider(document, &id, wire, endpoint, key)
+                    .map_err(written)?;
+                provider_edit::put_headers(document, "providers", &id, edit.headers)
+                    .map_err(written)?;
+                return Ok(());
+            }
+            let provider = if moved { wanted.id.to_string() } else { stored };
+            let endpoint = endpoint_override(endpoint, &provider).map(str::to_string);
+            // A protocol with no endpoint of its own, and none stored: every
+            // model on the account would stop resolving.
+            if endpoint.is_none()
+                && provider_preset::preset_or_compatible(&provider)
+                    .default_base_url
+                    .is_none()
+            {
+                return Err(BookError::ProtocolNeedsEndpoint);
+            }
+            // A protocol with no credential of its own drops a key left over from
+            // the one before it: a local Ollama carrying an OpenAI key is a file
+            // holding a secret nothing will ever send.
+            let clears = moved && matches!(wanted.auth_kind, AuthKind::None);
             provider_edit::put_account(
                 document,
                 &id,
@@ -344,33 +377,34 @@ impl ProviderBook {
                     base_url: endpoint.as_deref(),
                     api_key: if clears { KeyWrite::Clear } else { key },
                     headers: edit.headers,
-                    display_name,
+                    display_name: edit.display_name,
                 },
             )
-        })
-        .map(|_| ())
+            .map_err(written)?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// An account and every model under it. A model profile pointing at an
     /// account that is gone is a selection that cannot resolve.
     pub fn delete_account(&self, id: &str) -> Result<(), BookError> {
-        let config = self.load();
-        if config.account_is_codingplan_managed(id) {
-            return Err(BookError::ManagedAccountDelete(id.to_string()));
-        }
-        if !config.provider_accounts.contains_key(id) && !config.providers.contains_key(id) {
-            return Err(BookError::NotFound(id.to_string()));
-        }
-        let orphans: Vec<String> = config
-            .models
-            .iter()
-            .filter(|(_, model)| model.account == id)
-            .map(|(model_id, _)| model_id.clone())
-            .collect();
-        let gone = id.to_string();
-        self.write(move |document| {
-            provider_edit::remove_account(document, &gone);
-            provider_edit::remove_legacy_provider(document, &gone);
+        let id = id.to_string();
+        self.write_deciding(|document, config| {
+            if config.account_is_codingplan_managed(&id) {
+                return Err(BookError::ManagedAccountDelete(id.clone()));
+            }
+            if !config.provider_accounts.contains_key(&id) && !config.providers.contains_key(&id) {
+                return Err(BookError::NotFound(id.clone()));
+            }
+            let orphans: Vec<String> = config
+                .models
+                .iter()
+                .filter(|(_, model)| model.account == id)
+                .map(|(model_id, _)| model_id.clone())
+                .collect();
+            provider_edit::remove_account(document, &id);
+            provider_edit::remove_legacy_provider(document, &id);
             for model in &orphans {
                 provider_edit::remove_model(document, model);
             }
@@ -380,7 +414,7 @@ impl ProviderBook {
     }
 
     pub fn add_model(&self, input: &ModelInput<'_>) -> Result<String, BookError> {
-        self.add_models(input.account, std::slice::from_ref(input), false)
+        self.add_models(input.account, std::slice::from_ref(input), true)
             .map(|mut ids| ids.remove(0))
     }
 
@@ -399,34 +433,34 @@ impl ProviderBook {
         models: &[ModelInput<'_>],
         reject_existing: bool,
     ) -> Result<Vec<String>, BookError> {
-        let config = self.load();
-        if config.account_is_codingplan_managed(account) {
-            return Err(BookError::ManagedAccountModels(account.to_string()));
-        }
         if models.is_empty() || models.iter().any(|m| m.model.trim().is_empty()) {
             return Err(BookError::ModelNameEmpty);
         }
-        let preset_id = config
-            .logical_accounts()
-            .get(account)
-            .map(|account| account.provider.clone())
-            .unwrap_or_else(|| account.to_string());
-        let preset = provider_preset::preset_or_compatible(&preset_id);
-        let wire = preset.provider_type.wire();
         // A key typed beside a model is the account's; the first one wins.
         let key = written_key(models.iter().find_map(|m| m.key));
+        let account = account.to_string();
         let mut made: Vec<String> = Vec::new();
-        self.write_deciding(|document| {
+        self.write_deciding(|document, config| {
+            if config.account_is_codingplan_managed(&account) {
+                return Err(BookError::ManagedAccountModels(account.clone()));
+            }
+            let preset_id = config
+                .logical_accounts()
+                .get(account.as_str())
+                .map(|account| account.provider.clone())
+                .unwrap_or_else(|| account.clone());
+            let preset = provider_preset::preset_or_compatible(&preset_id);
+            let wire = preset.provider_type.wire();
             let in_schema = table_keys(document, "provider_accounts")
                 .iter()
-                .any(|t| t == account);
+                .any(|t| t == &account);
             let legacy = table_keys(document, "providers")
                 .iter()
-                .any(|t| t == account);
+                .any(|t| t == &account);
             if !in_schema && !legacy {
                 provider_edit::put_account(
                     document,
-                    account,
+                    &account,
                     &AccountPatch {
                         provider: preset.id,
                         base_url: preset.default_base_url,
@@ -438,11 +472,11 @@ impl ProviderBook {
                 .map_err(written)?;
             } else if let KeyWrite::Set(typed) = key {
                 if in_schema {
-                    let provider = provider_of(document, account, preset.id);
-                    let base_url = base_url_of(document, account);
+                    let provider = provider_of(document, &account, preset.id);
+                    let base_url = base_url_of(document, &account);
                     provider_edit::put_account(
                         document,
-                        account,
+                        &account,
                         &AccountPatch {
                             provider: &provider,
                             base_url: base_url.as_deref(),
@@ -458,16 +492,16 @@ impl ProviderBook {
                     // id and point every model on it at the preset's endpoint.
                     provider_edit::patch_legacy_provider(
                         document,
-                        account,
+                        &account,
                         None,
                         None,
-                        Some(typed),
+                        KeyWrite::Set(typed),
                     )
                     .map_err(written)?;
                 }
             }
-            let planned = plan_models(document, account, wire, models, reject_existing)?;
-            write_planned(document, account, &planned).map_err(written)?;
+            let planned = plan_models(document, &account, wire, models, reject_existing)?;
+            write_planned(document, &account, &planned).map_err(written)?;
             made = planned.into_iter().map(|p| p.id).collect();
             Ok(())
         })?;
@@ -475,36 +509,34 @@ impl ProviderBook {
     }
 
     pub fn edit_model(&self, id: &str, edit: &ModelEdit<'_>) -> Result<(), BookError> {
-        let config = self.load();
-        if config.selection_is_codingplan_managed(id) {
-            return Err(BookError::ManagedModelEdit(id.to_string()));
-        }
         let model = edit.model.trim().to_string();
         if model.is_empty() {
             return Err(BookError::ModelNameEmpty);
         }
-        let legacy = !config.models.contains_key(id) && config.providers.contains_key(id);
-        if !legacy && !config.models.contains_key(id) {
-            return Err(BookError::NotFound(id.to_string()));
-        }
-        if legacy && matches!(edit.display_name, Edit::Set(_)) {
-            return Err(BookError::LegacyNoDisplayName(id.to_string()));
-        }
-        let logical = config.logical_models();
-        let existing = logical.get(id);
-        let window = edit
-            .window
-            .unwrap_or_else(|| existing.map(|m| m.context_window).unwrap_or(128_000));
-        // The account a model hangs off is not something a model edit moves.
-        let account = existing.map(|m| m.account.clone()).unwrap_or_default();
         let id = id.to_string();
-        let edit = edit.clone();
         let default = edit.default;
-        self.write(move |document| {
+        self.write_deciding(|document, config| {
+            if config.selection_is_codingplan_managed(&id) {
+                return Err(BookError::ManagedModelEdit(id.clone()));
+            }
+            let legacy = !config.models.contains_key(&id) && config.providers.contains_key(&id);
+            if !legacy && !config.models.contains_key(&id) {
+                return Err(BookError::NotFound(id.clone()));
+            }
+            if legacy && matches!(edit.display_name, Edit::Set(_)) {
+                return Err(BookError::LegacyNoDisplayName(id.clone()));
+            }
+            let logical = config.logical_models();
+            let existing = logical.get(&id);
+            let window = edit
+                .window
+                .unwrap_or_else(|| existing.map(|m| m.context_window).unwrap_or(128_000));
+            // The account a model hangs off is not something a model edit moves.
+            let account = existing.map(|m| m.account.clone()).unwrap_or_default();
             let patch = ModelPatch {
                 account: &account,
                 model: &model,
-                context_window: window,
+                context_window: Edit::Set(window),
                 supports_vision: edit.vision,
                 reasoning_effort: edit.effort,
                 reasoning_effort_levels: edit.levels,
@@ -513,29 +545,30 @@ impl ProviderBook {
                 reasoning_history: edit.reasoning_history,
             };
             match legacy {
-                true => provider_edit::patch_legacy_model(document, &id, &patch)?,
-                false => provider_edit::put_model(document, &id, &patch)?,
+                true => {
+                    provider_edit::patch_legacy_model(document, &id, &patch).map_err(written)?
+                }
+                false => provider_edit::put_model(document, &id, &patch).map_err(written)?,
             }
             if default {
                 provider_edit::set_default_model(document, Some(&id));
             }
             Ok(())
-        })
-        .map(|_| ())
+        })?;
+        Ok(())
     }
 
     pub fn delete_model(&self, id: &str) -> Result<(), BookError> {
-        let config = self.load();
-        if config.selection_is_codingplan_managed(id) {
-            return Err(BookError::ManagedModelDelete(id.to_string()));
-        }
-        if !config.models.contains_key(id) && !config.providers.contains_key(id) {
-            return Err(BookError::NotFound(id.to_string()));
-        }
-        let gone = id.to_string();
-        self.write(move |document| {
-            provider_edit::remove_model(document, &gone);
-            provider_edit::remove_legacy_provider(document, &gone);
+        let id = id.to_string();
+        self.write_deciding(|document, config| {
+            if config.selection_is_codingplan_managed(&id) {
+                return Err(BookError::ManagedModelDelete(id.clone()));
+            }
+            if !config.models.contains_key(&id) && !config.providers.contains_key(&id) {
+                return Err(BookError::NotFound(id.clone()));
+            }
+            provider_edit::remove_model(document, &id);
+            provider_edit::remove_legacy_provider(document, &id);
             Ok(())
         })?;
         self.clear_dangling_default()
@@ -543,37 +576,32 @@ impl ProviderBook {
 
     /// Point new sessions at `id`.
     pub fn set_default(&self, id: &str) -> Result<(), BookError> {
-        let config = self.load();
-        if config.resolve_model(Some(id)).is_err() {
-            return Err(BookError::NotFound(id.to_string()));
-        }
         let id = id.to_string();
-        self.write(move |document| {
+        self.write_deciding(|document, config| {
+            if config.resolve_model(Some(&id)).is_err() {
+                return Err(BookError::NotFound(id.clone()));
+            }
             provider_edit::set_default_model(document, Some(&id));
             Ok(())
-        })
-        .map(|_| ())
+        })?;
+        Ok(())
     }
 
     /// Take a default that no longer resolves out of the file.
     ///
-    /// Read after the change rather than predicted before it: whether a
-    /// selection still resolves is a question about the configuration as a
-    /// whole, and the honest way to answer it is to ask the one now on disk.
+    /// Asked against the configuration the lock holds now rather than the one a
+    /// prior read saw: a default that has since started resolving again must be
+    /// left alone, not cleared on a stale diagnosis.
     pub fn clear_dangling_default(&self) -> Result<(), BookError> {
-        let config = self.load();
-        let stale_model = config
-            .default_model
-            .as_deref()
-            .is_some_and(|id| config.resolve_model(Some(id)).is_err());
-        let stale_legacy = !config.default_provider.is_empty()
-            && config
-                .resolve_model(Some(&config.default_provider))
-                .is_err();
-        if !stale_model && !stale_legacy {
-            return Ok(());
-        }
-        self.write(move |document| {
+        self.write_deciding(|document, config| {
+            let stale_model = config
+                .default_model
+                .as_deref()
+                .is_some_and(|id| config.resolve_model(Some(id)).is_err());
+            let stale_legacy = !config.default_provider.is_empty()
+                && config
+                    .resolve_model(Some(config.default_provider.as_str()))
+                    .is_err();
             if stale_model {
                 provider_edit::set_default_model(document, None);
             }
@@ -581,8 +609,8 @@ impl ProviderBook {
                 provider_edit::clear_default_provider(document);
             }
             Ok(())
-        })
-        .map(|_| ())
+        })?;
+        Ok(())
     }
 }
 
@@ -615,17 +643,26 @@ struct Planned {
     id: String,
     model: String,
     display_name: Option<String>,
-    window: usize,
+    /// `None` keeps the window an overwritten row already has; a fresh row
+    /// always carries one.
+    window: Option<usize>,
     max_tokens: Option<usize>,
     vision: Option<bool>,
     effort: Option<String>,
     levels: Option<Vec<String>>,
     default: bool,
+    /// The id was already in the file: an absent field means "leave it", not
+    /// "reset the row a person tuned".
+    existed: bool,
 }
 
 /// Ids and settings for `models` under `account`, decided against the document
 /// under the lock: each id free of the file *and* of the ones planned before it
 /// — two models of one batch must not be given the same id.
+///
+/// `reject_existing` refuses a model the account already has. When it is off,
+/// the call is an upsert: an id already in the file is reused and its settings
+/// are only changed where the caller spoke.
 fn plan_models(
     document: &toml_edit::DocumentMut,
     account: &str,
@@ -633,8 +670,9 @@ fn plan_models(
     models: &[ModelInput<'_>],
     reject_existing: bool,
 ) -> Result<Vec<Planned>, BookError> {
-    let mut taken = table_keys(document, "models");
-    taken.extend(table_keys(document, "providers"));
+    let mut existing = table_keys(document, "models");
+    existing.extend(table_keys(document, "providers"));
+    let mut taken = existing.clone();
     let mut names = if reject_existing {
         models_of(document, account)
     } else {
@@ -649,18 +687,42 @@ fn plan_models(
             }
             names.push(model.clone());
         }
-        let id = match input.id.map(str::trim).filter(|id| !id.is_empty()) {
+        let default_id = format!("{account}/{model}");
+        let (id, existed) = match input.id.map(str::trim).filter(|id| !id.is_empty()) {
             Some(chosen) => {
-                if taken.iter().any(|t| t == chosen) {
+                let already_taken = taken.iter().any(|t| t == chosen);
+                let existing_row = existing.iter().any(|t| t == chosen);
+                let already_planned = planned.iter().any(|p: &Planned| p.id == chosen);
+                if already_taken && (reject_existing || !existing_row || already_planned) {
                     return Err(BookError::IdTaken(chosen.to_string()));
                 }
-                chosen.to_string()
+                (chosen.to_string(), existing_row)
             }
-            None => free_id(&format!("{account}/{model}"), |candidate| {
-                taken.iter().any(|t| t == candidate)
-            }),
+            None => {
+                let existing_row = existing.iter().any(|t| t == &default_id);
+                let already_planned = planned.iter().any(|p: &Planned| p.id == default_id);
+                if !reject_existing && existing_row && !already_planned {
+                    (default_id, true)
+                } else {
+                    (
+                        free_id(&default_id, |candidate| {
+                            taken.iter().any(|t| t == candidate)
+                        }),
+                        false,
+                    )
+                }
+            }
         };
         taken.push(id.clone());
+        let window = if existed {
+            input.window
+        } else {
+            Some(
+                input
+                    .window
+                    .unwrap_or_else(|| default_context_window_for(wire)),
+            )
+        };
         planned.push(Planned {
             id,
             model,
@@ -669,14 +731,13 @@ fn plan_models(
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
                 .map(str::to_string),
-            window: input
-                .window
-                .unwrap_or_else(|| default_context_window_for(wire)),
+            window,
             max_tokens: input.max_tokens,
             vision: input.vision,
             effort: input.effort.map(str::to_string),
             levels: input.levels.map(<[String]>::to_vec),
             default: input.default,
+            existed,
         });
     }
     Ok(planned)
@@ -740,6 +801,16 @@ pub fn account_id_for(name: &str) -> Result<String, BookError> {
     base_id(name)
 }
 
+/// An absent field on an existing row is the caller staying silent, not asking
+/// for the row to be reset; only a fresh row takes the default.
+fn edit_or_keep<T>(value: Option<T>, existed: bool) -> Edit<T> {
+    match value {
+        Some(value) => Edit::Set(value),
+        None if existed => Edit::Keep,
+        None => Edit::Clear,
+    }
+}
+
 fn write_planned(
     document: &mut toml_edit::DocumentMut,
     account: &str,
@@ -752,10 +823,13 @@ fn write_planned(
             &ModelPatch {
                 account,
                 model: &model.model,
-                context_window: model.window,
-                supports_vision: Edit::from_option(model.vision),
-                reasoning_effort: Edit::from_option(model.effort.as_deref()),
-                reasoning_effort_levels: Edit::from_option(model.levels.as_deref()),
+                context_window: match model.window {
+                    Some(window) => Edit::Set(window),
+                    None => Edit::Keep,
+                },
+                supports_vision: edit_or_keep(model.vision, model.existed),
+                reasoning_effort: edit_or_keep(model.effort.as_deref(), model.existed),
+                reasoning_effort_levels: edit_or_keep(model.levels.as_deref(), model.existed),
                 // New: nothing to keep, so unset means "not written".
                 display_name: match model.display_name.as_deref() {
                     Some(name) => Edit::Set(name),
@@ -895,6 +969,37 @@ mod tests {
             .unwrap();
         assert!(book.load().provider_accounts["mine"].headers.is_empty());
         assert!(!text(&path).contains("headers"));
+    }
+
+    /// A malformed header is a refusal about the input, not "the file could not
+    /// be written": validation happens before the lock, so the error keeps its
+    /// own kind and no placeholder text escapes.
+    #[test]
+    fn a_malformed_header_is_a_validation_refusal_not_a_write_failure() {
+        let (book, path) = book("bad-header", HAND);
+        let before = text(&path);
+        let malformed =
+            crate::provider_headers::HeaderChanges(std::collections::BTreeMap::from([(
+                "Bad Name".to_string(),
+                Some("secret".to_string()),
+            )]));
+        let refused = book
+            .edit_account(
+                "mine",
+                &AccountEdit {
+                    protocol: "openai-compatible",
+                    endpoint: "https://one.example.com/v1",
+                    headers: Some(&malformed),
+                    ..Default::default()
+                },
+            )
+            .expect_err("an invalid header name is refused");
+        assert!(
+            matches!(refused, BookError::InvalidHeader(_)),
+            "{refused:?}"
+        );
+        assert!(!format!("{refused:?}").contains("refused"));
+        assert_eq!(text(&path), before, "a refusal writes nothing");
     }
 
     const HAND: &str = r#"# my providers, by hand
@@ -1190,7 +1295,7 @@ reasoning_effort_levels = ["low", "high"]
                     id: Some("fast"),
                     ..model("n")
                 }],
-                false
+                true
             ),
             Err(BookError::IdTaken("fast".into()))
         );
@@ -1288,5 +1393,75 @@ reasoning_effort_levels = ["low", "high"]
             book.load().providers["old"].reasoning_history.as_deref(),
             Some("exclude")
         );
+    }
+
+    /// The panel's "add" is not "reset": adding a model the account already has
+    /// is refused and the tuned row is left exactly as it was.
+    #[test]
+    fn adding_a_model_the_account_already_has_is_refused() {
+        let (book, path) = book("add-existing", HAND);
+        let before = text(&path);
+        assert_eq!(
+            book.add_model(&ModelInput {
+                account: "mine",
+                ..model("a")
+            }),
+            Err(BookError::ModelExists("a".into()))
+        );
+        assert_eq!(text(&path), before);
+    }
+
+    /// An upsert (the flows that re-add a model on purpose) reuses the existing
+    /// row and only touches what it was given: the tuned capabilities and window
+    /// survive, and a fresh id still gets its defaults.
+    #[test]
+    fn an_upserted_model_keeps_what_it_was_not_given() {
+        let (book, _) = book("upsert", HAND);
+        book.edit_model(
+            "mine/a",
+            &ModelEdit {
+                model: "a",
+                window: Some(200_000),
+                vision: Edit::Set(true),
+                effort: Edit::Set("high"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids = book
+            .add_models(
+                "mine",
+                &[ModelInput {
+                    id: Some("mine/a"),
+                    model: "a",
+                    ..Default::default()
+                }],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ids, vec!["mine/a"], "the existing id is reused");
+        let a = &book.load().models["mine/a"];
+        assert_eq!(a.context_window, 200_000);
+        assert_eq!(a.supports_vision, Some(true));
+        assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            a.reasoning_effort_levels.as_deref(),
+            Some(&["low".to_string(), "high".to_string()][..])
+        );
+        assert_eq!(a.max_tokens, Some(4096));
+
+        let ids = book
+            .add_models(
+                "mine",
+                &[ModelInput {
+                    id: Some("mine/new"),
+                    model: "new",
+                    ..Default::default()
+                }],
+                false,
+            )
+            .unwrap();
+        assert_eq!(ids, vec!["mine/new"]);
+        assert!(book.load().models["mine/new"].context_window > 0);
     }
 }

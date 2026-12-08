@@ -90,12 +90,37 @@ impl std::fmt::Debug for ProviderHeaders {
             .finish()
     }
 }
+/// A map that keeps every entry as written, duplicates included. A
+/// `BTreeMap` target would collapse an exact repeat before any check could see
+/// it; only case variants would survive to be caught.
+struct HeaderEntries;
+
+impl<'de> serde::de::Visitor<'de> for HeaderEntries {
+    type Value = Vec<(String, Option<String>)>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map of HTTP header names to values")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: serde::de::MapAccess<'de>,
+    {
+        let mut entries = Vec::new();
+        while let Some(entry) = map.next_entry::<String, Option<String>>()? {
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+}
+
 impl<'de> Deserialize<'de> for ProviderHeaders {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, String>::deserialize(d)?;
+        let raw = d.deserialize_map(HeaderEntries)?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
+            let v = v.ok_or_else(|| serde::de::Error::custom("Invalid HTTP header value"))?;
             value(&v).map_err(serde::de::Error::custom)?;
             if out.insert(k, v).is_some() {
                 return Err(serde::de::Error::custom("Duplicate HTTP header name"));
@@ -133,7 +158,7 @@ impl std::fmt::Debug for HeaderChanges {
 }
 impl<'de> Deserialize<'de> for HeaderChanges {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, Option<String>>::deserialize(d)?;
+        let raw = d.deserialize_map(HeaderEntries)?;
         let mut out = BTreeMap::new();
         for (k, v) in raw {
             let k = name(&k).map_err(serde::de::Error::custom)?;
@@ -185,5 +210,28 @@ headers = { "x-token" = "do-not-log-this\r\ninjected" }
         ] {
             assert!(serde_json::from_str::<ProviderHeaders>(raw).is_err());
         }
+    }
+
+    /// An exact repeat is not collapsed by the map: it is a duplicate header,
+    /// like a case variant, and the message never echoes either value.
+    #[test]
+    fn exact_duplicate_header_names_are_refused_without_echoing_values() {
+        let raw = r#"{"x-token":"secret-one","x-token":"secret-two"}"#;
+        let error = serde_json::from_str::<ProviderHeaders>(raw)
+            .expect_err("an exact duplicate is refused");
+        let message = error.to_string();
+        assert!(message.contains("Duplicate HTTP header name"), "{message}");
+        assert!(
+            !message.contains("secret-one") && !message.contains("secret-two"),
+            "{message}"
+        );
+
+        let changes = r#"{"x-token":null,"X-Token":null}"#;
+        let error = serde_json::from_str::<HeaderChanges>(changes)
+            .expect_err("a case duplicate is refused");
+        assert!(
+            error.to_string().contains("Duplicate HTTP header name"),
+            "{error}"
+        );
     }
 }
