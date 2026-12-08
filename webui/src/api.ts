@@ -1301,7 +1301,7 @@ export type LiveWireEvent =
   | { type: 'model'; model: string | null }
   | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
-  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
+  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string; turn_id?: number }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'tool_start'; id: string; name: string; arguments: string }

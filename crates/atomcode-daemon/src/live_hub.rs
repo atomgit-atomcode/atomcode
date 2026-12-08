@@ -78,6 +78,8 @@ pub enum LiveViewEvent {
     InputAccepted {
         input: UserInput,
         client_input_id: Option<String>,
+        /// The turn opened by this input. Steers keep their own input identity.
+        turn_id: Option<u64>,
     },
     /// Browser-facing correlation for a kernel steer acknowledgement. The raw
     /// runtime event is still published for embedded drivers such as the TUI;
@@ -977,6 +979,7 @@ impl LiveViewHub {
             LiveViewEvent::InputAccepted {
                 input,
                 client_input_id: None,
+                turn_id: None,
             },
             true,
         );
@@ -1098,6 +1101,10 @@ impl LiveViewHub {
                 LiveViewEvent::InputAccepted {
                     input: echo_input,
                     client_input_id,
+                    turn_id: match &receipt {
+                        SubmitReceipt::Started { turn_id, .. } => Some(*turn_id),
+                        _ => None,
+                    },
                 },
                 true,
             );
@@ -1128,6 +1135,7 @@ impl LiveViewHub {
             LiveViewEvent::InputAccepted {
                 input,
                 client_input_id: None,
+                turn_id: None,
             },
             true,
         );
@@ -3170,9 +3178,27 @@ mod tests {
         );
 
         let input = UserInput::from("only for B");
-        hub.submit_confirmed_with_echo_for(&view.binding, input.clone(), input, None)
+        let receipt = hub
+            .submit_confirmed_with_echo_for(
+                &view.binding,
+                input.clone(),
+                input,
+                Some("B-send".into()),
+            )
             .await
             .unwrap();
+        let atomcode_coding::SubmitReceipt::Started { turn_id, .. } = receipt else {
+            panic!("the idle session must start a turn: {receipt:?}");
+        };
+        assert!(
+            std::iter::from_fn(|| view.receiver.try_recv().ok()).any(|observation| {
+                matches!(observation.event, LiveViewEvent::InputAccepted {
+                client_input_id: Some(id),
+                turn_id: Some(echoed),
+                ..
+            } if id == "B-send" && echoed == turn_id)
+            })
+        );
         assert!(matches!(runtime.commands.recv().await,
             Some(atomcode_kernel::event::AgentCommand::SendMessage { text, .. }) if text == "only for B"));
         runtime.handle.shutdown().await.unwrap();

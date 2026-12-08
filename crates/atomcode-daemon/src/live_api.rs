@@ -975,6 +975,8 @@ pub(crate) enum LiveWireEvent {
         images: Vec<crate::ImageData>,
         #[serde(skip_serializing_if = "Option::is_none")]
         client_input_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<u64>,
     },
     #[serde(rename = "text")]
     TextDelta { content: String },
@@ -1187,6 +1189,7 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::InputAccepted {
                 input,
                 client_input_id,
+                turn_id,
             } => LiveWireEvent::UserMessage {
                 text: input.text,
                 images: input
@@ -1199,6 +1202,7 @@ impl NativeLiveWireProjector {
                     })
                     .collect(),
                 client_input_id,
+                turn_id,
             },
             crate::live_hub::LiveViewEvent::Steered {
                 count,

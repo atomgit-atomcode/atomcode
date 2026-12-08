@@ -10,6 +10,7 @@ const meta = { id, name: 'Turn anchor', working_dir: '/fixture', project_hash: '
 const messages = Array.from({length: 12}, (_, i) => [{role:'user',content:'Old question '+i},{role:'assistant',content:'Old answer '+i+'\n\n'+ 'History text. '.repeat(60)}]).flat();
 const clients = new Set();
 const chatClients = new Set();
+let navigationRecords = [];
 const snapshot = () => ({ type: 'snapshot', session_id: id, session_name: meta.name, project_hash: 'fixture', working_dir: '/fixture', provider: 'fixture', model: 'fixture', mode: 'build', messages });
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname;
@@ -31,9 +32,9 @@ const server = createServer(async (req, res) => {
   if (path === '/models') return json([{ name: 'fixture', model: 'fixture', provider: 'fixture', effort_levels: [] }]);
   if (path.startsWith('/sessions/resolve/')) return json(meta);
   if (path === '/projects/fixture/sessions/' + id) return json({ ...meta, messages });
-  if (path.endsWith('/transcript')) return json({ session_id: id, turns: [] });
+  if (path.endsWith('/transcript')) return json({ session_id: id, turns: navigationRecords });
   if (path === '/live/mode') return json({ mode: 'build' });
-  if (path === '/live/session') return json({ success: true, session_id: id });
+  if (path === '/live/switch_session') return json({ ok: true, session_id: id });
   if (path === '/chat/active') return json([]);
   if (path === '/sessions' || path === '/projects/fixture/sessions') return json([meta]);
   if (path === '/projects' || path === '/skills') return json([]);
@@ -51,10 +52,11 @@ const emit = event => { for (const client of [...clients, ...chatClients]) clien
 const errors = [];
 try {
  for (const sync of [true, false]) for (const viewport of [{width:1200,height:900},{width:390,height:844},{width:844,height:390}]) {
+  navigationRecords = [];
   const page = await browser.newPage({viewport, hasTouch: viewport.width < 900});
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => { localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1'); });
-  await page.goto(base+`/?sync=${sync ? 1 : 0}&session=turn-anchor`);
+  await page.goto(base+`/?sync=${sync ? 1 : 0}&session=${id}`);
   const input=page.locator('.message-input');
   await input.waitFor();
   await page.waitForTimeout(300);
@@ -98,8 +100,17 @@ try {
   emit({type:'text',content:'\n\n'+'Long streamed reply.\n\n'.repeat(80)});
   await page.waitForTimeout(150);
   assert.ok((await metrics()).gap <= 2,'returning to the bottom follows a reply longer than one screen');
-  emit(sync ? {type:'state',running:false} : {type:'done',session_id:id,stop_reason:'end_turn'});
-  await page.waitForTimeout(100);
+  const stats = { turn_id: 13, duration_ms: 1000, rounds: 1, tool_calls: 0, prompt_tokens: 10, completion_tokens: 5, cached_tokens: 0 };
+  navigationRecords = [{ turn_id: 13, user: 'New anchored question', assistant: 'Short reply.',
+    started_at: Date.now() - 4000, undone: false }];
+  const historyLoaded = page.waitForResponse(response => response.url().includes('/transcript'));
+  emit(sync ? {type:'state',running:false,stop_reason:'stopped',stats} : {type:'done',session_id:id,stop_reason:'stopped',stats});
+  await historyLoaded;
+  await page.waitForFunction(() => {
+    const entries = [...document.querySelectorAll('.turn-nav-node')];
+    const matching = entries.filter(entry => entry.title.includes('New anchored question'));
+    return matching.length === 1 && matching[0].getAttribute('aria-current') === 'location';
+  });
   await input.fill('Long prompt\n'+'A line of requirements\n'.repeat(80));
   await page.locator('.btn-send').click();
   await page.waitForTimeout(200);
