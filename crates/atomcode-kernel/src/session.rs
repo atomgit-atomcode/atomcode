@@ -651,8 +651,10 @@ impl SessionEvent {
 /// **17** — extension-owned facts and message origins, gated per session in the native index.
 pub const SESSION_FORMAT_VERSION: u32 = 17;
 
-/// Standard journal format with built-in tool image sidecars.
-pub const BASE_SESSION_FORMAT_VERSION: u32 = 16;
+/// Start ordinary journals in the format supported by the rollback release.
+pub const BASE_SESSION_FORMAT_VERSION: u32 = 15;
+/// Journals created with this format store tool pictures in sidecars.
+pub const TOOL_IMAGE_SIDECAR_FORMAT_VERSION: u32 = 16;
 pub const EXTENSION_FACT_FORMAT_VERSION: u32 = 17;
 
 /// One replacement a [`SessionEvent::MessagesRewritten`] makes.
