@@ -15,7 +15,7 @@ use crate::stream::{StreamEvent, TokenUsage};
 use crate::tool::{MountedTools, ProgressSink, ToolCall, ToolContext, ToolResult};
 use futures::StreamExt;
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -1143,6 +1143,13 @@ impl Agent {
             }
             _ => (0, 0),
         };
+        // A session handed a payload this build cannot read echoes that payload
+        // back on its snapshot replies ONLY until it produces a turn of its own:
+        // once a turn runs, the live conversation is the truth and echoing the
+        // stale payload would re-save it and lose the new turn. See
+        // `reply_snapshot` and the clear in `run_turn`.
+        let echo_unreadable_resume =
+            matches!(&self.resume, Some(s) if s.version != SNAPSHOT_VERSION);
         // Bind the session id onto the provider before the turn loop starts so an
         // adapter can forward it as the gateway prefix-cache-affinity header
         // (`x-atomcode-session-id`). This is the ONE place every driver's Agent is
@@ -1167,6 +1174,7 @@ impl Agent {
             tool_loop_policy: self.tool_loop_policy,
             max_continuations: self.max_continuations,
             resume: self.resume,
+            echo_unreadable_resume: AtomicBool::new(echo_unreadable_resume),
             max_tool_result_bytes: self.max_tool_result_bytes,
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
@@ -1303,6 +1311,11 @@ struct RunningAgent {
     /// = unlimited. Default `Some(50)`.
     max_continuations: Option<u32>,
     resume: Option<SessionSnapshot>,
+    /// True while a session started from an unreadable resume payload has NOT
+    /// yet produced a turn of its own: `reply_snapshot` echoes the retained
+    /// payload only in this window, so a host that saves the reply cannot write
+    /// the stale payload back over the new turn. Cleared at the first `run_turn`.
+    echo_unreadable_resume: AtomicBool,
     max_tool_result_bytes: usize,
     /// Injectable parallel-tools cap (see `Agent::max_parallel_tools`). `None` = env/default.
     max_parallel_tools: Option<usize>,
@@ -2299,13 +2312,18 @@ impl RunningAgent {
 
     /// The snapshot this session may honestly hand back. Normally the live
     /// conversation; for a session that started from a payload this build could
-    /// not read, the payload itself — never the degraded empty conversation it
-    /// fell back to. A host that persists our reply therefore re-saves the bytes
-    /// it gave us (and surfaces them as `UnsupportedSnapshot`) instead of
-    /// overwriting a newer build's session with a blank one.
+    /// not read, the payload itself — but ONLY until the session produces a turn
+    /// of its own. Once a turn has run the live conversation is the truth, and
+    /// echoing the stale payload would overwrite the new turn on a host that
+    /// re-saves the reply. Never the degraded empty conversation it fell back to.
     fn reply_snapshot(&self, convo: &Conversation) -> SessionSnapshot {
         match &self.resume {
-            Some(snap) if snap.version != SNAPSHOT_VERSION => snap.clone(),
+            Some(snap)
+                if snap.version != SNAPSHOT_VERSION
+                    && self.echo_unreadable_resume.load(Ordering::Acquire) =>
+            {
+                snap.clone()
+            }
             _ => self.capture_snapshot(convo),
         }
     }
@@ -2319,6 +2337,9 @@ impl RunningAgent {
         steer: SteerBuf,
         mut tool_loop_state: Option<&mut ToolLoopState>,
     ) {
+        // A turn has begun, so this session now has live facts of its own: stop
+        // echoing an unreadable resume payload (see `reply_snapshot`).
+        self.echo_unreadable_resume.store(false, Ordering::Release);
         self.hooks.turn_start_with_cancel(convo, &cancel).await;
         self.rt.emit(AgentEvent::TurnStarted { turn: None });
         // A turn must execute against the exact same tool set advertised to the
@@ -6933,7 +6954,7 @@ mod unsupported_snapshot_tests {
     }
 
     #[tokio::test]
-    async fn the_payload_rides_back_whole_and_seeds_nothing() {
+    async fn an_idle_session_echoes_the_payload_it_could_not_read() {
         let payload = unreadable_payload();
         let mut handle = Agent::builder()
             .provider(Arc::new(AlwaysStopProvider::new("fresh answer")))
@@ -6964,7 +6985,57 @@ mod unsupported_snapshot_tests {
         assert_eq!(snapshot.cache_epoch, 7, "including its prefix generation");
         assert_eq!(snapshot.turn_counter, 9_000, "including its counters");
 
-        // Nothing was seeded from it: a turn in this session numbers from 1, not 9001.
+        // No turn yet: a Snapshot reply still echoes the retained payload, never
+        // the empty conversation that could overwrite the good copy on disk.
+        handle.commands.send(AgentCommand::Snapshot).unwrap();
+        let reply = loop {
+            match handle.events.recv().await {
+                Some(AgentEvent::Snapshot { snapshot }) => break snapshot,
+                Some(_) => {}
+                None => panic!("the agent stopped before replying to its snapshot"),
+            }
+        };
+        assert_eq!(reply.version, SNAPSHOT_VERSION + 1);
+        assert_eq!(
+            reply.messages, payload.messages,
+            "the snapshot reply returns the retained payload"
+        );
+
+        // An IDLE Shutdown (no turn at all) funnels through the same final
+        // snapshot, which must also echo the payload rather than the empty start.
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let mut final_snapshot = None;
+        while let Some(event) = handle.events.recv().await {
+            if let AgentEvent::Snapshot { snapshot } = event {
+                final_snapshot = Some(snapshot);
+            }
+        }
+        let final_snapshot = final_snapshot.expect("an idle shutdown hands back a final snapshot");
+        assert_eq!(final_snapshot.version, SNAPSHOT_VERSION + 1);
+        assert_eq!(
+            final_snapshot.messages, payload.messages,
+            "an idle shutdown echoes the retained payload, never a blank overwrite"
+        );
+        let _ = handle.task.await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_makes_the_snapshot_reply_live_and_drops_the_stale_payload() {
+        let payload = unreadable_payload();
+        let mut handle = Agent::builder()
+            .provider(Arc::new(AlwaysStopProvider::new("fresh answer")))
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(payload.clone())
+            .build()
+            .spawn();
+
+        // Consume the unsupported report so the turn events below are unambiguous.
+        let _ = handle
+            .events
+            .recv()
+            .await
+            .expect("the session reports the payload it could not read");
+
         handle
             .commands
             .send(AgentCommand::SendMessage {
@@ -6986,8 +7057,8 @@ mod unsupported_snapshot_tests {
             "an unreadable payload must not seed the id counters"
         );
 
-        // A later snapshot echoes the retained payload, never the empty conversation
-        // that could overwrite the good copy on disk.
+        // Once a turn has run, the live conversation is the truth: the snapshot
+        // reply is a CURRENT version carrying this turn, not the stale payload.
         handle.commands.send(AgentCommand::Snapshot).unwrap();
         let reply = loop {
             match handle.events.recv().await {
@@ -6996,13 +7067,64 @@ mod unsupported_snapshot_tests {
                 None => panic!("the agent stopped before replying to its snapshot"),
             }
         };
-        assert_eq!(reply.version, SNAPSHOT_VERSION + 1);
         assert_eq!(
-            reply.messages, payload.messages,
-            "the snapshot reply returns the retained payload"
+            reply.version, SNAPSHOT_VERSION,
+            "after a turn the reply is the live conversation"
+        );
+        assert!(
+            reply.messages.iter().any(|m| m.text == "hello"),
+            "the reply carries the new turn's user message: {:?}",
+            reply.messages
+        );
+        assert!(
+            reply.messages.iter().any(|m| m.text == "fresh answer"),
+            "the reply carries the new turn's assistant message: {:?}",
+            reply.messages
+        );
+        assert!(
+            !reply
+                .messages
+                .iter()
+                .any(|m| m.text == "a session written by a newer build"),
+            "the stale payload must not be echoed after a turn: {:?}",
+            reply.messages
         );
 
+        // The teardown snapshot follows the same rule: the new turn survives and
+        // the old payload is not written back.
         handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let mut final_snapshot = None;
+        while let Some(event) = handle.events.recv().await {
+            if let AgentEvent::Snapshot { snapshot } = event {
+                final_snapshot = Some(snapshot);
+            }
+        }
+        let final_snapshot = final_snapshot.expect("the teardown hands back a final snapshot");
+        assert_eq!(
+            final_snapshot.version, SNAPSHOT_VERSION,
+            "the teardown snapshot is the live conversation after a turn"
+        );
+        assert!(
+            final_snapshot.messages.iter().any(|m| m.text == "hello"),
+            "the teardown snapshot keeps the new turn: {:?}",
+            final_snapshot.messages
+        );
+        assert!(
+            final_snapshot
+                .messages
+                .iter()
+                .any(|m| m.text == "fresh answer"),
+            "the teardown snapshot keeps the new assistant reply: {:?}",
+            final_snapshot.messages
+        );
+        assert!(
+            !final_snapshot
+                .messages
+                .iter()
+                .any(|m| m.text == "a session written by a newer build"),
+            "the stale payload must not be written back at teardown: {:?}",
+            final_snapshot.messages
+        );
         let _ = handle.task.await;
     }
 }
