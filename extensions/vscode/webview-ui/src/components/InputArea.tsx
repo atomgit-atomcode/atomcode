@@ -163,6 +163,7 @@ export function InputArea() {
     const windowsClient = /Windows/i.test(navigator.userAgent);
     if (!windowsClient) return;
     let altHeld = false;
+    let inputHeldFocusAtBlur = false;
     const isInputAlt = (event: KeyboardEvent) =>
       event.target === textareaRef.current
       && !event.ctrlKey && !event.shiftKey && !event.metaKey
@@ -182,21 +183,37 @@ export function InputArea() {
       }
     };
     const reportBlur = () => {
+      const focused = document.activeElement === textareaRef.current;
+      inputHeldFocusAtBlur = focused;
       postMessage({
         type: 'chatInputFocusState',
-        focused: document.activeElement === textareaRef.current,
+        focused,
         windowsClient,
         altHeld,
       });
-      altHeld = false;
+      // altHeld survives the blur: the matching keyup is usually delivered
+      // after the window refocuses, and onWindowFocus still needs it.
+    };
+    // Alt+Tab back into VS Code delivers the pending Alt keyup to the
+    // workbench, which opens the menu bar and steals focus — the host's
+    // round-trip restore (window state → postMessage) loses that race. Take
+    // the focus back locally the moment this page refocuses, so the keyup
+    // lands here and is swallowed instead of reaching the menu bar. Require a
+    // held Alt to keep in-app focus moves from being converted into recovery.
+    const onWindowFocus = () => {
+      if (!inputHeldFocusAtBlur || !altHeld) return;
+      inputHeldFocusAtBlur = false;
+      textareaRef.current?.focus();
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', reportBlur);
+    window.addEventListener('focus', onWindowFocus);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', reportBlur);
+      window.removeEventListener('focus', onWindowFocus);
     };
   }, []);
 
