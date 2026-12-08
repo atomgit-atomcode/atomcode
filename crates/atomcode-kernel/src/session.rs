@@ -1305,6 +1305,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
 
     let retained_sources = retention::active_sources(events);
     let mut projection = Projection::new();
+    let mut last_assistant_turn = None;
     if let Some((seq, summary)) = summary {
         let mut message = Message::system(summary);
         message.synthetic = true;
@@ -1376,29 +1377,14 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
         }
         match &logged.event {
             SessionEvent::Interrupted { turn, undone } => {
-                // Kept: every call the turn asked for has a result, or the next
-                // request pairs a call with nothing and a provider rejects it.
-                if !undone {
-                    let answered: std::collections::HashSet<&str> = events
-                        .iter()
-                        .filter_map(|e| match &e.event {
-                            SessionEvent::ToolResultLogged { call_id, .. } => {
-                                Some(call_id.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for e in events.iter().filter(|e| e.event.turn() == *turn) {
-                        if let SessionEvent::AssistantMessage { tool_calls, .. } = &e.event {
-                            for call in tool_calls {
-                                if !answered.contains(call.id.as_str()) {
-                                    projection.push(
-                                        Message::tool_result(&call.id, "(cancelled)", true),
-                                        Provenance::Derived(seq),
-                                    );
-                                }
-                            }
-                        }
+                // Complete the open batch before releasing the messages that
+                // arrived during it. Call IDs can repeat in later batches.
+                if !undone && last_assistant_turn == Some(*turn) {
+                    while let Some(id) = projection.awaiting.first().cloned() {
+                        projection.push(
+                            Message::tool_result(id, "(cancelled)", true),
+                            Provenance::Derived(seq),
+                        );
                     }
                 }
                 projection.push(Message::user_interruption(), Provenance::Derived(seq));
@@ -1520,6 +1506,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                 projection.push(message, source);
             }
             SessionEvent::AssistantMessage {
+                turn,
                 text,
                 reasoning,
                 tool_calls,
@@ -1546,12 +1533,17 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                     message.meta = meta.clone();
                 }
                 projection.push(message, Provenance::Event(seq));
+                last_assistant_turn = Some(*turn);
             }
-            SessionEvent::PartialReply { text, .. } if !text.is_empty() => {
-                projection.push(
-                    Message::assistant(text_of(text), Vec::new()),
-                    Provenance::Event(seq),
-                );
+            SessionEvent::PartialReply { turn, text, .. } if !text.is_empty() => {
+                let message = Message::assistant(text_of(text), Vec::new());
+                let source = Provenance::Event(seq);
+                if last_assistant_turn == Some(*turn) && !projection.awaiting.is_empty() {
+                    projection.held.push(TracedMessage { message, source });
+                } else {
+                    projection.push(message, source);
+                    last_assistant_turn = Some(*turn);
+                }
             }
             SessionEvent::ToolResultLogged {
                 call_id,

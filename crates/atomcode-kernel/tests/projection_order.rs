@@ -135,6 +135,43 @@ fn a_nudge_logged_before_the_result_reaches_the_model_after_it() {
 }
 
 #[test]
+fn a_kept_interruption_pairs_a_reused_id_before_the_partial_reply() {
+    let mut repeated = asks(4, &["c0"]);
+    if let SessionEvent::AssistantMessage { round, .. } = &mut repeated.event {
+        *round = 2;
+    }
+    let events = [
+        user(1, "try twice"),
+        asks(2, &["c0"]),
+        result(3, "c0", vec![]),
+        repeated,
+        at(
+            5,
+            SessionEvent::PartialReply {
+                turn: 1,
+                round: 3,
+                text: "partial reply".into(),
+                reasoning: String::new(),
+            },
+        ),
+        at(
+            6,
+            SessionEvent::Interrupted {
+                turn: 1,
+                undone: false,
+            },
+        ),
+    ];
+
+    let messages = assert_results_follow_their_calls(&events);
+    assert_eq!(messages[2].text, "result of c0");
+    assert_eq!(messages[4].text, "(cancelled)");
+    assert!(messages[4].is_error);
+    assert_eq!(messages[5].text, "partial reply");
+    assert!(messages[6].is_user_interruption());
+}
+
+#[test]
 fn a_note_between_two_results_of_one_batch_waits_for_the_batch_and_its_pictures() {
     let picture = ImageContent {
         media_type: "image/png".into(),

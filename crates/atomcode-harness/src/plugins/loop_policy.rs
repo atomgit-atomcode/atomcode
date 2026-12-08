@@ -1102,7 +1102,11 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         }
         if result.decision.is_none() {
             if let Some(reason) = result.diagnostic {
-                let bytes = session.derive_messages().iter().map(|m| m.text.len()).sum();
+                let bytes = session
+                    .derive_messages()
+                    .iter()
+                    .map(Message::compaction_size)
+                    .sum();
                 super::recovery::notice(
                     &self.ctx,
                     crate::session::NoticeKind::CompactionDegraded,
