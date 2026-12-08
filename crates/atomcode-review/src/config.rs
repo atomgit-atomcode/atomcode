@@ -95,6 +95,17 @@ pub struct ReviewAgentConfig {
     /// `grep` / … may only touch these files and their ancestor directories — stops
     /// the model from re-reading files already dropped from the diff (e.g. notes.md).
     pub review_paths: Vec<String>,
+    /// A code-graph mount decision the CALLER already resolved for the whole review.
+    /// `None` (default) ⇒ [`build_review_agent`](crate::build_review_agent) decides from
+    /// [`Self::graph_max_indexed_files`], counting the repo here. `Some(true)` ⇒ mount the
+    /// code-graph tools, `Some(false)` ⇒ grep only. A caller that builds many agents for one
+    /// review (the embedded `code_review` tool: 4 dimensions + every verifier + every batch)
+    /// sets this so the repo-wide `git ls-files` runs once instead of once per agent.
+    pub graph_mounted: Option<bool>,
+    /// Optional counter for the reviewer's evidence-seeking tool calls. Used by the verify
+    /// stage to require ENGAGEMENT before a candidate finding may be dropped (see
+    /// [`crate::EvidenceHook`]). `None` (default) ⇒ nothing counted.
+    pub evidence: Option<std::sync::Arc<crate::EvidenceHook>>,
 }
 
 impl ReviewAgentConfig {
@@ -138,6 +149,8 @@ impl ReviewAgentConfig {
             trace_budget_to_stderr: false,
             skill_dirs: Vec::new(), // no skills by default (bare-CLI behavior)
             review_paths: Vec::new(), // no file allowlist by default (root-only confine)
+            graph_mounted: None,    // decide per agent from `graph_max_indexed_files`
+            evidence: None,         // no verify-engagement counter by default
         }
     }
 

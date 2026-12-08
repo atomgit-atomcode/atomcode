@@ -17,9 +17,12 @@
 //! positives. Large diffs use bounded batches with immutable on-demand evidence.
 
 use std::path::Path;
+// Production git calls go through `tokio::process::Command` (see `git_output`); the blocking
+// `std` one is only for the tests that set up fixture repositories.
+#[cfg(test)]
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -122,6 +125,68 @@ impl LifecycleHooks for ReviewProgressHook {
     }
 }
 
+/// Counts the evidence-seeking tool calls a review pass made, so the verify stage can
+/// require that a verifier actually ENGAGED before its silence is allowed to drop a
+/// finding.
+///
+/// The verify pass' drop path is its least-guarded transition: a lazy or confused
+/// verifier that stops cleanly without reading anything and without re-reporting used to
+/// silently kill a real finding. Counting the calls the lens told it to make turns that
+/// silent negative into `Inconclusive` (finding retained, counted as unverified).
+#[derive(Debug)]
+pub struct EvidenceHook {
+    calls: AtomicU32,
+}
+
+impl EvidenceHook {
+    pub fn new() -> Self {
+        Self {
+            calls: AtomicU32::new(0),
+        }
+    }
+
+    /// True once the pass made at least one read/search/symbol call — i.e. it looked at
+    /// evidence rather than answering from memory.
+    pub fn was_engaged(&self) -> bool {
+        self.calls.load(Ordering::Relaxed) > 0
+    }
+}
+
+impl Default for EvidenceHook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Tools whose call means the reviewer looked at evidence. `report_finding` is deliberately
+/// NOT here: reporting is the verdict, not evidence gathering.
+fn is_evidence_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "grep"
+            | "glob"
+            | "list_directory"
+            | "ast_grep"
+            | "read_review_patch"
+            | "web_search"
+    ) || atomcode_capabilities::codeintel::codeintel_tool_names().contains(&name)
+}
+
+#[async_trait]
+impl LifecycleHooks for EvidenceHook {
+    async fn on_model_response(&self, response: &mut Message) {
+        let calls = response
+            .tool_calls
+            .iter()
+            .filter(|call| is_evidence_tool(&call.name))
+            .count() as u32;
+        if calls > 0 {
+            self.calls.fetch_add(calls, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Build the ephemeral review activity line (the text AFTER the marker):
 /// `review[ [label]] · K findings · <tail>`. An optional stage `label`
 /// (deep-mode dimension id, or `verify`) is shown in brackets so concurrent
@@ -183,6 +248,20 @@ pub struct ReviewToolConfig {
     pub max_diff_bytes_without_confirmation: usize,
     /// Optional per-language review-rules dir; `None` ⇒ built-in language rules only.
     pub rules_dir: Option<std::path::PathBuf>,
+    /// Disable `web_search` for the child reviewer (see
+    /// [`ReviewAgentConfig::no_web`]). `false` (default) keeps the previous behavior; `true`
+    /// lets an embedding runtime with blocked web egress run reviews that cannot be aborted
+    /// by a `web_search` call. This knob was unreachable from the embedded tool before.
+    pub no_web: bool,
+    /// Auto-degrade threshold for the code-graph tools (see
+    /// [`ReviewAgentConfig::graph_max_indexed_files`]). `usize::MAX` (default) ⇒ never
+    /// degrade. The service that reviews kernel-scale repos on NFS sets a bound so a
+    /// deep review (one graph build per dimension) degrades to grep instead of blowing
+    /// its wall-clock budget.
+    pub graph_max_indexed_files: usize,
+    /// Skill directories to mount `use_skill` / `list_skills` from. Empty (default) ⇒ no
+    /// skill tools, matching bare-CLI behavior.
+    pub skill_dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for ReviewToolConfig {
@@ -198,6 +277,9 @@ impl Default for ReviewToolConfig {
             max_changed_lines_without_confirmation: 4_000,
             max_diff_bytes_without_confirmation: 256 * 1024,
             rules_dir: None,
+            no_web: false,
+            graph_max_indexed_files: usize::MAX,
+            skill_dirs: Vec::new(),
         }
     }
 }
@@ -256,6 +338,11 @@ pub struct ReviewTool {
     delegate: Option<Arc<dyn ReviewDelegate>>,
     /// Where the product keeps its data — handed to the child reviewer's tools.
     dirs: atomcode_capabilities::ProductDirs,
+    /// Memoized code-graph mount decision for the review in flight. The repo's indexed
+    /// source count cannot change mid-review, and one review builds many agents (4
+    /// dimensions + up to `VERIFY_CONCURRENCY` verifiers + every batch), so it is counted
+    /// ONCE per `execute` instead of once per agent.
+    graph_cache: Mutex<Option<(std::path::PathBuf, bool)>>,
 }
 
 impl ReviewTool {
@@ -277,6 +364,7 @@ impl ReviewTool {
             max_rounds,
             max_turn_duration,
             delegate: None,
+            graph_cache: Mutex::new(None),
             tool_loop_policy: crate::config::resolve_tool_loop_policy(
                 std::env::var("ATOMCODE_TOOL_LOOP_WARNING_THRESHOLD")
                     .ok()
@@ -299,6 +387,80 @@ impl ReviewTool {
     pub fn with_delegate(mut self, delegate: Option<Arc<dyn ReviewDelegate>>) -> Self {
         self.delegate = delegate;
         self
+    }
+
+    /// Decide ONCE per review whether the child reviewers mount the code-graph tools.
+    ///
+    /// `None` means "no bound configured" — the previous behavior, always mount, and
+    /// crucially no `git ls-files` at all. With a bound, the repo is counted here (bounded,
+    /// non-blocking) and the answer is memoized for every agent this `execute` builds;
+    /// otherwise each of the 4 dimensions, every verifier and every batch would re-scan the
+    /// whole index. A git failure keeps the safe default (mount).
+    async fn graph_mounted(&self, working_dir: &Path) -> Option<bool> {
+        if self.cfg.graph_max_indexed_files == usize::MAX {
+            return None;
+        }
+        if let Ok(cache) = self.graph_cache.lock() {
+            if let Some((dir, decision)) = cache.as_ref() {
+                if dir == working_dir {
+                    return Some(*decision);
+                }
+            }
+        }
+        let decision = match crate::assemble::indexed_source_count(working_dir, GIT_QUERY_TIMEOUT)
+            .await
+        {
+            Some(indexed) => {
+                let mount =
+                    crate::assemble::should_mount_graph(indexed, self.cfg.graph_max_indexed_files);
+                if !mount {
+                    eprintln!(
+                        "[codeintel] {indexed} indexed source file(s) > {} — code-graph tools disabled (grep only)",
+                        self.cfg.graph_max_indexed_files
+                    );
+                }
+                mount
+            }
+            None => true,
+        };
+        if let Ok(mut cache) = self.graph_cache.lock() {
+            *cache = Some((working_dir.to_path_buf(), decision));
+        }
+        Some(decision)
+    }
+
+    /// The child reviewer's config for ONE agent of this review.
+    ///
+    /// Every knob [`ReviewToolConfig`] exposes must land here, or the embedded tool silently
+    /// pins the reviewer to a policy its embedders cannot change: `no_web`,
+    /// `graph_max_indexed_files` and `skill_dirs` used to be dropped on the floor, so a
+    /// service reviewing kernel-scale repos could not enable the graph degrade, and a
+    /// runtime with blocked web egress could not stop a `web_search` call from aborting the
+    /// review.
+    fn agent_config(
+        &self,
+        working_dir: &Path,
+        files: &[String],
+        progress: ProgressSink,
+        elapsed: Duration,
+        graph_mounted: Option<bool>,
+    ) -> ReviewAgentConfig {
+        let mut cfg =
+            ReviewAgentConfig::new("", "", &self.cfg.model, working_dir, self.dirs.clone());
+        cfg.context_window = self.cfg.context_window;
+        cfg.stream_timeout = self.cfg.stream_timeout;
+        cfg.first_token_timeout = self.cfg.first_token_timeout;
+        cfg.request_timeout = self.cfg.request_timeout;
+        cfg.max_rounds = self.max_rounds;
+        cfg.max_turn_duration = self.max_turn_duration.map(|d| d.saturating_sub(elapsed));
+        cfg.tool_loop_policy = self.tool_loop_policy;
+        cfg.progress = Some(progress);
+        cfg.review_paths = files.to_vec();
+        cfg.no_web = self.cfg.no_web;
+        cfg.graph_max_indexed_files = self.cfg.graph_max_indexed_files;
+        cfg.graph_mounted = graph_mounted;
+        cfg.skill_dirs = self.cfg.skill_dirs.clone();
+        cfg
     }
 }
 
@@ -531,8 +693,21 @@ impl ScopeManifest {
 }
 
 /// Cap rendered findings so a huge diff can't blow up one tool result; the host model still
-/// gets the count and the top findings (the highest-priority ones, after sorting).
-const MAX_FINDINGS_RENDER: usize = 50;
+/// gets the count and the top findings (the highest-priority ones, after sorting). Shared
+/// with the deep-mode renderer, which used to print its merged set unbounded.
+pub(crate) const MAX_FINDINGS_RENDER: usize = 50;
+
+/// The "… and N more" trailer both renderers append once the cap truncates their output.
+/// `None` when everything fits. One definition so the two paths cannot drift.
+pub(crate) fn render_overflow_note(total: usize) -> Option<String> {
+    (total > MAX_FINDINGS_RENDER).then(|| {
+        format!(
+            "\n… and {} more (showing the top {} by priority).\n",
+            total - MAX_FINDINGS_RENDER,
+            MAX_FINDINGS_RENDER
+        )
+    })
+}
 
 #[async_trait]
 impl Tool for ReviewTool {
@@ -607,7 +782,7 @@ impl Tool for ReviewTool {
         ctx.progress
             .emit(format!("{REVIEW_ACTIVITY_MARKER}review · preparing diff"));
         let preparing = tokio::time::Instant::now();
-        let scoped = match git_diff(&ctx.working_dir, &scope, &a.paths) {
+        let scoped = match git_diff(&ctx.working_dir, &scope, &a.paths).await {
             Ok(d) => d,
             Err(e) => return err(format!("code_review: {e}")),
         };
@@ -672,26 +847,17 @@ impl Tool for ReviewTool {
             diff.len(),
         );
         let started = tokio::time::Instant::now();
+        // Resolve the code-graph mount decision once for the WHOLE review (memoized), so a
+        // configured bound costs one `git ls-files` here rather than one per child agent.
+        let graph_mounted = self.graph_mounted(&ctx.working_dir).await;
         let make_cfg = || {
-            let mut cfg = ReviewAgentConfig::new(
-                "",
-                "",
-                &self.cfg.model,
+            self.agent_config(
                 &ctx.working_dir,
-                self.dirs.clone(),
-            );
-            cfg.context_window = self.cfg.context_window;
-            cfg.stream_timeout = self.cfg.stream_timeout;
-            cfg.first_token_timeout = self.cfg.first_token_timeout;
-            cfg.request_timeout = self.cfg.request_timeout;
-            cfg.max_rounds = self.max_rounds;
-            cfg.max_turn_duration = self
-                .max_turn_duration
-                .map(|d| d.saturating_sub(started.elapsed()));
-            cfg.tool_loop_policy = self.tool_loop_policy;
-            cfg.progress = Some(ctx.progress.clone());
-            cfg.review_paths = files.clone();
-            cfg
+                &files,
+                ctx.progress.clone(),
+                started.elapsed(),
+                graph_mounted,
+            )
         };
 
         let patch_limit =
@@ -818,10 +984,15 @@ impl Tool for ReviewTool {
                 let instructions = instructions.clone();
                 let mut cfg = make_cfg().with_persona_append(VERIFY_LENS);
                 cfg.progress_label = Some("verify".to_string());
+                // Count this verifier's evidence reads: a DROP is only honored when the
+                // verifier actually engaged (see the verdict below).
+                let evidence = Arc::new(EvidenceHook::new());
+                cfg.evidence = Some(evidence.clone());
                 let duration = self.max_turn_duration;
                 let cancel = ctx.cancel.clone();
                 let deadline = deadline.clone();
                 async move {
+                    let mut saw_full_negative = false;
                     for (input, scoped) in scoped
                         .into_iter()
                         .map(|range| (&full[range], true))
@@ -856,12 +1027,23 @@ impl Tool for ReviewTool {
                         if stop != StopReason::Stopped || error.is_some() {
                             return (i, true);
                         }
-                        let confirmed = verify_reconfirms(&candidate, &report.findings());
-                        // A scoped negative is inconclusive. Only full evidence can drop it.
-                        if confirmed || !scoped {
+                        if verify_reconfirms(&candidate, &report.findings()) {
                             verified.fetch_add(1, Ordering::Relaxed);
-                            return (i, confirmed);
+                            return (i, true);
                         }
+                        // A scoped negative is inconclusive. Only full evidence can drop it.
+                        if !scoped {
+                            saw_full_negative = true;
+                        }
+                    }
+                    // Drop requires ENGAGEMENT: the verifier finished cleanly, re-reported
+                    // nothing, AND actually read/search'd the code. A silent negative (no
+                    // tool calls at all) is what a lazy or confused verifier produces, and
+                    // it used to kill real findings while the batched path retained the
+                    // same input as unverified. Treat it as Inconclusive → keep.
+                    if saw_full_negative && evidence.was_engaged() {
+                        verified.fetch_add(1, Ordering::Relaxed);
+                        return (i, false);
                     }
                     (i, true)
                 }
@@ -1416,8 +1598,102 @@ impl<'a> VerificationDiffs<'a> {
     }
 }
 
-fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedDiff, String> {
-    let mut cmd = Command::new("git");
+/// Timeout for the one `git diff` a review needs. Generous enough for a cold NFS cache,
+/// bounded enough that a stalled filesystem cannot wedge the review.
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for the small plumbing queries (`rev-parse`, `rev-list`, `ls-files`).
+const GIT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Run a git subprocess on the tokio runtime, bounded by `budget`.
+///
+/// These calls used to be blocking `std::process::Command::output()` inside the async
+/// `execute`: a hung git (NFS stat stall, `index.lock` contention, a stalled credential
+/// helper) waited forever, and the review's deadline token could not cancel it because it
+/// runs before any `select!`. Blocking there also starved tokio workers, and deep mode
+/// runs four dimensions plus up to six verifiers concurrently. `kill_on_drop` makes the
+/// timeout (and any caller cancellation) reap the child instead of leaving it running.
+async fn git_output(
+    mut cmd: tokio::process::Command,
+    budget: Duration,
+    what: &str,
+) -> Result<std::process::Output, String> {
+    cmd.kill_on_drop(true);
+    let timed_out = || {
+        format!(
+            "git {what} timed out after {}s; the review was not run to completion \
+             (the repository may be on a stalled filesystem)",
+            budget.as_secs()
+        )
+    };
+    let (watchdog, fired) = Watchdog::after(budget);
+    let result = match fired {
+        Some(fired) => tokio::select! {
+            out = cmd.output() => Ok(out),
+            _ = fired => Err(timed_out()),
+        },
+        // No watchdog thread available: run unbounded rather than pretend it timed out.
+        None => Ok(cmd.output().await),
+    };
+    drop(watchdog); // stop the sleeping thread at once when git finished in time
+    match result {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("failed to run git: {e}")),
+        Err(e) => Err(e),
+    }
+}
+
+/// A real-time budget for a blocking child process.
+///
+/// `tokio::time::timeout` is the obvious tool and the wrong one here: under a paused test
+/// clock the runtime auto-advances straight to the timer's deadline, so a git call that is
+/// merely slow is reported as stalled. This sleeps on its own thread in WALL time, and its
+/// guard wakes the thread as soon as the guarded future finishes, so a normal review never
+/// leaves a thread sleeping behind it.
+pub(crate) struct Watchdog {
+    state: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Watchdog {
+    /// Returns the guard and the receiver that resolves once `budget` has really elapsed.
+    /// `None` when the thread could not be spawned (no false timeout in that case).
+    pub(crate) fn after(budget: Duration) -> (Self, Option<tokio::sync::oneshot::Receiver<()>>) {
+        let state = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread_state = state.clone();
+        let spawned = std::thread::Builder::new()
+            .name("review-git-budget".into())
+            .spawn(move || {
+                let (lock, wake) = &*thread_state;
+                let deadline = std::time::Instant::now() + budget;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*done {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        let _ = tx.send(());
+                        return;
+                    }
+                    done = wake
+                        .wait_timeout(done, left)
+                        .map(|(guard, _)| guard)
+                        .unwrap_or_else(|e| e.into_inner().0);
+                }
+            })
+            .is_ok();
+        let guard = Self { state };
+        (guard, spawned.then_some(rx))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_all();
+    }
+}
+
+async fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedDiff, String> {
+    let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(["diff", "--no-color", "--full-index"]);
     let (label, commit_count) = match scope {
@@ -1430,31 +1706,29 @@ fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedD
             ("staged changes".to_string(), None)
         }
         ReviewScope::Range { base, head } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, head)?;
+            let base_oid = resolve_commit(dir, base).await?;
+            let head_oid = resolve_commit(dir, head).await?;
             cmd.arg(&base_oid).arg(&head_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
+            let count = rev_count(dir, &base_oid, &head_oid).await?;
             (format!("{base}..{head}"), Some(count))
         }
         ReviewScope::Commit { rev } => {
-            let oid = resolve_commit(dir, rev)?;
+            let oid = resolve_commit(dir, rev).await?;
             cmd.arg(format!("{oid}^!"));
             (format!("commit {rev}"), Some(1))
         }
         ReviewScope::LegacyBase { base } => {
-            let base_oid = resolve_commit(dir, base)?;
-            let head_oid = resolve_commit(dir, "HEAD")?;
+            let base_oid = resolve_commit(dir, base).await?;
+            let head_oid = resolve_commit(dir, "HEAD").await?;
             cmd.arg(&base_oid);
-            let count = rev_count(dir, &base_oid, &head_oid)?;
+            let count = rev_count(dir, &base_oid, &head_oid).await?;
             (format!("{base}..working tree"), Some(count))
         }
     };
     if !paths.is_empty() {
         cmd.arg("--").args(paths);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
+    let out = git_output(cmd, GIT_DIFF_TIMEOUT, "diff").await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git diff failed: {}", stderr.trim()));
@@ -1466,21 +1740,19 @@ fn git_diff(dir: &Path, scope: &ReviewScope, paths: &[String]) -> Result<ScopedD
     })
 }
 
-fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
+async fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
     let rev = rev.trim();
     if rev.is_empty() {
         return Err("git ref cannot be empty".into());
     }
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir).args([
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{rev}^{{commit}}"),
+    ]);
+    let out = git_output(cmd, GIT_QUERY_TIMEOUT, "rev-parse").await?;
     if !out.status.success() {
         return Err(format!(
             "invalid git ref `{rev}`: {}",
@@ -1490,12 +1762,11 @@ fn resolve_commit(dir: &Path, rev: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["rev-list", "--count", &format!("{base}..{head}")])
-        .output()
-        .map_err(|e| format!("failed to run git: {e}"))?;
+async fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir)
+        .args(["rev-list", "--count", &format!("{base}..{head}")]);
+    let out = git_output(cmd, GIT_QUERY_TIMEOUT, "rev-list").await?;
     if !out.status.success() {
         return Err(format!(
             "git rev-list failed: {}",
@@ -1509,15 +1780,35 @@ fn rev_count(dir: &Path, base: &str, head: &str) -> Result<usize, String> {
 }
 
 fn changed_line_counts(diff: &str) -> (usize, usize) {
-    diff.lines().fold((0, 0), |(adds, dels), line| {
-        if line.starts_with('+') && !line.starts_with("+++") {
-            (adds + 1, dels)
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            (adds, dels + 1)
-        } else {
-            (adds, dels)
+    // Only HUNK content lines are changes. Prefix matching alone also swallowed a real
+    // deletion of `-- x` (which renders as `--- x`) as a file header, so the preflight
+    // undercounted the reviewed scope.
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut in_hunk = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
         }
-    })
+        if crate::diff::is_hunk_header(line) {
+            in_hunk = true;
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = false; // malformed header: do not trust the rest as content
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
 }
 
 fn fnv1a64(first: &[u8], second: &[u8]) -> u64 {
@@ -1596,11 +1887,7 @@ fn render_findings(findings: &[Finding], changed_files: usize) -> String {
         }
     }
     if findings.len() > MAX_FINDINGS_RENDER {
-        out.push_str(&format!(
-            "\n… and {} more (showing the top {} by priority).\n",
-            findings.len() - MAX_FINDINGS_RENDER,
-            MAX_FINDINGS_RENDER
-        ));
+        out.push_str(&render_overflow_note(findings.len()).unwrap_or_default());
     }
     out
 }
@@ -2283,7 +2570,7 @@ mod tests {
                 base: "dd97065f7be6".into(),
                 head: head.into(),
             };
-            let scoped = git_diff(&repo, &scope, &[]).unwrap();
+            let scoped = git_diff(&repo, &scope, &[]).await.unwrap();
             let manifest =
                 ScopeManifest::from_diff(scoped.label, &scoped.diff, scoped.commit_count);
             assert_eq!(manifest.files, file_count);
@@ -2358,6 +2645,7 @@ mod tests {
         std::fs::write(root.path().join(path), "fn fixture() {}\n").unwrap();
         git(root.path(), &["add", "--", path]);
         let raw = git_diff(root.path(), &ReviewScope::Staged, &[])
+            .await
             .unwrap()
             .diff;
         assert!(!raw.contains(path), "{raw}");
@@ -2748,8 +3036,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_base_scope_keeps_working_tree_changes() {
+    #[tokio::test]
+    async fn legacy_base_scope_keeps_working_tree_changes() {
         if Command::new("git").arg("--version").output().is_err() {
             return;
         }
@@ -2757,7 +3045,7 @@ mod tests {
         let args: Args = serde_json::from_str(r#"{"base":"HEAD"}"#).unwrap();
         let scope = args.review_scope().unwrap();
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[]).await.unwrap();
 
         assert!(
             !scoped.diff.trim().is_empty(),
@@ -2765,15 +3053,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn commit_scope_supports_root_commit() {
+    #[tokio::test]
+    async fn commit_scope_supports_root_commit() {
         if Command::new("git").arg("--version").output().is_err() {
             return;
         }
         let dir = repo_with_working_tree_change();
         let scope = ReviewScope::Commit { rev: "HEAD".into() };
 
-        let scoped = git_diff(dir.path(), &scope, &[]).unwrap();
+        let scoped = git_diff(dir.path(), &scope, &[]).await.unwrap();
 
         assert!(
             scoped.diff.contains("a.rs"),
@@ -3045,8 +3333,8 @@ mod tests {
         assert!(!s.is_deep() && !s.wants_verify());
     }
 
-    #[test]
-    fn embedded_review_diff_supplies_shared_git_blob_evidence() {
+    #[tokio::test]
+    async fn embedded_review_diff_supplies_shared_git_blob_evidence() {
         let dir = repo_with_working_tree_change();
         let root = dir.path();
         let a = std::fs::read(root.join("a.rs")).unwrap();
@@ -3054,7 +3342,10 @@ mod tests {
         std::fs::write(root.join("different.rs"), "fn different() {}\n").unwrap();
         git(root, &["add", "mirror.rs", "different.rs"]);
 
-        let diff = git_diff(root, &ReviewScope::WorkingTree, &[]).unwrap().diff;
+        let diff = git_diff(root, &ReviewScope::WorkingTree, &[])
+            .await
+            .unwrap()
+            .diff;
         let plan = render_review_impact_plan(&diff);
         let evidence = plan
             .lines()
@@ -3317,6 +3608,294 @@ mod tests {
             res.content.contains("no changes to review"),
             "{}",
             res.content
+        );
+    }
+
+    #[test]
+    fn changed_line_counts_sees_a_deleted_double_dash_comment() {
+        // Preflight scope accounting works on the RAW diff, where a deleted SQL/lua
+        // `-- fixme` line reads `--- fixme`. The old `!starts_with("---")` test skipped it
+        // as if it were a file header, so the reviewed scope was undercounted.
+        let diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n--- fixme\n SELECT 1;\n";
+        assert_eq!(changed_line_counts(diff), (0, 1));
+        // Added `++ x` (rendered `+++ x`) counts as an addition, not a header.
+        let added = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,1 +1,2 @@\n+++ x\n SELECT 1;\n";
+        assert_eq!(changed_line_counts(added), (1, 0));
+    }
+
+    #[test]
+    fn the_embedded_tool_hands_its_policy_knobs_to_the_review_agent() {
+        let skills = vec![std::path::PathBuf::from("/skills")];
+        let tool = ReviewTool::new(
+            Arc::new(RwLock::new(None)),
+            ReviewToolConfig {
+                model: "mock-model".into(),
+                no_web: true,
+                graph_max_indexed_files: 8000,
+                skill_dirs: skills.clone(),
+                ..Default::default()
+            },
+            test_dirs(),
+        );
+        let cfg = tool.agent_config(
+            Path::new("/repo"),
+            &["a.rs".to_string()],
+            ProgressSink::noop(),
+            Duration::ZERO,
+            Some(false),
+        );
+        assert!(cfg.no_web, "no_web must reach the review agent config");
+        assert_eq!(
+            cfg.graph_max_indexed_files, 8000,
+            "the graph degrade bound must reach the review agent config"
+        );
+        assert_eq!(cfg.skill_dirs, skills, "skill dirs must reach the agent");
+        assert_eq!(
+            cfg.graph_mounted,
+            Some(false),
+            "the per-review graph decision must reach every agent built from it"
+        );
+        assert_eq!(cfg.review_paths, vec!["a.rs".to_string()]);
+        assert_eq!(cfg.model, "mock-model");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_git_subprocess_times_out_instead_of_hanging() {
+        // The old blocking `output()` waited forever: a hung git (NFS stat stall, index.lock
+        // contention) wedged the review with no cancellation path. The async wrapper must
+        // return a structured failure once its budget is spent, and reap the child.
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.arg("-c").arg("exec sleep 30");
+        let started = std::time::Instant::now();
+        let err = git_output(cmd, Duration::from_millis(100), "diff")
+            .await
+            .expect_err("a stalled git must not return output");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("git diff"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the timeout must fire promptly, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Reports the finding in every REVIEW pass; in a VERIFY pass it either stops silently
+    /// (no tool calls at all — the lazy verifier) or reads the file first and still reports
+    /// nothing.
+    struct VerifierEngagement {
+        engaged: bool,
+    }
+
+    #[async_trait]
+    impl LlmProvider for VerifierEngagement {
+        fn model_name(&self) -> &str {
+            "mock-model"
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _t: &[ToolDef],
+            _o: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let verifying = messages.iter().any(|m| {
+                m.text
+                    .contains("Verify the following single candidate finding")
+            });
+            let has_tool_result = messages.iter().any(|m| matches!(m.role, Role::Tool));
+            let evs = if verifying {
+                if has_tool_result {
+                    vec![
+                        StreamEvent::TextDelta("Not a defect.".into()),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                } else if self.engaged {
+                    vec![
+                        StreamEvent::ToolCall(ToolCall {
+                            id: "v1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"file_path":"a.rs"}"#.into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                } else {
+                    vec![
+                        StreamEvent::TextDelta("Looks fine.".into()),
+                        StreamEvent::Done { truncated: false },
+                    ]
+                }
+            } else if has_tool_result {
+                vec![
+                    StreamEvent::TextDelta("Complete.".into()),
+                    StreamEvent::Done { truncated: false },
+                ]
+            } else {
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "report_finding".into(),
+                        arguments: r#"{"title":"unchecked unwrap","body":"x may be None","priority":"P1","confidence":0.9,"file_path":"a.rs","line_start":1,"line_end":1}"#.into(),
+                    }),
+                    StreamEvent::Done { truncated: false },
+                ]
+            };
+            Ok(stream::iter(evs).boxed())
+        }
+    }
+
+    async fn deep_verify_with(engaged: bool) -> ToolResult {
+        let dir = repo_with_working_tree_change();
+        let provider: SharedReviewProvider =
+            Arc::new(RwLock::new(Some(Arc::new(VerifierEngagement { engaged }))));
+        let tool = ReviewTool::new(
+            provider,
+            ReviewToolConfig {
+                model: "mock-model".into(),
+                ..Default::default()
+            },
+            test_dirs(),
+        );
+        tool.execute(r#"{"depth":"deep+verify"}"#, &ctx_in(dir.path()))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_verifier_that_read_nothing_cannot_drop_a_finding() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let result = deep_verify_with(false).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("unchecked unwrap"),
+            "a silent negative must NOT drop the candidate: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("verify dropped 0"),
+            "nothing was culled: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("Verification incomplete"),
+            "classified Inconclusive, retained (aligned with the batched path): {}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn an_engaged_verifier_may_drop_a_finding() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let result = deep_verify_with(true).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            !result.content.contains("unchecked unwrap"),
+            "a verifier that read the code and reported nothing drops it: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("verify dropped 1"),
+            "{}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("Verification incomplete"),
+            "a definite verdict is not incomplete: {}",
+            result.content
+        );
+    }
+
+    /// Reads its batch, reports one finding, finishes; in the verify pass it stops silently —
+    /// the same zero-report/zero-tool-call input the deep path must treat identically.
+    struct BatchThenSilentVerifier {
+        step: AtomicU32,
+    }
+
+    #[async_trait]
+    impl LlmProvider for BatchThenSilentVerifier {
+        fn model_name(&self) -> &str {
+            "mock-model"
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _t: &[ToolDef],
+            _o: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let verifying = messages.iter().any(|m| {
+                m.text
+                    .contains("Re-report only if the available evidence confirms it")
+            });
+            let evs = if verifying {
+                vec![
+                    StreamEvent::TextDelta("No issue.".into()),
+                    StreamEvent::Done { truncated: false },
+                ]
+            } else {
+                match self.step.fetch_add(1, Ordering::Relaxed) {
+                    0 => vec![
+                        StreamEvent::ToolCall(ToolCall {
+                            id: "p1".into(),
+                            name: "read_review_patch".into(),
+                            arguments: "{}".into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ],
+                    1 => vec![
+                        StreamEvent::ToolCall(ToolCall {
+                            id: "c1".into(),
+                            name: "report_finding".into(),
+                            arguments: r#"{"title":"unchecked unwrap","body":"x may be None","priority":"P1","confidence":0.9,"file_path":"a.rs","line_start":1,"line_end":1}"#.into(),
+                        }),
+                        StreamEvent::Done { truncated: false },
+                    ],
+                    _ => vec![
+                        StreamEvent::TextDelta("Batch complete.".into()),
+                        StreamEvent::Done { truncated: false },
+                    ],
+                }
+            };
+            Ok(stream::iter(evs).boxed())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_batch_verifier_retains_the_candidate_as_unverified() {
+        let raw = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() { changed(); }\n";
+        let annotated = annotate_diff_line_numbers(raw);
+        let cfg = ReviewAgentConfig::new("", "", "mock-model", ".", test_dirs());
+        let result = run_batched_review(
+            &annotated,
+            review_batches::PATCH_BYTES,
+            "review regression",
+            1,
+            "",
+            &cfg,
+            None,
+            Arc::new(BatchThenSilentVerifier {
+                step: AtomicU32::new(0),
+            }),
+            &ReviewTiming::new(None),
+            &ctx_in(Path::new(".")),
+            true,
+            false,
+            None,
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("unchecked unwrap"),
+            "the batched path retains a candidate it could not reconfirm: {}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("1 candidate(s) could not be reconfirmed"),
+            "{}",
+            result.content
         );
     }
 }

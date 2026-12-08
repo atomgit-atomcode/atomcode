@@ -26,10 +26,18 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
 
     for line in diff.split('\n') {
         // File/metadata lines: keep verbatim (they carry the file names) and end any hunk.
-        if line.starts_with("diff --git")
+        //
+        // `diff --git` (and the other non-path headers) can only ever be a section boundary:
+        // no hunk CONTENT line starts that way (content starts with '+', '-', ' ' or '\\'),
+        // so these stay unconditional — `diff --git` in particular MUST end the hunk, or the
+        // next file's own headers get numbered as if they were content.
+        //
+        // The two PATH headers are the real ambiguity: a deleted `-- x` line renders as
+        // `--- x`, and an added `++ y` as `+++ y`. Inside a hunk those are content, and
+        // treating them as metadata dropped `in_hunk` mid-hunk and stripped the anchor from
+        // every following line.
+        let boundary = line.starts_with("diff --git")
             || line.starts_with("index ")
-            || line.starts_with("--- ")
-            || line.starts_with("+++ ")
             || line.starts_with("new file mode")
             || line.starts_with("deleted file mode")
             || line.starts_with("old mode")
@@ -38,7 +46,8 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
             || line.starts_with("rename from")
             || line.starts_with("rename to")
             || line.starts_with("Binary files")
-        {
+            || (!in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")));
+        if boundary {
             in_hunk = false;
             out.push_str(line);
             out.push('\n');
@@ -95,6 +104,13 @@ pub fn annotate_diff_line_numbers(diff: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// True when `line` opens a hunk (`@@ -old,len +new,len @@ …`) — the point where a file
+/// section's metadata ends and its CONTENT begins. Callers that must not mistake in-hunk
+/// content (`--- x`, `+++ y`) for a file header use this instead of guessing at prefixes.
+pub(crate) fn is_hunk_header(line: &str) -> bool {
+    parse_hunk_header(line).is_some()
 }
 
 /// Parse `@@ -old_start[,len] +new_start[,len] @@ …` → (old_start, new_start).
@@ -168,5 +184,68 @@ mod tests {
         );
         // Garbage input degrades to passthrough.
         assert_eq!(annotate_diff_line_numbers("hello\nworld"), "hello\nworld");
+    }
+
+    #[test]
+    fn in_hunk_content_that_looks_like_metadata_keeps_its_anchor() {
+        // Deleting the SQL/lua comment `-- fixme` renders as `--- fixme`; adding `++ x`
+        // renders as `+++ x`. Inside a hunk both are CONTENT: the buggy prefix match treated
+        // them as file headers, dropped `in_hunk`, and unauthored the rest of the hunk (no
+        // line numbers at all → wrong/absent finding anchors).
+        let diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n\
+                    @@ -1,3 +1,3 @@\n SELECT 1;\n--- fixme\n+++ x\n SELECT 2;\n";
+        let got = annotate_diff_line_numbers(diff);
+        assert!(
+            got.contains("2: --- fixme"),
+            "deleted `-- fixme` keeps the OLD-file anchor:\n{got}"
+        );
+        assert!(
+            got.contains("2: +++ x"),
+            "added `++ x` keeps the NEW-file anchor:\n{got}"
+        );
+        assert!(
+            got.contains("3:  SELECT 2;"),
+            "the rest of the hunk still advances instead of being passthrough:\n{got}"
+        );
+        // Metadata headers are still kept verbatim, not annotated as content.
+        assert!(
+            got.contains("\n--- a/q.sql\n"),
+            "file header verbatim:\n{got}"
+        );
+        assert!(
+            got.contains("\n+++ b/q.sql\n"),
+            "file header verbatim:\n{got}"
+        );
+    }
+
+    #[test]
+    fn a_new_file_section_still_ends_the_previous_hunk() {
+        // `diff --git` can never be hunk content; if the boundary check were gated on
+        // `!in_hunk` too, the next file's own headers would be numbered as content and the
+        // whole file section would lose its anchors.
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n\
+                    diff --git a/c.rs b/c.rs\nnew file mode 100644\n--- /dev/null\n+++ b/c.rs\n\
+                    @@ -0,0 +1 @@\n+c\n";
+        let got = annotate_diff_line_numbers(diff);
+        assert!(
+            got.contains("\ndiff --git a/c.rs b/c.rs\n"),
+            "second file header is metadata:\n{got}"
+        );
+        assert!(
+            got.contains("\n+++ b/c.rs\n"),
+            "second file's `+++` header stays verbatim:\n{got}"
+        );
+        assert!(
+            got.contains("1: +c"),
+            "second file's content is still anchored:\n{got}"
+        );
+    }
+
+    #[test]
+    fn hunk_header_detection_is_the_grammar_for_content_boundaries() {
+        assert!(is_hunk_header("@@ -1,3 +1,2 @@ fn main() {"));
+        assert!(is_hunk_header("@@ -10 +10 @@"));
+        assert!(!is_hunk_header("+++ b/a.rs"));
+        assert!(!is_hunk_header("@@not a hunk@@"));
     }
 }

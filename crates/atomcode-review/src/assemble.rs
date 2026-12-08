@@ -9,13 +9,14 @@ use atomcode_capabilities::codeintel::{codeintel_tool_names, register_codeintel_
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 /// Whether to mount the code-graph tools: only when the repo has AT MOST `max` indexable
 /// source files. `max = usize::MAX` (the config default) ⇒ always mount (bare-CLI behavior);
 /// engineering callers pass a bound (e.g. 8000) so a kernel-scale repo degrades to grep — its
 /// O(repo) tree-sitter graph build would otherwise blow the wall-clock budget for no measured
 /// quality gain (kernel A/B: graph off ≥ on, 1080s CPU → 3.94s).
-fn should_mount_graph(indexed_file_count: usize, max: usize) -> bool {
+pub(crate) fn should_mount_graph(indexed_file_count: usize, max: usize) -> bool {
     indexed_file_count <= max
 }
 
@@ -32,11 +33,40 @@ fn count_indexed_sources(working_dir: &Path) -> usize {
         Ok(o) if o.status.success() => o.stdout,
         _ => return 0,
     };
-    out.split(|&b| b == 0)
+    counted_sources(&out)
+}
+
+/// The count itself, split out so the async path and the unit test share one definition.
+fn counted_sources(listing: &[u8]) -> usize {
+    listing
+        .split(|&b| b == 0)
         .filter(|p| !p.is_empty())
         .filter_map(|p| std::str::from_utf8(p).ok())
         .filter(|p| Lang::detect(Path::new(p)).is_some_and(|l| l.is_indexed()))
         .count()
+}
+
+/// Async, TIMED variant of [`count_indexed_sources`] for callers on the async review path.
+///
+/// `None` means "could not tell" (git missing, not a repo, or the query timed out) — the
+/// caller keeps the safe default of mounting the graph. This runs at most once per review
+/// (see `ReviewTool::graph_mounted`), never blocking a tokio worker and never waiting
+/// forever on a stalled filesystem.
+pub(crate) async fn indexed_source_count(working_dir: &Path, budget: Duration) -> Option<usize> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(working_dir).args(["ls-files", "-z"]);
+    cmd.kill_on_drop(true);
+    let (watchdog, fired) = crate::review_tool::Watchdog::after(budget);
+    let out = match fired {
+        Some(fired) => tokio::select! {
+            out = cmd.output() => out.ok(),
+            _ = fired => None,
+        },
+        None => cmd.output().await.ok(),
+    };
+    drop(watchdog);
+    out.filter(|o| o.status.success())
+        .map(|o| counted_sources(&o.stdout))
 }
 use atomcode_capabilities::provider::{OpenAiCompatConfig, OpenAiCompatProvider};
 use atomcode_capabilities::tools::{
@@ -136,17 +166,21 @@ pub(crate) fn build_review_agent_inner(
     let report = ReportFindingTool::new();
     // Auto-degrade the code-graph on huge repos when the caller set a bound. Default
     // (usize::MAX) ⇒ always mount, skip the git-index count entirely (bare-CLI: no overhead,
-    // behavior unchanged). Engineering callers set `graph_max_indexed_files` to enable it.
+    // behavior unchanged). A caller that already counted the repo for a whole review (the
+    // embedded `code_review` tool) hands the decision in through `graph_mounted`, so this
+    // never re-runs `git ls-files` per agent.
     let max_graph_files = cfg.graph_max_indexed_files;
-    let mount_graph = if max_graph_files == usize::MAX {
-        true
-    } else {
-        let indexed = count_indexed_sources(&cfg.working_dir); // cheap: reads git index, no tree walk
-        let mount = should_mount_graph(indexed, max_graph_files);
-        if !mount {
-            eprintln!("[codeintel] {indexed} indexed source file(s) > {max_graph_files} — code-graph tools disabled (grep only)");
+    let mount_graph = match cfg.graph_mounted {
+        Some(decision) => decision,
+        None if max_graph_files == usize::MAX => true,
+        None => {
+            let indexed = count_indexed_sources(&cfg.working_dir); // cheap: reads git index, no tree walk
+            let mount = should_mount_graph(indexed, max_graph_files);
+            if !mount {
+                eprintln!("[codeintel] {indexed} indexed source file(s) > {max_graph_files} — code-graph tools disabled (grep only)");
+            }
+            mount
         }
-        mount
     };
     let tools = mount_review_tools(
         &cfg.dirs,
@@ -199,6 +233,11 @@ pub(crate) fn build_review_agent_inner(
             progress,
             cfg.progress_label.clone(),
         )));
+    }
+    // Count evidence-seeking tool calls when the caller asked for them (the verify stage
+    // requires engagement before it may drop a finding).
+    if let Some(evidence) = cfg.evidence.clone() {
+        builder = builder.hook(evidence);
     }
     // Turn total-time cap via the kernel's cancel seam. The TOKEN is now caller-owned
     // (see `build_review_agent_with_cancel`): the driver creates ONE token + ONE timer

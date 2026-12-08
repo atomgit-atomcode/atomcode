@@ -1026,6 +1026,15 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                     max_changed_lines_without_confirmation: 4_000,
                     max_diff_bytes_without_confirmation: 256 * 1024,
                     rules_dir: None,
+                    // The reviewer mounts `web_search` only when the host itself has web
+                    // egress: offline mode (or `[tools] web` off) keeps it out, so a review
+                    // cannot be aborted by a web call this runtime cannot complete.
+                    no_web: !(opts.web && !atomcode_config::config::offline::is_offline_active()),
+                    // This product has no graph bound of its own (bare-CLI behavior: always
+                    // mount). The field is the seam an embedder sets — a service reviewing
+                    // huge repos on NFS passes a bound and the reviewer degrades to grep.
+                    graph_max_indexed_files: usize::MAX,
+                    skill_dirs: Vec::new(),
                 },
                 cfg.dirs.clone(),
             )

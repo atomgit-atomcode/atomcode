@@ -56,8 +56,8 @@ pub use persona::review_persona;
 /// The `code_review` SUB-AGENT tool — mount it in a host agent (e.g. coding) to give that
 /// agent a read-only "review the current changes" capability.
 pub use review_tool::{
-    review_deadline_detail, review_open_timeout_detail, DelegatedReview, ReviewDelegate,
-    ReviewTool, ReviewToolConfig, SharedReviewProvider,
+    review_deadline_detail, review_open_timeout_detail, DelegatedReview, EvidenceHook,
+    ReviewDelegate, ReviewTool, ReviewToolConfig, SharedReviewProvider,
 };
 pub use rules::{changed_files_from_diff, is_low_signal_file, render_rules_section};
 

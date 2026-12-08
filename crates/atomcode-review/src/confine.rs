@@ -40,6 +40,16 @@ const PATH_SCOPED_TOOLS: &[&str] = &[
     "diagnostics",
 ];
 
+/// Tools exempt from the review-scope ALLOWLIST (root confinement still applies).
+///
+/// `report_finding`'s `file_path` is data about a changed file, not a request to open it.
+/// The diff header spells the path `b/src/a.rs`, weak models echo that spelling back, and
+/// the allowlist's exact-prefix test then DENIES the report — a real finding is lost with a
+/// message that gives no hint why. The downstream scope filter (`paths_match`, which is
+/// suffix-boundary lenient) already rejects findings outside the changed files, so the
+/// allowlist adds no safety here, only a silent-finding-loss channel.
+const ALLOWLIST_EXEMPT_TOOLS: &[&str] = &["report_finding"];
+
 /// Blocks review tool calls that escape the repo root, and optionally paths
 /// outside the reviewable file set.
 pub struct PathConfineMiddleware {
@@ -121,6 +131,9 @@ fn check_arguments(
         Ok(v) => v,
         Err(_) => return Ok(()),
     };
+    // Findings are reports ABOUT changed files, not reads OF them (see
+    // ALLOWLIST_EXEMPT_TOOLS): confine them to the repo root only.
+    let allow = allow.filter(|_| !ALLOWLIST_EXEMPT_TOOLS.contains(&tool_name));
 
     let mut saw_path = false;
     for key in PATH_KEYS {
@@ -194,7 +207,8 @@ fn check_one(root: &Path, allow: Option<&HashSet<PathBuf>>, raw: &str) -> Result
         }
         if !path_in_review_scope(&rel, allowed) {
             return Err(format!(
-                "path '{raw}' is outside the review scope; tools may only access the changed/reviewable files (and their parent directories)"
+                "path '{raw}' is outside the review scope; tools may only access the changed/reviewable files (and their parent directories){}",
+                closest_allowed_hint(&rel, allowed)
             ));
         }
     }
@@ -213,6 +227,31 @@ fn path_in_review_scope(rel: &Path, allowed: &HashSet<PathBuf>) -> bool {
         }
     }
     false
+}
+
+/// A deny message that names the path the caller probably meant. The diff's `b/`-prefixed
+/// spelling (or a bare file name) is the usual cause of a scope rejection; a suggestion
+/// turns a silent retry-until-the-loop-fuse into one corrected call.
+fn closest_allowed_hint(rel: &Path, allowed: &HashSet<PathBuf>) -> String {
+    let name = rel.file_name();
+    let mut candidates: Vec<&PathBuf> = allowed
+        .iter()
+        .filter(|f| {
+            f.as_path().ends_with(rel)
+                || rel.ends_with(f.as_path())
+                || (name.is_some() && f.file_name() == name)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return String::new();
+    }
+    candidates.sort();
+    let shown: Vec<String> = candidates
+        .iter()
+        .take(2)
+        .map(|f| format!("`{}`", f.display()))
+        .collect();
+    format!("; did you mean {}?", shown.join(" or "))
 }
 
 /// Longest existing prefix of `p`, used to catch symlink escapes without requiring
@@ -420,5 +459,43 @@ mod tests {
         ]);
         assert!(mw.allow.as_ref().unwrap().contains(Path::new("pkg/a.go")));
         assert_eq!(mw.allow.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn allowlist_does_not_reject_a_report_finding_on_a_changed_file() {
+        // `report_finding` arguments carry the path the diff header spells — `b/src/a.rs`
+        // — which the exact-prefix allowlist rejected, silently dropping a real finding.
+        let a = allow(&["src/a.rs"]);
+        let args = r#"{"title":"t","body":"b","priority":"P1","confidence":0.9,"file_path":"src/a.rs","line_start":1,"line_end":2}"#;
+        assert!(check_arguments(&root(), Some(&a), "report_finding", args).is_ok());
+        let prefixed = args.replace("src/a.rs", "b/src/a.rs");
+        assert!(
+            check_arguments(&root(), Some(&a), "report_finding", &prefixed).is_ok(),
+            "b/-prefixed spelling of a changed file must be reportable"
+        );
+    }
+
+    #[test]
+    fn report_finding_is_still_confined_to_the_repo_root() {
+        let a = allow(&["src/a.rs"]);
+        let args = r#"{"title":"t","body":"b","priority":"P1","confidence":0.9,"file_path":"/etc/passwd","line_start":1,"line_end":2}"#;
+        let err = check_arguments(&root(), Some(&a), "report_finding", args).unwrap_err();
+        assert!(err.contains("outside the review repository"), "{err}");
+    }
+
+    #[test]
+    fn scope_denial_names_the_path_the_caller_meant() {
+        let a = allow(&["pkg/conanfile.py"]);
+        let err = check_arguments(
+            &root(),
+            Some(&a),
+            "read_file",
+            r#"{"file_path":"conanfile.py"}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("did you mean `pkg/conanfile.py`"),
+            "denial must point at the in-scope spelling: {err}"
+        );
     }
 }

@@ -188,10 +188,14 @@ impl Batch {
             };
             let mut source = None;
             let mut destination = None;
-            while lines
-                .peek()
-                .is_some_and(|line| !line.starts_with("diff --git "))
-            {
+            // Stop scanning at the first hunk header: past it the text is CONTENT, so a
+            // deleted `-- x` (rendered `--- x`) or an added `++ y` (`+++ y`) must not be
+            // read as the file's source/destination path — that would replace a real
+            // `batch.files` entry with a content line and filter the batch's genuine
+            // findings out through the downstream `paths_match` check.
+            while lines.peek().is_some_and(|line| {
+                !line.starts_with("diff --git ") && !crate::diff::is_hunk_header(line)
+            }) {
                 let line = lines.next().expect("peeked diff line");
                 if let Some(path) = line.strip_prefix("+++ ") {
                     destination = decode_git_path(path, "b/");
@@ -386,5 +390,20 @@ mod tests {
         let error = fit_request(&task, &[], &ChatOptions::default(), 512_000).unwrap_err();
         assert_eq!(error.code.as_deref(), Some(INPUT_BUDGET_CODE));
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn in_hunk_content_lines_never_become_the_batch_file_list() {
+        // Adding `++ note` renders as `+++ note` INSIDE the hunk. Reading past the `@@`
+        // header used to overwrite the parsed destination with that content line, so the
+        // batch claimed to touch `note` and its real findings were filtered out.
+        let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
+                     @@ -1,2 +1,2 @@\n-let old = 1;\n+++ note\n ctx\n";
+        let batch = Batch::new(patch.to_string());
+        assert_eq!(
+            batch.files,
+            vec!["src/a.rs".to_string()],
+            "content `+++ note` must not replace the destination path"
+        );
     }
 }

@@ -138,16 +138,29 @@ fn changed_files(diff: &str) -> Vec<String> {
 fn extract_targets(diff: &str) -> Vec<Target> {
     let mut current_file = String::new();
     let mut set = BTreeSet::new();
+    // File headers only exist OUTSIDE a hunk: inside one, `--- x` / `+++ y` are deleted /
+    // added CONTENT. Without this gate the affected-file attribution shifted to a content
+    // line and every following symbol was credited to a file that does not exist.
+    let mut in_hunk = false;
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
-            current_file = if path == "/dev/null" {
-                String::new()
-            } else {
-                path.to_string()
-            };
-            continue;
+        if !in_hunk {
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+                current_file = if path == "/dev/null" {
+                    String::new()
+                } else {
+                    path.to_string()
+                };
+                continue;
+            }
+            if line.starts_with("diff --git ") {
+                continue;
+            }
+            if !crate::diff::is_hunk_header(line) {
+                continue;
+            }
+            in_hunk = true;
         }
         if current_file.is_empty() || crate::rules::is_low_signal_file(&current_file) {
             continue;
@@ -203,20 +216,30 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
     let mut checks = BTreeSet::new();
     let mut current_file = String::new();
     let mut hunk_lines: Vec<&str> = Vec::new();
+    // Same grammar rule as `extract_targets`: a `+++ ` inside a hunk is content, and only
+    // `diff --git` / a real file header can start a new file section.
+    let mut in_hunk = false;
 
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
-            let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
-            current_file = if path == "/dev/null" {
-                String::new()
-            } else {
-                path.to_string()
-            };
-            hunk_lines.clear();
-            continue;
-        }
-        if line.starts_with("@@") {
+        if !in_hunk {
+            if let Some(rest) = line.strip_prefix("+++ ") {
+                flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
+                let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+                current_file = if path == "/dev/null" {
+                    String::new()
+                } else {
+                    path.to_string()
+                };
+                hunk_lines.clear();
+                continue;
+            }
+            if line.starts_with("diff --git ") {
+                continue;
+            }
+            if !crate::diff::is_hunk_header(line) {
+                continue;
+            }
+            in_hunk = true;
             flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
             hunk_lines.clear();
         }
@@ -425,7 +448,7 @@ fn looks_like_symbol(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::render_review_impact_plan;
+    use super::{extract_targets, render_review_impact_plan};
 
     #[test]
     fn goal_lifecycle_diff_gets_state_machine_and_code_graph_plan() {
@@ -522,5 +545,25 @@ diff --git a/crates/atomcode-tuix/src/event_loop/mod.rs b/crates/atomcode-tuix/s
         assert!(plan.contains("Review impact plan"), "{plan}");
         assert!(plan.contains("No high-risk symbol targets"), "{plan}");
         assert!(!plan.contains("trace_callers"), "{plan}");
+    }
+
+    #[test]
+    fn in_hunk_content_lines_do_not_shift_target_file_attribution() {
+        // `+++ note` is an ADDED content line here, not a file header. Treating it as one
+        // pointed `current_file` at "note" and every symbol after it at a non-existent file.
+        let diff = r#"diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,2 +1,3 @@ fn handle_goal_event() {
++++ note
+ fn finish_turn() {}
+"#;
+
+        let targets = extract_targets(diff);
+        assert!(!targets.is_empty(), "targets extracted");
+        assert!(
+            targets.iter().all(|t| t.file == "src/a.rs"),
+            "every target belongs to the real changed file: {targets:?}"
+        );
     }
 }

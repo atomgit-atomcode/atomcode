@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 
 use smallvec::{smallvec, SmallVec};
 
-use crate::review_tool::{cmp_finding, paths_match};
+use crate::review_tool::{cmp_finding, paths_match, render_overflow_note, MAX_FINDINGS_RENDER};
 use crate::Finding;
 
 /// One review lens. `lens` is appended to the base reviewer persona via
@@ -290,7 +290,7 @@ fn render_deep(
     if !failed.is_empty() {
         out.push_str(&format!("Failed dimensions: {}\n", failed.join(", ")));
     }
-    for (i, m) in merged.iter().enumerate() {
+    for (i, m) in merged.iter().take(MAX_FINDINGS_RENDER).enumerate() {
         let f = &m.finding;
         out.push_str(&format!(
             "\n{}. [{} · conf {:.2}] {}:{}-{} · dims: {}\n   {}\n",
@@ -312,6 +312,11 @@ fn render_deep(
                 f.suggestion.trim().replace('\n', "\n   ")
             ));
         }
+    }
+    // Same cap + trailer as the single path: a noisy deep review (4 dimensions of an
+    // unfiltered model) can otherwise dump hundreds of findings into the HOST's context.
+    if let Some(note) = render_overflow_note(merged.len()) {
+        out.push_str(&note);
     }
     out
 }
@@ -398,6 +403,13 @@ where
 /// Run every dimension concurrently and collect their outcomes in `dims` order.
 /// `run_one` builds and drives one dimension's reviewer; it must return a
 /// `Send + 'static` future (the production runner clones everything it needs).
+///
+/// A dimension whose task PANICKED (or was aborted) becomes a `completed: false` outcome
+/// carrying its own id and the join error: it then shows up in `dimension_coverage`'s
+/// `failed` list and in `failure_details`, instead of vanishing and leaving the user with
+/// "2/4 dimensions completed" beside an EMPTY failed list and no diagnostic. Each future is
+/// spawned with its id in hand, so the attribution survives even when the body never
+/// returns.
 pub async fn run_deep_review<F, Fut>(
     dims: &'static [ReviewDimension],
     run_one: F,
@@ -406,27 +418,24 @@ where
     F: Fn(&'static ReviewDimension) -> Fut,
     Fut: std::future::Future<Output = DimensionOutcome> + Send + 'static,
 {
-    let mut set = tokio::task::JoinSet::new();
+    let mut handles = Vec::with_capacity(dims.len());
     for dim in dims {
-        set.spawn(run_one(dim));
+        let id = dim.id;
+        handles.push((id, tokio::spawn(run_one(dim))));
     }
-    let mut collected: Vec<DimensionOutcome> = Vec::with_capacity(dims.len());
-    while let Some(joined) = set.join_next().await {
-        if let Ok(outcome) = joined {
-            collected.push(outcome);
-        }
-        // A panicked/aborted task is simply absent; finalize treats a missing
-        // dimension as not-completed (it never appears in `completed`).
+    let mut outcomes: Vec<DimensionOutcome> = Vec::with_capacity(dims.len());
+    for (dimension, handle) in handles {
+        outcomes.push(match handle.await {
+            Ok(outcome) => outcome,
+            Err(join_error) => DimensionOutcome {
+                dimension,
+                findings: Vec::new(),
+                completed: false,
+                error: Some(format!("reviewer task failed: {join_error}")),
+            },
+        });
     }
-    // Return in stable dimension order regardless of completion order.
-    dims.iter()
-        .filter_map(|d| {
-            collected
-                .iter()
-                .position(|o| o.dimension == d.id)
-                .map(|i| collected.remove(i))
-        })
-        .collect()
+    outcomes
 }
 
 #[cfg(test)]
@@ -748,5 +757,68 @@ mod tests {
         assert!(outcomes
             .iter()
             .all(|o| o.completed && o.findings.len() == 1));
+    }
+
+    #[test]
+    fn deep_rendering_is_bounded_like_the_single_path() {
+        use smallvec::smallvec as sv;
+        // A noisy deep review can merge hundreds of findings; dumping them all into one tool
+        // result is the host-context blow-up that MAX_FINDINGS_RENDER exists to prevent.
+        let total = crate::review_tool::MAX_FINDINGS_RENDER + 12;
+        let merged: Vec<MergedFinding> = (1..=total)
+            .map(|i| {
+                let title = format!("issue {i}");
+                MergedFinding {
+                    finding: f("P2", 0.7, "a.rs", i as u32, i as u32, &title),
+                    dimensions: sv!["correctness"],
+                }
+            })
+            .collect();
+        let (_e, out) = render_deep_result(&merged, 1, &["correctness"], &[], 0, None);
+        assert!(out.contains("\n50. ["), "the top 50 still render:\n{out}");
+        assert!(
+            !out.contains(&format!("\n{}. [", total)),
+            "the 51st+ findings are capped:\n{out}"
+        );
+        assert!(
+            out.contains("… and 12 more (showing the top 50 by priority)"),
+            "same trailer as the single path:\n{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panicked_dimension_is_counted_as_failed_not_dropped() {
+        let outcomes = run_deep_review(REVIEW_DIMENSIONS, |dim| {
+            let id = dim.id;
+            async move {
+                if id == "security" {
+                    panic!("dimension blew up");
+                }
+                DimensionOutcome {
+                    dimension: id,
+                    findings: vec![],
+                    completed: true,
+                    error: None,
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            outcomes.len(),
+            REVIEW_DIMENSIONS.len(),
+            "a panicked dimension is still reported, not silently absent"
+        );
+        let (completed, failed) = dimension_coverage(&outcomes);
+        assert_eq!(completed.len(), 3, "{completed:?}");
+        assert_eq!(failed, vec!["security"], "coverage names the failure");
+        let details = failure_details(&outcomes);
+        assert!(
+            details.contains("security: reviewer task failed"),
+            "failure details carry the panic: {details}"
+        );
+        let (is_error, text) = finalize_deep_review(&outcomes, 0, &[]);
+        assert!(!is_error, "three dimensions still completed");
+        assert!(text.contains("3/4"), "{text}");
+        assert!(text.contains("Failed dimensions: security"), "{text}");
     }
 }
