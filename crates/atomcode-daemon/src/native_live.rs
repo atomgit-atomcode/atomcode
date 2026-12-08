@@ -1234,21 +1234,12 @@ pub async fn ensure_headless_runtime(
         &effective_working_dir,
         telemetry,
     );
-    let (session_mode, initial_snapshot) = match requested_session_id {
-        Some(id) => {
-            let snapshot = load_snapshot(&effective_working_dir, &id)?;
-            (
-                atomcode_coding::SessionMode::ExternalSnapshot {
-                    id,
-                    snapshot: snapshot.clone(),
-                },
-                snapshot,
-            )
-        }
-        None => (
-            atomcode_coding::SessionMode::Fresh,
-            SessionSnapshot::new(Vec::new()),
-        ),
+    let session_mode = match requested_session_id {
+        Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
+            snapshot: load_snapshot(&effective_working_dir, &id)?,
+            id,
+        },
+        None => atomcode_coding::SessionMode::Fresh,
     };
     let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
         .await
@@ -1257,58 +1248,45 @@ pub async fn ensure_headless_runtime(
         handle,
         mut events,
         task,
-        session,
         ..
     } = runtime;
-    handle
-        .set_mode(mode)
+    let binding = async {
+        handle
+            .set_mode(mode)
+            .await
+            .map_err(|error| format!("failed to set live mode: {error}"))?;
+        // Publish the initial runtime view only after MCP is ready or has timed
+        // out. Use the session's own hub, never an alias bound to another agent.
+        bind_after_mcp_ready(
+            handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
+            || {
+                let mut view = handle.live_view().map_err(|error| error.to_string())?;
+                // SetMode has acknowledged the mode. Its observation may still
+                // be queued, and an unchanged mode produces no observation.
+                view.mode = mode;
+                let session_id = &view.session_id;
+                let session_hub = hubs()
+                    .existing(session_id)
+                    .filter(|hub| {
+                        hub.binding()
+                            .is_ok_and(|binding| binding.session_id == *session_id)
+                    })
+                    .unwrap_or_else(|| hub_for(session_id));
+                session_hub
+                    .bind_live_view(
+                        view,
+                        provider_name,
+                        provider_fingerprint,
+                        Arc::new(handle.clone()),
+                    )
+                    .map(|binding| (binding, session_hub))
+                    .map_err(|error| format!("live hub bind failed: {error:?}"))
+            },
+        )
         .await
-        .map_err(|error| format!("failed to set live mode: {error}"))?;
-
-    // Wait for initial MCP tools to be published to the mounted kernel catalog
-    // before the first turn. Without this, a headless
-    // runtime created by `atomcode.exe webui` (which has no pre-existing
-    // CodingRuntime from the TUI) would start its first turn before background
-    // MCP connections complete, making MCP tools invisible to the agent even
-    // though `/mcp/status` shows them as connected.
-    // Timeout prevents a stalled MCP server from blocking the first message.
-    let session_id = session
-        .map(|session| session.id)
-        .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
-    // This session's own hub — not the current one. A runtime publishes its
-    // events to the hub that speaks for its session.
-    //
-    // The hub must be **this session's**: `hub_for` hands out a hub already
-    // bound to somebody else when the name is an alias, and binding over that
-    // would silently take another session's live view away from it. The
-    // registry says which hub speaks for this session, and that is the one
-    // this runtime publishes through.
-    let session_hub = hubs()
-        .existing(&session_id)
-        .filter(|hub| {
-            hub.binding()
-                .is_ok_and(|binding| binding.session_id == session_id)
-        })
-        .unwrap_or_else(|| hub_for(&session_id));
-    // A failed bind must not leak the already-started runtime: shut it down
-    // before surfacing the error (main-side hygiene, preserved across the merge).
-    let binding = match bind_after_mcp_ready(
-        handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
-        || {
-            session_hub
-                .bind_with_provider(
-                    session_id.clone(),
-                    effective_working_dir.clone(),
-                    provider_name,
-                    provider_fingerprint,
-                    initial_snapshot,
-                    Arc::new(handle.clone()),
-                )
-                .map_err(|error| format!("live hub bind failed: {error:?}"))
-        },
-    )
-    .await
-    {
+    }
+    .await;
+    let (binding, session_hub) = match binding {
         Ok(binding) => binding,
         Err(error) => {
             if let Err(shutdown_error) = handle.shutdown().await {

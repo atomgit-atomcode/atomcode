@@ -1474,7 +1474,7 @@ atomcode_plexus::plexus_service!(LoadedContextSvc => atomcode_capabilities::sess
 /// registry — so the block is a fragment, under the id the harness's
 /// `project-instructions` row uses: this block already carries the instructions,
 /// and two copies of AGENTS.md is worse than either. A continued session keeps
-/// the git section it started with (see
+/// its session-start VCS section while the detected VCS stays the same (see
 /// [`SessionContextHook::block`](atomcode_capabilities::session::SessionContextHook::block)).
 pub(crate) struct SessionContextPlugin {
     pub(crate) hook: Arc<atomcode_capabilities::session::SessionContextHook>,
@@ -1498,7 +1498,7 @@ impl Plugin for SessionContextPlugin {
         &["agents"]
     }
     fn description(&self) -> &'static str {
-        "environment, project instructions and a session-start git snapshot, in the system prompt"
+        "environment, project instructions and a session-start VCS snapshot, in the system prompt"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
         let block = self.hook.block(self.stored.as_deref());

@@ -10416,6 +10416,20 @@ mod tests {
         let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(data["branch"], "feature/web-branch");
         assert_eq!(state.project.read().await.working_dir, home._dir.path());
+        std::fs::create_dir_all(checkout.join(".jj/repo")).unwrap();
+        let query = serde_json::from_value(serde_json::json!({ "dir": checkout })).unwrap();
+        let response = git_branch::get(State(state.clone()), Query(query))
+            .await
+            .unwrap()
+            .into_response();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["vcs"], "jj");
+        assert_eq!(data["branch"], "feature/web-branch");
+        assert!(data.get("label").is_none());
+
         let relative = serde_json::from_value(serde_json::json!({ "dir": "relative" })).unwrap();
         assert!(matches!(
             git_branch::get(State(state), Query(relative)).await,

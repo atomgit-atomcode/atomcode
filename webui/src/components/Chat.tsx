@@ -174,6 +174,8 @@ interface Message {
    *  type stays backward-compatible with the few code paths that build a
    *  Message literal without a clock (e.g. the queued-placeholder). */
   ts?: number;
+  /** The server turn opened by this user input, when acknowledged. */
+  turnId?: number;
   /** Browser-local correlation for an optimistic /live submission. Never persisted. */
   pendingSteerId?: string;
   /** Correlates the optimistic messages for a /chat request through timeline archiving. */
@@ -2004,6 +2006,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   // ── Live event handler ──
+  function bindNavigationTurn(key: 'pendingSteerId' | 'chatRequestId', inputId: string, turnId: number) {
+    setMessages(current => {
+      const index = current.findIndex(message => message.role === 'user' && message[key] === inputId);
+      if (index < 0 || current[index].turnId === turnId) return current;
+      const next = current.slice();
+      next[index] = { ...current[index], turnId };
+      return next;
+    });
+  }
+
   function onLiveEvent(e: LiveWireEvent) {
     if (e.type === 'loop_changed') {
       recapAutonomy.current.loop = e.active;
@@ -2252,16 +2264,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // re-append; a peer's message still falls through and renders.
         const ownEchoIndex = e.client_input_id
           ? pendingSelfEchoRef.current.findIndex((pending) => pending.id === e.client_input_id)
-          : pendingSelfEchoRef.current[0]?.text === e.text ? 0 : -1;
+          : e.turn_id == null && pendingSelfEchoRef.current[0]?.text === e.text ? 0 : -1;
         if (ownEchoIndex >= 0) {
-          pendingSelfEchoRef.current.splice(ownEchoIndex, 1);
+          const [echo] = pendingSelfEchoRef.current.splice(ownEchoIndex, 1);
+          if (e.turn_id) bindNavigationTurn('pendingSteerId', echo.id, e.turn_id);
           break;
         }
         // Append the peer's user message + empty assistant placeholder
         const now = Date.now();
         setMessages((prev) => [
           ...prev,
-          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now },
+          { role: 'user', parts: [{ kind: 'text', text: e.text }], images: e.images && e.images.length ? e.images : undefined, ts: now, turnId: e.turn_id },
           { role: 'assistant', parts: [] },
         ]);
         break;
@@ -3142,6 +3155,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
       case 'done': {
         setCompacting(false);
+        if (event.stats?.turn_id && requestIdRef.current) {
+          bindNavigationTurn('chatRequestId', requestIdRef.current, event.stats.turn_id);
+        }
         // Every terminal keeps successful todo changes and drops unresolved previews.
         finishAssistantTurn(event.session_id, event.stop_reason, event.stats);
         finishTodoTurn();
@@ -3400,6 +3416,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           activeIdRef.current,
           pendingSteer.id,
         );
+        if (requestGeneration === sessionGenerationRef.current && receipt.disposition === 'started' && receipt.turn_id > 0) {
+          bindNavigationTurn('pendingSteerId', pendingSteer.id, receipt.turn_id);
+        }
         if (shouldApplySteerProviderFallback(
           submittedProvider,
           providerRef.current,
