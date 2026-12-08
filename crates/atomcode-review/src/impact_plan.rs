@@ -227,10 +227,12 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
     let mut in_hunk = false;
 
     for line in diff.lines() {
-        // Same boundary as `extract_targets`: `diff --git` always ends the hunk, so the
-        // state must reset unconditionally or every later file's checks get credited to the
-        // first changed file.
+        // Same boundary as `extract_targets`: `diff --git` always ends the current file
+        // section. Flush the previous file's pending hunk and reset the state, or every
+        // later file's checks are credited to the first changed file.
         if line.starts_with("diff --git ") {
+            flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
+            hunk_lines.clear();
             in_hunk = false;
             continue;
         }
@@ -250,8 +252,14 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
                 continue;
             }
             in_hunk = true;
+        }
+        // Every `@@` header closes the previous hunk. The predicates in
+        // `flush_lifecycle_hunk` say "in the SAME hunk", so letting two hunks accumulate
+        // would merge unrelated terminal/follow-up changes into a false contract check.
+        if line.starts_with("@@") {
             flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
             hunk_lines.clear();
+            continue;
         }
         if !current_file.is_empty() && !crate::rules::is_low_signal_file(&current_file) {
             hunk_lines.push(line);
@@ -643,6 +651,30 @@ diff --git a/src/c.rs b/src/c.rs
                 .lines()
                 .any(|l| l.contains("reorders a terminal event") && l.contains("src/a.rs")),
             "the reordering check must not be credited to src/a.rs: {plan}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_checks_do_not_merge_two_unrelated_hunks() {
+        // Every `@@` header closes its hunk. The check predicates say "in the SAME hunk",
+        // so a terminal change in hunk 2 must not combine with a follow-up update in hunk 1
+        // into a fabricated reordering check.
+        let diff = r#"diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,1 +1,2 @@ fn alpha_one() {
++                self.emit(goal_update_ev(&g));
+@@ -20,1 +21,2 @@ fn beta_two() {
+-                self.finish_turn(reason, messages);
++                self.finish_turn(reason, messages);
+"#;
+
+        let plan = render_review_impact_plan(diff);
+        assert!(
+            !plan
+                .lines()
+                .any(|l| l.contains("reorders a terminal event")),
+            "two unrelated hunks must not merge into a contract check: {plan}"
         );
     }
 }

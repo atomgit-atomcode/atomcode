@@ -394,16 +394,18 @@ mod tests {
 
     #[test]
     fn in_hunk_content_lines_never_become_the_batch_file_list() {
-        // Adding `++ note` renders as `+++ note` INSIDE the hunk. Reading past the `@@`
-        // header used to overwrite the parsed destination with that content line, so the
-        // batch claimed to touch `note` and its real findings were filtered out.
+        // Added `++ b/note` renders as `+++ b/note` INSIDE the hunk; deleted `-- a/other.rs`
+        // renders as `--- a/other.rs`. Reading past the `@@` header used to overwrite the
+        // parsed destination/source with such content lines, so the batch claimed to touch
+        // `note`/`other.rs` and its real findings were filtered out downstream. Both content
+        // lines carry their real prefixes here, so the test fails without the hunk-header stop.
         let patch = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n\
-                     @@ -1,2 +1,2 @@\n-let old = 1;\n+++ note\n ctx\n";
+                     @@ -1,2 +1,2 @@\n--- a/other.rs\n+++ b/note\n ctx\n";
         let batch = Batch::new(patch.to_string());
         assert_eq!(
             batch.files,
             vec!["src/a.rs".to_string()],
-            "content `+++ note` must not replace the destination path"
+            "content `+++ b/note` / `--- a/other.rs` must not replace the header paths"
         );
     }
 }
