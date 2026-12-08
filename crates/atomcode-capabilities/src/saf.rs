@@ -426,6 +426,34 @@ impl FileSystem for SafFs {
         self.backend.read(&rel).await.map_err(|e| self.map(path, e))
     }
 
+    async fn read_byte_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, FsError> {
+        self.verify_binding().await?;
+        let rel = self.relative(path)?;
+        if rel.is_empty() {
+            return Err(FsError::not_a_file(path));
+        }
+        // The platform has no seek over a SAF document: the whole file arrives
+        // and the window is cut here. `supports_random_read` stays false, which
+        // is how a caller knows this world cannot stream a large file.
+        let bytes = self
+            .backend
+            .read(&rel)
+            .await
+            .map_err(|e| self.map(path, e))?;
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let end = start
+            .saturating_add(usize::try_from(length).unwrap_or(usize::MAX))
+            .min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
     async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
         if self.read_only {
             return Err(FsError::denied(format!(
