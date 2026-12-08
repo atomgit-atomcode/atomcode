@@ -220,17 +220,19 @@ async fn resume_preserves_cache_prefix() {
 }
 
 // CLAIM 18b: an UNSUPPORTED snapshot version is a forward-compat seam — the kernel
-// emits an `AgentEvent::Error` and starts EMPTY (no panic, no silent misread).
+// reports it, hands the payload back WHOLE, and starts EMPTY (no panic, no silent
+// misread, no dropped bytes).
 #[tokio::test]
-async fn unsupported_snapshot_version_errors_and_starts_empty() {
+async fn unsupported_snapshot_version_is_reported_whole_and_starts_empty() {
     // A snapshot stamped with a version this kernel does not support.
     let bogus = SessionSnapshot {
         version: 9999,
         messages: vec![Message::system("should be ignored"), Message::user("ghost")],
-        cache_epoch: 0,
-        turn_counter: 0,
-        request_counter: 0,
+        cache_epoch: 3,
+        turn_counter: 40,
+        request_counter: 40,
     };
+    let retained = bogus.messages.clone();
 
     let provider = Arc::new(RecordingProvider::new(vec![vec![
         StreamEvent::TextDelta("ok".into()),
@@ -256,16 +258,16 @@ async fn unsupported_snapshot_version_errors_and_starts_empty() {
             images: vec![],
         })
         .unwrap();
-    let mut warned = false;
+    let mut report = None;
     while let Some(ev) = handle.events.recv().await {
         match ev {
-            // Non-fatal degradation → Warning (not Error): an Error here would be
-            // captured into Outcome.error and make a later clean turn look failed.
-            AgentEvent::Warning(message)
-                if message.contains("unsupported snapshot version 9999") =>
-            {
-                warned = true;
-            }
+            // Its own event, not an Error: an Error here would be captured into
+            // Outcome.error and make a later clean turn look failed.
+            AgentEvent::UnsupportedSnapshot {
+                version,
+                supported_version,
+                snapshot,
+            } => report = Some((version, supported_version, snapshot)),
             AgentEvent::TurnComplete { .. } => break,
             _ => {}
         }
@@ -273,10 +275,19 @@ async fn unsupported_snapshot_version_errors_and_starts_empty() {
     handle.commands.send(AgentCommand::Shutdown).unwrap();
     let _ = handle.task.await;
 
-    assert!(
-        warned,
-        "an unsupported snapshot version must emit a Warning event"
+    let (version, supported_version, snapshot) =
+        report.expect("an unsupported snapshot version must be reported");
+    assert_eq!(version, 9999);
+    assert_eq!(
+        supported_version,
+        atomcode_kernel::message::SNAPSHOT_VERSION
     );
+    assert_eq!(
+        snapshot.messages, retained,
+        "the payload rides back whole instead of being dropped"
+    );
+    assert_eq!(snapshot.cache_epoch, 3);
+    assert_eq!(snapshot.turn_counter, 40);
 
     let calls = calls.lock().unwrap();
     assert!(

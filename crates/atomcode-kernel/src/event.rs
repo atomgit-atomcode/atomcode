@@ -385,6 +385,22 @@ pub enum AgentEvent {
         command: CommandId,
         error: CommandError,
     },
+    /// A command this engine does not implement was addressed to it, stated
+    /// instead of dropped in silence.
+    ///
+    /// [`AgentCommand::Invoke`] is documented as THE way a catalog command is
+    /// run, and `Subscribe`/`Unsubscribe`/`To` as the way a session's facts and
+    /// a member's commands are reached. An engine that owns none of that (a
+    /// plain kernel loop, no session log, no team) used to match those commands
+    /// to `{}`, so a driver's `Invoke` looked like a command that ran and
+    /// returned nothing. `command` names the variant that was not handled, so a
+    /// driver can tell "this engine cannot do that" from "the agent ignored me".
+    CommandUnhandled {
+        /// The variant that was not handled, e.g. `Invoke`.
+        command: String,
+        /// Why this engine cannot run it — the capability it does not own.
+        reason: String,
+    },
     /// One fact of a session this driver subscribed to
     /// ([`AgentCommand::Subscribe`]). The session log is the content; a screen is
     /// a fold over these (`docs/adr/0022` §1).
@@ -526,6 +542,31 @@ pub enum AgentEvent {
     /// LOSSLESS, VERSIONED `SessionSnapshot` — full `Vec<Message>` (role / text /
     /// tool_calls / tool_call_id / meta), suitable for persist + resume.
     Snapshot {
+        snapshot: SessionSnapshot,
+    },
+    /// A resume payload whose `version` this build cannot interpret, returned
+    /// WHOLE instead of being dropped.
+    ///
+    /// The session starts empty (a schema this build does not speak cannot seed
+    /// a conversation), but the payload is not thrown away here: it rides back on
+    /// this event for the host to quarantine or keep, and a later
+    /// [`AgentCommand::Snapshot`] on the same session echoes it rather than a
+    /// snapshot of the degraded empty conversation — so a driver can never write
+    /// that empty conversation over the good copy it still holds on disk.
+    ///
+    /// `snapshot` is the payload as THIS build parsed it: it carries the
+    /// version, the messages and every field this build knows. Bytes a newer
+    /// schema added are already gone — they were dropped when the payload was
+    /// parsed into a [`SessionSnapshot`] before this engine saw it — which is
+    /// exactly why the host, not the kernel, is the party that must keep the
+    /// original file.
+    UnsupportedSnapshot {
+        /// The version the payload declared.
+        version: u32,
+        /// The version this build writes and can read
+        /// ([`crate::message::SNAPSHOT_VERSION`]).
+        supported_version: u32,
+        /// The unsupported payload, retained for the host.
         snapshot: SessionSnapshot,
     },
     /// TERMINAL turn event. `reason` (FAILURE PERCEPTION) says WHY the turn ended —

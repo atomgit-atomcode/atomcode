@@ -519,6 +519,30 @@ pub(crate) fn is_terminal_rate_limit(e: &crate::stream::ProviderError) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+/// A command this bare kernel loop cannot run, answered instead of dropped.
+/// `Subscribe`/`Unsubscribe`/`To` reach a session log or member sessions this
+/// engine does not own, and `Invoke` reaches a catalog it does not mount —
+/// matching those to `{}` made a driver's request look like a command that ran
+/// and returned nothing (`docs/adr/0021` §10).
+fn unhandled_command(command: &str, reason: &str) -> AgentEvent {
+    AgentEvent::CommandUnhandled {
+        command: command.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// Estimated tokens of a whole request — the ONE summation every caller uses.
+///
+/// `u64`: the byte-based per-message estimate is unbounded, so summing in `u32`
+/// wraps in release (and panics in debug) once a conversation's estimate passes
+/// `u32::MAX` — and a wrapped sum reads LOW, which silently suppresses the
+/// over-window advisory and the size-aware empty-response wording exactly when a
+/// giant conversation most needs them. Comparisons stay in `u64`; cast only where
+/// a `u32` is the recorded wire type ([`MessageMeta::used_tokens`]).
+fn total_estimate_tokens(messages: &[Message]) -> u64 {
+    messages.iter().map(|m| m.estimate_tokens() as u64).sum()
+}
+
 /// Build the user-facing message shown when the empty-response retry budget is
 /// exhausted. Honest about cause: a content-free 200 from some OpenAI-compatible
 /// gateways is a LIKELY symptom of an over-/near-window request, so when the
@@ -529,7 +553,7 @@ pub(crate) fn is_terminal_rate_limit(e: &crate::stream::ProviderError) -> bool {
 /// case. `ctx_window == 0` (window unknown) can never claim an over-size cause.
 fn empty_exhaustion_message(
     saw_malformed: bool,
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     max_retries: u32,
     already_advised: bool,
@@ -539,9 +563,9 @@ fn empty_exhaustion_message(
             "模型连续 {max_retries} 次返回无法解析的响应（上游偶发）。可直接重试，或稍后再试。"
         );
     }
-    // u64 to avoid overflow on the *10 / *9 scaling for very large windows.
-    let near_or_over_window =
-        ctx_window > 0 && (est_prompt_tokens as u64) * 10 >= (ctx_window as u64) * 9;
+    // u64 in, u64 throughout: the estimate is summed in u64 upstream, so neither
+    // the comparison nor the displayed K value can truncate or wrap here.
+    let near_or_over_window = ctx_window > 0 && est_prompt_tokens * 10 >= (ctx_window as u64) * 9;
     if near_or_over_window && already_advised {
         // The pre-send over-window advisory already explained the size cause and
         // the remedy this turn — don't repeat the full size-blame. Keep a SHORT
@@ -609,11 +633,11 @@ pub fn measured_input_limit(window: u32, max_tokens: Option<u32>, unmeasured: u6
 /// warns BEFORE the real request crosses the model's usable limit. The user-facing
 /// text still references the full `ctx_window` — the reserve is internal.
 fn over_window_advisory(
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     trigger_limit: u32,
 ) -> Option<String> {
-    if ctx_window == 0 || (est_prompt_tokens as u64) < (trigger_limit as u64) {
+    if ctx_window == 0 || est_prompt_tokens < trigger_limit as u64 {
         return None;
     }
     Some(format!(
@@ -960,7 +984,14 @@ fn finish_one_shot(
             None => failure,
         });
         outcome.http_status = None;
-        outcome.error_code = Some("internal_error".into());
+        // PRESERVE a structured code already captured from the run (a provider's
+        // `rate_limited`, a stable internal one): the terminal failure annotates
+        // the outcome, it does not invalidate the cause that got us here — and a
+        // consumer's recovery contract keys off the code, not the prose. Only a
+        // run that never captured one gets the generic internal code.
+        if outcome.error_code.is_none() {
+            outcome.error_code = Some("internal_error".into());
+        }
         outcome.provider_retryable = None;
     }
     outcome
@@ -1542,15 +1573,25 @@ impl RunningAgent {
             // FORWARD-COMPAT SEAM: a snapshot from an unknown (newer/older) kernel
             // version cannot be safely interpreted. Surface it and start EMPTY
             // rather than panic or silently misread bytes. (When/if the schema
-            // bumps, a migration would live here.) Emitted as a WARNING, not an
-            // Error: starting empty is a non-fatal degradation, and an Error here
-            // would be captured by `run_to_completion` into `Outcome.error`, making
-            // a subsequent CLEAN turn look failed (stop=Stopped + error=Some).
+            // bumps, a migration would live here.)
+            //
+            // The payload is NOT dropped, though: it rides back on
+            // `UnsupportedSnapshot` for the host to quarantine, and this session's
+            // snapshot replies echo it (see `reply_snapshot`) instead of the empty
+            // conversation — otherwise a host that saves the reply would replace a
+            // newer build's session with the blank one it could not read. Emitted
+            // as its own event, not an `Error`: starting empty is a non-fatal
+            // degradation, and an Error here would be captured by
+            // `run_to_completion` into `Outcome.error`, making a subsequent CLEAN
+            // turn look failed (stop=Stopped + error=Some). No counters and no hook
+            // state are seeded from it either: `resumed` stays false below, so the
+            // seeding hooks treat this as the fresh start it is.
             Some(snap) => {
-                self.rt.emit(AgentEvent::Warning(format!(
-                    "unsupported snapshot version {} (kernel supports {}); starting empty",
-                    snap.version, SNAPSHOT_VERSION
-                )));
+                self.rt.emit(AgentEvent::UnsupportedSnapshot {
+                    version: snap.version,
+                    supported_version: SNAPSHOT_VERSION,
+                    snapshot: snap.clone(),
+                });
                 // Degrade to a REAL fresh start — persona seeded exactly like the
                 // None branch below. `resumed` computes false for this path, so
                 // seeding hooks treat it as fresh; the kernel must agree, or the
@@ -1605,11 +1646,34 @@ impl RunningAgent {
             match cmd {
                 // Unwrapped on receipt; nothing tagged reaches this match.
                 AgentCommand::Tagged { .. } => {}
-                // This engine keeps no session log, so there are no facts to send.
-                AgentCommand::Subscribe { .. }
-                | AgentCommand::Unsubscribe { .. }
-                | AgentCommand::Invoke { .. }
-                | AgentCommand::To { .. } => {}
+                // This engine keeps no session log, no catalog and no member
+                // sessions. Say which command could not be run instead of matching
+                // these to `{}` (a driver's `Invoke` would otherwise look like a
+                // command that ran and returned nothing).
+                AgentCommand::Subscribe { .. } => {
+                    self.rt.emit(unhandled_command(
+                        "Subscribe",
+                        "this engine keeps no session log to subscribe to",
+                    ));
+                }
+                AgentCommand::Unsubscribe { .. } => {
+                    self.rt.emit(unhandled_command(
+                        "Unsubscribe",
+                        "this engine keeps no session log to subscribe to",
+                    ));
+                }
+                AgentCommand::Invoke { .. } => {
+                    self.rt.emit(unhandled_command(
+                        "Invoke",
+                        "this engine keeps no command catalog; a catalog is run by the engine that mounts it",
+                    ));
+                }
+                AgentCommand::To { .. } => {
+                    self.rt.emit(unhandled_command(
+                        "To",
+                        "this engine has no member sessions to address",
+                    ));
+                }
                 AgentCommand::Shutdown => break,
                 // No turn is running at the top-level loop, but a Cancel that races in
                 // here (turn just returned) must still flush any orphaned parked request
@@ -1619,7 +1683,7 @@ impl RunningAgent {
                 AgentCommand::Respond { id, value } => self.rt.resolve(id, value),
                 AgentCommand::Snapshot => {
                     self.rt.emit(AgentEvent::Snapshot {
-                        snapshot: self.capture_snapshot(&convo),
+                        snapshot: self.reply_snapshot(&convo),
                     });
                 }
                 // MANUAL compaction (idle): run the injected strategy regardless of
@@ -1736,6 +1800,16 @@ impl RunningAgent {
                 }
             }
         }
+        // FINAL SNAPSHOT: every way out of this loop — an idle `Shutdown`, a turn
+        // that saw `Shutdown`, a `drain_pending` break after such a turn, a closed
+        // command channel — funnels here, and the host that may be replacing this
+        // agent gets the finalized conversation ONCE, before `session_end`. The
+        // idle `Shutdown` arm used to emit nothing at all, so a replacement had to
+        // guess from an older disk checkpoint while the mid-turn path handed over
+        // an exact one.
+        self.rt.emit(AgentEvent::Snapshot {
+            snapshot: self.reply_snapshot(&convo),
+        });
         self.hooks.session_end(&convo).await;
     }
 
@@ -1837,11 +1911,32 @@ impl RunningAgent {
                 maybe = cmd_rx.recv() => match maybe.map(AgentCommand::untagged) {
                     // Unwrapped on receipt; nothing tagged reaches this match.
                     Some(AgentCommand::Tagged { .. }) => {}
-                    // No session log here: nothing to subscribe to.
-                    Some(AgentCommand::Subscribe { .. })
-                    | Some(AgentCommand::Unsubscribe { .. })
-                    | Some(AgentCommand::Invoke { .. })
-                    | Some(AgentCommand::To { .. }) => {}
+                    // Same capability gap as the idle loop: no session log, no
+                    // catalog, no member sessions — say so rather than dropping it.
+                    Some(AgentCommand::Subscribe { .. }) => {
+                        self.rt.emit(unhandled_command(
+                            "Subscribe",
+                            "this engine keeps no session log to subscribe to",
+                        ));
+                    }
+                    Some(AgentCommand::Unsubscribe { .. }) => {
+                        self.rt.emit(unhandled_command(
+                            "Unsubscribe",
+                            "this engine keeps no session log to subscribe to",
+                        ));
+                    }
+                    Some(AgentCommand::Invoke { .. }) => {
+                        self.rt.emit(unhandled_command(
+                            "Invoke",
+                            "this engine keeps no command catalog; a catalog is run by the engine that mounts it",
+                        ));
+                    }
+                    Some(AgentCommand::To { .. }) => {
+                        self.rt.emit(unhandled_command(
+                            "To",
+                            "this engine has no member sessions to address",
+                        ));
+                    }
                     Some(AgentCommand::Respond { id, value }) => self.rt.resolve(id, value),
                     Some(AgentCommand::Shutdown) => {
                         // Shutdown during a live turn is a cooperative terminal, not
@@ -1927,12 +2022,13 @@ impl RunningAgent {
             });
         }
         if shutdown {
-            // The owner that requested shutdown may be replacing this agent. Give
-            // it the exact post-cancel in-memory conversation so replacement never
-            // has to guess from a potentially older disk checkpoint.
-            self.rt.emit(AgentEvent::Snapshot {
-                snapshot: self.capture_snapshot(convo),
-            });
+            // The owner that requested shutdown may be replacing this agent, and it
+            // gets the exact post-cancel in-memory conversation so replacement never
+            // has to guess from a potentially older disk checkpoint. The snapshot
+            // itself is emitted by `session_loop` at the ONE teardown point every
+            // exit path funnels through — this return only says "stop now", so an
+            // idle `Shutdown` (no turn at all) hands back the same final snapshot
+            // instead of nothing.
         }
         shutdown
     }
@@ -1956,7 +2052,7 @@ impl RunningAgent {
             match queued {
                 AgentCommand::Snapshot => {
                     self.rt.emit(AgentEvent::Snapshot {
-                        snapshot: self.capture_snapshot(convo),
+                        snapshot: self.reply_snapshot(convo),
                     });
                 }
                 AgentCommand::SendMessage { text, images } => {
@@ -2201,6 +2297,19 @@ impl RunningAgent {
         snap
     }
 
+    /// The snapshot this session may honestly hand back. Normally the live
+    /// conversation; for a session that started from a payload this build could
+    /// not read, the payload itself — never the degraded empty conversation it
+    /// fell back to. A host that persists our reply therefore re-saves the bytes
+    /// it gave us (and surfaces them as `UnsupportedSnapshot`) instead of
+    /// overwriting a newer build's session with a blank one.
+    fn reply_snapshot(&self, convo: &Conversation) -> SessionSnapshot {
+        match &self.resume {
+            Some(snap) if snap.version != SNAPSHOT_VERSION => snap.clone(),
+            _ => self.capture_snapshot(convo),
+        }
+    }
+
     async fn run_turn(
         &self,
         convo: &mut Conversation,
@@ -2321,6 +2430,12 @@ impl RunningAgent {
             if let Some(cap) = round_cap {
                 if round > cap {
                     if self.round_cap_checkpoint {
+                        // `round_cap` is only ever armed from `max_rounds`, so a `Some`
+                        // cap proves `max_rounds` is `Some` here — the re-arm increment
+                        // is that configured value, not a fallback to the grown cap.
+                        let base = self
+                            .max_rounds
+                            .expect("round_cap is only armed from Some(max_rounds)");
                         let resp = self
                             .rt
                             .request(
@@ -2331,7 +2446,7 @@ impl RunningAgent {
                                     // Re-arm increment, so the driver can say "N more
                                     // rounds" accurately after a continuation (cap grows
                                     // but the granted step stays this base).
-                                    "base": self.max_rounds.unwrap_or(cap),
+                                    "base": base,
                                 }),
                             )
                             .await;
@@ -2340,8 +2455,7 @@ impl RunningAgent {
                             .and_then(serde_json::Value::as_bool)
                             .unwrap_or(false);
                         if cont {
-                            // Re-arm by the configured base (guaranteed Some here).
-                            let base = self.max_rounds.unwrap_or(cap);
+                            // Re-arm by the configured base (proven `Some` above).
                             round_cap = Some(cap.saturating_add(base));
                             // fall through: this round (== cap+1 <= new cap) proceeds.
                         } else if cancel.is_cancelled() {
@@ -2452,9 +2566,6 @@ impl RunningAgent {
                 let (recorded_window, _, _) = convo.last_pressure();
                 let window = effective_compact_window(live, recorded_window);
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
-                let est = |msgs: &[Message]| -> u64 {
-                    msgs.iter().map(|m| m.estimate_tokens() as u64).sum()
-                };
                 // Only worth compacting if a COMPLETED exchange exists to drain. On the
                 // very first request an over-window prompt is a single oversized input that
                 // compaction can't shrink (it IS the active turn) — skip to the advisory.
@@ -2465,7 +2576,7 @@ impl RunningAgent {
                 let mut attempts: u8 = 0;
                 while has_drainable
                     && window > 0
-                    && est(&messages) >= limit as u64
+                    && total_estimate_tokens(&messages) >= limit as u64
                     && attempts < MAX_OVERFLOW_ATTEMPTS
                 {
                     self.run_compaction(convo, CompactTrigger::Overflow { attempt: attempts })
@@ -2493,7 +2604,7 @@ impl RunningAgent {
             // request under the window (single input too large), so the user gets the
             // actionable advice instead of a silent doomed request.
             if !over_window_warned {
-                let est: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est = total_estimate_tokens(&messages);
                 let window = self.provider.context_window();
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
                 if let Some(advisory) = over_window_advisory(est, window, limit) {
@@ -3485,7 +3596,7 @@ impl RunningAgent {
                 // compare to the model window. An empty 200 at/over the window is
                 // very likely a too-large request, so don't assert it's
                 // context-independent — point at /compact instead.
-                let est_prompt: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est_prompt = total_estimate_tokens(&messages);
                 let msg = empty_exhaustion_message(
                     saw_malformed,
                     est_prompt,
@@ -3524,7 +3635,9 @@ impl RunningAgent {
             let used_tokens = if usage.prompt > 0 {
                 usage.prompt
             } else {
-                messages.iter().map(|m| m.estimate_tokens()).sum()
+                // `used_tokens` is the recorded u32 wire fact, so this is the ONE
+                // place the estimate is narrowed — saturated, never wrapped.
+                u32::try_from(total_estimate_tokens(&messages)).unwrap_or(u32::MAX)
             };
             let utilization = if ctx_window > 0 {
                 used_tokens as f32 / ctx_window as f32
@@ -4825,9 +4938,9 @@ impl AgentBuilder {
     /// SAFETY FUSE: max times a `offer_continuation` hook may CONTINUE a single turn (inject a
     /// synthetic user message and loop again) before the kernel forcibly stops the
     /// turn with `StopReason::MaxContinuations` (and an `AgentEvent::Error`). `n = 0`
-    /// disallows any continuation. To OPT OUT entirely (unlimited), this is the one
-    /// knob that does NOT have an Option setter on purpose — pass it explicitly via
-    /// the builder field by setting an effectively-infinite cap, or see below.
+    /// disallows any continuation. To OPT OUT entirely (unlimited), use
+    /// [`Self::unbounded_continuations`] — the `Option` setter for exactly this
+    /// knob, reserved for a hook that is guaranteed to return `None` eventually.
     ///
     /// WHY this defaults ON (`Some(50)`) while `max_rounds`/timeouts default OFF: a
     /// `offer_continuation` that always returns `Some` is an INFINITE kernel-driven loop with
@@ -5238,51 +5351,6 @@ mod over_window_advisory_tests {
         assert!(super::over_window_advisory(900_000, 1_000_000, 858_616).is_some());
         // Just under the effective limit → still silent.
         assert!(super::over_window_advisory(800_000, 1_000_000, 858_616).is_none());
-    }
-}
-
-#[cfg(test)]
-mod cap_tool_result_tests {
-    use super::cap_tool_result;
-    use crate::tool::ToolResult;
-
-    fn res(content: String) -> ToolResult {
-        ToolResult {
-            call_id: String::new(),
-            content,
-            is_error: false,
-            images: vec![],
-        }
-    }
-
-    #[test]
-    fn head_and_tail_survive_middle_elided() {
-        // HEAD + 100k filler + TAIL, cap 1000 → both ends survive, middle dropped.
-        let mut r = res(format!("HEADHEAD{}TAILTAIL", "x".repeat(100_000)));
-        cap_tool_result(&mut r, 1000);
-        assert!(
-            r.content.starts_with("HEADHEAD"),
-            "head preserved: {:?}",
-            &r.content[..16]
-        );
-        assert!(r.content.ends_with("TAILTAIL"), "tail preserved");
-        assert!(r.content.contains("[truncated:") && r.content.contains("by kernel cap]"));
-        assert!(
-            r.content.len() < 1300,
-            "≈ cap + marker, not 100k; got {}",
-            r.content.len()
-        );
-    }
-
-    #[test]
-    fn under_cap_untouched_and_zero_unbounded() {
-        let mut small = res("small".into());
-        cap_tool_result(&mut small, 1000);
-        assert_eq!(small.content, "small");
-        let big = "a".repeat(10_000);
-        let mut r = res(big.clone());
-        cap_tool_result(&mut r, 0); // 0 = unbounded
-        assert_eq!(r.content, big);
     }
 }
 
@@ -5746,6 +5814,25 @@ mod cap_tests {
             is_error: false,
             images: vec![],
         }
+    }
+
+    #[test]
+    fn head_and_tail_survive_middle_elided() {
+        // HEAD + 100k filler + TAIL, cap 1000 → both ends survive, middle dropped.
+        let mut r = res(&format!("HEADHEAD{}TAILTAIL", "x".repeat(100_000)));
+        cap_tool_result(&mut r, 1000);
+        assert!(
+            r.content.starts_with("HEADHEAD"),
+            "head preserved: {:?}",
+            &r.content[..16]
+        );
+        assert!(r.content.ends_with("TAILTAIL"), "tail preserved");
+        assert!(r.content.contains("[truncated:") && r.content.contains("by kernel cap]"));
+        assert!(
+            r.content.len() < 1300,
+            "≈ cap + marker, not 100k; got {}",
+            r.content.len()
+        );
     }
 
     #[test]
@@ -6824,5 +6911,251 @@ mod one_shot_task_tests {
         assert_eq!(failed.text, "saved text");
         let error = failed.error.unwrap();
         assert!(error.contains("panic after terminal") && error.contains("earlier error"));
+    }
+}
+
+#[cfg(test)]
+mod unsupported_snapshot_tests {
+    use super::*;
+    use crate::testkit::AlwaysStopProvider;
+    use crate::tool::ToolRegistry;
+
+    fn unreadable_payload() -> SessionSnapshot {
+        let mut snapshot = SessionSnapshot::new(vec![
+            Message::user("a session written by a newer build"),
+            Message::assistant("its answer", vec![]),
+        ]);
+        snapshot.version = SNAPSHOT_VERSION + 1;
+        snapshot.cache_epoch = 7;
+        snapshot.turn_counter = 9_000;
+        snapshot.request_counter = 9_500;
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn the_payload_rides_back_whole_and_seeds_nothing() {
+        let payload = unreadable_payload();
+        let mut handle = Agent::builder()
+            .provider(Arc::new(AlwaysStopProvider::new("fresh answer")))
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(payload.clone())
+            .build()
+            .spawn();
+
+        let first = handle
+            .events
+            .recv()
+            .await
+            .expect("the session reports the payload it could not read");
+        let AgentEvent::UnsupportedSnapshot {
+            version,
+            supported_version,
+            snapshot,
+        } = first
+        else {
+            panic!("expected the unsupported-snapshot report, got {first:?}");
+        };
+        assert_eq!(version, SNAPSHOT_VERSION + 1);
+        assert_eq!(supported_version, SNAPSHOT_VERSION);
+        assert_eq!(
+            snapshot.messages, payload.messages,
+            "the payload rides back whole, not dropped"
+        );
+        assert_eq!(snapshot.cache_epoch, 7, "including its prefix generation");
+        assert_eq!(snapshot.turn_counter, 9_000, "including its counters");
+
+        // Nothing was seeded from it: a turn in this session numbers from 1, not 9001.
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "hello".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut ids = None;
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::Usage(meta) => ids = Some((meta.turn_id, meta.request_id)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            ids,
+            Some((1, 1)),
+            "an unreadable payload must not seed the id counters"
+        );
+
+        // A later snapshot echoes the retained payload, never the empty conversation
+        // that could overwrite the good copy on disk.
+        handle.commands.send(AgentCommand::Snapshot).unwrap();
+        let reply = loop {
+            match handle.events.recv().await {
+                Some(AgentEvent::Snapshot { snapshot }) => break snapshot,
+                Some(_) => {}
+                None => panic!("the agent stopped before replying to its snapshot"),
+            }
+        };
+        assert_eq!(reply.version, SNAPSHOT_VERSION + 1);
+        assert_eq!(
+            reply.messages, payload.messages,
+            "the snapshot reply returns the retained payload"
+        );
+
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+    }
+}
+
+#[cfg(test)]
+mod final_snapshot_tests {
+    use super::*;
+    use crate::testkit::{AlwaysStopProvider, RecorderHook};
+    use crate::tool::ToolRegistry;
+
+    #[tokio::test]
+    async fn an_idle_shutdown_hands_back_one_final_snapshot_before_session_end() {
+        let hook = RecorderHook::new();
+        let log = hook.log.clone();
+        let mut handle = Agent::builder()
+            .provider(Arc::new(AlwaysStopProvider::new("unused")))
+            .tools(ToolRegistry::new().mount(&[]))
+            .hooks(Arc::new(hook))
+            .build()
+            .spawn();
+
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = handle.events.recv().await {
+            events.push(event);
+        }
+
+        let snapshots = events
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Snapshot { .. }))
+            .count();
+        assert_eq!(
+            snapshots, 1,
+            "an idle shutdown must hand the replacement ONE final snapshot: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(AgentEvent::Snapshot { .. })),
+            "the final snapshot precedes the session's end: {events:?}"
+        );
+        let log = log.lock().unwrap();
+        assert!(
+            log.iter().any(|entry| entry == "session_end"),
+            "session_end still runs after the snapshot: {log:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod unhandled_command_tests {
+    use super::*;
+    use crate::testkit::AlwaysStopProvider;
+    use crate::tool::ToolRegistry;
+
+    #[tokio::test]
+    async fn commands_this_engine_cannot_run_are_answered_not_dropped() {
+        let mut handle = Agent::builder()
+            .provider(Arc::new(AlwaysStopProvider::new("unused")))
+            .tools(ToolRegistry::new().mount(&[]))
+            .build()
+            .spawn();
+
+        for command in [
+            AgentCommand::Invoke {
+                id: "inv-1".into(),
+                session: "lead".into(),
+                name: "skills".into(),
+                args: String::new(),
+                images: vec![],
+            },
+            AgentCommand::Subscribe {
+                session: "lead".into(),
+                from: 0,
+            },
+            AgentCommand::Unsubscribe {
+                session: "lead".into(),
+            },
+            AgentCommand::To {
+                session: "lead".into(),
+                command: Box::new(AgentCommand::Cancel),
+            },
+        ] {
+            handle.commands.send(command).unwrap();
+        }
+
+        let mut reported = Vec::new();
+        // Bounded: a dropped command must FAIL this test, not hang it — silence is
+        // the defect, so waiting forever would reproduce it in the suite instead.
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while reported.len() < 4 {
+                match handle.events.recv().await {
+                    Some(AgentEvent::CommandUnhandled { command, reason }) => {
+                        reported.push((command, reason));
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        })
+        .await;
+        assert!(
+            answered.is_ok(),
+            "every command this engine cannot run must be answered, not dropped: {reported:?}"
+        );
+        let names: Vec<&str> = reported
+            .iter()
+            .map(|(command, _)| command.as_str())
+            .collect();
+        assert_eq!(names, ["Invoke", "Subscribe", "Unsubscribe", "To"]);
+        assert!(
+            reported.iter().all(|(_, reason)| !reason.is_empty()),
+            "every answer explains the capability gap: {reported:?}"
+        );
+
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+    }
+}
+
+#[cfg(test)]
+mod total_estimate_tokens_tests {
+    use super::*;
+
+    #[test]
+    fn an_estimate_above_the_u32_range_neither_panics_nor_wraps() {
+        // One token past a full u32 wrap: a u32 sum reads 10_000 — comfortably
+        // INSIDE the window — so the defect is not just a panic, it is a silent
+        // suppression of the safety advisory.
+        let huge = u64::from(u32::MAX) + 1 + 10_000;
+        let advisory = over_window_advisory(huge, 1_000_000, 858_616)
+            .expect("an over-window estimate keeps firing the advisory");
+        assert!(advisory.contains("接近当前模型可用上限"), "{advisory}");
+        let exhaustion = empty_exhaustion_message(false, huge, 200_000, 5, false);
+        assert!(
+            exhaustion.contains("请求过大"),
+            "the size-aware wording survives a u64 estimate: {exhaustion}"
+        );
+    }
+
+    #[test]
+    fn the_sum_is_the_u64_total_over_every_message() {
+        let messages = vec![
+            Message::user("a".repeat(4_000)),
+            Message::assistant("b".repeat(2_000), vec![]),
+        ];
+        let expected: u64 = messages
+            .iter()
+            .map(|message| u64::from(message.estimate_tokens()))
+            .sum();
+        assert_eq!(
+            total_estimate_tokens(&messages),
+            expected,
+            "the shared helper must be the plain u64 sum of the per-message estimate"
+        );
+        assert!(total_estimate_tokens(&messages) > 0);
     }
 }
