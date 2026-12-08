@@ -141,9 +141,11 @@ thiserror = { version = "1", optional = true }
 # `setup`'s fs_atomic writes via a same-dir NamedTempFile → persist. Runtime dep for
 # setup (also a dev-dep below for tests). Optional so non-setup builds skip it.
 tempfile = { version = "3", optional = true }
-# `setup` lock.rs reads host name + process start-time for the advisory install lock
-# sentinel (stale-lock detection). Optional so non-setup builds skip it.
-sysinfo = { version = "0.32", default-features = false, features = ["system"], optional = true }
+# Host information: `setup` lock.rs reads host name + process start-time for the
+# advisory install lock sentinel (stale-lock detection); `session` reads CPU/RAM/disk
+# to tell the model what machine it runs on (#1789). `disk` is the mount-point listing.
+# Optional so builds without either capability skip it.
+sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"], optional = true }
 # `setup` structured log lines reuse the optional `tracing` dependency declared above.
 # `setup` seeds.rs decompresses/unpacks the embedded tar.zst seed archive at first
 # run. Same crates as the build-dependencies packer (separate dep trees). Optional.
@@ -235,7 +237,7 @@ instructions = ["dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []
-session = ["dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2"]
+session = ["dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:sysinfo"]
 # User-driven persistent memory: the production memory.md store (global
 # $ATOMCODE_HOME/memory.md + per-project <root>/.atomcode/memory.md + machine-local
 # <root>/.atomcode/local/memory.md) and derived selection diagnostics.

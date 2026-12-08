@@ -41,6 +41,10 @@ pub struct SessionContextHook {
     home: PathBuf,
     worktree: std::sync::OnceLock<Result<PathBuf, String>>,
     instructions: std::sync::OnceLock<LoadedInstructions>,
+    /// Machine CPU/RAM/disk, frozen at session start. Cached so a re-render (fresh
+    /// prepare or resume) reuses the same bytes instead of re-probing the host and
+    /// drifting the cached prompt prefix (see the module note on caching).
+    resources: std::sync::OnceLock<Option<String>>,
     freeze_instructions: bool,
     change_notified: std::sync::atomic::AtomicBool,
 }
@@ -54,6 +58,7 @@ impl SessionContextHook {
             home: home.into(),
             worktree: std::sync::OnceLock::new(),
             instructions: std::sync::OnceLock::new(),
+            resources: std::sync::OnceLock::new(),
             freeze_instructions: false,
             change_notified: std::sync::atomic::AtomicBool::new(false),
         }
@@ -181,6 +186,13 @@ impl SessionContextHook {
         {
             block.push('\n');
             block.push_str(&line);
+        }
+        if let Some(line) = self
+            .resources
+            .get_or_init(|| machine_resources_block(&self.working_dir))
+        {
+            block.push('\n');
+            block.push_str(line);
         }
         block
     }
@@ -343,6 +355,85 @@ fn snapshot_status(raw: Option<String>) -> String {
     }
 }
 
+/// One session-start snapshot of the machine's capacity, so the model can decide whether a
+/// command (a whole-workspace build, a high-parallelism `make`, a big dependency install)
+/// can exhaust this host. Without it the model only ever learns the OS, working directory
+/// and shell, and naturally runs commands sized for a machine it knows nothing about (#1789).
+///
+/// Frozen per [`SessionContextHook`] (see the `resources` field): the numbers are a
+/// snapshot, not a live gauge, and re-probing on every re-render would change the cached
+/// prompt prefix for no benefit.
+fn machine_resources_block(working_dir: &std::path::Path) -> Option<String> {
+    use sysinfo::{CpuRefreshKind, System};
+
+    let mut system = System::new();
+    system.refresh_memory();
+    // Only the CPU list is needed (`cpus().len()`); usage sampling would need two
+    // refreshes and a sleep, which a session-start probe should not pay.
+    system.refresh_cpu_list(CpuRefreshKind::everything());
+    let cores = system.cpus().len();
+    // A container / CI cgroup can cap us below the host's totals. The model needs the
+    // limit it actually runs under, so prefer the cgroup's view whenever Linux reports it.
+    let cgroup = system.cgroup_limits();
+    let total_memory = cgroup
+        .as_ref()
+        .map(|limits| limits.total_memory)
+        .unwrap_or_else(|| system.total_memory());
+    let free_memory = cgroup
+        .as_ref()
+        .map(|limits| limits.free_memory)
+        .unwrap_or_else(|| system.available_memory());
+    let disk_free = disk_free_bytes(working_dir);
+
+    if cores == 0 && total_memory == 0 && disk_free.is_none() {
+        return None;
+    }
+    Some(format_machine_resources(
+        cores,
+        total_memory,
+        free_memory,
+        disk_free,
+    ))
+}
+
+/// Free bytes on the filesystem that backs `working_dir` — the mount with the longest
+/// path prefix of it, falling back to the first listed disk. `None` when sysinfo reports
+/// no disks at all (some sandboxes), in which case the line simply omits the disk figure.
+fn disk_free_bytes(working_dir: &std::path::Path) -> Option<u64> {
+    use sysinfo::Disks;
+
+    let disks = Disks::new_with_refreshed_list();
+    let best = disks
+        .list()
+        .iter()
+        .filter(|disk| working_dir.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .or_else(|| disks.list().first());
+    best.map(|disk| disk.available_space())
+}
+
+/// Render the capacity figures. Split from the probes so the wording and number
+/// formatting are unit-testable with fixed bytes.
+fn format_machine_resources(
+    cores: usize,
+    total_memory: u64,
+    free_memory: u64,
+    disk_free: Option<u64>,
+) -> String {
+    let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mut line = format!(
+        "Machine (session-start snapshot): {cores} CPU core(s), {:.1} GB RAM ({:.1} GB free)",
+        gib(total_memory),
+        gib(free_memory),
+    );
+    if let Some(disk_free) = disk_free {
+        line.push_str(&format!(", {:.1} GB disk free", gib(disk_free)));
+    }
+    line.push_str(". Size commands for this host: avoid whole-workspace builds/tests or high \
+parallelism when RAM or cores are limited; narrow the scope or lower the job count instead.");
+    line
+}
+
 /// What the commands this agent runs may do, said once at session start.
 ///
 /// The model could not tell. Started from an administrator terminal it still
@@ -396,6 +487,21 @@ mod tests {
                 .output()
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn machine_resources_render_cores_memory_and_optional_disk() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let with_disk = format_machine_resources(4, 8 * gib, 6 * gib, Some(42 * gib));
+        assert!(with_disk.contains("4 CPU core(s)"), "{with_disk}");
+        assert!(with_disk.contains("8.0 GB RAM (6.0 GB free)"), "{with_disk}");
+        assert!(with_disk.contains("42.0 GB disk free"), "{with_disk}");
+        assert!(with_disk.contains("avoid whole-workspace builds"), "{with_disk}");
+
+        // No disk figure (sandbox without a reported mount) still names CPU + RAM.
+        let no_disk = format_machine_resources(2, 2 * gib, 1 * gib, None);
+        assert!(no_disk.contains("2 CPU core(s)"), "{no_disk}");
+        assert!(!no_disk.contains("disk free"), "{no_disk}");
     }
 
     #[test]
