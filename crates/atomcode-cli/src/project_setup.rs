@@ -8,7 +8,7 @@ use atomcode_capabilities::mcp::{McpConfigSource, McpStorage, McpTransportConfig
 use atomcode_capabilities::setup::recommendations::{
     recommendations_for, Capability, Recommendation, CONTEXT7_URL,
 };
-use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock::SetupLock, scan};
+use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock, scan};
 use atomcode_capabilities::ProductDirs;
 use atomcode_tui::setup::{CapabilityEntry, CapabilityPlan, CapabilityReport};
 use serde::{Deserialize, Serialize};
@@ -79,14 +79,7 @@ impl CapabilityHint {
 }
 
 fn remember(project_dir: &Path, recommendations: &[Recommendation]) -> Result<()> {
-    // The lock and notices land in this dir (now `<project>/.atomcode/local`), so a
-    // wildcard .gitignore must exist BEFORE either reaches the disk — or the
-    // machine-local state could be committed in a project whose root `.gitignore`
-    // never got the repo-root marker. "Couldn't protect" surfaces rather than
-    // silently writing committable files (leak-prevention over write-at-all-costs).
-    std::fs::create_dir_all(project_dir)?;
-    atomcode_capabilities::gitignore_sentinel::ensure_gitignore_sentinel(project_dir)?;
-    let _lock = SetupLock::acquire(project_dir, false)?;
+    let _lock = lock::acquire_local(project_dir, false)?;
     let mut notices = read_notices(project_dir)?;
     for rec in recommendations {
         notices.seen.insert(rec.id.into(), rec.revision);
@@ -310,11 +303,7 @@ impl ProjectSetup {
     }
 
     pub async fn apply(&self, id: &str, token: &str) -> Result<String> {
-        let lock_dir = self.dirs.project(&self.root).join("local");
-        // Machine-local state: a wildcard .gitignore must precede the lock file.
-        std::fs::create_dir_all(&lock_dir)?;
-        atomcode_capabilities::gitignore_sentinel::ensure_gitignore_sentinel(&lock_dir)?;
-        let _lock = SetupLock::acquire(&lock_dir, false)?;
+        let _lock = lock::acquire_project_change(&self.dirs.project(&self.root), false)?;
         let (plan, action) = self.prepare(id).await?;
         if plan.token != token {
             bail!("Setup plan changed. Review the new plan before confirming.");

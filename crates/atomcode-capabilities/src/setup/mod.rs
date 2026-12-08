@@ -47,18 +47,9 @@ use crate::setup::seeds::ensure_seeds_extracted;
 pub fn run(opts: RunOptions) -> SetupResult<SetupReport> {
     let started = std::time::Instant::now();
 
-    // 1. Lock — RAII; released on function exit / panic.
-    // `local/` carries only the machine-local lock. setup-state.json and the
-    // .setup-backup dir stay in the project dir itself — their relocation is a
-    // separate, deliberate follow-up (design D2b), so they must not ride along
-    // on this variable.
+    // 1. Guard both lock locations while old and new releases share setup state.
     let state_dir = opts.dirs.project(&opts.project_root);
-    let project_dir = state_dir.join("local");
-    // Machine-local state: a wildcard .gitignore must precede the lock file, else
-    // the lock could land in a directory a project could commit. Fail-closed.
-    std::fs::create_dir_all(&project_dir)?;
-    crate::gitignore_sentinel::ensure_gitignore_sentinel(&project_dir)?;
-    let _lock = lock::SetupLock::acquire(&project_dir, opts.force).map_err(|e| match e {
+    let _lock = lock::acquire_project_change(&state_dir, opts.force).map_err(|e| match e {
         lock::LockError::Held {
             pid,
             start_time,

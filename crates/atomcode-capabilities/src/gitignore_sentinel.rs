@@ -33,10 +33,8 @@ use std::path::Path;
 /// not already have one. Existing ignore files are preserved, as is a sentinel
 /// that a competing writer just landed first.
 ///
-/// Returns an error (rather than silently skipping) when the write genuinely
-/// fails or the destination exists but is not a regular file — a machine-local
-/// caller that cannot protect itself MUST surface that rather than proceed to
-/// write content that would leak (leak-prevention wins over write-at-all-costs).
+/// Returns an error if the marker cannot be created or is not a regular file.
+/// Callers that require wildcard coverage must also verify the existing rules.
 pub fn ensure_gitignore_sentinel(dir: &Path) -> std::io::Result<()> {
     let sentinel = dir.join(".gitignore");
     match std::fs::symlink_metadata(&sentinel) {
@@ -70,6 +68,28 @@ pub fn ensure_gitignore_sentinel(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Require an effective wildcard rule before creating setup's local files.
+/// Preserve custom ignore files and let the caller report insufficient coverage.
+#[cfg(feature = "setup")]
+pub(crate) fn require_wildcard(dir: &Path) -> std::io::Result<()> {
+    ensure_gitignore_sentinel(dir)?;
+    let path = dir.join(".gitignore");
+    let rules = std::fs::read_to_string(&path)?;
+    let wildcard = rules
+        .lines()
+        .rev()
+        .map(|line| line.trim_end_matches(' '))
+        .find(|line| *line == "*" || line.starts_with('!'))
+        == Some("*");
+    if !wildcard {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} needs a wildcard ignore rule (*) without later exceptions to protect setup state", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,12 +121,17 @@ mod tests {
     #[test]
     fn a_non_regular_gitignore_is_refused() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".gitignore")).unwrap();
+        assert!(ensure_gitignore_sentinel(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_gitignore_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real");
         std::fs::write(&target, "x").unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dir.path().join(".gitignore")).unwrap();
-        #[cfg(not(unix))]
-        std::fs::hard_link(&target, dir.path().join(".gitignore")).unwrap();
         assert!(ensure_gitignore_sentinel(dir.path()).is_err());
     }
 

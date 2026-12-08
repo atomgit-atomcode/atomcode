@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 
 use atomcode::project_setup::ProjectSetup;
+use atomcode_capabilities::setup::lock::{acquire_project_change, LockError, SetupLock};
 use atomcode_capabilities::ProductDirs;
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -74,4 +75,64 @@ fn setup_machine_local_state_never_reaches_git_status() {
         !porcelain.lines().any(|l| l.contains(product_name)),
         "the product dir itself leaked into git status:\n{porcelain}"
     );
+}
+
+#[test]
+fn notices_refuse_unprotected_local_rules_without_changing_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+    let setup = ProjectSetup {
+        root: tmp.path().into(),
+        dirs: ProductDirs::new(user.path(), ".test-product"),
+        config_path: user.path().join("config.toml"),
+    };
+    let local = setup.dirs.project(&setup.root).join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    for rules in ["/keep-me\n", "*\n!capability-notices.json\n"] {
+        let ignore = local.join(".gitignore");
+        std::fs::write(&ignore, rules).unwrap();
+        let error = setup.dismiss().unwrap_err();
+        assert!(error.to_string().contains("wildcard"), "{error}");
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), rules);
+        assert!(!local.join("capability-notices.json").exists());
+        assert!(!local.join(".setup.lock").exists());
+    }
+}
+
+#[test]
+fn shared_setup_writes_hold_both_ignored_lock_locations() {
+    let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "--quiet"]);
+    let project_dir = tmp.path().join(".test-product");
+    let local = project_dir.join("local");
+
+    let legacy = SetupLock::acquire(&project_dir, false).unwrap();
+    assert!(matches!(
+        acquire_project_change(&project_dir, false),
+        Err(LockError::Held { .. })
+    ));
+    drop(legacy);
+    let merged_release = SetupLock::acquire(&local, false).unwrap();
+    assert!(matches!(
+        acquire_project_change(&project_dir, false),
+        Err(LockError::Held { .. })
+    ));
+    drop(merged_release);
+
+    let shared = acquire_project_change(&project_dir, false).unwrap();
+    for dir in [&project_dir, &local] {
+        assert!(dir.join(".setup.lock").is_file());
+        assert!(matches!(
+            SetupLock::acquire(dir, false),
+            Err(LockError::Held { .. })
+        ));
+    }
+    assert!(git(
+        tmp.path(),
+        &["status", "--porcelain", "--untracked-files=all"]
+    )
+    .is_empty());
+    drop(shared);
+    assert!(acquire_project_change(&project_dir, false).is_ok());
 }
