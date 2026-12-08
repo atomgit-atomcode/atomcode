@@ -791,14 +791,14 @@ pub struct CodingParts {
 /// What a project brought that will not run until the person authorizes it.
 /// Said rather than left out: a guard hook that silently stopped guarding
 /// looks exactly like one that passed.
-fn project_code_warning(hooks: usize, skills: usize) -> Option<String> {
+fn project_code_warning(hooks: usize, skills_with_shell: usize) -> Option<String> {
     let mut what = Vec::new();
     if hooks > 0 {
         what.push(format!("{hooks} hook(s) in .hooks.json"));
     }
-    if skills > 0 {
+    if skills_with_shell > 0 {
         what.push(format!(
-            "the shell snippets and tool grants of {skills} project skill(s)"
+            "the shell snippets of {skills_with_shell} project skill(s) or command(s)"
         ));
     }
     (!what.is_empty()).then(|| {
@@ -1121,9 +1121,15 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // leading system message by SkillCatalogHook below (without it the model never
     // learns which skills exist — only the use_skill/list_skills tools were mounted).
     startup_warnings.extend(skills.take_new_warnings());
+    // Without tool grants, a skill's tool calls follow the usual approval flow.
+    // Reserve startup warnings for hooks and snippets that actually stop running.
     startup_warnings.extend(project_code_warning(
         cc_hooks.withheld_project_hooks(),
-        skills.withheld().len(),
+        skills
+            .withheld()
+            .iter()
+            .filter(|skill| !skill.shell_snippets().is_empty())
+            .count(),
     ));
     let skill_catalog = skills.render_catalog_prioritizing(&instruction_text);
     let skill_registry = opts.tools.then(|| crate::host_rows::LoadedSkills {
@@ -3891,6 +3897,54 @@ mod tests {
         );
         // One instance serves both seams: the `cc-hooks-host` row mounts it as a
         // lifecycle hook and as tool middleware.
+    }
+
+    #[tokio::test]
+    async fn prepare_warns_for_withheld_skill_shell_but_not_tool_grants_or_examples() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = CodingAgentConfig::new(
+            "k",
+            "http://localhost",
+            "m",
+            project.path(),
+            atomcode_capabilities::ProductDirs::new(home.path().to_path_buf(), ".test-product"),
+        );
+        let skills = project.path().join(".agents/skills");
+        let write_skill = |name: &str, frontmatter: &str, body: &str| {
+            let dir = skills.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Test skill\n{frontmatter}---\n{body}\n"),
+            )
+            .unwrap();
+        };
+        let prepare_skills = || {
+            prepare(
+                &cfg,
+                PrepareOptions {
+                    skill_dirs: Some(vec![skills.clone()]),
+                    ..io_free_opts()
+                },
+            )
+        };
+        write_skill("examples", "", "Use `//!` or `#!`.");
+        write_skill("grants", "allowed-tools: Read\n", "Read the file.");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(!warnings.contains("[trust]"), "{warnings}");
+        let withheld = parts.skill_registry().unwrap().registry.withheld();
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(withheld[0].name, "grants");
+
+        write_skill("dynamic", "", "Output: !`echo actual`");
+        let mut parts = prepare_skills().await.unwrap();
+        let warnings = parts.take_startup_warnings().join("\n");
+        assert!(
+            warnings.contains("shell snippets of 1 project skill"),
+            "{warnings}"
+        );
     }
 
     /// A canned provider that reports usage then ends — enough for a telemetry

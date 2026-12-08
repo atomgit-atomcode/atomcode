@@ -75,6 +75,9 @@ atomcode trust --revoke   # take it back
 - The same command covers project skills and commands (`.claude/`, `.agents/`,
   `.atomcode/`): until authorized, their `` !`command` `` snippets are left as text
   and their `allowed-tools` grant nothing. They can still be read and used.
+  Command syntax written inside a Markdown code example stays literal.
+  A session warns when it skips shell snippets. Skills that only request tool
+  grants use normal tool approval and can be reviewed with `atomcode trust`.
 - A `deny` rule for the shell also holds a skill's snippets, authorized or not.
 
 Each entry:
