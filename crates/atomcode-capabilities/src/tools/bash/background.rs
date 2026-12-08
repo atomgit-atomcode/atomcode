@@ -1628,10 +1628,27 @@ mod tests {
         let id = start(&extra(), "more", &ctx(Path::new(".")))
             .await
             .expect("an ended killed job gives up its slot");
-        let jobs = store().lock().unwrap();
-        assert!(!jobs.contains_key(&ids[0]));
-        assert!(ids[1..].iter().all(|id| jobs.contains_key(id)));
-        assert!(jobs.contains_key(&id));
+        {
+            let jobs = store().lock().unwrap();
+            assert!(!jobs.contains_key(&ids[0]));
+            assert!(ids[1..].iter().all(|id| jobs.contains_key(id)));
+            assert!(jobs.contains_key(&id));
+        }
+        // Cleanup — STORE is process-global and shared by every test in this
+        // binary. The slots this test occupies must be given back, or every
+        // later `start()` in another test fails with "too many background
+        // jobs". kill flips each to Killed; drain's terminal poll reaps it.
+        for leftover in ids[1..].iter().chain(std::iter::once(&id)) {
+            kill(leftover).unwrap();
+            drain(leftover).await;
+        }
+        let store = store().lock().unwrap();
+        for gone in ids.iter().chain(std::iter::once(&id)) {
+            assert!(
+                !store.contains_key(gone),
+                "this test leaked job {gone} into the process-global store"
+            );
+        }
     }
 
     struct PollProcess {
