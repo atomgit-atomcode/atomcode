@@ -748,6 +748,161 @@ pub fn run(
     })
 }
 
+/// Why a background refresh did not ask for the model list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshSkip {
+    /// The configuration holds no CodingPlan models: there is nothing to keep
+    /// current, and installing a list nobody set up is `/login`'s job.
+    NotSetUp,
+    NotSignedIn,
+    /// The account holds no plan in force (never claimed, or expired).
+    NoActivePlan,
+    /// The plan's name maps to no tier models-v3 takes.
+    UnknownPlan,
+}
+
+/// What [`refresh_models`] came to.
+#[derive(Debug)]
+pub enum RefreshOutcome {
+    /// `config` is untouched.
+    Skipped(RefreshSkip),
+    /// A request failed; `config` is untouched.
+    Failed { error: String, auth_expired: bool },
+    /// The list was installed into `config` under
+    /// [`DefaultModelPolicy::PreservePrevious`]; persist it with
+    /// [`merge_successful_config`] under the same policy.
+    Refreshed(SetupReport),
+}
+
+/// Bring the CodingPlan model list in `config` up to date with the plan the
+/// account already holds.
+///
+/// The background counterpart of [`run`]: never signs in and never claims —
+/// a refresh must not acquire a plan on the person's behalf. The tier comes
+/// from status-v2, so models-v3 is asked about the plan actually held, and the
+/// person's model is kept while it is still served.
+pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> RefreshOutcome {
+    if codingplan_model_names(config, &[]).is_empty() {
+        return RefreshOutcome::Skipped(RefreshSkip::NotSetUp);
+    }
+    if !auth::is_logged_in(user_dir) {
+        return RefreshOutcome::Skipped(RefreshSkip::NotSignedIn);
+    }
+    let failed = |what: &str, e: anyhow::Error| RefreshOutcome::Failed {
+        auth_expired: is_auth_expired(&e),
+        error: format!("{what}: {e:#}"),
+    };
+    let client = match Client::from_stored_auth(user_dir) {
+        Ok(c) => c,
+        Err(e) => return failed("build client", e),
+    };
+    let status = match client.status_v2() {
+        Ok(s) => s,
+        Err(e) => return failed("status-v2", e),
+    };
+    let plan_type = match plan_in_force(&status) {
+        Ok(tier) => tier,
+        Err(skip) => return RefreshOutcome::Skipped(skip),
+    };
+    let all_models = match client.list_models_v3(plan_type) {
+        Ok(v) => v,
+        Err(e) => return failed("list models-v3", e),
+    };
+    refreshed(
+        config,
+        status,
+        all_models,
+        plan_type,
+        signed_in_as(user_dir),
+    )
+}
+
+/// The tier a refresh asks models-v3 about: the plan in force, or why there
+/// is none to ask about.
+fn plan_in_force(status: &StatusResponse) -> std::result::Result<PlanType, RefreshSkip> {
+    let plan = status
+        .codingplan_free
+        .as_ref()
+        .ok_or(RefreshSkip::NoActivePlan)?;
+    PlanType::from_plan_name(&plan.plan_name).ok_or(RefreshSkip::UnknownPlan)
+}
+
+fn signed_in_as(user_dir: &std::path::Path) -> String {
+    auth::get_stored_auth(user_dir)
+        .map(|info| info.user.username)
+        .unwrap_or_default()
+}
+
+/// Install a fetched list as a refresh — [`refresh_models`] without the network.
+fn refreshed(
+    config: &mut Config,
+    status: StatusResponse,
+    all_models: Vec<ModelEntry>,
+    plan_type: PlanType,
+    username: String,
+) -> RefreshOutcome {
+    let mut prepared = config.clone();
+    let models = register_models(
+        &mut prepared,
+        all_models,
+        plan_type,
+        DefaultModelPolicy::PreservePrevious,
+    );
+    if let StepResult::Err(error) = models {
+        return RefreshOutcome::Failed {
+            error,
+            auth_expired: false,
+        };
+    }
+    *config = prepared;
+    RefreshOutcome::Refreshed(SetupReport {
+        login: StepResult::Skipped(format!("already logged in as {username}")),
+        claim: StepResult::Skipped(format!("plan in force ({})", plan_type.as_str())),
+        claim_attempts: Vec::new(),
+        models,
+        status: StepResult::Ok(status),
+        auth_expired: false,
+    })
+}
+
+/// The CodingPlan models a configuration offers, by display name. `also`
+/// names provider keys to count as CodingPlan even when their name does not
+/// say so (a server-sent `provider_account`).
+fn codingplan_model_names(config: &Config, also: &[String]) -> std::collections::BTreeSet<String> {
+    config
+        .logical_models()
+        .into_iter()
+        .filter(|(key, _)| is_codingplan_provider_name(key) || also.contains(key))
+        .map(|(_, model)| model.model)
+        .collect()
+}
+
+/// Which CodingPlan models a refresh added and took away, by display name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogChange {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl CatalogChange {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// What `report` changes about the CodingPlan models `before` offered.
+pub fn catalog_change(before: &Config, report: &SetupReport) -> CatalogChange {
+    let StepResult::Ok(models) = &report.models else {
+        return CatalogChange::default();
+    };
+    let was = codingplan_model_names(before, &models.provider_names);
+    let now: std::collections::BTreeSet<String> = models.display_names.iter().cloned().collect();
+    CatalogChange {
+        added: now.difference(&was).cloned().collect(),
+        removed: was.difference(&now).cloned().collect(),
+    }
+}
+
 /// Sentinel reason used when downstream steps are skipped because an
 /// earlier required step failed (login / claim / models). `format()`
 /// recognises this exact string and renders nothing — the upstream
@@ -947,12 +1102,24 @@ fn step_models_and_register(
             );
         }
     };
+    (
+        register_models(config, all_models, plan_type, default_policy),
+        false,
+    )
+}
+
+/// Install a fetched models-v3 list into `config` as CodingPlan providers.
+/// No network: [`step_models_and_register`] and [`refresh_models`] fetch, this
+/// decides what the list means for the configuration.
+fn register_models(
+    config: &mut Config,
+    all_models: Vec<ModelEntry>,
+    plan_type: PlanType,
+    default_policy: DefaultModelPolicy,
+) -> StepResult<ModelsInfo> {
     if all_models.is_empty() {
-        return (
-            StepResult::Err(
-                "server returned an empty model list — cannot set up any provider".into(),
-            ),
-            false,
+        return StepResult::Err(
+            "server returned an empty model list — cannot set up any provider".into(),
         );
     }
 
@@ -963,14 +1130,11 @@ fn step_models_and_register(
     // first request.
     let available: Vec<&ModelEntry> = all_models.iter().filter(|m| m.plan_available).collect();
     if available.is_empty() {
-        return (
-            StepResult::Err(format!(
-                "no models available on plan {} — server returned {} locked entries",
-                plan_type.as_str(),
-                all_models.len()
-            )),
-            false,
-        );
+        return StepResult::Err(format!(
+            "no models available on plan {} — server returned {} locked entries",
+            plan_type.as_str(),
+            all_models.len()
+        ));
     }
 
     // Use the canonical active selection (default_model → default_provider) so a
@@ -1092,16 +1256,13 @@ fn step_models_and_register(
         }
     };
 
-    (
-        StepResult::Ok(ModelsInfo {
-            display_names: names,
-            provider_names,
-            default_provider,
-            vision_preprocessor,
-            all_models,
-        }),
-        false,
-    )
+    StepResult::Ok(ModelsInfo {
+        display_names: names,
+        provider_names,
+        default_provider,
+        vision_preprocessor,
+        all_models,
+    })
 }
 
 /// A selection the user configured themselves (legacy `[providers.*]` OR new-schema
@@ -3135,6 +3296,141 @@ mod tests {
             "refresh should keep the selected model even if provider keys are rebuilt"
         );
         assert_eq!(report.default_provider, pxn("selected-model"));
+    }
+
+    fn status_with_plan(plan_name: Option<&str>) -> StatusResponse {
+        serde_json::from_value(match plan_name {
+            Some(name) => serde_json::json!({ "codingplan_free": { "plan_name": name } }),
+            None => serde_json::json!({ "codingplan_free": null }),
+        })
+        .unwrap()
+    }
+
+    /// A configuration already set up with `models`, on `selected`.
+    fn set_up_on(models: &[&str], selected: &str) -> Config {
+        let mut config = blank_config();
+        let listed = models.iter().map(|m| entry(m)).collect();
+        assert!(register_models(
+            &mut config,
+            listed,
+            PlanType::Pro,
+            DefaultModelPolicy::AdoptServerDefault,
+        )
+        .is_ok_or_skipped());
+        config.default_provider = pxn(selected);
+        config
+    }
+
+    /// Refresh `on_disk` against `served` the way the background refresh
+    /// does, and return what it reported and the configuration it saved.
+    fn refresh_against(on_disk: &Config, served: &[&str]) -> (CatalogChange, Config) {
+        let mut prepared = on_disk.clone();
+        let RefreshOutcome::Refreshed(report) = refreshed(
+            &mut prepared,
+            status_with_plan(Some("CodingPlan Pro")),
+            served.iter().map(|m| entry(m)).collect(),
+            PlanType::Pro,
+            "theo".into(),
+        ) else {
+            panic!("a served list must refresh");
+        };
+        assert!(report.should_persist_config());
+        let change = catalog_change(on_disk, &report);
+        let mut saved = on_disk.clone();
+        merge_successful_config(
+            &mut saved,
+            &prepared,
+            &report,
+            DefaultModelPolicy::PreservePrevious,
+        )
+        .unwrap();
+        (change, saved)
+    }
+
+    #[test]
+    fn a_refresh_asks_about_the_plan_in_force_and_skips_without_one() {
+        assert_eq!(
+            plan_in_force(&status_with_plan(None)),
+            Err(RefreshSkip::NoActivePlan)
+        );
+        assert_eq!(
+            plan_in_force(&status_with_plan(Some("CodingPlan Free"))),
+            Err(RefreshSkip::UnknownPlan)
+        );
+        assert_eq!(
+            plan_in_force(&status_with_plan(Some("CodingPlan Lite"))),
+            Ok(PlanType::Lite)
+        );
+    }
+
+    #[test]
+    fn a_refresh_leaves_a_configuration_without_codingplan_alone() {
+        // Answered before any request: no sign-in, no network, no write.
+        let home = tempfile::tempdir().unwrap();
+        let mut config = blank_config();
+        assert!(matches!(
+            refresh_models(&mut config, home.path()),
+            RefreshOutcome::Skipped(RefreshSkip::NotSetUp)
+        ));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_chosen_model_and_reports_what_was_added() {
+        let on_disk = set_up_on(&["glm-5", "kimi-k2"], "kimi-k2");
+        let (change, saved) = refresh_against(&on_disk, &["glm-5", "qwen-4", "kimi-k2"]);
+        assert_eq!(
+            change,
+            CatalogChange {
+                added: vec!["qwen-4".into()],
+                removed: vec![],
+            }
+        );
+        assert_eq!(
+            saved.effective_model_selection(),
+            Some(pxn("kimi-k2")),
+            "a background refresh never moves a person off a model still served"
+        );
+    }
+
+    #[test]
+    fn a_refresh_falls_back_to_the_server_default_only_when_the_model_is_gone() {
+        let on_disk = set_up_on(&["glm-5", "kimi-k2"], "kimi-k2");
+        let (change, saved) = refresh_against(&on_disk, &["qwen-4", "glm-5"]);
+        assert_eq!(
+            change,
+            CatalogChange {
+                added: vec!["qwen-4".into()],
+                removed: vec!["kimi-k2".into()],
+            }
+        );
+        assert_eq!(saved.effective_model_selection(), Some(pxn("qwen-4")));
+    }
+
+    #[test]
+    fn an_unchanged_list_reports_no_change() {
+        let on_disk = set_up_on(&["glm-5", "kimi-k2"], "glm-5");
+        let (change, saved) = refresh_against(&on_disk, &["glm-5", "kimi-k2"]);
+        assert!(change.is_empty());
+        assert_eq!(saved.effective_model_selection(), Some(pxn("glm-5")));
+    }
+
+    #[test]
+    fn a_refresh_with_nothing_available_leaves_the_configuration_alone() {
+        let mut config = set_up_on(&["glm-5"], "glm-5");
+        let before = format!("{config:?}");
+        let mut locked = entry("glm-5");
+        locked.plan_available = false;
+        assert!(matches!(
+            refreshed(
+                &mut config,
+                status_with_plan(Some("CodingPlan Pro")),
+                vec![locked],
+                PlanType::Pro,
+                String::new(),
+            ),
+            RefreshOutcome::Failed { .. }
+        ));
+        assert_eq!(format!("{config:?}"), before);
     }
 
     #[test]

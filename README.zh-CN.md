@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.2.10-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows-lightgrey" alt="platform">
@@ -378,7 +378,13 @@ atomcode -p "简要说明这个仓库的 agent loop"
 
 # 从文件读取 prompt
 atomcode --prompt-file task.md
+
+# 为 -p 或 --prompt-file 附加图片
+atomcode -p "比较这两张截图" --image before.png --image after.png
 ```
+
+支持 PNG、JPEG、GIF 和 WebP，每张图片最多 20 MiB。
+相对路径以启动 AtomCode 时所在的目录为基准。
 
 在 headless 模式下，需要确认的 `bash` 会自动批准并写到 stderr；其他需要确认的工具会被拒绝。
 
@@ -561,6 +567,8 @@ WebUI 历史在滚动接近顶部或底部时自动补载，不再显示前后�
 
 > **AtomGit Issue**：`/issue` 已移除。执行 `/login` 后，直接用自然语言提出需求即可，例如“为这个 Bug 创建一个 AtomGit Issue”，AtomCode 会调用内置的 `atomgit_issue` 工具。读取 Issue 可直接执行；创建 Issue，以及新增、编辑或删除评论仍需权限确认。
 >
+包含 DSH 支持的构建可以在 WebUI 或命令行选择插件。[查看安装、授信和使用步骤](site/docs/zh/plugins.html#dsh-plugins)。
+
 > **插件命令**：除了上面的内置命令，插件还能注册自己的斜杠命令。例如安装官方频道插件后即可使用 `/wechat`（显示 AtomCode 微信用户群二维码）：
 >
 > ```text
@@ -757,30 +765,7 @@ cargo install --path crates/atomcode-cli
 
 ### 如何贡献
 
-1. 在 AtomGit 上 **Fork** 仓库
-2. 克隆你的 fork：
-   ```bash
-   git clone https://atomgit.com/<你的用户名>/atomcode.git
-   cd atomcode
-   ```
-3. 创建分支：
-   ```bash
-   git checkout -b feat/your-feature
-   # 或
-   git checkout -b fix/your-bugfix
-   ```
-4. 修改代码，确保能编译、测试通过：
-   ```bash
-   cargo fmt --all -- --check
-   bash gates/compile.sh
-   cargo nextest run -p atomcode-capabilities # 替换为受影响的 crate
-   cargo clippy
-   ```
-5. 清晰地写 commit：
-   ```bash
-   git commit -m "feat: add xxx support"
-   ```
-6. **Push** 并向 `main` 分支提交 **Pull Request**
+请参阅[贡献指南](CONTRIBUTING.md)完成分支准备和验证。请从上游最新的 `release/vX.X.X` 分支创建工作分支，并向同一个 release 分支提交 PR。
 
 ### 分支命名
 

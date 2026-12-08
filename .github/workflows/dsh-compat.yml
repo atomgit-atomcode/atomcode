@@ -1,0 +1,218 @@
+name: DSH plugin compatibility
+
+on:
+  schedule:
+    - cron: '27 4 * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      pinned_only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ${{ fromJSON(inputs.pinned_only && '["pinned"]' || '["pinned","latest","preview"]') }}
+    env:
+      DSH_PIN: 39163dd30f703a79079e2d2446545cff3c453738
+      DSH_CHANNEL: ${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: deepseek-ai/deepseek-harness
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - name: Resolve and record the upstream source
+        id: resolve-source
+        run: |
+          node --test integrations/dsh/select-compat-source.test.mjs
+          node integrations/dsh/select-compat-source.mjs upstream "$DSH_CHANNEL" "$DSH_PIN" > "$RUNNER_TEMP/dsh-source.json"
+          cat "$RUNNER_TEMP/dsh-source.json"
+      - name: Capture upgrade notes
+        run: |
+          node integrations/dsh/upgrade-guides.mjs upstream "$DSH_PIN" HEAD > "$RUNNER_TEMP/upgrade-guide.json"
+          git -C upstream diff "$DSH_PIN" HEAD -- docs/upgrade-guide > "$RUNNER_TEMP/upgrade-guide.patch"
+      - name: Retain the selected source and upgrade guides
+        if: ${{ !cancelled() && steps.resolve-source.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-upgrade-guide-${{ matrix.channel }}
+          path: |
+            ${{ runner.temp }}/dsh-source.json
+            ${{ runner.temp }}/upgrade-guide.patch
+            ${{ runner.temp }}/upgrade-guide.json
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: upstream/package.json
+      - name: Install the selected source dependencies
+        working-directory: upstream
+        run: pnpm install --frozen-lockfile
+      - name: Install the published third-party fixtures
+        run: |
+          mkdir "$RUNNER_TEMP/dsh-profile"
+          cd "$RUNNER_TEMP/dsh-profile"
+          echo '{"private":true}' > package.json
+          echo 'autoInstallPeers: false' > pnpm-workspace.yaml
+          pnpm add --ignore-scripts --save-exact dsh-integrations-plugin@0.3.1 dsh-devkit-plugin@0.3.0
+      - name: Run bridge assertions against this source and build its sidecar
+        env:
+          DSH_INSTALLED_PROFILE: ${{ runner.temp }}/dsh-profile
+        run: |
+          node --test integrations/dsh/sidecar/rpc.test.mjs
+          mkdir -p upstream/tmp/atomcode-spike/sidecar
+          cp integrations/dsh-spike/*.ts upstream/tmp/atomcode-spike/
+          cp integrations/dsh/sidecar/*.mjs upstream/tmp/atomcode-spike/sidecar/
+          cd upstream
+          node node_modules/vitest/vitest.mjs run --config tmp/atomcode-spike/vitest.config.ts
+          for mode in production manager approval-test instructions-test-plugin drive-test-plugin; do
+            node node_modules/vite/bin/vite.js build --config tmp/atomcode-spike/vite.sidecar.config.ts --mode "$mode"
+          done
+      - name: Build and exercise the DSH browser runtime
+        env:
+          DSH_SRC: ${{ github.workspace }}/upstream
+          DSH_BROWSER_DIST: ${{ github.workspace }}/upstream/tmp/atomcode-spike/dist/browser
+          DSH_INSTALLED_PROFILE: ${{ runner.temp }}/dsh-profile
+        run: |
+          node integrations/dsh/browser/build.mjs "$DSH_SRC" "$DSH_BROWSER_DIST"
+          npm ci --prefix webui
+          npx --prefix webui playwright install --with-deps chromium
+          node webui/scripts/dsh-card-e2e.mjs
+      - name: Install the certified prompt plugin fixture
+        run: npm install --ignore-scripts --prefix "$RUNNER_TEMP/dsh-time-context" @deepseek-ai/dsh-time-context@0.2.2-rc.3
+      - name: Verify prompt listener classification and sidecar permissions
+        run: |
+          prefix="$RUNNER_TEMP/dsh-time-context"
+          entry="upstream/tmp/atomcode-spike/dist/lib/main.mjs"
+          node integrations/dsh/verify-step-injector.mjs "$prefix"
+          node integrations/dsh/verify-pre-step.mjs "$entry" "$prefix"
+          node integrations/dsh/verify-pre-step.mjs "$entry" "$prefix" --permission
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - name: Exercise the sidecar from CodingRuntime
+        env:
+          DSH_P0_DIST: ${{ github.workspace }}/upstream/tmp/atomcode-spike/dist
+          DSH_APPROVAL_DIST: ${{ github.workspace }}/upstream/tmp/atomcode-spike/dist-approval
+          DSH_TIME_CONTEXT_PREFIX: ${{ runner.temp }}/dsh-time-context
+        run: cargo nextest run -p atomcode-coding --test runtime_criteria --run-ignored all --no-fail-fast -E 'test(dsh_)'
+      - name: Run the upstream storage contract against the native Rust backend
+        env:
+          DSH_SOURCE: ${{ github.workspace }}/upstream
+        run: cargo nextest run --locked -p atomcode-capabilities --features dsh,plugin --test dsh_storage_contract --run-ignored only --no-tests fail
+      - name: Package the pinned runtime for the final browser test
+        if: matrix.channel == 'pinned'
+        run: |
+          python3 integrations/dsh/package-runtime.py upstream "$DSH_PIN" "$RUNNER_TEMP/dsh-distribution"
+          cd "$RUNNER_TEMP/dsh-distribution"
+          sha256sum --check dsh-runtime.tar.gz.sha256
+          mkdir "$RUNNER_TEMP/dsh-unpacked"
+          tar -xzf dsh-runtime.tar.gz -C "$RUNNER_TEMP/dsh-unpacked"
+      - name: Verify real headless, ACP, TUI and browser sessions
+        env:
+          DSH_P0_DIST: ${{ github.workspace }}/upstream/tmp/atomcode-spike/dist
+          DSH_INSTALLED_PROFILE: ${{ runner.temp }}/dsh-profile
+          DSH_TEST_NODE_PERMISSION: '1'
+        run: |
+          npm run build --prefix webui
+          cargo build --locked -p atomcode --bin atomcode
+          if [[ "$DSH_CHANNEL" == pinned ]]; then
+            export DSH_P0_DIST="$RUNNER_TEMP/dsh-unpacked"
+            version="v$(target/debug/atomcode --version | awk '{print $2}')"
+            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$version" ]]; then
+              echo "Tag $GITHUB_REF_NAME differs from the runtime download version $version" >&2
+              exit 1
+            fi
+            python3 integrations/dsh/package-runtime.py --from-archive "$RUNNER_TEMP/dsh-distribution/dsh-runtime.tar.gz" "$RUNNER_TEMP/dist/$version"
+            export DSH_RUNTIME_ARCHIVE="$RUNNER_TEMP/dist/$version/dsh-runtime.tar.gz"
+            python3 integrations/dsh/verify-first-use.py
+            cargo build --locked -p atomcode-daemon --bin atomcode-daemon
+            DSH_DAEMON_BIN="$GITHUB_WORKSPACE/target/debug/atomcode-daemon" node webui/scripts/dsh-management-e2e.mjs
+          fi
+          export ATOMCODE_BIN="$GITHUB_WORKSPACE/target/debug/atomcode"
+          bash integrations/dsh/verify-install.sh
+          python3 integrations/dsh/verify-tui.py
+          node integrations/dsh/verify-drivers.mjs
+          ATOMCODE_DSH_NODE_PERMISSION=1 node integrations/dsh/verify-drivers.mjs
+          (cd upstream && node node_modules/vitest/vitest.mjs run --config tmp/atomcode-spike/vitest.config.ts tmp/atomcode-spike/p2-factory-acp.spec.ts)
+          python3 integrations/dsh/verify-web-command.py
+      - uses: actions/upload-artifact@v4
+        if: matrix.channel == 'pinned'
+        with:
+          name: dsh-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/dsh-distribution/
+          if-no-files-found: error
+
+  session-downgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - version: 15
+            ref: 46095d285bcc8194e113e413ec182b6feb9ac639
+          - version: 16
+            ref: ac04d525466114df888aff879d1a1a9d19860bcb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: reader-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - name: Build the legacy reader with its own workspace and lockfile
+        run: |
+          mkdir -p reader-source/crates/atomcode-capabilities/examples
+          cp integrations/dsh-spike/session-reader.rs reader-source/crates/atomcode-capabilities/examples/verify_session_reader.rs
+          cargo build --locked --manifest-path reader-source/Cargo.toml --target-dir "$RUNNER_TEMP/reader-target" -p atomcode-capabilities --features session --example verify_session_reader
+      - name: Resume current sessions with the legacy reader
+        run: |
+          env "DSH_V${{ matrix.version }}_READER=$RUNNER_TEMP/reader-target/debug/examples/verify_session_reader" \
+            cargo nextest run --locked -p atomcode-capabilities --features session --lib --run-ignored only --no-tests fail -E 'test(v${{ matrix.version }}_reader_resumes_plain_history_and_refuses_extension_sessions)'
+
+  windows-sidecar:
+    needs: compatibility
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: dsh-runtime-${{ github.sha }}
+          path: ${{ runner.temp }}/dsh-distribution
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - name: Verify the Windows release archive, drivers and shell cancellation
+        shell: pwsh
+        env:
+          DSH_RUNTIME_ARCHIVE: ${{ runner.temp }}/dsh-distribution/dsh-runtime.tar.gz
+          ATOMCODE_BIN: ${{ github.workspace }}/target/debug/atomcode.exe
+        run: |
+          cargo build --locked -p atomcode --bin atomcode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:DSH_TEST_PNPM_PREFIX = Join-Path $env:RUNNER_TEMP 'dsh pnpm'
+          npm install --prefix "$env:DSH_TEST_PNPM_PREFIX" --no-audit --no-fund pnpm@11.28.5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node integrations/dsh/verify-release.mjs

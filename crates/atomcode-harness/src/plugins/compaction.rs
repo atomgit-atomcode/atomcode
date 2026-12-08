@@ -488,8 +488,8 @@ pub async fn attempt_with_sent_prompt(
             diagnostic,
         };
     }
-    let before = wire_bytes(&crate::session::derive_messages(&events));
-    let after = wire_bytes(&crate::session::derive_messages(&with_decision(
+    let before = context_size(&crate::session::derive_messages(&events));
+    let after = context_size(&crate::session::derive_messages(&with_decision(
         &events, &decision,
     )));
     if after < before {
@@ -577,20 +577,6 @@ fn with_decision(events: &[LoggedEvent], decision: &CompactionDecision) -> Vec<L
     out
 }
 
-/// The kernel's size proxy: the bytes that ride the wire for each message.
-/// Tool-call arguments count, or dropping a call-heavy message would not
-/// register as a reduction.
-fn wire_bytes(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            m.text.len()
-                + m.reasoning.as_ref().map_or(0, String::len)
-                + m.tool_calls
-                    .iter()
-                    .map(|c| c.id.len() + c.name.len() + c.arguments.len())
-                    .sum::<usize>()
-                + m.tool_call_id.as_ref().map_or(0, String::len)
-        })
-        .sum()
+fn context_size(messages: &[Message]) -> usize {
+    messages.iter().map(Message::compaction_size).sum()
 }

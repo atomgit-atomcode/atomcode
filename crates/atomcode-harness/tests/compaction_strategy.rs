@@ -864,6 +864,47 @@ async fn a_nonshrinking_proposal_is_distinct_from_nothing_to_compact() {
     assert!(result.diagnostic.is_none());
 }
 
+#[tokio::test]
+async fn an_image_heavy_log_can_shrink_even_when_its_summary_adds_text() {
+    struct SummarizeImage;
+    #[async_trait]
+    impl CompactionStrategy for SummarizeImage {
+        async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
+            CompactionPlan {
+                drain_from: view.sacred_floor,
+                drain_to: view.messages.len() - 1,
+                summary: Some("The image shows a settings page.".into()),
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut writer = Writer::new();
+    writer.ask("keep this task");
+    let image_turn = writer.log.next_turn();
+    writer
+        .log
+        .append(SessionEvent::TurnStart { turn: image_turn });
+    writer.log.append(SessionEvent::UserMessage {
+        turn: image_turn,
+        text: String::new(),
+        images: vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        }],
+    });
+    writer.ask("continue");
+
+    let decision = decide_with_strategy(&SummarizeImage, &writer.log, &pressure(16_000, 15_000))
+        .await
+        .expect("replacing an image with a short summary relieves context pressure");
+    writer.apply(decision);
+
+    let visible = writer.seen();
+    assert!(visible.iter().all(|message| message.images.is_empty()));
+    assert!(visible.iter().any(|message| message.text == "continue"));
+}
+
 /// A team member is only ever spoken to by its lead, so its log has no request
 /// from the person. Its first delegation is its request: kept, and everything
 /// after it compacts like any other conversation — before, every compaction

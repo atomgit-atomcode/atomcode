@@ -37,6 +37,7 @@ pub mod project_setup;
 pub mod relay;
 pub mod tui_bg;
 pub mod tui_changelog;
+mod tui_codingplan_refresh;
 pub mod tui_command_meter;
 mod tui_gc;
 pub mod tui_git_auth;
@@ -65,6 +66,7 @@ pub mod uninstall;
 #[doc(hidden)]
 pub mod upgrade_progress;
 pub mod webui_relay;
+pub mod webui_service;
 
 /// ACP (Agent Client Protocol) stdio server — lets atomcode be driven by Zed /
 /// multi-agent orchestrators over stdin/stdout. Wired up by the `atomcode acp`
@@ -76,6 +78,13 @@ pub mod acp;
 /// Lives here because this binary is the host (`docs/architecture-target.md`
 /// §2.4), and a Product crate must not carry a front-end contract.
 pub mod host;
+
+/// How many Tokio worker threads this process gets, and why.
+///
+/// Split out of `main.rs` so the rule can be tested without starting a
+/// runtime (and without depending on how many AtomCode processes happen to be
+/// running on the machine running the tests).
+pub mod worker_threads;
 
 /// The line printed after the screen is gone: how to come back to a session.
 ///
@@ -309,6 +318,7 @@ pub mod tui_front {
             crate::tui_resume::row_layer(),
             crate::tui_bg::row_layer(),
             crate::tui_login::row_layer(),
+            crate::tui_codingplan_refresh::row_layer(),
             crate::tui_git_auth::row_layer(),
             // Grape consent is not deployed on the public cloud yet. Keep its
             // TUI command unmounted until the service is ready.
@@ -356,6 +366,9 @@ pub mod tui_front {
                 model_setup,
                 config_path: config_path.clone(),
                 telemetry: telemetry.clone(),
+            }),
+            Arc::new(crate::tui_codingplan_refresh::CodingPlanRefreshRow {
+                config_path: config_path.clone(),
             }),
             Arc::new(crate::tui_git_auth::GitAuthRow {
                 user_dir: atomcode_coding::config::product_dirs_from_env()
@@ -587,6 +600,7 @@ pub mod tui_front {
                             pt(PMsg::AppliesCapabilityReprepare).into_owned()
                         }
                         ApplyPolicy::NextStartup => pt(PMsg::AppliesNextStartup).into_owned(),
+                        ApplyPolicy::NextWebuiStart => pt(PMsg::AppliesNextWebuiStart).into_owned(),
                     },
                 })
                 .collect()

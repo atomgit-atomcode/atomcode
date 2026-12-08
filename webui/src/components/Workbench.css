@@ -432,9 +432,6 @@
   min-width: 0;
   min-height: 0;
 }
-.git-diff-placeholder {
-  margin: auto;
-}
 
 /* Commit box */
 .git-commit-box {
@@ -553,6 +550,27 @@
   padding: 2px 12px;
   font-size: 0.68rem;
   opacity: 0.55;
+  cursor: pointer;
+  list-style: none;
+}
+.git-group-head::-webkit-details-marker {
+  display: none;
+}
+.git-group-head::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex: none;
+  border-right: 1px solid currentColor;
+  border-bottom: 1px solid currentColor;
+  transform: rotate(-45deg);
+}
+.git-group[open] > .git-group-head::before {
+  transform: rotate(45deg);
+}
+.git-group-head:hover,
+.git-group-head:focus-visible {
+  opacity: 1;
 }
 .git-group-head code {
   font-family: var(--app-monospace-font-family, ui-monospace, monospace);
@@ -801,15 +819,14 @@
   .workbench-diff-actions button {
     min-height: 36px;
   }
-  /* A compact, scrollable tree so the selected file gets most of the screen;
-     an empty directory shrinks to its content instead of a fixed block. */
   .workbench-tree {
     height: auto;
     min-height: 0;
-    max-height: min(18dvh, 120px);
-    flex-shrink: 0;
     resize: none;
     overscroll-behavior: contain;
+  }
+  .workbench-files-list-only .workbench-tabs:empty {
+    display: none;
   }
 }
 .workbench:focus {
@@ -930,10 +947,34 @@ html[data-theme="dark"] .workbench {
   }
   .workbench-git-list {
     width: 100%;
+    min-width: 0;
     max-width: none;
-    max-height: 46%;
     border-right: 0;
     border-bottom: 1px solid var(--app-border-subtle, rgba(128, 128, 128, 0.2));
+  }
+  .workbench-tree,
+  .workbench-git-list {
+    flex-shrink: 0;
+    max-height: min(32dvh, 220px);
+  }
+  .workbench-files-list-only .workbench-tree,
+  .workbench-git-list-only .workbench-git-list {
+    flex: 1;
+    max-height: none;
+  }
+  .workbench-git-list-only .workbench-git-diff {
+    flex: none;
+  }
+  .workbench-list-hint {
+    margin: 0;
+    padding: 8px 12px;
+    flex-shrink: 0;
+    line-height: 1.4;
+    color: var(--app-secondary-foreground, inherit);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
   }
   .git-row-actions {
     opacity: 1;
@@ -945,3 +986,48 @@ html[data-theme="dark"] .workbench {
     min-height: 36px;
   }
 }
+
+.dsh-pane-divider {
+  order: 1;
+  flex: 0 0 var(--dsh-divider-width);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(to right, transparent 3px, var(--app-border-subtle, #888) 3px 5px, transparent 5px);
+}
+/* Keep the pointer in the host document as it crosses a plugin iframe. */
+.dsh-workbench-panes:has(> .dsh-pane-divider[data-dragging]) iframe {
+  pointer-events: none;
+}
+.dsh-pane-divider:hover,
+.dsh-pane-divider:focus-visible {
+  background: var(--app-accent-color, #d97757);
+}
+
+.dsh-split-guide {
+  order: 2;
+  flex: var(--dsh-pane-right, 1) 1 0;
+  min-width: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: .5rem;
+  padding-block: .75rem;
+}
+
+/* Floating plugin documents stay in their original DOM seat when the dock closes. */
+.workbench[data-collapsed] { display: contents; }
+.workbench[data-collapsed] > :not(.dsh-workbench-panes) { display: none; }
+
+.dsh-workbench-panes { display:flex; position:relative; isolation:isolate; z-index:19; }
+.dsh-workbench-panes[data-overlay-only] { display:block; position:absolute; width:0; height:0; }
+.dsh-panel-frame { flex-direction: column; min-width: 0; min-height: 0; }
+.dsh-panel-frame > iframe { flex: 1; min-height: 0; }
+.dsh-panel-frame[data-floating] {
+  background: var(--app-primary-background);
+  box-shadow: 0 3px 18px #0004;
+}
+.dsh-float-title, .dsh-float-resize { touch-action: none; user-select: none; }
+.dsh-float-title { cursor: move; text-align: start; padding: 4px 10px; }
+.dsh-float-resize { cursor: nwse-resize; align-self: flex-end; line-height: 1; }

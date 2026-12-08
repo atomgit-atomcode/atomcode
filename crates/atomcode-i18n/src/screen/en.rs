@@ -153,6 +153,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AppliesReload => "on reload".into(),
         Msg::AppliesReprepare => "on rebuilding capabilities".into(),
         Msg::AppliesRestart => "on restart".into(),
+        Msg::AppliesNextWebuiStart => "next WebUI start".into(),
 
         // ── shared widgets ──
         Msg::ListEmpty => "(empty)".into(),
@@ -355,6 +356,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TranscriptShortened { count } => {
             format!("{count} tool outputs were shortened for the model; what is shown here is still the original").into()
         }
+        Msg::TranscriptWebSources => "Web sources".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("request failed: {reason} — retrying in {seconds}s ({attempt}/{max})").into()
         }
@@ -704,6 +706,28 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgQuestionUnanswerable => "this screen cannot draw that background question — it was answered as a refusal".into(),
         Msg::BgFailedTip { slot, title } => format!("background [{slot}] {title} stopped without finishing · /bg {slot} shows where").into(),
         Msg::BgSlotsFull { most } => format!("{most} sessions are already in the background — drop one first (/bg drop <N>)").into(),
+
+        // ── background jobs (`/work`: the shell commands the agent started) ──
+        Msg::CmdAboutWork => "background jobs: the shell commands the agent started — list them, look at one, or drop it".into(),
+        Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
+        Msg::WorkUsage => "usage: /work · /work see <bg-N> · /work drop <bg-N>".into(),
+        Msg::WorkEmpty => "no background jobs to show".into(),
+        Msg::WorkRunningStatus { count: 1 } => "1 background job running · /work".into(),
+        Msg::WorkRunningStatus { count } => format!("{count} background jobs running · /work").into(),
+        Msg::WorkStateRunning => "running".into(),
+        Msg::WorkStateExited { code } => format!("exited ({code})").into(),
+        Msg::WorkStateKilled => "stopped".into(),
+        Msg::WorkStateUnknown => "in a state this build does not know".into(),
+        Msg::WorkLeftRunning => "(the shell exited, but what it started is still running)".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · started {started}\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} dropped — its process tree was told to stop").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} dropped — no signal could be delivered to it").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("there is no background job '{job_id}'").into(),
+        Msg::WorkKept { job_id } => format!(
+            "{job_id} was kept — the host could not safely signal it, so it is still on the /work list and its process tree may still be running"
+        )
+        .into(),
 
         // Content only, no instruction: the sentence that used to follow was a
         // decision made on the conversation's behalf, spoken in the person's own
@@ -1122,6 +1146,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "the selection has no text to copy".into(),
         Msg::NothingToCopy => "there is nothing to copy".into(),
         Msg::ClipboardHasNoTextShort => "there is no text on the clipboard".into(),
+        Msg::ClipboardUnresponsive => "the app that owns the clipboard is not answering; copy again and retry".into(),
         Msg::ModelCannotSeeImages { model } => format!("the model in use, `{model}`, cannot see images: pasting one would only drop it when the message is sent, so it was not pasted.\nSwitch to a model that can see images first.").into(),
         Msg::ModelUnknownForImages => "what model this agent uses is not known yet, so an image has nowhere to go and was not pasted.".into(),
 
@@ -1141,6 +1166,17 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginHookUntrustedShort => "hooks not trusted".into(),
         Msg::PluginHookIncompatibleShort => "hooks incompatible".into(),
         Msg::PluginHooksIncompatible { id } => format!("Hooks from `{id}` are incompatible. Update or repair the plugin; run atomcode hooks list for details. Reauthorization cannot fix this.").into(),
+        Msg::DshUserScope => "DSH bundles are installed in your user profile.".into(),
+        Msg::DshUpdateWithVersion => "Install the desired version with /plugin install dsh:<package>@<version>.".into(),
+        Msg::DshTrustAction => "trust package".into(),
+        Msg::DshUntrustAction => "revoke package trust".into(),
+        Msg::DshTrustAbout => "allow this version to run Node code. Its external changes persist after conversation rewind".into(),
+        Msg::DshUntrustAbout => "revoke approval for this installed package".into(),
+        Msg::DshTrusted => "package trusted".into(),
+        Msg::DshUntrusted => "approval required".into(),
+        Msg::DshBrowserInWebUi => "Check WebUI plugin settings for available browser views.".into(),
+        Msg::DshRuntimeMissing => "Pinned DSH runtime unavailable. Run `atomcode plugin install-dsh-runtime`.".into(),
+        Msg::DshUnavailable => "package unavailable".into(),
         Msg::PluginActionTrust => "trust hooks".into(),
         Msg::PluginActionUntrust => "untrust hooks".into(),
         Msg::PluginActionTrustAbout => "allow this plugin's current hook commands to run".into(),
@@ -1240,13 +1276,15 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             n => format!("waiting for {n} background tasks to finish").into(),
         },
         Msg::LiveWaiting => "waiting for the model".into(),
+        Msg::LiveWaitingLong => "waiting for the model · Esc to stop".into(),
         Msg::LiveThinking => "thinking".into(),
         Msg::LiveThinkingReceiving => "thinking · Ctrl+O to view".into(),
+        Msg::LiveThinkingExpanded => "thinking · Ctrl+O to hide".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("request failed · retrying in {secs}s ({attempt}/{max})").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("requesting the model again ({attempt}/{max})").into(),
         Msg::LiveWriting => "writing".into(),
         Msg::LiveSilentFor { secs } => format!("nothing new for {secs}s").into(),
-        Msg::LiveRunningTools { n } => format!("running {n} tools").into(),
+        Msg::LivePendingTools { n } => format!("{n} tools pending").into(),
         Msg::LiveElapsed { took } => format!("{took} elapsed").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
@@ -1441,6 +1479,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GoalQuotaShort => "Goal quota wait".into(),
         Msg::QuotaAvailableContinueManually => "Quota is currently available. If the task is still paused, send “continue” to continue this conversation; restart an ended loop manually.".into(),
         Msg::ConfigWrittenReloadFailedCli { error } => format!("the config was written, but reloading failed: {error}").into(),
+        Msg::CpRefreshUpdated { detail } => format!("CodingPlan models updated: {detail}").into(),
+        Msg::CpRefreshAdded { models } => format!("added {models}").into(),
+        Msg::CpRefreshRemoved { models } => format!("withdrawn {models}").into(),
+        Msg::CpRefreshSwitched { to } => format!("now using {to}").into(),
+        Msg::CpRefreshReloadAfterTask => "/reload after the task to apply".into(),
+        Msg::CpRefreshReloadFailed { error } => format!("not applied ({error})").into(),
+        Msg::CpRefreshDetailJoiner => ", ".into(),
         Msg::SignedInSettingUpProvider => "signed in — setting up a provider…".into(),
         Msg::AlreadySignedInRefreshing => "already signed in — refreshing the CodingPlan configuration…".into(),
         Msg::TokenRejectedSigningInAgain => "the server no longer accepts this token — signing in again…".into(),
@@ -1685,6 +1730,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FollowUpNone => "No follow-up is registered.".into(),
         Msg::FollowUpLeadOnly => "Return to the lead conversation to manage follow-ups.".into(),
         Msg::FollowUpCleared => "Pending follow-up cleared.".into(),
+        Msg::PromptRetracted => "Message taken back; edit and resend".into(),
         Msg::PersonaUnavailable => "This host does not provide mounted persona inspection.".into(),
         Msg::PersonaAppendUnknown => "Appended instructions: unknown".into(),
         Msg::ContextNoPrompt => "This host assembles no system prompt.".into(),
@@ -1696,12 +1742,17 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         )
         .into(),
         Msg::CompactAfterTurn => "Will compact once this turn ends".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("Reasoning effort {previous} → {effort} from the next turn").into()
+        } else {
+            format!("Reasoning effort {previous} → {effort} from the next model request").into()
+        },
         Msg::ModelNextTurn { model } => format!("{model} finishes this turn; new model applies next turn (Esc to switch now)").into(),
         Msg::RuntimeBusy => "Busy (a reply, a compaction or a rebuild is under way); try again shortly".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {
             format!("this model does not take {wanted}; it takes {levels}, default (or auto)").into()
         }
-        Msg::ClipboardImageUnsupportedHere => "The system clipboard cannot be read on HarmonyOS (neither text nor pictures). To paste text, right-click or long-press in the composer and choose Paste; to add a picture, save it to a file and use /paste <path>, or type its absolute path in the composer".into(),
+        Msg::ClipboardImageUnsupportedHere => "The system clipboard cannot be read on this system (neither text nor pictures). To paste text, right-click or long-press in the composer and choose Paste; to add a picture, save it to a file and use /paste <path>, or type its absolute path in the composer".into(),
         Msg::CmdAboutChangelog => "What changed in each release".into(),
         Msg::ChangelogPickerTitle => "pick a release to read what changed".into(),
         Msg::ChangelogNewTag => "new".into(),

@@ -1,10 +1,8 @@
 //! Plan mode — read-only exploration, no edits.
 //!
-//! v1 exposed `/plan` (and `SetPlanMode`): the agent explores and presents a plan
-//! WITHOUT mutating anything. This re-implements the ENFORCEMENT on the new stack as
-//! a [`ToolMiddleware`] that, while active, blocks every `Risky` tool (the kernel's
-//! own risk metadata already marks the mutating ones: write/edit/bash). Read-only
-//! tools (read_file, grep, list_*, symbols, web, …) stay available.
+//! While active, the shared tool policy blocks shell execution and risky built-in
+//! tools. Dedicated read-only tools (read_file, grep, list_*, symbols, web, …) stay
+//! available.
 //!
 //! The flag is an `Arc<AtomicBool>` so `CodingRuntime::set_mode` can toggle it live
 //! without a respawn — like the shared cwd handle.
@@ -14,7 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{
-    ApprovalRequest, PermissionDecision, PermissionStore, APPROVAL_KIND,
+    is_command_shell_tool, ApprovalRequest, PermissionDecision, PermissionStore, APPROVAL_KIND,
 };
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::Message;
@@ -26,7 +24,7 @@ use atomcode_kernel::tool::{RiskLevel, Tool, ToolCall};
 /// with the driver to toggle it live.
 ///
 /// Policy while active (mirrors codex `readOnlyHint` + Claude Code's prompt):
-/// - built-in **`Risky`** tools (bash/edit/write) → **hard-blocked** (plan's local
+/// - shell execution and built-in **`Risky`** tools (edit/write) → **hard-blocked** (plan's local
 ///   read-only guarantee — the model must present a plan first);
 /// - **MCP tools declared `readOnlyHint: true`** → **allowed** (an external read-only
 ///   query has no side effects and is exactly what planning research needs);
@@ -66,9 +64,9 @@ pub enum PlanVerdict {
 /// Plan mode's verdict on `call`.
 ///
 /// Policy while active (mirrors codex `readOnlyHint` + Claude Code's prompt):
-/// built-in `Risky` tools are refused; an MCP tool declared `readOnlyHint` runs; any
-/// other MCP tool is asked about, because an external call may be exactly what the
-/// plan needs and a trusted server must still not write silently.
+/// shell execution and built-in `Risky` tools are refused; an MCP tool declared
+/// `readOnlyHint` runs; any other MCP tool is asked about, because an external call
+/// may be exactly what the plan needs and a trusted server must still not write silently.
 pub fn plan_verdict(
     active: bool,
     call: &ToolCall,
@@ -90,6 +88,16 @@ pub fn plan_verdict(
             return PlanVerdict::Granted;
         }
         return PlanVerdict::AskMcp;
+    }
+    // Bash approval risk classifies known destructive commands, not read-only
+    // execution. Apply the shell restriction before consulting that metadata.
+    if is_command_shell_tool(&call.name) || call.name == "bash_kill" {
+        return PlanVerdict::Blocked(format!(
+            "plan mode is active. Shell tool `{}` is blocked. Use dedicated read-only \
+             tools, such as read_file, grep, or list_directory. If you need shell access, \
+             explain why in your plan and wait for the user to switch to build mode.",
+            call.name
+        ));
     }
     // Automation writes own mandatory consent and therefore skip the generic
     // risk prompt. That must not turn persistent mutations into read-only work:
@@ -176,9 +184,10 @@ impl ToolMiddleware for PlanModeGate {
 /// reply — this keeps it planning. (Ported from core's `plan_mode_turn_reminder`.)
 pub(crate) const PLAN_MODE_REMINDER_BODY: &str = "\
 PLAN MODE is active. Do NOT create, edit, or delete files, and do NOT write out the \
-implementation — not even as code blocks in your reply. Investigate with read-only tools, \
-then present a concise implementation plan and STOP, waiting for the user to review and \
-switch to build mode. Writing the full solution now defeats the purpose of plan mode.";
+implementation — not even as code blocks in your reply. Investigate with dedicated read-only \
+tools. Shell execution is blocked, including for read-only commands. Do not retry a blocked \
+command through another tool. If shell access is needed, say so in your plan. Present a concise \
+implementation plan and STOP, waiting for the user to review and switch to build mode.";
 
 /// Injects the wrapped [`PLAN_MODE_REMINDER_BODY`] as an ephemeral request tail while plan
 /// mode is active.

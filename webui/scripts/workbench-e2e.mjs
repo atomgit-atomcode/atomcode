@@ -1,7 +1,7 @@
 // Real daemon + real PTY browser smoke. No model/provider calls.
 // Run after: npm run build && cargo build -p atomcode-daemon --bin atomcode-daemon
 // WORKBENCH_BROWSER may override the Chrome executable; WORKBENCH_DAEMON the binary.
-import { chromium } from "playwright";
+import { e2eLaunch } from './e2e-launch.mjs';
 import { mkdtemp, mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { spawn, execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -142,7 +142,7 @@ try {
     (await api("/workbench/preview?" + query("large.txt"))).status,
     400,
   );
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     executablePath:
       process.env.WORKBENCH_BROWSER ||
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",

@@ -5,7 +5,7 @@
 //! consumer names an implementation, which is why swapping a provider changes the
 //! product without touching anything that uses it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -139,6 +139,36 @@ plexus_service!(AgentLoopSvc => dyn AgentLoop, "agent-loop", Seam, "The turn dri
 plexus_service!(ApprovalSvc => dyn ApprovalPolicy, "approval", Seam, "Whether a tool call may run");
 plexus_service!(AgentHandleSvc => dyn AgentHandleSource, "agent-handle", Seam, "A driver-protocol handle on this harness");
 plexus_service!(ModesSvc => Modes, "modes", Core, "Switches a person flips mid-session — plan mode, accept edits — read live by the rows they govern");
+/// The body has already passed the ordinary tool gates. A wrapper may decline
+/// it or await it once. Only polling the supplied body records ToolStarted.
+#[async_trait]
+pub trait ToolDispatch: Send + Sync {
+    /// Refresh external contributions before this step renders its prompt and tool catalog.
+    async fn prepare_step(self: Arc<Self>, _ctx: &Context) {}
+    fn applies(&self, _tool: &Arc<dyn Tool>) -> bool {
+        true
+    }
+    async fn prepare(
+        &self,
+        call: &atomcode_kernel::tool::ToolCall,
+        tool: &Arc<dyn Tool>,
+    ) -> Result<Option<ToolPreparation>, String>;
+    async fn dispatch(
+        &self,
+        call: &atomcode_kernel::tool::ToolCall,
+        context: &atomcode_kernel::tool::ToolContext,
+        tool: &Arc<dyn Tool>,
+        preparation: &ToolPreparation,
+        approval_answered: bool,
+        body: futures::future::BoxFuture<'_, atomcode_kernel::tool::ToolResult>,
+    ) -> atomcode_kernel::tool::ToolResult;
+}
+pub struct ToolPreparation {
+    pub generation: u64,
+    pub token: String,
+    pub ask_reason: Option<String>,
+}
+plexus_service!(ToolDispatchSvc => dyn ToolDispatch, "tool-dispatch", Seam, "Wrap an authorized tool body and process its result");
 plexus_service!(ToolDriverSvc => dyn ToolDriver, "tool-driver", Seam, "What a running tool reaches of the person's front end: a progress line, a structured question");
 plexus_service!(DelegatedLlmSvc => dyn LlmProvider, "llm-delegated", Seam, "The model a delegated agent runs on when it inherits the conversation's, for a host that keeps a child's spend apart");
 plexus_service!(DelegationLaneSvc => DelegationLane, "delegation-lane", Core, "Where a delegated agent may write: the scopes it was given, on its own realm");
@@ -225,6 +255,18 @@ fn names(pattern: &str, owner: &str, name: &str) -> bool {
 /// `*` stands for any run of characters, anywhere in the pattern. Enough for
 /// `mcp__github__*` and `*_file`, and small enough to read — a tool name is an
 /// identifier, not a path, so there is nothing for a `?` or a class to do.
+/// A cheap hash of a sentence, used to pre-filter the duplicate check.
+///
+/// The full comparison still decides — two different sentences can share a
+/// hash — but it only runs for the ones whose hash matched, so the common case
+/// (a sentence nobody has said twice) never compares anything in full.
+fn hash_of(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn glob_matches(pattern: &str, name: &str) -> bool {
     let mut rest = name;
     let mut parts = pattern.split('*');
@@ -282,6 +324,7 @@ pub enum ToolState {
 /// rebuilding anything.
 #[derive(Default)]
 pub struct ToolBox {
+    inherited: Option<(Arc<ToolBox>, BTreeSet<String>)>,
     tools: RwLock<BTreeMap<String, Mounted>>,
     policy: ToolPolicy,
     /// Names actually turned away by [`policy`](Self::policy), so the tree can
@@ -299,6 +342,7 @@ pub struct ToolBox {
 /// it back right now. Held tools stay here rather than being dropped, so
 /// turning the switch back on hands over the very tool the row mounted.
 struct Mounted {
+    inherited: bool,
     owner: String,
     tool: Arc<dyn Tool>,
     held: bool,
@@ -379,6 +423,40 @@ impl ToolBox {
         Self::default()
     }
 
+    /// Resolve only the role's permitted names from the live parent catalog.
+    /// The child may also mount its own local tools such as tell_parent.
+    pub(crate) fn restricted(parent: Arc<ToolBox>, names: Vec<String>) -> Self {
+        Self {
+            inherited: Some((parent, names.into_iter().collect())),
+            ..Self::default()
+        }
+    }
+
+    fn refresh_inherited(&self) {
+        let Some((parent, allowed)) = &self.inherited else {
+            return;
+        };
+        let mut tools = self.tools.write().expect("toolbox poisoned");
+        for name in allowed {
+            if tools.get(name).is_some_and(|m| !m.inherited) {
+                continue;
+            }
+            if let Some(tool) = parent.get(name) {
+                tools.insert(
+                    name.clone(),
+                    Mounted {
+                        inherited: true,
+                        owner: String::new(),
+                        tool,
+                        held: self.switches.holds("", name),
+                    },
+                );
+            } else {
+                tools.remove(name);
+            }
+        }
+    }
+
     /// The catalog the `tools` row builds when a host narrowed it.
     pub fn with_policy(policy: ToolPolicy) -> Self {
         Self {
@@ -445,12 +523,24 @@ impl ToolBox {
         tools.insert(
             name,
             Mounted {
+                inherited: false,
                 owner: owner.to_string(),
                 tool,
                 held,
             },
         );
         Ok(())
+    }
+
+    /// Withdraw a disconnected tool only while its registration is still current.
+    pub fn unregister_instance(&self, tool: &Arc<dyn Tool>) {
+        let mut tools = self.tools.write().expect("toolbox poisoned");
+        if tools
+            .get(tool.name())
+            .is_some_and(|mounted| Arc::ptr_eq(&mounted.tool, tool))
+        {
+            tools.remove(tool.name());
+        }
     }
 
     pub fn unregister(&self, name: &str) {
@@ -464,6 +554,7 @@ impl ToolBox {
     /// name. Nothing here reaches the server — the connection stays up, and the
     /// tools come back without reconnecting or authorising again.
     pub fn turn_off(&self, pattern: &str) -> Vec<String> {
+        self.refresh_inherited();
         self.switches.turn_off(pattern);
         let mut tools = self.tools.write().expect("toolbox poisoned");
         let mut hidden = Vec::new();
@@ -480,6 +571,7 @@ impl ToolBox {
     /// what came back. A tool the **config** excluded is not here to come back:
     /// that answer belongs to whoever wrote the tree.
     pub fn turn_on(&self, pattern: &str) -> Vec<String> {
+        self.refresh_inherited();
         let mut tools = self.tools.write().expect("toolbox poisoned");
         let wanted: Vec<String> = tools
             .iter()
@@ -517,6 +609,7 @@ impl ToolBox {
     /// that offers the switch: what the model can call, what a person turned
     /// off, and what the config kept out (which no command can undo).
     pub fn listing(&self) -> Vec<ToolListing> {
+        self.refresh_inherited();
         let mut out: Vec<ToolListing> = self
             .tools
             .read()
@@ -549,6 +642,7 @@ impl ToolBox {
 
     /// What a switch is holding back right now, by name.
     pub fn held_back(&self) -> Vec<String> {
+        self.refresh_inherited();
         self.tools
             .read()
             .expect("toolbox poisoned")
@@ -558,7 +652,16 @@ impl ToolBox {
             .collect()
     }
 
+    pub fn contains_registration(&self, name: &str) -> bool {
+        self.refresh_inherited();
+        self.tools
+            .read()
+            .expect("toolbox poisoned")
+            .contains_key(name)
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.refresh_inherited();
         self.tools
             .read()
             .expect("toolbox poisoned")
@@ -570,6 +673,7 @@ impl ToolBox {
     /// What the model is shown this round. Read fresh every request, so a
     /// plugin mounted mid-session is visible on the very next one.
     pub fn defs(&self) -> Vec<ToolDef> {
+        self.refresh_inherited();
         self.tools
             .read()
             .expect("toolbox poisoned")
@@ -584,6 +688,7 @@ impl ToolBox {
     }
 
     pub fn names(&self) -> Vec<String> {
+        self.refresh_inherited();
         self.tools
             .read()
             .expect("toolbox poisoned")
@@ -763,6 +868,15 @@ impl Descriptions {
     }
 
     /// Everything said under `aspect`, for the agent whose context is `asking`.
+    ///
+    /// **One sentence, once.** Two rows that say the same thing — the twins
+    /// that share a table, say — would otherwise put the same paragraph in
+    /// front of the model twice. The model reads the first one and the second
+    /// is noise; and a person reading `describe_self` sees the build
+    /// repeating itself.
+    ///
+    /// The first occurrence wins, and the entries are in rank order, so the
+    /// sentence that is kept is the one the ranking prefers.
     pub fn render(&self, aspect: Aspect, asking: &Context) -> Vec<String> {
         // Taken out of the lock first: a live description reads live state, and
         // must not do it while holding what a row unloading right now needs.
@@ -777,12 +891,23 @@ impl Descriptions {
                 Said::Live(describe) => Err(describe.clone()),
             })
             .collect();
-        said.into_iter()
-            .filter_map(|s| match s {
-                Ok(text) => Some(text),
-                Err(describe) => describe(asking),
-            })
-            .collect()
+        // Dedupe by hash, and compare in full only for the ones whose hash
+        // matched: a duplicate almost surely hashes the same, and a sentence
+        // that survives is kept as it is — nothing is cloned to remember it.
+        let mut kept: Vec<String> = Vec::new();
+        let mut hashes: HashSet<u64> = HashSet::new();
+        for text in said.into_iter().filter_map(|s| match s {
+            Ok(text) => Some(text),
+            Err(describe) => describe(asking),
+        }) {
+            let hash = hash_of(&text);
+            if hashes.contains(&hash) && kept.iter().any(|said| said == &text) {
+                continue;
+            }
+            hashes.insert(hash);
+            kept.push(text);
+        }
+        kept
     }
 
     pub fn ids(&self) -> Vec<String> {

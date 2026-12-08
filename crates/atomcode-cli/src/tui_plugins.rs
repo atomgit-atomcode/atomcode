@@ -26,11 +26,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use atomcode_capabilities::plugin::installer::{self, InstalledPluginInfo};
 use atomcode_capabilities::plugin::marketplace::{self, MarketplaceInfo};
-use atomcode_capabilities::plugin::InstallScope;
+use atomcode_capabilities::plugin::{dsh_trust, InstallScope};
 use atomcode_plexus::{Context, Plugin};
 use atomcode_tui::module::{Modules, Mounted};
 use atomcode_tui::plugin::ModulesSvc;
-use atomcode_tui::plugins::{MarketRow, PluginRow, Plugins, PluginsView, Scope};
+use atomcode_tui::plugins::{
+    HookTrust, MarketRow, PluginRow, Plugins, PluginsView, Scope, DSH_SOURCE,
+};
+
 use serde_json::Value;
 
 /// 行的名字,插件和点它的那一层共用一个串。
@@ -369,6 +372,40 @@ impl Plugins for DiskPlugins {
                 }
             });
         }
+        match atomcode_coding::dsh_packages(&atomcode_coding::config::product_dirs_from_env()) {
+            Ok(bundles) => plugins.extend(bundles.into_iter().map(|bundle| {
+                let runtime_hint = bundle
+                    .missing_runtime
+                    .then(|| tr(SMsg::DshRuntimeMissing).into_owned());
+                let trust = if bundle.error.is_some() {
+                    HookTrust::Incompatible
+                } else if bundle.trusted {
+                    HookTrust::Trusted
+                } else {
+                    HookTrust::Untrusted
+                };
+                PluginRow {
+                    name: bundle.name,
+                    marketplace: DSH_SOURCE.to_owned(),
+                    description: bundle
+                        .runtime
+                        .into_iter()
+                        .chain(runtime_hint)
+                        .chain(bundle.error)
+                        .chain(
+                            bundle
+                                .has_web_client
+                                .then(|| tr(SMsg::DshBrowserInWebUi).into_owned()),
+                        )
+                        .map(|s| s.escape_debug().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    installed: Some(Scope::User),
+                    hook_trust: Some(trust),
+                }
+            })),
+            Err(error) => tracing::warn!(%error, "Cannot read DSH profile"),
+        }
         let markets = markets
             .into_iter()
             .map(|m| MarketRow {
@@ -384,6 +421,9 @@ impl Plugins for DiskPlugins {
     }
 
     async fn install(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
+        if market == DSH_SOURCE {
+            return self.dsh_install(plugin, scope, None, Vec::new()).await;
+        }
         let job = format!("{plugin}@{market}");
         let (plugin, market) = (plugin.to_string(), market.to_string());
         let scope = scope_in(scope);
@@ -400,6 +440,9 @@ impl Plugins for DiskPlugins {
     }
 
     async fn update(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
+        if market == DSH_SOURCE {
+            return Err(tr(SMsg::DshUpdateWithVersion).into_owned());
+        }
         let job = format!("{plugin}@{market}");
         let (plugin, market) = (plugin.to_string(), market.to_string());
         let scope = scope_in(scope);
@@ -425,6 +468,18 @@ impl Plugins for DiskPlugins {
     }
 
     async fn uninstall(&self, plugin: &str, market: &str, scope: Scope) -> Result<String, String> {
+        if market == DSH_SOURCE {
+            let package = plugin.to_owned();
+            return spawn(move || {
+                dsh_trust::manage(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    "uninstall",
+                    &package,
+                )
+            })
+            .await?
+            .map_err(|error| error.to_string());
+        }
         let id = format!("{plugin}@{market}");
         let (p, m) = (plugin.to_string(), market.to_string());
         let scope = scope_in(scope);
@@ -448,6 +503,13 @@ impl Plugins for DiskPlugins {
 
     async fn trust(&self, plugin: &str, market: &str) -> Result<String, String> {
         let dirs = atomcode_coding::config::product_dirs_from_env();
+        if market == DSH_SOURCE {
+            let package = plugin.to_owned();
+            spawn(move || dsh_trust::trust(&dirs, &package))
+                .await?
+                .map_err(|error| error.to_string())?;
+            return Ok(format!("{} · {}", plugin, tr(SMsg::DshTrusted)));
+        }
         let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(&dirs);
         let id = format!("{plugin}@{market}");
         let Some(status) = hook_status(&status, plugin, market) else {
@@ -471,6 +533,13 @@ impl Plugins for DiskPlugins {
 
     async fn untrust(&self, plugin: &str, market: &str) -> Result<String, String> {
         let dirs = atomcode_coding::config::product_dirs_from_env();
+        if market == DSH_SOURCE {
+            let package = plugin.to_owned();
+            spawn(move || dsh_trust::untrust(&dirs, &package))
+                .await?
+                .map_err(|error| error.to_string())?;
+            return Ok(format!("{} · {}", plugin, tr(SMsg::DshUntrusted)));
+        }
         let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(&dirs);
         let id = format!("{plugin}@{market}");
         let Some(status) = hook_status(&status, plugin, market) else {
@@ -479,6 +548,62 @@ impl Plugins for DiskPlugins {
         atomcode_capabilities::plugin::hook_trust::untrust(dirs.user(), &status.plugin_id)
             .map_err(|e| e.to_string())?;
         Ok(tr(SMsg::PluginHooksUntrustedNow { id: &id }).into_owned())
+    }
+
+    async fn dsh_install(
+        &self,
+        spec: &str,
+        scope: Scope,
+        registry: Option<String>,
+        builds: Vec<String>,
+    ) -> Result<String, String> {
+        if scope != Scope::User {
+            return Err(tr(SMsg::DshUserScope).into_owned());
+        }
+        let spec = spec.to_owned();
+        spawn(move || {
+            dsh_trust::install_from(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &spec,
+                &builds,
+                registry.as_deref(),
+            )
+        })
+        .await?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn dsh_index(&self, url: &str) -> Result<String, String> {
+        let url = url.to_owned();
+        let targets = spawn(move || {
+            dsh_trust::market_targets(&atomcode_coding::config::product_dirs_from_env(), &url)
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        Ok(targets
+            .into_iter()
+            .map(|target| {
+                let mut command = format!("/plugin install dsh:{}", target.spec.escape_debug());
+                if !target.spec.starts_with("git+") {
+                    command.push_str(" --registry ");
+                    command.push_str(
+                        &target
+                            .registry
+                            .as_deref()
+                            .unwrap_or("https://registry.npmjs.org/")
+                            .escape_debug()
+                            .to_string(),
+                    );
+                }
+                format!(
+                    "{}@{}  {}",
+                    target.name.escape_debug(),
+                    target.version.escape_debug(),
+                    command
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     async fn add_market(&self, url: &str) -> Result<String, String> {

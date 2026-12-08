@@ -28,6 +28,7 @@ pub enum ApplyPolicy {
     AgentReassemble,
     CapabilityReprepare,
     NextStartup,
+    NextWebuiStart,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +106,24 @@ const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
 const SCROLLBARS: &[&str] = &["auto", "always", "hidden"];
 
 pub static SETTINGS: &[SettingSpec] = &[
+    SettingSpec {
+        id: "webui.port",
+        path: &["webui", "port"],
+        label_en: "WebUI port (0 = automatic)",
+        label_zh: "WebUI 端口（0 = 自动分配）",
+        aliases: &["port", "listen", "端口"],
+        kind: SettingKind::Integer { min: 0, max: 65535 },
+        apply: ApplyPolicy::NextWebuiStart,
+    },
+    SettingSpec {
+        id: "webui.host",
+        path: &["webui", "host"],
+        label_en: "WebUI bind address",
+        label_zh: "WebUI 绑定地址",
+        aliases: &["host", "bind", "监听", "绑定地址"],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::NextWebuiStart,
+    },
     SettingSpec {
         id: "permissions.default_mode",
         path: &["permissions", "default_mode"],
@@ -591,6 +610,12 @@ impl SettingSpec {
 
     pub fn value(&self, config: &Config) -> String {
         match self.id {
+            "webui.port" => config
+                .webui
+                .port
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            "webui.host" => config.webui.host.clone().unwrap_or_default(),
             "permissions.automation_approval" => {
                 config.permissions.automation_approval.as_str().into()
             }
@@ -898,6 +923,37 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webui_settings_patch_and_reset_without_rewriting_other_fields() {
+        use super::*;
+        let port = SETTINGS
+            .iter()
+            .find(|spec| spec.id == "webui.port")
+            .unwrap();
+        let host = SETTINGS
+            .iter()
+            .find(|spec| spec.id == "webui.host")
+            .unwrap();
+        let mut document = "# keep me\n[ui]\nmouse = true\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(port.patch(&mut document, "65536").is_err());
+        port.patch(&mut document, "0").unwrap();
+        host.patch(&mut document, " ::1 ").unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(port.value(&config), "0");
+        assert_eq!(host.value(&config), "::1");
+        assert_eq!(port.apply, ApplyPolicy::NextWebuiStart);
+        port.reset(&mut document);
+        host.reset(&mut document);
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[ui]\nmouse = true\n"));
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(config.webui.port, None);
+        assert_eq!(config.webui.host, None);
+        assert!(!toml::to_string(&config).unwrap().contains("[webui]"));
+    }
     #[test]
     fn automation_approval_is_strict_resettable_and_roundtrips() {
         let spec = super::SETTINGS

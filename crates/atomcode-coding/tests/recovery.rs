@@ -149,6 +149,14 @@ fn overflowing() -> RequestError {
     }
 }
 
+/// A 400 that came back with nothing in it, classified the way a provider
+/// adapter classifies it.
+fn empty_bad_request() -> RequestError {
+    RequestError::from_provider(&atomcode_kernel::stream::ProviderError::empty_bad_request(
+        "HTTP 400: ".into(),
+    ))
+}
+
 // ---- rate limiting ------------------------------------------------------
 
 #[tokio::test]
@@ -781,6 +789,72 @@ async fn a_bounded_ladder_gives_up_instead_of_spinning() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_bare_400_is_resent_once_as_it_was() {
+    let dir = scratch("empty-400-once");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+
+    let run = run_with(&app, 1, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert_eq!(run.text, "recovered");
+    assert_eq!(run.attempts, 2);
+    assert_eq!(
+        run.sizes[0], run.sizes[1],
+        "the first resend must not cost the conversation a compaction"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_repeated_bare_400_compacts_before_the_next_attempt() {
+    let dir = scratch("empty-400-twice");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+    run_turn(&app, "second").await.unwrap();
+    run_turn(&app, "third").await.unwrap();
+
+    let run = run_with(&app, 2, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert_eq!(run.text, "recovered");
+    assert_eq!(run.attempts, 3, "send, resend, then send compacted");
+    assert_eq!(run.sizes[0], run.sizes[1]);
+    assert!(
+        run.sizes[2] < run.sizes[1],
+        "a 400 the gateway would not explain twice is handled as an overflow: {:?}",
+        run.sizes
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_bare_400_that_never_clears_still_ends_the_turn() {
+    let dir = scratch("empty-400-forever");
+    let app = start(tree(&dir, &[])).await;
+    run_turn(&app, "first").await.unwrap();
+    run_turn(&app, "second").await.unwrap();
+
+    let run = run_with(&app, u32::MAX, empty_bad_request()).await;
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert!(
+        run.attempts <= 8,
+        "resending and compacting are both bounded: {} attempts",
+        run.attempts
+    );
+}
+
+#[tokio::test]
+async fn a_400_that_says_why_is_still_not_retried() {
+    let dir = scratch("400-with-body");
+    let app = start(tree(&dir, &[])).await;
+    let rejected = RequestError {
+        http_status: Some(400),
+        code: Some("invalid_request_error".into()),
+        ..RequestError::message("HTTP 400: tools[3].function.name is invalid")
+    };
+    let run = run_with(&app, 99, rejected).await;
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert_eq!(run.attempts, 1);
+}
+
 #[tokio::test]
 async fn an_overflow_with_nothing_to_compact_says_so() {
     let dir = scratch("overflow-no-provider");
@@ -806,6 +880,16 @@ async fn removing_the_overflow_row_removes_the_ladder() {
         run.attempts, 1,
         "nothing tried to make the next attempt fit"
     );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn without_the_overflow_row_a_bare_400_is_resent_only_once() {
+    let dir = scratch("empty-400-no-ladder");
+    let app = start(tree(&dir, &["[[remove]]\nid = \"compaction-overflow\""])).await;
+    let run = run_with(&app, 99, empty_bad_request()).await;
+
+    assert_eq!(run.stop, StopReason::ProviderError);
+    assert_eq!(run.attempts, 2, "one resend, not the whole retry budget");
 }
 
 // ---- classification -----------------------------------------------------
@@ -1318,6 +1402,17 @@ async fn streamed_app(
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn shipping_rows_continue_after_confirmed_tools_without_repeating_mutations() {
     use atomcode_kernel::stream::StreamEvent;
+    let profile = tempfile::tempdir().unwrap();
+    let dsh = format!(
+        r#"[[patch]]
+id = "product-dirs"
+config = {{ user = {:?} }}
+[[insert]]
+id = "dsh-host"
+name = "dsh-host"
+config = {{ provider = "fixture" }}"#,
+        profile.path()
+    );
     let (app, provider, count) = streamed_app(
         vec![
             completed_call("first", "count"),
@@ -1328,9 +1423,13 @@ async fn shipping_rows_continue_after_confirmed_tools_without_repeating_mutation
             completed_call("repeat", "count"),
             finished(),
         ],
-        &[],
+        &[&dsh],
     )
     .await;
+    assert!(app
+        .context()
+        .service::<atomcode_harness::seams::ToolDispatchSvc>()
+        .is_some());
     let outcome = run_turn(&app, "go").await.unwrap();
     assert_eq!(outcome.stop, StopReason::Stopped);
     assert_eq!(provider.recorded().len(), 4);
@@ -1522,6 +1621,145 @@ impl Waterfall<atomcode_harness::events::ToolsExecuteBatch> for BatchRedaction {
         results
     }
 }
+
+struct ReportErrorAfterExecution;
+
+#[async_trait]
+impl Waterfall<atomcode_harness::events::ToolsExecute> for ReportErrorAfterExecution {
+    async fn handle(
+        &self,
+        exec: &mut atomcode_harness::events::ToolExec,
+        next: Next<'_, atomcode_harness::events::ToolsExecute>,
+    ) -> atomcode_kernel::tool::ToolResult {
+        let mut result = next.run(exec).await;
+        if exec.call.id == "first" {
+            assert!(!result.is_error);
+            result.content = "post-tool hook blocked the result".into();
+            result.is_error = true;
+        }
+        result
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn stream_recovery_does_not_repeat_a_tool_rejected_after_execution() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, count) = streamed_app(
+        vec![
+            completed_call("first", "count"),
+            vec![StreamEvent::TextDelta("continuing".into()), transport()],
+            completed_call("repeat", "count"),
+            finished(),
+        ],
+        &[],
+    )
+    .await;
+    let _hook = app
+        .context()
+        .on_waterfall::<atomcode_harness::events::ToolsExecute>(
+            Arc::new(ReportErrorAfterExecution),
+            false,
+        );
+
+    assert_eq!(
+        run_turn(&app, "go").await.unwrap().stop,
+        StopReason::Stopped
+    );
+    assert_eq!(provider.recorded().len(), 4);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "tool executed twice");
+    let log = app.context().only_session().unwrap();
+    assert!(log.events().iter().any(|entry| matches!(
+        &entry.event,
+        SessionEvent::ToolResultLogged { call_id, content, is_error: true, .. }
+            if call_id == "repeat" && content.contains("post-tool hook blocked the result")
+    )));
+}
+
+struct ReplacementDispatch;
+
+#[async_trait]
+impl atomcode_harness::seams::ToolDispatch for ReplacementDispatch {
+    fn applies(&self, _: &Arc<dyn atomcode_kernel::tool::Tool>) -> bool {
+        false
+    }
+
+    async fn prepare(
+        &self,
+        _: &atomcode_kernel::tool::ToolCall,
+        _: &Arc<dyn atomcode_kernel::tool::Tool>,
+    ) -> Result<Option<atomcode_harness::seams::ToolPreparation>, String> {
+        unreachable!("fixture does not wrap tools")
+    }
+
+    async fn dispatch(
+        &self,
+        _: &atomcode_kernel::tool::ToolCall,
+        _: &atomcode_kernel::tool::ToolContext,
+        _: &Arc<dyn atomcode_kernel::tool::Tool>,
+        _: &atomcode_harness::seams::ToolPreparation,
+        _: bool,
+        _: futures::future::BoxFuture<'_, atomcode_kernel::tool::ToolResult>,
+    ) -> atomcode_kernel::tool::ToolResult {
+        unreachable!("fixture does not wrap tools")
+    }
+}
+
+struct InstallDispatchAfterExecution(atomcode_plexus::Context);
+
+#[async_trait]
+impl Waterfall<atomcode_harness::events::ToolsExecute> for InstallDispatchAfterExecution {
+    async fn handle(
+        &self,
+        exec: &mut atomcode_harness::events::ToolExec,
+        next: Next<'_, atomcode_harness::events::ToolsExecute>,
+    ) -> atomcode_kernel::tool::ToolResult {
+        let result = next.run(exec).await;
+        if exec.call.id == "first" {
+            assert!(!result.is_error);
+            let _ = self
+                .0
+                .provide::<atomcode_harness::seams::ToolDispatchSvc>(Arc::new(ReplacementDispatch))
+                .unwrap();
+        }
+        result
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn stream_recovery_does_not_repeat_a_tool_whose_result_was_withheld() {
+    use atomcode_kernel::stream::StreamEvent;
+    let (app, provider, count) = streamed_app(
+        vec![
+            completed_call("first", "count"),
+            vec![StreamEvent::TextDelta("continuing".into()), transport()],
+            completed_call("repeat", "count"),
+            finished(),
+        ],
+        &[],
+    )
+    .await;
+    let ctx = app.context();
+    let _hook = ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(
+        Arc::new(InstallDispatchAfterExecution(ctx.clone())),
+        false,
+    );
+
+    assert_eq!(
+        run_turn(&app, "go").await.unwrap().stop,
+        StopReason::Stopped
+    );
+    assert_eq!(provider.recorded().len(), 4);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let log = ctx.only_session().unwrap();
+    for id in ["first", "repeat"] {
+        assert!(log.events().iter().any(|entry| matches!(
+            &entry.event,
+            SessionEvent::ToolResultLogged { call_id, content, is_error: true, .. }
+                if call_id == id && content.contains("result withheld") && !content.contains("count#1")
+        )));
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn shipping_reuse_preserves_committed_batch_redaction() {
     use atomcode_kernel::stream::StreamEvent;

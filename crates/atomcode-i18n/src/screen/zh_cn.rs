@@ -139,6 +139,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AppliesReload => "重新加载".into(),
         Msg::AppliesReprepare => "重建能力".into(),
         Msg::AppliesRestart => "重启后".into(),
+        Msg::AppliesNextWebuiStart => "下次启动 WebUI".into(),
 
         // ── 公共控件 ──
         Msg::ListEmpty => "（空）".into(),
@@ -326,6 +327,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TranscriptShortened { count } => {
             format!("模型看到的 {count} 处工具输出被就地换短了;这里显示的仍是原文").into()
         }
+        Msg::TranscriptWebSources => "网页来源".into(),
         Msg::TranscriptProviderRetry { reason, seconds, attempt, max } => {
             format!("请求失败:{reason} —— {seconds} 秒后重试({attempt}/{max})").into()
         }
@@ -662,6 +664,26 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::BgQuestionUnanswerable => "后台那个问询这个屏幕画不出来,已按拒绝答复".into(),
         Msg::BgFailedTip { slot, title } => format!("后台 [{slot}] {title} 没干完就停了 · /bg {slot} 看它停在哪").into(),
         Msg::BgSlotsFull { most } => format!("后台已经放了 {most} 个会话,先丢掉一个(/bg drop <N>)").into(),
+
+        // ── 后台任务(`/work`:agent 起的命令行) ──
+        Msg::CmdAboutWork => "后台任务:agent 起的命令行 —— 能看有哪些、看某一个、也能丢掉".into(),
+        Msg::CmdTakesWork => "[see <bg-N> | drop <bg-N>]".into(),
+        Msg::WorkUsage => "用法:/work · /work see <bg-N> · /work drop <bg-N>".into(),
+        Msg::WorkEmpty => "没有可查看的后台命令".into(),
+        Msg::WorkRunningStatus { count } => format!("后台任务 {count} 个运行中 · /work 查看").into(),
+        Msg::WorkStateRunning => "在跑".into(),
+        Msg::WorkStateExited { code } => format!("已退出({code})").into(),
+        Msg::WorkStateKilled => "已停掉".into(),
+        Msg::WorkStateUnknown => "状态是这一版还不认识的".into(),
+        Msg::WorkLeftRunning => "(外壳已退出,它起的进程还在跑)".into(),
+        Msg::WorkDetail { job_id, command, state, started } => format!("{job_id} · {state} · {started} 起\n{command}").into(),
+        Msg::WorkDetailUntimed { job_id, command, state } => format!("{job_id} · {state}\n{command}").into(),
+        Msg::WorkDropped { job_id } => format!("{job_id} 已丢弃 —— 已通知它那棵进程树停止").into(),
+        Msg::WorkDroppedAlreadyFinished { job_id } => format!("{job_id} 已丢弃 —— 没有信号能送到它那儿").into(),
+        Msg::WorkNoSuchJob { job_id } => format!("没有后台任务「{job_id}」").into(),
+        Msg::WorkKept { job_id } => {
+            format!("「{job_id}」被留下了 —— 没法安全地发信号,它还在 /work 的列表里,那棵进程树可能还在跑").into()
+        }
 
         // 只交内容,不交指令:那句"逐条核实一遍…"是替那段对话里的人做的决定,而且是以
         // 人的口吻说出来的。要不要接着核实,由那段对话自己看上下文决定。
@@ -1064,6 +1086,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::SelectionHasNoText => "选中的内容没有可复制的文字".into(),
         Msg::NothingToCopy => "没有可复制的内容".into(),
         Msg::ClipboardHasNoTextShort => "剪贴板里没有文本".into(),
+        Msg::ClipboardUnresponsive => "剪贴板所属的应用没有响应，请重新复制后再试".into(),
         Msg::ModelCannotSeeImages { model } => format!("当前模型 `{model}` 看不了图片:贴进去也只会在发出去时被丢掉,所以没贴。\n换成能看图的模型再贴。").into(),
         Msg::ModelUnknownForImages => "还不知道这个 agent 用的是什么模型,图片没有去处,所以没贴。".into(),
 
@@ -1083,6 +1106,17 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::PluginHookUntrustedShort => "hook 未信任".into(),
         Msg::PluginHookIncompatibleShort => "hook 配置不兼容".into(),
         Msg::PluginHooksIncompatible { id } => format!("`{id}` 的 hook 配置不兼容。请更新或修复插件；运行 atomcode hooks list 查看详情，重新授权不能解决。").into(),
+        Msg::DshUserScope => "DSH 软件包安装在用户 profile 中。".into(),
+        Msg::DshUpdateWithVersion => "请用 /plugin install dsh:<包名>@<版本> 安装指定版本。".into(),
+        Msg::DshTrustAction => "信任软件包".into(),
+        Msg::DshUntrustAction => "撤销软件包信任".into(),
+        Msg::DshTrustAbout => "允许此版本在本机运行 Node 代码。撤销对话后，插件对文件或外部服务的修改仍会保留".into(),
+        Msg::DshUntrustAbout => "撤销对此软件包的执行授权".into(),
+        Msg::DshTrusted => "软件包已信任".into(),
+        Msg::DshUntrusted => "需要授权".into(),
+        Msg::DshBrowserInWebUi => "可在 WebUI 的插件设置中查看可用的浏览器界面。".into(),
+        Msg::DshRuntimeMissing => "缺少当前版本的 DSH 运行时。请运行 `atomcode plugin install-dsh-runtime`。".into(),
+        Msg::DshUnavailable => "软件包不可用".into(),
         Msg::PluginActionTrust => "信任 hook".into(),
         Msg::PluginActionUntrust => "取消信任 hook".into(),
         Msg::PluginActionTrustAbout => "允许这个插件当前的 hook 命令运行".into(),
@@ -1174,13 +1208,15 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::LiveCompacting => "正在压缩".into(),
         Msg::LiveWaitingForBackground { n } => format!("等待 {n} 个后台任务完成").into(),
         Msg::LiveWaiting => "正在等待模型".into(),
+        Msg::LiveWaitingLong => "正在等待模型 · Esc 停止".into(),
         Msg::LiveThinking => "正在思考".into(),
         Msg::LiveThinkingReceiving => "正在思考 · Ctrl+O 查看".into(),
+        Msg::LiveThinkingExpanded => "正在思考 · Ctrl+O 收起".into(),
         Msg::LiveRetryWait { secs, attempt, max } => format!("请求失败 · {secs}s 后重试（{attempt}/{max}）").into(),
         Msg::LiveRetryRequest { attempt, max } => format!("正在重新请求模型（{attempt}/{max}）").into(),
         Msg::LiveWriting => "正在回复".into(),
         Msg::LiveSilentFor { secs } => format!("已 {secs} 秒没有新内容").into(),
-        Msg::LiveRunningTools { n } => format!("正在运行 {n} 个工具").into(),
+        Msg::LivePendingTools { n } => format!("待完成 {n} 个工具").into(),
         Msg::LiveElapsed { took } => format!("耗时 {took}").into(),
         Msg::LiveIn { tokens } => format!("↑ {tokens}").into(),
         Msg::LiveOut { tokens } => format!("↓ {tokens}").into(),
@@ -1377,6 +1413,13 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::GoalQuotaShort => "Goal 等待额度".into(),
         Msg::QuotaAvailableContinueManually => "当前额度可用。若任务仍处于暂停状态，可发送“继续”继续当前对话；已结束的 loop 需要手动重新启动。".into(),
         Msg::ConfigWrittenReloadFailedCli { error } => format!("配置已写入，但重新加载失败：{error}").into(),
+        Msg::CpRefreshUpdated { detail } => format!("CodingPlan 模型已更新：{detail}").into(),
+        Msg::CpRefreshAdded { models } => format!("新增 {models}").into(),
+        Msg::CpRefreshRemoved { models } => format!("下线 {models}").into(),
+        Msg::CpRefreshSwitched { to } => format!("当前模型已改用 {to}").into(),
+        Msg::CpRefreshReloadAfterTask => "任务结束后 /reload 生效".into(),
+        Msg::CpRefreshReloadFailed { error } => format!("切换未生效（{error}）").into(),
+        Msg::CpRefreshDetailJoiner => "，".into(),
         Msg::SignedInSettingUpProvider => "登录成功，正在配置模型服务…".into(),
         Msg::AlreadySignedInRefreshing => "已登录，正在刷新 codingplan 配置…".into(),
         Msg::TokenRejectedSigningInAgain => "服务端不认这个 token 了，重新登录一次…".into(),
@@ -1586,6 +1629,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::FollowUpNone => "尚未登记后续任务。".into(),
         Msg::FollowUpLeadOnly => "请返回主会话管理后续任务。".into(),
         Msg::FollowUpCleared => "已撤销待执行的后续任务。".into(),
+        Msg::PromptRetracted => "已撤回，可修改后重发".into(),
         Msg::PersonaUnavailable => "当前宿主未提供已挂载 persona 的查看信息。".into(),
         Msg::PersonaAppendUnknown => "追加指令：未知".into(),
         Msg::ContextNoPrompt => "这个宿主没有系统提示词可说。".into(),
@@ -1596,12 +1640,17 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("正在回复,/{command} 要等这一轮结束再用;按 Esc 可以先停下这一轮").into()
         }
         Msg::CompactAfterTurn => "这一轮结束后就压缩".into(),
+        Msg::EffortPending { previous, effort, next_turn } => if next_turn {
+            format!("思考强度 {previous} → {effort}，从下回合起生效").into()
+        } else {
+            format!("思考强度 {previous} → {effort}，从下一次模型请求起生效").into()
+        },
         Msg::ModelNextTurn { model } => format!("本回合仍用 {model}，下回合生效（Esc 可立即切换）").into(),
         Msg::RuntimeBusy => "正在忙(回复、压缩或重新装配进行中),稍后再试".into(),
         Msg::EffortNotForThisModel { wanted, levels } => {
             format!("当前模型不支持 {wanted};它支持:{levels}, default(或 auto)").into()
         }
-        Msg::ClipboardImageUnsupportedHere => "鸿蒙上读不到系统剪贴板（文字和图片都读不到）。粘贴文字：在输入框里右键或长按，选「粘贴」；添加图片：存成文件后用 /paste <图片路径>，或直接在输入框里写它的绝对路径".into(),
+        Msg::ClipboardImageUnsupportedHere => "当前系统上读不到系统剪贴板（文字和图片都读不到）。粘贴文字：在输入框里右键或长按，选「粘贴」；添加图片：存成文件后用 /paste <图片路径>，或直接在输入框里写它的绝对路径".into(),
         Msg::CmdAboutChangelog => "查看各版本的更新内容".into(),
         Msg::ChangelogPickerTitle => "选一个版本查看更新内容".into(),
         Msg::ChangelogNewTag => "新".into(),

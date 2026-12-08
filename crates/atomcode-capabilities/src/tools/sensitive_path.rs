@@ -145,6 +145,26 @@ impl SensitivePaths {
             || self.matches_a_marker(&normalized)
     }
 
+    /// Whether a write to `path` (asked for as `raw`) may show the file's whole
+    /// previous and new text to the driver. A sensitive target never does: the
+    /// approval covered the write, not handing the file to a display.
+    pub async fn allows_file_diff(
+        &self,
+        path: &Path,
+        raw: &str,
+        working_dir: &Path,
+        world: &dyn crate::world::FileSystem,
+    ) -> bool {
+        !self.path_is_sensitive(path)
+            && !self
+                .references_in(
+                    &serde_json::json!({ "file_path": raw }).to_string(),
+                    working_dir,
+                    world,
+                )
+                .await
+    }
+
     /// Check file targets in the same world and directory the tool uses. `file_path` /
     /// `path` arguments and shell command operands are resolved; search patterns, URLs
     /// and query text are not treated as paths.

@@ -21,6 +21,7 @@ interface PermissionRequest {
 
 interface PermissionCardProps {
   req: PermissionRequest;
+  onCancelCommand?: () => void;
   onDone: () => void;
   /** Optional override for the decision action. When provided, replaces the
    *  default respondPermission call. Used by live-session approval (POST /live/permission)
@@ -45,7 +46,7 @@ function formatArgs(args: unknown): string {
   }
 }
 
-export function PermissionCard({ req, onDone, onDecide }: PermissionCardProps) {
+export function PermissionCard({ req, onDone, onDecide, onCancelCommand }: PermissionCardProps) {
   const t = useT();
   const [expired, setExpired] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -113,16 +114,17 @@ export function PermissionCard({ req, onDone, onDecide }: PermissionCardProps) {
           <button class="btn btn-primary" disabled={loading} onClick={() => decide('allow')}>
             {t('perm.approve')}
           </button>
-          <button class="btn" disabled={loading} onClick={() => decide('always_allow')}>
+          {onCancelCommand && <button class="btn" onClick={onCancelCommand}>{t('common.cancel')}</button>}
+          {!onCancelCommand && <button class="btn" disabled={loading} onClick={() => decide('always_allow')}>
             {t('perm.alwaysAllow')}
-          </button>
+          </button>}
           {req.project_rule && <button class="btn" disabled={loading} onClick={() => decide('allow_project')}>{t('perm.saveProject')}</button>}
           {req.allow_all_bash && (
             <button class="btn btn-danger" disabled={loading} onClick={() => decide('allow_all_bash')}>
               {t('perm.allowAllBash')}
             </button>
           )}
-          {req.tool_name.startsWith('mcp__') && (
+          {!onCancelCommand && req.tool_name.startsWith('mcp__') && (
             <button class="btn" disabled={loading} onClick={() => decide('allow_persist')}>
               {t('perm.allowPersist')}
             </button>

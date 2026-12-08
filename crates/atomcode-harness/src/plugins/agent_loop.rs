@@ -27,16 +27,13 @@ use serde_json::Value;
 use crate::agent::{Agent, MessageOrigin};
 use crate::events::{
     AgentRequest, AssistantChunk, AssistantMessage, Chunk, ModelRequest, ModelResponse, PreStep,
-    RequestError, SessionEventCommitted, StepDecision, ToolBatch, ToolExec, ToolResultEvent,
-    ToolsExecuteBatch, TurnEnd, TurnFinishing, TurnProgress, TurnStart, TurnStarted, TurnStopping,
+    RequestError, StepDecision, ToolBatch, ToolExec, ToolResultEvent, ToolsExecuteBatch, TurnEnd,
+    TurnFinishing, TurnProgress, TurnStart, TurnStarted, TurnStopping,
 };
 use crate::seams::{
-    AgentLoop, AgentLoopSvc, LlmSvc, SessionProjectionsSvc, StopReason, SystemPromptSvc, ToolsSvc,
-    TurnOutcome,
+    AgentLoop, AgentLoopSvc, LlmSvc, StopReason, SystemPromptSvc, ToolsSvc, TurnOutcome,
 };
-use crate::session::{
-    Committed, HeaderReason, InjectionOrigin, LoggedEvent, SeqNo, SessionEvent, SessionLog,
-};
+use crate::session::{HeaderReason, InjectionOrigin, LoggedEvent, SeqNo, SessionEvent, SessionLog};
 
 #[derive(Debug, Deserialize)]
 struct LoopRow {
@@ -116,16 +113,7 @@ impl PluginAgentLoop {
             SessionEvent::RequestHeader { .. } => "request_header_commit",
             _ => "session_commit",
         });
-        let (seq, at) = session.record(event.clone());
-        self.ctx.emit::<SessionEventCommitted>(&Committed {
-            session: session.id().to_string(),
-            seq,
-            at,
-            event,
-        });
-        if let Some(projections) = self.ctx.service::<SessionProjectionsSvc>() {
-            projections.advance(session);
-        }
+        let seq = crate::session::commit(&self.ctx, session, event);
         timing.returned();
         seq
     }
@@ -167,6 +155,12 @@ impl PluginAgentLoop {
         round: u32,
         mut req: ModelRequest,
     ) -> Result<ModelResponse, RequestError> {
+        let provider = if let Some((snapshot, effort)) = provider.request_snapshot() {
+            req.options.reasoning_effort = req.options.reasoning_effort.or(effort);
+            snapshot
+        } else {
+            provider
+        };
         let ctx = agent_ctx.clone();
         let text_only = req.options.tool_choice == ToolChoice::None;
         let request_started = std::time::Instant::now();
@@ -349,18 +343,7 @@ struct ReplyCheckpointBuffer<'a> {
 
 impl<'a> ReplyCheckpointBuffer<'a> {
     fn new(ctx: &'a Context, session: &'a SessionLog, turn: u64, round: u32) -> Self {
-        crate::session::commit(
-            ctx,
-            session,
-            SessionEvent::ReplyCheckpoint {
-                turn,
-                round,
-                text: String::new(),
-                reasoning: String::new(),
-                reset: true,
-                provider_call: true,
-            },
-        );
+        crate::session::commit_reply_checkpoint_reset(ctx, session, turn, round, true);
         Self {
             ctx,
             session,
@@ -457,18 +440,7 @@ async fn stream_once(
             SessionEvent::ReasoningDiscarded { turn, round },
         );
         // A failed reasoning-loop attempt must never be revived after a crash.
-        crate::session::commit(
-            ctx,
-            session,
-            SessionEvent::ReplyCheckpoint {
-                turn,
-                round,
-                text: String::new(),
-                reasoning: String::new(),
-                reset: true,
-                provider_call: false,
-            },
-        );
+        crate::session::commit_reply_checkpoint_reset(ctx, session, turn, round, false);
         if let Some(usage) = discarded.usage {
             crate::session::commit(ctx, session, SessionEvent::Usage { turn, round, usage });
         }
@@ -760,7 +732,8 @@ impl PluginAgentLoop {
 
         // Opening the turn is what mints its cancellation token. Asking an
         // agent to stop must not outlive the turn it stopped.
-        agent.begin_turn();
+        let turn_stop = agent.begin_turn();
+        let mut requested_terminals = Vec::new();
         // Stopped before it opened, and what it would have answered went with
         // the stop (`Agent::stand_down`): there is no turn to log.
         if agent.cancelled() && !agent.inbox().has_waking_input() {
@@ -794,11 +767,20 @@ impl PluginAgentLoop {
             // Claim one message plus whatever context queued alongside it. On
             // later passes this is what folds a mid-turn message into the turn
             // already running instead of making it wait for the next one.
-            let claimed = if closing.is_some() {
+            let mut claimed = if closing.is_some() {
                 crate::agent::Claimed::default()
             } else {
-                agent.inbox().claim()
+                agent.inbox().claim_for_step(step > 0)
             };
+            if closing.is_none() && claimed.message.is_none() {
+                if let Some(terminal) =
+                    agent
+                        .inbox()
+                        .claim_requested(&mut claimed, step > 0, turn_stop.clone())
+                {
+                    requested_terminals.push(terminal);
+                }
+            }
             // The receipt is answered once the turn has kept the message, not
             // here: a stop can still overtake it (below).
             let answering = match (&claimed.receipt, claimed.message.is_some()) {
@@ -815,6 +797,9 @@ impl PluginAgentLoop {
                 _ => None,
             };
             let mut decision = StepDecision {
+                session_id: session.id().to_string(),
+                cancel: turn_stop.clone(),
+                appended: vec![],
                 turn,
                 step: step + 1,
                 message: claimed.message,
@@ -825,7 +810,7 @@ impl PluginAgentLoop {
                 starts_request_series: step == 0,
             };
 
-            if !decision.is_empty() || step == 0 {
+            {
                 let mut timing = crate::diagnostics::PhaseTiming::start("pre_step");
                 decision = self
                     .ctx
@@ -861,7 +846,7 @@ impl PluginAgentLoop {
                 agent.ctx().emit::<crate::events::InputClaimed>(input);
             }
 
-            if !decision.is_empty() || step == 0 {
+            {
                 if let Some(reason) = decision.rejected.clone() {
                     // The attempt is a fact even though nothing was sent: a
                     // turn that was refused must be visible in the log.
@@ -943,6 +928,10 @@ impl PluginAgentLoop {
                 self.commit(&session, event);
             }
 
+            for (text, origin) in decision.appended {
+                self.commit(&session, SessionEvent::Injected { turn, text, origin });
+            }
+
             step += 1;
             outcome.steps = step;
             outcome.rounds = step;
@@ -965,6 +954,9 @@ impl PluginAgentLoop {
                         origin: InjectionOrigin::InternalNudge,
                     },
                 );
+            }
+            if let Some(dispatch) = ctx.service::<crate::seams::ToolDispatchSvc>() {
+                dispatch.prepare_step(&ctx).await;
             }
             let (messages, mut tools) = self.assemble(&session, &ctx);
             let mut options = ChatOptions::default();
@@ -1021,6 +1013,7 @@ impl PluginAgentLoop {
                     turn,
                     round: step,
                     answering_a_nudge,
+                    empty_bad_requests: 0,
                     images: Default::default(),
                 },
             );
@@ -1127,6 +1120,7 @@ impl PluginAgentLoop {
             outcome.tool_calls += tool_count;
             // No calls, nothing to schedule: dispatching an empty batch would
             // make every listener reason about a round that did not happen.
+            let mut receipts = crate::result_presentation::Batch::default();
             let results = if closing.is_some() {
                 response.tool_calls.into_iter().map(|call| ToolResult {
                     call_id: call.id,
@@ -1137,14 +1131,19 @@ impl PluginAgentLoop {
             } else if tool_count == 0 {
                 Vec::new()
             } else {
-                self.execute_batch(&ctx, agent, response.tool_calls, turn, step)
-                    .await
+                let calls = response.tool_calls;
+                let (results, pending) = crate::result_presentation::Batch::new(&calls)
+                    .run(self.execute_batch(&ctx, agent, calls, turn, step))
+                    .await;
+                receipts = pending;
+                results
             };
             // Side effects were already applied concurrently; the log is written
             // in emission order so the transcript matches what the model asked
             // for, not what happened to finish first.
+            receipts.check_pairing(&results);
             for result in results {
-                self.commit(
+                let seq = self.commit(
                     &session,
                     SessionEvent::ToolResultLogged {
                         turn,
@@ -1155,6 +1154,11 @@ impl PluginAgentLoop {
                         images: result.images.clone(),
                     },
                 );
+                if !agent.cancelled() {
+                    if let Some(fact) = receipts.finish(&result, session.id(), turn, seq) {
+                        self.commit(&session, fact);
+                    }
+                }
                 self.ctx.emit::<ToolResultEvent>(&result);
             }
             self.commit(
@@ -1197,7 +1201,7 @@ impl PluginAgentLoop {
                     tool_calls: outcome.tool_calls,
                     used_tokens,
                     elapsed: started_at.elapsed(),
-                    continuing: owes_a_request || agent.inbox().has_waking_input(),
+                    continuing: owes_a_request || agent.inbox().has_steering_input(),
                 })
                 .await;
             if let Some(stop) = policy_stop {
@@ -1229,7 +1233,7 @@ impl PluginAgentLoop {
             // sentence. That row still owns the *policy* — when it stops
             // nudging it clears the flag, and this condition goes false — so the
             // continuation cap stays in one place.
-            if !owes_a_request && !agent.inbox().has_waking_input() {
+            if !owes_a_request && !agent.inbox().has_steering_input() {
                 outcome.stop = StopReason::Stopped;
                 break;
             }
@@ -1266,6 +1270,9 @@ impl PluginAgentLoop {
         // stopping has stopped, and an agent left cancelled between turns is
         // one every later turn ends before its first request.
         agent.end_turn();
+        for terminal in requested_terminals {
+            let _ = terminal.send(outcome.stop);
+        }
         outcome
     }
 }

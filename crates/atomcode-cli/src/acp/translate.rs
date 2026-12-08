@@ -8,30 +8,49 @@ use atomcode_kernel::event::AgentEvent;
 const POLICY_INTERVENTION_NOTICE: &str =
     "Credential protection blocked an unsafe shell operation. Complete the authenticated step in a separate terminal and then ask AtomCode to continue, skip the blocked step, or end the task. Do not paste credentials into chat.";
 
-pub fn tool_kind(name: &str) -> ToolKind {
-    let n = name.to_ascii_lowercase();
-    if n.contains("read") || n.contains("cat") {
-        ToolKind::Read
-    } else if n.contains("edit")
-        || n.contains("write")
-        || n.contains("replace")
-        || n.contains("apply")
-    {
-        ToolKind::Edit
-    } else if n.contains("delete") || n.contains("rm") {
-        ToolKind::Delete
-    } else if n.contains("move") || n.contains("mv") || n.contains("rename") {
-        ToolKind::Move
-    } else if n.contains("grep") || n.contains("search") || n.contains("glob") || n.contains("find")
-    {
-        ToolKind::Search
-    } else if n.contains("fetch") || n.contains("http") || n.contains("web") {
-        ToolKind::Fetch
-    } else if n.contains("bash") || n.contains("shell") || n.contains("exec") || n.contains("run") {
-        ToolKind::Execute
-    } else {
-        ToolKind::Other
+use super::tool_display::{Kind, ToolDisplay};
+
+fn kind_on_wire(kind: Kind) -> ToolKind {
+    match kind {
+        Kind::Read => ToolKind::Read,
+        Kind::Edit => ToolKind::Edit,
+        Kind::Delete => ToolKind::Delete,
+        Kind::Move => ToolKind::Move,
+        Kind::Search => ToolKind::Search,
+        Kind::Execute => ToolKind::Execute,
+        Kind::Think => ToolKind::Think,
+        Kind::Fetch => ToolKind::Fetch,
+        Kind::Other => ToolKind::Other,
     }
+}
+
+fn tool_locations(
+    display: &ToolDisplay,
+) -> Vec<agent_client_protocol::schema::v1::ToolCallLocation> {
+    use agent_client_protocol::schema::v1::ToolCallLocation;
+    display
+        .locations
+        .iter()
+        .map(|location| ToolCallLocation::new(location.path.clone()).line(location.line))
+        .collect()
+}
+
+pub(super) fn tool_call(id: &str, display: ToolDisplay, status: ToolCallStatus) -> AcpToolCall {
+    let locations = tool_locations(&display);
+    AcpToolCall::new(ToolCallId::new(id.to_owned()), display.title)
+        .kind(kind_on_wire(display.kind))
+        .locations(locations)
+        .status(status)
+        .raw_input(display.raw_input)
+}
+
+pub(super) fn permission_fields(display: ToolDisplay) -> ToolCallUpdateFields {
+    let locations = tool_locations(&display);
+    ToolCallUpdateFields::new()
+        .title(display.title)
+        .kind(kind_on_wire(display.kind))
+        .locations((!locations.is_empty()).then_some(locations))
+        .raw_input(display.raw_input)
 }
 
 /// Preserve native tool output for both live delivery and historical replay.
@@ -59,6 +78,14 @@ pub(crate) fn tool_result_contents(
 /// [`crate::acp::dispatch::run_prompt_turn`]), so one model response's stream
 /// is one message — the same convention the v2 chain already uses.
 pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<SessionUpdate> {
+    event_to_update_at(ev, message_id, None)
+}
+
+pub(super) fn event_to_update_at(
+    ev: &AgentEvent,
+    message_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Option<SessionUpdate> {
     let msg = message_id.map(MessageId::new);
     match ev {
         AgentEvent::TextDelta(s) => Some(SessionUpdate::AgentMessageChunk(
@@ -78,34 +105,18 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
             ContentChunk::new(ContentBlock::Text(TextContent::new(s.clone())))
                 .message_id(msg.clone()),
         )),
-        AgentEvent::ToolStarted { call } => Some(SessionUpdate::ToolCall(
-            AcpToolCall::new(ToolCallId::new(call.id.clone()), call.name.clone())
-                .kind(tool_kind(&call.name))
-                .status(ToolCallStatus::InProgress)
-                .raw_input(crate::acp::replay::raw_input_from_arguments(
-                    &call.arguments,
-                )),
-        )),
-        AgentEvent::ToolResult { result } => {
-            let status = if result.is_error {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
-            // The protocol's `diff` content block (structured old/new text)
-            // is NOT emitted here: the kernel `ToolResult` carries only a
-            // string `content`, with no structured old/new pair, so there is
-            // nothing to map. Edit tools render their changes as text in the
-            // result; a true `diff` block needs an event-side structure first
-            // (tracked as a later-phase item in the ACP roadmap).
-            let fields = ToolCallUpdateFields::new()
-                .status(status)
-                .content(tool_result_contents(&result.content, &result.images));
+        AgentEvent::ToolStarted { call } => Some(SessionUpdate::ToolCall(tool_call(
+            &call.id,
+            ToolDisplay::from_arguments(&call.name, &call.arguments, cwd),
+            ToolCallStatus::InProgress,
+        ))),
+        AgentEvent::ToolProgress { call_id, message } => {
             Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                ToolCallId::new(result.call_id.clone()),
-                fields,
+                ToolCallId::new(call_id.clone()),
+                ToolCallUpdateFields::new().content(tool_result_contents(message, &[])),
             )))
         }
+        AgentEvent::ToolResult { result } => Some(tool_result_update(result, Vec::new(), true)),
         AgentEvent::PolicyIntervention { .. } => Some(SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(
                 POLICY_INTERVENTION_NOTICE.to_string(),
@@ -124,6 +135,42 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
         ))),
         _ => None,
     }
+}
+
+pub(super) fn tool_result_update(
+    result: &atomcode_kernel::tool::ToolResult,
+    edits: Vec<atomcode_kernel::tool::ToolFileEdit>,
+    announced: bool,
+) -> SessionUpdate {
+    use agent_client_protocol::schema::v1::Diff;
+
+    let mut content = tool_result_contents(&result.content, &result.images);
+    if !result.is_error {
+        content.extend(edits.into_iter().map(|edit| {
+            Diff::new(edit.path, edit.after)
+                .old_text(edit.before)
+                .into()
+        }));
+    }
+    let status = if result.is_error {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    };
+    let id = ToolCallId::new(result.call_id.clone());
+    if !announced {
+        // Policy or catalog lookup can return a result before dispatch. A v1
+        // update needs a record on the client, even for a call that never ran.
+        return SessionUpdate::ToolCall(
+            AcpToolCall::new(id, "Tool call")
+                .status(status)
+                .content(content),
+        );
+    }
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id,
+        ToolCallUpdateFields::new().status(status).content(content),
+    ))
 }
 
 use agent_client_protocol::schema::v1::StopReason as AcpStop;
@@ -327,11 +374,17 @@ mod tests {
     #[test]
     fn tool_kind_inference() {
         use agent_client_protocol::schema::v1::ToolKind;
+        let tool_kind = |name| kind_on_wire(ToolDisplay::from_arguments(name, "", None).kind);
         assert_eq!(tool_kind("read_file"), ToolKind::Read);
         assert_eq!(tool_kind("edit_file"), ToolKind::Edit);
         assert_eq!(tool_kind("bash"), ToolKind::Execute);
         assert_eq!(tool_kind("grep"), ToolKind::Search);
         assert_eq!(tool_kind("web_fetch"), ToolKind::Fetch);
+        assert_eq!(tool_kind("todowrite"), ToolKind::Think);
+        assert_eq!(
+            tool_kind("mcp__browser__terminal_information"),
+            ToolKind::Other
+        );
         assert_eq!(tool_kind("totally_unknown"), ToolKind::Other);
     }
 

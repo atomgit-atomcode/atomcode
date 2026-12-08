@@ -37,6 +37,10 @@ pub use atomcode_kernel::session::*;
 /// returns the assigned [`SeqNo`] so a caller can reference the exact fact it
 /// just recorded (a compaction boundary, a persistence cursor).
 pub struct SessionLog {
+    // A reverse RPC may commit concurrently with the model loop. Keep sequence
+    // allocation and synchronous persistence in the same order. Listeners may
+    // commit derived facts recursively on the publishing thread.
+    publication: parking_lot::ReentrantMutex<()>,
     header: SessionHeader,
     events: RwLock<Vec<LoggedEvent>>,
     next_seq: AtomicU64,
@@ -132,6 +136,13 @@ fn removes_history(event: &SessionEvent) -> bool {
 }
 
 impl SessionLog {
+    /// Serialize a conditional append with other publishers, including rewind.
+    /// The closure may call `commit` on this log before releasing the hold.
+    pub fn with_publication<T>(&self, publish: impl FnOnce() -> T) -> T {
+        let _hold = self.publication.lock();
+        publish()
+    }
+
     pub fn new(id: impl Into<String>) -> Self {
         Self::with_header(SessionHeader::new(id))
     }
@@ -146,6 +157,7 @@ impl SessionLog {
         clock: Arc<dyn atomcode_kernel::clock::WallClock>,
     ) -> Self {
         Self {
+            publication: Default::default(),
             header,
             events: RwLock::new(Vec::new()),
             next_seq: AtomicU64::new(1),
@@ -329,6 +341,12 @@ impl SessionLog {
             .unwrap_or(0)
     }
 
+    /// Inspect the suffix after a committed sequence, without copying the prefix.
+    pub fn read_after<T>(&self, seq: SeqNo, read: impl FnOnce(&[LoggedEvent]) -> T) -> T {
+        let events = self.events.read().expect("session log poisoned");
+        read(&events[events.partition_point(|e| e.seq <= seq)..])
+    }
+
     pub fn events(&self) -> Vec<LoggedEvent> {
         self.events.read().expect("session log poisoned").clone()
     }
@@ -468,6 +486,7 @@ fn truncate(text: &str, max: usize) -> String {
 /// in memory and vanished on resume. Turn boundaries, memory injections,
 /// compaction cuts and truncation nudges were each lost that way.
 pub fn commit(ctx: &atomcode_plexus::Context, log: &SessionLog, event: SessionEvent) -> SeqNo {
+    let _publication = log.publication.lock();
     let (seq, at) = log.record(event.clone());
     ctx.emit::<crate::events::SessionEventCommitted>(&Committed {
         session: log.id().to_string(),
@@ -479,6 +498,57 @@ pub fn commit(ctx: &atomcode_plexus::Context, log: &SessionLog, event: SessionEv
         projections.advance(log);
     }
     seq
+}
+
+/// Commit a recovery checkpoint's `reset` marker, unless the log already ends
+/// with one that says the same thing.
+///
+/// Recovery reads these facts to find where an interrupted turn's partial reply
+/// begins: a `reset` starts a new segment, the checkpoints after it carry the
+/// text. Two resets with nothing between them are the same statement, and a
+/// long session had tens of thousands of them — one per provider attempt — each
+/// a resident fact, a line on disk and a copy in every front end. Skipping the
+/// duplicate changes nothing a reader can observe: the log still ends with a
+/// reset for this turn and round, written by the same kind of caller.
+pub fn commit_reply_checkpoint_reset(
+    ctx: &atomcode_plexus::Context,
+    log: &SessionLog,
+    turn: u64,
+    round: u32,
+    provider_call: bool,
+) -> SeqNo {
+    let already = log.read_events(|events| {
+        matches!(
+            events.last().map(|logged| &logged.event),
+            Some(SessionEvent::ReplyCheckpoint {
+                turn: logged_turn,
+                round: logged_round,
+                text,
+                reasoning,
+                reset: true,
+                provider_call: logged_provider_call,
+            }) if *logged_turn == turn
+                && *logged_round == round
+                && *logged_provider_call == provider_call
+                && text.is_empty()
+                && reasoning.is_empty()
+        )
+    });
+    if already {
+        return log.last_seq();
+    }
+    commit(
+        ctx,
+        log,
+        SessionEvent::ReplyCheckpoint {
+            turn,
+            round,
+            text: String::new(),
+            reasoning: String::new(),
+            reset: true,
+            provider_call,
+        },
+    )
 }
 
 /// Apply a compaction decision: record what the model sees in other words, cut

@@ -270,13 +270,35 @@ fn tail_start(s: &str, n: usize) -> usize {
 /// quoted three figures, credited to the tool, that appeared in none of its
 /// results. The marker ends at the first `]` after its prefix (see
 /// `next_prompt_suggestion`), so none may appear before the end.
-fn missing_range(total: usize, head_end: usize, tail_begin: usize) -> String {
+///
+/// It ends by saying whether the tail opens on a whole line: the tail starts at
+/// a byte offset, and a reader of line-structured output (an edit's diff) would
+/// otherwise have to guess whether its first line was cut.
+fn missing_range(total: usize, head_end: usize, tail_begin: usize, tail_mid_line: bool) -> String {
     format!(
         "{ARTIFACT_TRUNCATION_MARKER_PREFIX} — {total} bytes total. Shown: bytes 0–{head_end} and \
 {tail_begin}–{total}. NOT shown: bytes {head_end}–{tail_begin} ({} bytes) — do not quote, total or infer \
-any value from that range until you have read it.",
-        tail_begin - head_end
+any value from that range until you have read it. {}",
+        tail_begin - head_end,
+        if tail_mid_line {
+            TAIL_STARTS_MID_LINE
+        } else {
+            TAIL_STARTS_AT_LINE
+        }
     )
+}
+
+/// How a spill marker ends: the kept tail opens partway through a line, or on
+/// a whole one. Neither may contain `]` (see [`missing_range`]).
+pub const TAIL_STARTS_MID_LINE: &str = "The tail starts mid-line.";
+pub const TAIL_STARTS_AT_LINE: &str = "The tail starts at a line.";
+
+/// For a spill marker line, whether the tail after it starts mid-line; `None`
+/// when `line` is not a marker. A marker written before markers said so is
+/// read as mid-line, the reading every reader used then.
+pub fn spill_tail_starts_mid_line(line: &str) -> Option<bool> {
+    line.starts_with(ARTIFACT_TRUNCATION_MARKER_PREFIX)
+        .then(|| !line.contains(TAIL_STARTS_AT_LINE))
 }
 
 /// The message for a capture that could not be saved anywhere. Both errors are
@@ -407,7 +429,11 @@ impl ArtifactMiddleware {
         let tail_begin = tail_start(&result.content, PREVIEW_TAIL);
         let head = &result.content[..head_end];
         let tail = &result.content[tail_begin..];
-        let missing = missing_range(total, head_end, tail_begin);
+        let tail_mid_line = !matches!(
+            result.content.as_bytes()[..tail_begin].last(),
+            Some(b'\n' | b'\r')
+        );
+        let missing = missing_range(total, head_end, tail_begin, tail_mid_line);
 
         if total > MAX_ARTIFACT_BYTES {
             // Too large to store; inline-truncate only.
@@ -973,6 +999,48 @@ mod tests {
         ));
         assert_eq!(r.content, "small");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0); // nothing stored
+    }
+
+    /// The marker says whether the kept tail opens on a whole line, so a
+    /// reader of line-structured output (an edit's diff) keeps that line
+    /// instead of guessing it was cut.
+    #[tokio::test]
+    async fn the_marker_says_where_the_tail_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mw = super::ArtifactMiddleware::new(std::sync::Arc::new(super::ArtifactStore::new(
+            dir.path(),
+        )));
+        let head = format!("{}\n", "h".repeat(50 * 1024));
+        for (tail_len, mid) in [
+            (super::PREVIEW_TAIL, false),
+            (super::PREVIEW_TAIL + 1, true),
+        ] {
+            let mut result = atomcode_kernel::tool::ToolResult {
+                call_id: "c".into(),
+                content: format!("{head}{}", "t".repeat(tail_len)),
+                is_error: false,
+                images: vec![],
+            };
+            mw.spill(&mut result, false).await;
+            let marker = result
+                .content
+                .lines()
+                .find(|l| l.starts_with(super::ARTIFACT_TRUNCATION_MARKER_PREFIX))
+                .expect("a marker line");
+            assert_eq!(
+                super::spill_tail_starts_mid_line(marker),
+                Some(mid),
+                "{marker}"
+            );
+        }
+        // A marker written before this said nothing: a reader still assumes the
+        // tail was cut mid-line, as it did then.
+        let old = format!(
+            "{} — 9 bytes total.]",
+            super::ARTIFACT_TRUNCATION_MARKER_PREFIX
+        );
+        assert_eq!(super::spill_tail_starts_mid_line(&old), Some(true));
+        assert_eq!(super::spill_tail_starts_mid_line("+ a diff line"), None);
     }
 
     #[tokio::test]

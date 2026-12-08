@@ -405,6 +405,11 @@ impl Waterfall<AgentRequest> for Retry {
                     return Ok(response);
                 }
                 Err(error) => {
+                    // A bare 400 is resent once as it was; the overflow row
+                    // reads the count and compacts if it comes back again.
+                    // Without that row, a second one ends the request here.
+                    let repeated_empty_bad_request =
+                        error.is_empty_bad_request() && req.empty_bad_requests > 0;
                     observation.outcome = "failed";
                     observation.error_kind = retry_error_kind(&error);
                     // The provider already classified this. Deciding again from
@@ -425,7 +430,8 @@ impl Waterfall<AgentRequest> for Retry {
                         // handler that knows how to make the next attempt
                         // different; a blind retry here would just burn budget.
                         && !error.is_rate_limited()
-                        && !error.context_overflow;
+                        && !error.context_overflow
+                        && !repeated_empty_bad_request;
                     if attempt >= self.attempts || !worth_retrying {
                         let mut error = error;
                         if worth_retrying {
@@ -520,6 +526,9 @@ impl Waterfall<AgentRequest> for Retry {
                         }),
                     );
                     tokio::time::sleep(wait).await;
+                    if error.is_empty_bad_request() {
+                        req.empty_bad_requests += 1;
+                    }
                     attempt += 1;
                     // The native provider boundary emits the actual shared
                     // attempt ordinal. A local retry sequence is not a new
@@ -1093,7 +1102,11 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         }
         if result.decision.is_none() {
             if let Some(reason) = result.diagnostic {
-                let bytes = session.derive_messages().iter().map(|m| m.text.len()).sum();
+                let bytes = session
+                    .derive_messages()
+                    .iter()
+                    .map(Message::compaction_size)
+                    .sum();
                 super::recovery::notice(
                     &self.ctx,
                     crate::session::NoticeKind::CompactionDegraded,
@@ -1237,9 +1250,9 @@ fn guarded_session(ctx: &Context) -> String {
         .unwrap_or_default()
 }
 
-fn digest(text: &str) -> u64 {
+fn digest(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1339,7 +1352,7 @@ impl Waterfall<ToolsExecute> for ToolLoopGuard {
             state.count = 0;
             return result;
         }
-        let key = digest(&format!("{signature}=>{}", result.content));
+        let key = digest(format!("{signature}=>{}", result.content));
         // Only consecutive repetition counts: a call that made progress in
         // between is not a loop, and starting over here keeps it that way.
         if state.count == 0 || state.last != key {
@@ -1432,20 +1445,6 @@ repeating it and change your approach. If you are trying to ask the user somethi
 print it with a shell command — end your turn with a plain-text question. If the task is done, \
 reply with a short summary and no tool calls. If you are blocked, say what you need.";
 
-/// Order-independent signature of one round's calls.
-///
-/// Call ids are excluded on purpose: providers commonly mint a fresh id for an
-/// otherwise identical retry, and keying on them would make every repeat look
-/// like a new call.
-fn round_signature(calls: &[atomcode_kernel::tool::ToolCall]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|call| format!("{}\u{0}{}", call.name, call.arguments))
-        .collect();
-    parts.sort();
-    parts.join("\u{1}")
-}
-
 #[async_trait]
 impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
     async fn handle(
@@ -1459,7 +1458,7 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
         if batch.calls.is_empty() {
             return next.run(batch).await;
         }
-        let signature = digest(&round_signature(&batch.calls));
+        let signature = digest(atomcode_kernel::agent::round_tool_signature(&batch.calls));
         let session_id = guarded_session(&self.ctx);
         let rounds = {
             let mut states = self.state.lock().expect("repeat fuse poisoned");

@@ -8,11 +8,16 @@ use atomcode_kernel::message::SessionSnapshot;
 use atomcode_telemetry::Telemetry;
 use tokio::sync::Mutex;
 
+use crate::hub_registry::HubRegistry;
 use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveViewHub};
 
-static HUB: OnceLock<Arc<LiveViewHub>> = OnceLock::new();
+/// The embedded runtime's binding, when this process hosts one.
+///
+/// The embedded runtime is the in-process TUI's: it lives in the terminal, not
+/// in the daemon, and the daemon only mirrors its live view.
 static EMBEDDED_BINDING: StdMutex<Option<LiveBinding>> = StdMutex::new(None);
-static HEADLESS: OnceLock<Mutex<Option<HeadlessRuntime>>> = OnceLock::new();
+/// The daemon's own runtimes, keyed by **hub id** — see [`headless`].
+static HEADLESS: OnceLock<Mutex<std::collections::HashMap<u64, HeadlessRuntime>>> = OnceLock::new();
 static REMOTE_COMMAND: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> =
     StdMutex::new(None);
 
@@ -47,14 +52,180 @@ pub fn background_session_hidden(session: &str) -> bool {
 struct HeadlessRuntime {
     binding: LiveBinding,
     handle: atomcode_coding::CodingRuntimeHandle,
+    /// The hub that holds this runtime. The authority on which session it is
+    /// in, and what tells two runtimes apart (a binding's id does not: it
+    /// counts from one per hub).
+    hub: Arc<LiveViewHub>,
+    /// When this runtime was last asked for. A daemon that serves many
+    /// sessions keeps a runtime for each one it started; without a way to let
+    /// the idle ones go, browsing sessions grows the map for as long as the
+    /// daemon runs.
+    last_used: std::time::Instant,
 }
 
-fn hub() -> &'static Arc<LiveViewHub> {
-    HUB.get_or_init(|| Arc::new(LiveViewHub::new()))
+/// How many headless runtimes a daemon keeps before it lets the idle ones go.
+///
+/// One per session the daemon served recently. A daemon that serves many
+/// sessions (the shared-daemon case) would otherwise hold a runtime — and the
+/// session's snapshot with it — for every session it ever opened.
+const HEADLESS_KEEP: usize = 8;
+
+fn hubs() -> &'static HubRegistry {
+    // The one registry of this process. The hubs report their session moves
+    // to it, so a switch is routed correctly whichever path caused it.
+    crate::hub_registry::registry()
 }
 
-fn headless() -> &'static Mutex<Option<HeadlessRuntime>> {
-    HEADLESS.get_or_init(|| Mutex::new(None))
+/// The hub of the session a request that names none is about.
+///
+/// A request that names no session is about the daemon's current one — what
+/// `/live/stop` and `/live/cancel` always meant. With nothing current there
+/// is no hub to speak for, and the empty one answers `Unbound`.
+///
+/// **One hub per session**, so several sessions can be live at once — each with
+/// its own runtime, its own pending requests and its own event stream. See
+/// [`HubRegistry`] for how a request finds the session it is about.
+///
+/// Owned rather than borrowed: the current hub changes as sessions come and
+/// go, so there is no one `&'static` hub to hand out. The registry owns it.
+fn hub() -> Arc<LiveViewHub> {
+    hubs().current()
+}
+
+/// Whether the daemon is holding more headless runtimes than it should.
+///
+/// Cheap: one length check under the lock, without walking the table. The sweep
+/// itself is expensive, and it must not run on every request — only when the
+/// table can actually have outgrown its limit.
+async fn headless_over_limit() -> bool {
+    let owner = headless().lock().await;
+    owner.len() > HEADLESS_KEEP
+}
+
+/// Let the idle headless runtimes go.
+///
+/// A daemon that serves many sessions keeps a runtime for each one it started;
+/// without a way to let the idle ones go, browsing sessions grows that map for
+/// as long as the daemon runs — and each runtime holds its session's snapshot.
+///
+/// The candidates are taken **out** of the map under the lock and the lock is
+/// released before anything is awaited: stopping a runtime waits for its turn
+/// to end, and holding the lock through that would block every other headless
+/// request behind a runtime that is refusing to die.
+///
+/// `keep` names a session this call is about: its runtime is not a candidate,
+/// even if it looks idle — tearing it down and building it again would lose the
+/// session's place for no reason.
+async fn evict_idle_runtimes(keep: Option<&str>) {
+    let candidates: Vec<(
+        atomcode_coding::CodingRuntimeHandle,
+        LiveBinding,
+        Arc<LiveViewHub>,
+    )> = {
+        let mut owner = headless().lock().await;
+        if owner.len() <= HEADLESS_KEEP {
+            return;
+        }
+        let mut idle: Vec<(u64, std::time::Instant)> = owner
+            .iter()
+            .map(|(hub_id, runtime)| (*hub_id, runtime.last_used))
+            .collect();
+        idle.sort_by_key(|(_, used)| *used);
+        let mut taken = Vec::new();
+        for (hub_id, _) in idle.into_iter().take(owner.len() - HEADLESS_KEEP) {
+            if let Some(runtime) = owner.remove(&hub_id) {
+                // The session this call is about: not a candidate.
+                if keep.is_some_and(|keep| headless_session(&runtime) == keep) {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
+                // A runtime with a turn running is not idle: it belongs to
+                // whoever is watching it, and stopping it would cancel their
+                // work. It goes back into the map.
+                if matches!(
+                    runtime.handle.status().phase,
+                    RuntimePhase::InTurn
+                        | RuntimePhase::WaitingApproval
+                        | RuntimePhase::Reconfiguring
+                ) {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
+                // A runtime somebody is **watching** is not idle either, however
+                // long ago it was last asked for: a window may sit and read it
+                // for minutes. The hub knows how many are subscribed.
+                if runtime.hub.has_watchers() {
+                    owner.insert(hub_id, runtime);
+                    continue;
+                }
+                taken.push((
+                    runtime.handle.clone(),
+                    runtime.binding.clone(),
+                    runtime.hub.clone(),
+                ));
+            }
+        }
+        // The hub goes with its runtime **while this lock is held**: it holds
+        // the session's snapshot, and a runtime created for that session in the
+        // meantime would otherwise find a hub that is about to be forgotten —
+        // and be left pointing at a hub the registry no longer knows.
+        //
+        // The lock order is headless → registry, and nothing takes them the
+        // other way round.
+        for (_, _, hub) in &taken {
+            hubs().forget_hub(hub);
+        }
+        taken
+    };
+    for (handle, binding, hub) in candidates {
+        // The stop itself is **not** awaited here: this runs on the request
+        // path, and a runtime that will not stop would hold every request
+        // behind it for the whole bound. It is stopped in the background, with
+        // the same bound.
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
+            // Unbind through **this runtime's own hub**, not by looking the
+            // binding's session up in the registry: the binding's session id is
+            // the one it was bound under, and the runtime may have moved since —
+            // looking that name up would find a different hub and leave this one
+            // bound.
+            let _ = hub.unbind_retired(&binding);
+        });
+    }
+}
+
+/// The hub of a named session, creating it if the session is new.
+fn hub_for(session: &str) -> Arc<LiveViewHub> {
+    hubs().hub_for(session)
+}
+
+/// The hub a binding belongs to.
+fn hub_of(binding: &LiveBinding) -> Result<Arc<LiveViewHub>, HubError> {
+    hubs().hub_of_binding(binding)
+}
+
+/// The daemon's own runtimes, one per session.
+///
+/// Keyed by the **hub id**, not by the binding id: a binding's id counts from
+/// one *per hub*, so two hubs both have a binding with id 1 — a map keyed by
+/// that would let one session's runtime overwrite another's, and the two would
+/// be indistinguishable afterwards.
+///
+/// The session a runtime is in is read from its hub, which is the authority: it
+/// rewrites the binding's session id when the runtime switches sessions, and
+/// the copy this map holds is from bind time.
+fn headless() -> &'static Mutex<std::collections::HashMap<u64, HeadlessRuntime>> {
+    HEADLESS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The session a headless runtime is in, as its hub now says.
+fn headless_session(runtime: &HeadlessRuntime) -> String {
+    runtime
+        .hub
+        .binding()
+        .map(|binding| binding.session_id)
+        .unwrap_or_else(|_| runtime.binding.session_id.clone())
 }
 
 pub fn register_embedded_runtime(
@@ -68,10 +239,14 @@ pub fn register_embedded_runtime(
     let headless_owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if headless_owner.is_some() {
+    if !headless_owner.is_empty() {
         return Err(HubError::RuntimeUnavailable);
     }
-    let binding = hub().bind_with_provider(
+    // Into the hub that speaks for THIS session, not the current one: the
+    // binding records this session's id, and the registry routes a runtime's
+    // events by that id. Binding it elsewhere would leave the events with a
+    // hub that does not own them.
+    let binding = hub_for(&session_id).bind_with_provider(
         session_id,
         working_dir,
         provider,
@@ -101,10 +276,14 @@ pub fn register_embedded_live_view(
     let owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if owner.is_some() {
+    if !owner.is_empty() {
         return Err(HubError::RuntimeUnavailable);
     }
-    let binding = hub().bind_live_view(view, provider, provider_fingerprint, control)?;
+    // Into the hub that speaks for THIS session, not the current one — the
+    // same reason as `register_embedded_runtime`: the binding records this
+    // session's id, and the registry routes by that id.
+    let binding =
+        hub_for(&view.session_id).bind_live_view(view, provider, provider_fingerprint, control)?;
     *EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(binding.clone());
@@ -134,8 +313,13 @@ pub fn replace_embedded_live_view(
     {
         return Err(HubError::StaleBinding);
     }
-    let next =
-        hub().replace_live_view_and(expected, view, provider, fingerprint, control, commit)?;
+    let hub = hub_of(expected)?;
+    let next = hub.replace_live_view_and(expected, view, provider, fingerprint, control, commit)?;
+    // The hub's binding now speaks for the new session, so the registry has to
+    // point that session at this hub — otherwise the events of the replaced
+    // runtime have nowhere to go and every one of them is refused as
+    // `Unbound`.
+    hubs().attach_replacing(&expected.session_id, &next.session_id, hub);
     *embedded = Some(next.clone());
     crate::live_set_working_dir(next.working_dir.clone());
     Ok(next)
@@ -144,7 +328,8 @@ pub fn replace_embedded_live_view(
 pub fn unregister_embedded_runtime(binding: &LiveBinding) -> Result<(), HubError> {
     // Embedded execution belongs to the terminal. Revoking its shared view
     // must work during a turn without cancelling that execution.
-    hub().detach(binding)?;
+    // Into the hub that owns this binding — not the current one.
+    hub_of(binding)?.detach(binding)?;
     let mut embedded = EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -156,6 +341,11 @@ pub fn unregister_embedded_runtime(binding: &LiveBinding) -> Result<(), HubError
         *REMOTE_COMMAND
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        // The runtime is gone, so its hub goes with it. A hub holds the
+        // session's snapshot, its pending requests and its event stream —
+        // leaving it in the registry would keep every session this daemon ever
+        // served resident for as long as it runs.
+        hubs().forget(&binding.session_id);
     }
     Ok(())
 }
@@ -180,29 +370,59 @@ pub fn publish(
     binding: &LiveBinding,
     event: atomcode_coding::SequencedRuntimeEvent,
 ) -> Result<(), HubError> {
-    hub().publish(binding, event)
+    // Into the hub that speaks for the runtime's own session.
+    hub_of(binding)?.publish(binding, event)
 }
 
 pub fn publish_unsequenced(
     binding: &LiveBinding,
     event: atomcode_coding::CodingRuntimeEvent,
 ) -> Result<(), HubError> {
-    hub().publish_unsequenced(binding, event)
+    // Into the hub that speaks for the runtime's own session.
+    hub_of(binding)?.publish_unsequenced(binding, event)
 }
 
 pub fn seed_goal_progress(
     binding: &LiveBinding,
     progress: atomcode_coding::GoalProgress,
 ) -> Result<(), HubError> {
-    hub().seed_goal_progress(binding, progress)
+    // Into the hub that speaks for the runtime's own session.
+    hub_of(binding)?.seed_goal_progress(binding, progress)
 }
 
 pub fn join() -> Result<LiveJoin, HubError> {
     hub().join()
 }
 
+/// The live view of a named session.
+///
+/// A session that is not known has no hub, so this answers `Unbound` — the
+/// same answer a client gets for a session nobody started.
+pub fn join_for(session: &str) -> Result<LiveJoin, HubError> {
+    // The hub registered under that name must still be **that** session's: a hub
+    // that moved leaves its old name behind, and joining through it would give
+    // the caller the view of the session it moved to.
+    let hub = hubs()
+        .existing(session)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session)
+        })
+        .ok_or(HubError::Unbound)?;
+    hub.join()
+}
+
 pub fn join_for_provider(expected_session_id: Option<&str>) -> Result<LiveJoin, HubError> {
-    hub().join_for_provider(expected_session_id)
+    // About the session it names, when it names one: a client that asks for a
+    // specific session wants THAT session's view. With no session named, it is
+    // about the current one.
+    match expected_session_id {
+        Some(session) => match hubs().existing(session) {
+            Some(hub) => hub.join_for_provider(Some(session)),
+            None => Err(HubError::Unbound),
+        },
+        None => hub().join_for_provider(None),
+    }
 }
 
 pub async fn refresh_quota_wait() -> Result<bool, HubError> {
@@ -211,6 +431,15 @@ pub async fn refresh_quota_wait() -> Result<bool, HubError> {
 
 pub fn binding() -> Result<LiveBinding, HubError> {
     hub().binding()
+}
+
+/// The working directory of the session `session`, when it has one.
+///
+/// A request that names a session is about **that** session, so it is served
+/// from that session's directory — not from the daemon's current one, which may
+/// be another project's.
+pub fn working_dir_of(session: &str) -> Option<std::path::PathBuf> {
+    hubs().working_dir_of(session)
 }
 
 pub fn submit(input: UserInput) -> Result<(), HubError> {
@@ -233,7 +462,8 @@ pub async fn submit_confirmed_with_echo(
     echo_input: UserInput,
     client_input_id: Option<String>,
 ) -> Result<atomcode_coding::SubmitReceipt, HubError> {
-    hub()
+    // Into the hub that owns this binding — not the current one.
+    hub_of(binding)?
         .submit_confirmed_with_echo_for(binding, runtime_input, echo_input, client_input_id)
         .await
 }
@@ -242,6 +472,15 @@ pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
     hub().accept_local_input(input)
 }
 
+/// Answer a pending request, in the hub that raised it.
+///
+/// **The current session's hub**, and only that one. A pending request's id is
+/// counted per runtime, so two sessions can hold the same number: looking the
+/// id up across every hub and taking the first that has it would answer
+/// whichever session was asked first — the wrong one's question, silently.
+///
+/// A caller that knows its session says so: [`respond_confirmed_in`] and
+/// [`respond_approval_confirmed_in`] take the session and go straight there.
 pub fn respond(
     id: atomcode_kernel::event::RequestId,
     value: serde_json::Value,
@@ -260,6 +499,21 @@ pub async fn respond_confirmed(
     hub().respond_confirmed(id, value).await
 }
 
+/// Answer a question, in the session that asked it.
+///
+/// `session` is the session the caller is answering for. It is not optional:
+/// the pending request's id is counted per runtime, so two sessions can hold
+/// the same number, and looking the id up across every hub would answer
+/// whichever came first — the wrong session's question.
+pub async fn respond_confirmed_in(
+    session: &str,
+    id: atomcode_kernel::event::RequestId,
+    value: serde_json::Value,
+) -> Result<(), HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.respond_confirmed(id, value).await
+}
+
 pub async fn resolve_policy_intervention(
     intervention_id: u64,
     action: atomcode_kernel::event::PolicyRecoveryAction,
@@ -270,6 +524,8 @@ pub async fn resolve_policy_intervention(
 }
 
 /// The pending request of `kind` as the runtime raised it (id and payload).
+///
+/// In the current session's hub — see [`respond`].
 pub fn pending_of_kind(
     kind: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
@@ -280,8 +536,47 @@ pub fn cancel() -> Result<(), HubError> {
     hub().cancel()
 }
 
+pub async fn stoppable_turn(session: &str) -> Result<Option<(LiveBinding, u64)>, HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.stoppable_turn(session).await
+}
+
+pub async fn cancel_turn(
+    session: &str,
+    binding: &str,
+    generation: u64,
+    turn: u64,
+) -> Result<(), HubError> {
+    let hub = hubs().existing(session).ok_or(HubError::Unbound)?;
+    hub.cancel_turn(session, binding, generation, turn).await
+}
+
+/// Cancel the turn of the session `session` names, or of the current one.
+///
+/// A window on another session must not cancel someone else's turn: with more
+/// than one session live, "the current one" is whichever the daemon served last,
+/// and the stop meant for this window's session would land on another's.
+pub async fn cancel_confirmed_for(session: Option<String>) -> Result<(), HubError> {
+    match session {
+        Some(session) => {
+            // The hub registered under that name must still be **that** session's:
+            // a hub that moved leaves its old name behind, and cancelling through
+            // it would stop the session it moved to — a different one.
+            let hub = hubs()
+                .existing(&session)
+                .filter(|hub| {
+                    hub.binding()
+                        .is_ok_and(|binding| binding.session_id == session)
+                })
+                .ok_or(HubError::Unbound)?;
+            hub.cancel_confirmed(Some(&session)).await
+        }
+        None => cancel_confirmed().await,
+    }
+}
+
 pub async fn cancel_confirmed() -> Result<(), HubError> {
-    hub().cancel_confirmed().await
+    hub().cancel_confirmed(None).await
 }
 
 /// Force-tear-down the daemon's headless live runtime regardless of its phase or
@@ -298,24 +593,60 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
 /// `Ok(true)` when something was released, `Ok(false)` when nothing was bound.
 /// Scoped to the daemon-owned (headless) runtime; an **embedded** runtime (the
 /// in-process TUI's) is refused — it is the TUI's to own, not the daemon's to kill.
-pub async fn force_release() -> Result<bool, String> {
+///
+/// `session` says which runtime to release. Without it, the **current** one is
+/// released — but "current" is whichever session the daemon last served, which
+/// may be another window's: a window whose session is wedged asked for the
+/// escape hatch and got the other window's runtime killed instead, leaving its
+/// own wedge in place. A caller that knows its session should say so.
+pub async fn force_release(session: Option<String>) -> Result<bool, String> {
     if embedded_binding().is_some() {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
     }
     let old = {
         let mut owner = headless().lock().await;
-        let Some(old) = owner.take() else {
+        // The runtime this call is about: the session it names, or the current
+        // one. Another session's runtime is none of this caller's business: it
+        // may be mid-turn on another project.
+        let session = match session {
+            Some(session) => session,
+            None => match hubs().current_session() {
+                Some(session) => session,
+                None => return Ok(false),
+            },
+        };
+        // Found by the session its hub now names: a runtime that switched
+        // sessions is still the current session's runtime, and a map keyed by
+        // the session id it was bound under would no longer find it.
+        let Some(hub_id) = owner
+            .values()
+            .find(|runtime| headless_session(runtime) == session)
+            .map(|runtime| runtime.hub.hub_id())
+        else {
             return Ok(false);
         };
-        // Unbind in the same critical section as the `take`, BEFORE any await.
+        let Some(old) = owner.remove(&hub_id) else {
+            return Ok(false);
+        };
+        // Unbind in the same critical section as the removal, BEFORE any await.
         // The handler can be dropped at an await (the client gives up); after
-        // `take` but before an unbind that used to leave `owner == None` with the
-        // hub still bound and `turn_active == true` — the very wedge this exists
-        // to clear, now unreachable by a second release (nothing to take).
-        // Scoped to this runtime's binding (`unbind_retired`), and it clears
-        // `turn_active` too, so the next bind succeeds. `Unbound`/`StaleBinding`
-        // mean the hub no longer holds this runtime: nothing left to clear.
-        let _ = hub().unbind_retired(&old.binding);
+        // the removal but before an unbind that used to leave `owner == None`
+        // with the hub still bound and `turn_active == true` — the very wedge
+        // this exists to clear, now unreachable by a second release (nothing to
+        // take). Scoped to this runtime's binding (`unbind_retired`), and it
+        // clears `turn_active` too, so the next bind succeeds.
+        // `Unbound`/`StaleBinding` mean the hub no longer holds this runtime:
+        // nothing left to clear.
+        // Unbind through **this runtime's own hub**: the binding's session id is
+        // the one it was bound under, and the runtime may have moved since —
+        // looking that name up would find a different hub and leave this one
+        // bound.
+        let _ = old.hub.unbind_retired(&old.binding);
+        // The runtime is gone, so its hub goes with it: a hub holds the
+        // session's snapshot, its pending requests and its event stream, and a
+        // daemon that serves many sessions would otherwise keep every one of
+        // them resident.
+        hubs().forget_hub(&old.hub);
         old
         // The headless lock is released here: a wedged runtime's shutdown must
         // not hold every `GET /live` / `/live/message` behind it.
@@ -338,11 +669,42 @@ pub async fn force_release() -> Result<bool, String> {
 const FORCE_RELEASE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub async fn import_patch(session: String, bytes: Vec<u8>) -> Result<String, HubError> {
-    hub().import_patch(session, bytes).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.import_patch(session, bytes).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub fn dispatch(command: DriverCommand) -> Result<(), HubError> {
     hub().dispatch(command)
+}
+
+/// Dispatch to the session it names, or to the current one.
+///
+/// A named session is the one the command is about: with more than one
+/// session live, "the current one" is whichever was served last — another
+/// window's. The hub must still be **that** session's: one that moved leaves
+/// its old name behind, and dispatching through it would act on the session it
+/// moved to.
+pub fn dispatch_in_session(session: Option<&str>, command: DriverCommand) -> Result<(), HubError> {
+    match session {
+        Some(session) => {
+            let hub = hubs()
+                .existing(session)
+                .filter(|hub| {
+                    hub.binding()
+                        .is_ok_and(|binding| binding.session_id == session)
+                })
+                .ok_or(HubError::Unbound)?;
+            hub.dispatch(command)
+        }
+        None => hub().dispatch(command),
+    }
+}
+
+pub(crate) async fn start_goal(binding: &LiveBinding, condition: String) -> Result<(), HubError> {
+    hub_of(binding)?.start_goal(binding, condition).await
 }
 
 pub(crate) async fn control_goal(
@@ -350,7 +712,11 @@ pub(crate) async fn control_goal(
     control_id: uuid::Uuid,
     action: crate::live_hub::LiveGoalAction,
 ) -> Result<(), HubError> {
-    hub().control_goal(session_id, control_id, action).await
+    // About the session it names — not the current one.
+    match hubs().existing(session_id) {
+        Some(hub) => hub.control_goal(session_id, control_id, action).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub async fn update_mode_bindings(
@@ -380,7 +746,20 @@ pub async fn select_provider(
     next: atomcode_coding::CodingAgentConfig,
     fingerprint: String,
 ) -> Result<atomcode_coding::RuntimeGeneration, HubError> {
-    hub().select_provider(expected, next, fingerprint).await
+    // About the runtime the binding names — not the current one.
+    hub_of(expected)?
+        .select_provider(expected, next, fingerprint)
+        .await
+}
+
+pub async fn update_reasoning_effort(
+    expected: &LiveBinding,
+    next: atomcode_coding::CodingAgentConfig,
+    fingerprint: String,
+) -> Result<(), HubError> {
+    hub_of(expected)?
+        .update_reasoning_effort(expected, next, fingerprint)
+        .await
 }
 
 pub async fn reload_provider(
@@ -388,7 +767,8 @@ pub async fn reload_provider(
     next: atomcode_coding::CodingAgentConfig,
     provider_fingerprint: String,
 ) -> Result<atomcode_coding::RuntimeGeneration, HubError> {
-    hub()
+    // About the runtime the binding names — not the current one.
+    hub_of(expected)?
         .reload_provider(expected, next, provider_fingerprint)
         .await
 }
@@ -445,7 +825,11 @@ pub async fn resume_or_fork_session(session_id: String) -> Result<Resumed, HubEr
 }
 
 async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubError> {
-    let binding = hub().binding()?;
+    // The runtime that is being navigated: the current session's. A client
+    // that names another session is asking to switch TO it, not to navigate
+    // some other session's runtime.
+    let current = hub();
+    let binding = current.binding()?;
     if binding.session_id == session_id {
         return Ok(Resumed {
             changed: atomcode_coding::SessionChanged {
@@ -496,7 +880,7 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
     let target_dir = PathBuf::from(&prepared.view.meta.working_dir);
     // A copy is resumed under its own id; the original stays where it is.
     let resumed_id = prepared.view.meta.id.clone();
-    let changed = hub()
+    let changed = current
         .resume_session_with_lease(resumed_id, target_dir, prepared.lease)
         .await?;
     Ok(Resumed {
@@ -511,13 +895,15 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 pub async fn fork_session(
     expected: &LiveBinding,
 ) -> Result<crate::live_hub::FreshSessionOutcome, HubError> {
-    hub().fork_session(expected).await
+    // About the runtime the binding names — not the current one.
+    hub_of(expected)?.fork_session(expected).await
 }
 
 pub async fn fresh_session(
     expected: &LiveBinding,
 ) -> Result<crate::live_hub::FreshSessionOutcome, HubError> {
-    hub().fresh_session(expected).await
+    // About the runtime the binding names — not the current one.
+    hub_of(expected)?.fresh_session(expected).await
 }
 
 /// Navigate a remote client in one runtime transition. A selected session
@@ -554,7 +940,11 @@ pub async fn approve_mcp_tool(
 }
 
 pub async fn mcp_session(session: String, paused: Option<bool>) -> Result<bool, HubError> {
-    hub().mcp_session(session, paused).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.mcp_session(session, paused).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub async fn mcp_servers() -> Result<(PathBuf, Vec<crate::live_hub::LiveMcpServer>), HubError> {
@@ -571,7 +961,13 @@ pub fn replace_snapshot(
     working_dir: PathBuf,
     snapshot: SessionSnapshot,
 ) -> Result<LiveBinding, HubError> {
-    let next = hub().replace_snapshot(binding, session_id, working_dir, snapshot)?;
+    let hub = hub_of(binding)?;
+    let next = hub.replace_snapshot(binding, session_id, working_dir, snapshot)?;
+    // The hub's binding now speaks for the new session, so the registry has to
+    // point that session at this hub. The old session id keeps its entry: a
+    // late event carrying the old binding still finds the hub that owns it,
+    // and the hub rejects it as stale on its own terms.
+    hubs().attach_replacing(&binding.session_id, &next.session_id, hub);
     let mut embedded = EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -590,7 +986,10 @@ pub fn commit_runtime_snapshot(
     working_dir: PathBuf,
     snapshot: SessionSnapshot,
 ) -> Result<LiveBinding, HubError> {
-    let next = hub().commit_runtime_snapshot(binding, session_id, working_dir, snapshot)?;
+    let hub = hub_of(binding)?;
+    let next = hub.commit_runtime_snapshot(binding, session_id, working_dir, snapshot)?;
+    // As above: the hub now speaks for the new session.
+    hubs().attach_replacing(&binding.session_id, &next.session_id, hub);
     let mut embedded = EMBEDDED_BINDING
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -720,26 +1119,85 @@ pub async fn ensure_headless_runtime(
         return join().map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
+    // Which session this request is about: the one it names, or the current
+    // one. A request that names a session is about THAT session — so a second
+    // window on another project does not disturb the first one's runtime.
+    let target = match requested_session_id.as_deref() {
+        Some(id) => Some(id.to_string()),
+        None => hubs().current_session(),
+    };
+
+    // The runtimes this daemon started and is not serving any more. A daemon
+    // that serves many sessions would otherwise hold one runtime — and the
+    // session's snapshot with it — for every session it ever opened.
+    //
+    // The sweep is **not** on this path: it walks the whole table, and every
+    // request would pay for it. It runs when a runtime is added — the moment
+    // the table can have outgrown its limit.
     let mut owner = headless().lock().await;
-    let can_reuse = owner.is_some()
-        && join().is_ok_and(|current| {
-            current.binding.working_dir == working_dir
+
+    // The runtime that is in that session, if this daemon started one. Found by
+    // the session its hub now names — the hub is the authority on which
+    // session its runtime is in, and it changes when the runtime switches.
+    let runtime_in = |owner: &std::collections::HashMap<u64, HeadlessRuntime>, session: &str| {
+        owner
+            .values()
+            .find(|runtime| headless_session(runtime) == session)
+            .map(|runtime| runtime.hub.hub_id())
+    };
+
+    // isolated_workspace 会话的元数据写在其隔离目录对应的 bucket，而入参
+    // working_dir 是 daemon 全局 cwd。runtime 的 working_dir 决定 agent 的
+    // 文件落盘位置：必须解析到会话自己绑定的目录，并在复用判断、runtime
+    // 配置、hub 绑定三处保持一致，否则会写到 workspace 根或误判不可复用。
+    let effective_working_dir = requested_session_id
+        .as_deref()
+        .and_then(|id| {
+            crate::resolve_session_by_id(&id)
+                .ok()
+                .flatten()
+                .map(|entry| entry.meta.working_dir)
+        })
+        .unwrap_or_else(|| working_dir.clone());
+    let can_reuse = target
+        .as_ref()
+        .and_then(|id| runtime_in(&owner, id))
+        .and_then(|hub_id| owner.get(&hub_id))
+        .is_some_and(|current| {
+            current.binding.working_dir == effective_working_dir
                 && requested_session_id
                     .as_deref()
-                    .is_none_or(|requested| requested == current.binding.session_id)
+                    .is_none_or(|requested| requested == headless_session(current))
         });
     if can_reuse {
-        return join().map_err(|error| format!("live hub join failed: {error:?}").into());
+        let id = target.expect("a reusable runtime has a session");
+        // Touch it, so the sweep below keeps the one that is in use — and make
+        // it the daemon's current session: a request that names no session
+        // (`/live/goal/*`, `/live/compact`) is about the one being served now,
+        // and without this it would go to whichever session was served last.
+        if let Some(hub_id) = runtime_in(&owner, &id) {
+            if let Some(runtime) = owner.get_mut(&hub_id) {
+                runtime.last_used = std::time::Instant::now();
+            }
+        }
+        hubs().set_current(&id);
+        return join_for(&id).map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
-    if let Some(old) = owner.take() {
+    // The session's own runtime, if it had one: it is replaced, but only that
+    // one. Another session's runtime keeps running.
+    let old = target
+        .as_ref()
+        .and_then(|id| runtime_in(&owner, id))
+        .and_then(|hub_id| owner.remove(&hub_id));
+    if let Some(old) = old {
         let phase = old.handle.status().phase;
         if matches!(
             phase,
             RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
         ) {
             let refused = occupied_by(&old.binding, phase);
-            *owner = Some(old);
+            owner.insert(old.hub.hub_id(), old);
             return Err(refused);
         }
         old.handle
@@ -750,7 +1208,12 @@ pub async fn ensure_headless_runtime(
         // hub still holds only means the terminal event never reached it, and
         // the plain `unbind` would refuse — leaving this dead runtime bound and
         // the bind below rejected. Someone else's binding is not ours to clear.
-        match hub().unbind_retired(&old.binding) {
+        //
+        // Unbind through **this runtime's own hub**: the binding's session id
+        // is the one it was bound under, and the runtime may have moved since —
+        // looking that name up would find a different hub and leave this one
+        // bound.
+        match old.hub.unbind_retired(&old.binding) {
             Ok(()) | Err(HubError::Unbound) | Err(HubError::StaleBinding) => {}
             Err(error) => {
                 return Err(format!("failed to unbind previous live runtime: {error:?}").into())
@@ -765,14 +1228,27 @@ pub async fn ensure_headless_runtime(
         return Err(format!("provider {provider_name:?} not found").into());
     }
     let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
-    let runtime_config: CodingRuntimeConfig =
-        crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
-    let session_mode = match requested_session_id {
-        Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
-            snapshot: load_snapshot(&working_dir, &id)?,
-            id,
-        },
-        None => atomcode_coding::SessionMode::Fresh,
+    let runtime_config: CodingRuntimeConfig = crate::live_api::live_runtime_config(
+        &config,
+        &provider_name,
+        &effective_working_dir,
+        telemetry,
+    );
+    let (session_mode, initial_snapshot) = match requested_session_id {
+        Some(id) => {
+            let snapshot = load_snapshot(&effective_working_dir, &id)?;
+            (
+                atomcode_coding::SessionMode::ExternalSnapshot {
+                    id,
+                    snapshot: snapshot.clone(),
+                },
+                snapshot,
+            )
+        }
+        None => (
+            atomcode_coding::SessionMode::Fresh,
+            SessionSnapshot::new(Vec::new()),
+        ),
     };
     let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
         .await
@@ -781,36 +1257,58 @@ pub async fn ensure_headless_runtime(
         handle,
         mut events,
         task,
+        session,
         ..
     } = runtime;
-    let binding = async {
-        handle
-            .set_mode(mode)
-            .await
-            .map_err(|error| format!("failed to set live mode: {error}"))?;
-
-        // Let the initial MCP catalog finish loading before admitting a turn.
-        bind_after_mcp_ready(
-            handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
-            || {
-                let mut view = handle.live_view().map_err(|error| error.to_string())?;
-                // SetMode has acknowledged this mode. Its observation can still
-                // be queued, and an unchanged mode produces no observation.
-                view.mode = mode;
-                hub()
-                    .bind_live_view(
-                        view,
-                        provider_name,
-                        provider_fingerprint,
-                        Arc::new(handle.clone()),
-                    )
-                    .map_err(|error| format!("live hub bind failed: {error:?}"))
-            },
-        )
+    handle
+        .set_mode(mode)
         .await
-    }
-    .await;
-    let binding = match binding {
+        .map_err(|error| format!("failed to set live mode: {error}"))?;
+
+    // Wait for initial MCP tools to be published to the mounted kernel catalog
+    // before the first turn. Without this, a headless
+    // runtime created by `atomcode.exe webui` (which has no pre-existing
+    // CodingRuntime from the TUI) would start its first turn before background
+    // MCP connections complete, making MCP tools invisible to the agent even
+    // though `/mcp/status` shows them as connected.
+    // Timeout prevents a stalled MCP server from blocking the first message.
+    let session_id = session
+        .map(|session| session.id)
+        .ok_or_else(|| "live runtime started without a persistent session".to_string())?;
+    // This session's own hub — not the current one. A runtime publishes its
+    // events to the hub that speaks for its session.
+    //
+    // The hub must be **this session's**: `hub_for` hands out a hub already
+    // bound to somebody else when the name is an alias, and binding over that
+    // would silently take another session's live view away from it. The
+    // registry says which hub speaks for this session, and that is the one
+    // this runtime publishes through.
+    let session_hub = hubs()
+        .existing(&session_id)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session_id)
+        })
+        .unwrap_or_else(|| hub_for(&session_id));
+    // A failed bind must not leak the already-started runtime: shut it down
+    // before surfacing the error (main-side hygiene, preserved across the merge).
+    let binding = match bind_after_mcp_ready(
+        handle.wait_mcp_ready(atomcode_capabilities::mcp::CONNECT_TIMEOUT),
+        || {
+            session_hub
+                .bind_with_provider(
+                    session_id.clone(),
+                    effective_working_dir.clone(),
+                    provider_name,
+                    provider_fingerprint,
+                    initial_snapshot,
+                    Arc::new(handle.clone()),
+                )
+                .map_err(|error| format!("live hub bind failed: {error:?}"))
+        },
+    )
+    .await
+    {
         Ok(binding) => binding,
         Err(error) => {
             if let Err(shutdown_error) = handle.shutdown().await {
@@ -821,6 +1319,7 @@ pub async fn ensure_headless_runtime(
     };
     let event_binding = binding.clone();
     let event_handle = handle.clone();
+    let event_hub = session_hub.clone();
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             let session_change = match &event.event {
@@ -829,7 +1328,7 @@ pub async fn ensure_headless_runtime(
                 }
                 _ => None,
             };
-            match hub().publish(&event_binding, event) {
+            match event_hub.publish(&event_binding, event) {
                 Ok(()) => {}
                 Err(HubError::StaleEvent) => {
                     tracing::warn!("discarded stale live runtime event");
@@ -843,7 +1342,7 @@ pub async fn ensure_headless_runtime(
             if let Some((Some(session_id), working_dir)) = session_change {
                 match event_handle.snapshot().await {
                     Ok(snapshot) => {
-                        if let Err(error) = hub().commit_runtime_snapshot(
+                        if let Err(error) = event_hub.commit_runtime_snapshot(
                             &event_binding,
                             session_id,
                             working_dir,
@@ -861,9 +1360,27 @@ pub async fn ensure_headless_runtime(
         }
         let _ = task.await;
     });
-    *owner = Some(HeadlessRuntime { binding, handle });
+    let runtime_session = binding.session_id.clone();
+    let hub_id = session_hub.hub_id();
+    owner.insert(
+        hub_id,
+        HeadlessRuntime {
+            binding,
+            handle,
+            hub: session_hub.clone(),
+            last_used: std::time::Instant::now(),
+        },
+    );
     drop(owner);
-    join().map_err(|error| format!("live hub join failed: {error:?}").into())
+    // The sweep runs **here**, at the moment the table can have outgrown its
+    // limit — not on the request path. Every request would otherwise pay for
+    // a walk of the whole table, and a daemon whose candidates all refuse to
+    // go (a turn running, a window watching) would pay it on every request
+    // for ever.
+    if headless_over_limit().await {
+        evict_idle_runtimes(Some(&runtime_session)).await;
+    }
+    join_for(&runtime_session).map_err(|error| format!("live hub join failed: {error:?}").into())
 }
 
 #[cfg(test)]
@@ -879,6 +1396,7 @@ mod tests {
     #[test]
     fn a_refused_rebind_names_the_runtime_in_the_way() {
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 3,
             generation: 1,
             session_id: "session-held".into(),
@@ -964,29 +1482,57 @@ mod tests {
     }
 }
 
+pub(crate) fn plugin_command_target(
+    session: &str,
+) -> Result<
+    (
+        atomcode_coding::RuntimeGeneration,
+        atomcode_coding::CodingRuntimeHandle,
+    ),
+    HubError,
+> {
+    hub().plugin_command_target(session)
+}
+
 pub async fn task_specs(
     session: String,
     args: String,
 ) -> Result<serde_json::Value, crate::live_hub::HubError> {
-    hub().task_specs(session, args).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.task_specs(session, args).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 /// Inspect the currently bound persona without rebinding a viewed session.
 pub async fn persona(
     session: String,
 ) -> Result<Option<atomcode_coding::runtime::RuntimePersonaInfo>, crate::live_hub::HubError> {
-    hub().persona(session).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.persona(session).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub async fn follow_up(
     session: String,
     args: String,
 ) -> Result<serde_json::Value, crate::live_hub::HubError> {
-    hub().follow_up(session, args).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.follow_up(session, args).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub async fn quality(session: String, args: String) -> Result<String, HubError> {
-    hub().quality(session, args).await
+    // About the session it names — not the current one.
+    match hubs().existing(&session) {
+        Some(hub) => hub.quality(session, args).await,
+        None => Err(HubError::Unbound),
+    }
 }
 
 pub async fn respond_approval_confirmed(
@@ -996,7 +1542,55 @@ pub async fn respond_approval_confirmed(
     value: serde_json::Value,
     persist: bool,
 ) -> Result<(), crate::live_hub::HubError> {
-    hub()
-        .respond_approval_confirmed(id, token, call_id, value, persist)
+    // The token names the approval request exactly, so the hub that raised it
+    // is found by that — not by the daemon's **current** session, which with
+    // more than one session live is whichever was served last. Answering
+    // through it would answer nobody, and the approval would wait for ever.
+    match hubs().hub_with_pending_approval(token) {
+        Some(hub) => {
+            hub.respond_approval_confirmed(id, token, call_id, value, persist)
+                .await
+        }
+        None => {
+            hub()
+                .respond_approval_confirmed(id, token, call_id, value, persist)
+                .await
+        }
+    }
+}
+
+/// Answer an approval, in the session that raised it.
+///
+/// `session` is the session the caller is answering for. It is not optional:
+/// the pending request's id is counted per runtime, so two sessions can hold the
+/// same number, and looking the id up across every hub would answer whichever
+/// came first — the wrong session's approval.
+pub async fn respond_approval_confirmed_in(
+    session: &str,
+    id: u64,
+    token: &str,
+    call_id: &str,
+    value: serde_json::Value,
+    persist: bool,
+) -> Result<(), crate::live_hub::HubError> {
+    let hub = hubs()
+        .existing(session)
+        .ok_or(crate::live_hub::HubError::Unbound)?;
+    hub.respond_approval_confirmed(id, token, call_id, value, persist)
         .await
+}
+
+/// The pending approval of the session, as the runtime raised it.
+pub fn pending_approval_of(
+    session: &str,
+) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
+    use atomcode_capabilities::tools::APPROVAL_KIND;
+    // The hub must still be **this** session's: a hub that moved leaves its old
+    // name behind, and reading through it would hand back the pending request
+    // of the session it moved to.
+    let hub = hubs().existing(session).filter(|hub| {
+        hub.binding()
+            .is_ok_and(|binding| binding.session_id == session)
+    })?;
+    hub.pending_of_kind(APPROVAL_KIND)
 }

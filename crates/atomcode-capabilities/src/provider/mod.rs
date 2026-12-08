@@ -57,6 +57,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// this fallback only applies to direct/test construction.
 pub(crate) const DEFAULT_USER_AGENT: &str = "atomcode";
 
+/// Largest argument body all streamed tool calls of one response may accumulate
+/// together.
+///
+/// The delta count and slot count are already bounded, but a provider can send few
+/// chunks with huge payloads. The cap covers the whole response, not each call:
+/// parallel calls share one output-token budget, so a per-call cap times the slot
+/// count (256 to 4096) would still admit gigabytes. The limit is deliberately
+/// generous: a full response of real patches and file writes is far smaller, and a
+/// legitimate larger one should fail visibly rather than be truncated and executed.
+pub(crate) const MAX_RESPONSE_TOOL_ARG_BYTES: usize = 16 * 1024 * 1024;
+
+/// What the user sees when a response exceeds [`MAX_RESPONSE_TOOL_ARG_BYTES`].
+pub(crate) const TOOL_ARGS_TOO_LARGE_MESSAGE: &str =
+    "工具调用参数超过保护上限，已中止响应，未执行不完整的工具调用。";
+
 /// Process-local sequence so dumps sort in call order even when two land in the same
 /// nanosecond (the timestamp alone isn't a tiebreaker under concurrency).
 static WIRE_DUMP_SEQ: AtomicU64 = AtomicU64::new(0);

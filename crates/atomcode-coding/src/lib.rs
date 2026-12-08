@@ -92,6 +92,7 @@ pub mod subagent_tiers;
 mod todo;
 mod tool_intent;
 
+pub use atomcode_harness::commands::CommandAttachment;
 /// The image type carried by [`UserInput`] / [`ImagePreprocessor`], re-exported
 /// so driver crates can implement the hook without naming `atomcode_kernel`.
 pub use atomcode_kernel::message::ImageContent;
@@ -140,7 +141,7 @@ pub use runtime::{
     UndoResult, UserInput, VisionNotice, WorkspaceScope,
 };
 pub use telemetry::{TelemetryHook, ToolTelemetryMiddleware};
-pub use todo::TodoHook;
+pub use todo::{session_todo_state, TodoHook};
 pub use vision::{run_vl_caption, should_skip, vl_model_display, PreprocessOutcome};
 
 /// Re-export the CC external-hooks types so host adapters that resolve
@@ -164,3 +165,10 @@ pub mod quality;
 
 #[cfg(test)]
 mod auxiliary_response_tests;
+
+mod dsh;
+pub use dsh::browser_routes::{
+    dsh_browser_command, dsh_browser_exchange, dsh_browser_session, BrowserCommandRequest,
+    BrowserRouteRequest, BrowserSessionRequest,
+};
+pub use dsh::inventory::{dsh_browser_modules, dsh_packages, DshPackageStatus};

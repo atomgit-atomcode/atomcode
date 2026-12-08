@@ -8,7 +8,7 @@
 //! agent is in the host's App, and what a person may change about it is what
 //! host control offers (`docs/adr/0022` §7).
 
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -129,7 +129,7 @@ impl CommandSet for ScreenCommands {
                 match verb.as_str() {
                     "" | "list" => match client {
                         Some(client) => {
-                            Outcome::Said(crate::modules::todo::plan_text(&client.events()))
+                            Outcome::Said(client.with_events(crate::modules::todo::plan_text))
                         }
                         None => Outcome::Refused(t(Msg::NoAgent).into_owned()),
                     },
@@ -455,12 +455,32 @@ impl CommandSet for TakeAwayCommands {
             // be run (2026-09-30, the user's call; it used to be the default,
             // and a reply with no block answered "no code block" to a plain
             // `/copy`).
-            "copy" => copy(&client.events(), args, ctx),
+            "copy" => {
+                // Whether there is a clipboard at all is asked **first**: it is
+                // the more fundamental refusal, and a terminal without one
+                // (no `SurfaceSvc` mounted) would otherwise answer "there is
+                // nothing to copy yet" — pointing the person at the wrong thing.
+                let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
+                    return Outcome::Refused(t(Msg::NoClipboard).into_owned());
+                };
+                // The text is read under the client's lock (so the copy is of
+                // one consistent conversation), but the clipboard write is not:
+                // it is terminal I/O, and holding the lock across it would
+                // block every other reader of the conversation for as long as
+                // the terminal takes to answer.
+                let copied = client.with_events(|events| copy_text(events, args));
+                match copied {
+                    CopyOutcome::Refused(reason) => Outcome::Refused(reason),
+                    CopyOutcome::Ready { text, said } => {
+                        Outcome::Said(surface.copy(&text).words(said))
+                    }
+                }
+            }
             // Markdown rather than the screen's own rendering: what is saved is
             // read elsewhere — in an editor, in a review, in an issue — and the
             // gutters and the fold marks belong to this screen.
             "save" => {
-                let text = as_markdown(&client.events());
+                let text = client.with_events(as_markdown);
                 if text.trim().is_empty() {
                     return Outcome::Refused(t(Msg::SaveNothingYet).into_owned());
                 }
@@ -768,7 +788,9 @@ async fn background_command(
             match control.call(command).await {
                 Ok(_) if first == "tell" => {
                     let title = session.title.unwrap_or(session.session);
-                    Outcome::Said(t(Msg::BgTold { title: &title }).into_owned())
+                    // The title is text the person wrote, so its braces are
+                    // theirs — the same fence `/work` puts its ids through.
+                    Outcome::Said(t_verbatim(Msg::BgTold { title: &title }).into_owned())
                 }
                 Ok(_) => Outcome::Said(t(Msg::BgDropped { slot }).into_owned()),
                 Err(error) => Outcome::Refused(refusal(error)),
@@ -797,6 +819,227 @@ async fn background_command(
                 Err(error) => Outcome::Refused(refusal(error)),
             }
         }
+    }
+}
+
+/// `/work`: the shell commands still running — bare (the list), `see <job>`,
+/// `drop <job>`.
+///
+/// **Not `/bg`.** A background *session* is a conversation out of view; a
+/// background *job* is a command still going. They are different things, so
+/// they get different names and different commands: `/bg list` and
+/// `/work` must never be mistaken for one another.
+///
+/// The host owns the table — which jobs exist, what each wrote — so every
+/// question here goes through the host contract.
+async fn work_command(control: &Arc<dyn atomcode_host_api::HostControl>, args: &str) -> Outcome {
+    let mut words = args.splitn(2, char::is_whitespace);
+    let first = words.next().unwrap_or("").trim();
+    let rest = words.next().unwrap_or("").trim();
+    match first {
+        // The list takes no argument. `/work list bg-7` is a mistake, and
+        // silently ignoring the extra word would show the whole table as if
+        // that were what was asked for — the same reason `see` and `drop`
+        // insist on one word.
+        "" | "list" | "ls" if rest.is_empty() => match work_list(control).await {
+            Ok(jobs) => {
+                let rows = jobs
+                    .into_iter()
+                    .map(|job| {
+                        let label = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
+                        let command = crate::text::for_buffer(&job.command);
+                        let summary = crate::text::one_line(&command);
+                        let state = work_state_words(&job);
+                        crate::sheet::Row::new(format!("/work see {}", job.job_id), label)
+                            .about(format!("{state} · {summary}"))
+                    })
+                    .collect();
+                let list = crate::sheet::List::new("work", t(Msg::CmdAboutWork), rows)
+                    .empty(t(Msg::WorkEmpty));
+                Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::list(list)))
+            }
+            Err(why) => Outcome::Refused(why),
+        },
+        // `see` is the word a person types to read one; `show` is the other
+        // word for the same gesture, and both land on it.
+        "see" | "show" => {
+            // `rest` was trimmed when it was taken; trimming it again is a
+            // no-op that only makes the reader wonder what it was for.
+            let job_id = rest;
+            // **One word, or it is not an id.** An id is `bg-7` — one word.
+            // A parameter with a space in it is a mistyped command, and
+            // sending it on would answer "there is no background job 'bg-7
+            // please'" instead of saying what was wrong with the input.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::BackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDetail { job }) => {
+                    let state = work_state_words(&job);
+                    // The command as it was given, cleaned the way foreign text
+                    // is cleaned: terminal escapes eaten, stray control
+                    // characters dropped, the line structure kept — the detail
+                    // is where the whole command belongs, so unlike the list
+                    // row it is not squeezed onto one line.
+                    let command = crate::text::for_buffer(&job.command);
+                    // The id goes through the same fence as the command: it is
+                    // foreign text like any other, and the list row already
+                    // refuses to let it escape onto the screen.
+                    //
+                    // **And onto one line, like the list row's id.** The id
+                    // shares the first line with the state and the time, so
+                    // a newline in it would break that row — the command is
+                    // the part that keeps its line structure here, and it is
+                    // the part that gets its own line below.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job.job_id));
+                    let mut said = match crate::content::clock_of_with_date(job.started_at) {
+                        Some(started) => t_verbatim(Msg::WorkDetail {
+                            job_id: &job_id,
+                            command: &command,
+                            state: &state,
+                            started: &started,
+                        })
+                        .into_owned(),
+                        // No clock reading to show: leave the "started" half
+                        // out entirely rather than print a bare dash after a
+                        // word that promises a time.
+                        None => t_verbatim(Msg::WorkDetailUntimed {
+                            job_id: &job_id,
+                            command: &command,
+                            state: &state,
+                        })
+                        .into_owned(),
+                    };
+                    // The same fence the command went through: a job's
+                    // output is foreign text like any other, and the
+                    // screen's last line of defence is here rather than
+                    // in whoever produced it.
+                    //
+                    // **The emptiness is judged after the cleaning.** A tail
+                    // that was nothing but escapes cleans to nothing, and
+                    // adding a blank line for it would leave the detail with
+                    // a gap where its output should be.
+                    let tail = crate::text::for_buffer(&job.output_tail);
+                    if !tail.is_empty() {
+                        said.push_str("\n\n");
+                        said.push_str(&tail);
+                    }
+                    let doc = crate::sheet::Doc::new(
+                        "work",
+                        Vec::new(),
+                        vec![crate::sheet::DocTab::plain(said)],
+                    );
+                    Outcome::Do(Action::OpenSheet(crate::sheet::Sheet::doc(doc)))
+                }
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
+                // The list is a snapshot: the model's `bash_poll` or another
+                // `/work drop` may have taken this one since. Say that the
+                // job is gone — the session has nothing to do with it.
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t_verbatim(Msg::WorkNoSuchJob {
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
+                    })
+                    .into_owned(),
+                ),
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        "drop" => {
+            // Already trimmed when it was taken.
+            let job_id = rest;
+            // One word, or it is not an id — the same rule as `see`.
+            if job_id.is_empty() || job_id.split_whitespace().count() != 1 {
+                return Outcome::Refused(t(Msg::WorkUsage).into_owned());
+            }
+            match control
+                .call(HostCommand::DropBackgroundJob {
+                    job_id: job_id.to_string(),
+                })
+                .await
+            {
+                Ok(HostReply::BackgroundJobDropped { job_id, signalled }) => {
+                    // The same fence the list row and the detail put it
+                    // through: an id is foreign text like any other, and it
+                    // shares its row with the rest of the sentence.
+                    let job_id = crate::text::one_line(&crate::text::for_buffer(&job_id));
+                    Outcome::Said(if signalled {
+                        t_verbatim(Msg::WorkDropped { job_id: &job_id }).into_owned()
+                    } else {
+                        t_verbatim(Msg::WorkDroppedAlreadyFinished { job_id: &job_id }).into_owned()
+                    })
+                }
+                Ok(other) => Outcome::Refused(
+                    t(Msg::HostSaidSomethingElse {
+                        reply: &format!("{other:?}"),
+                    })
+                    .into_owned(),
+                ),
+                Err(HostError::NotFound) => Outcome::Refused(
+                    t_verbatim(Msg::WorkNoSuchJob {
+                        // Both layers, like every other id on this screen: an
+                        // id cannot carry a line break into a row of its own.
+                        job_id: &crate::text::one_line(&crate::text::for_buffer(job_id)),
+                    })
+                    .into_owned(),
+                ),
+                // A job the host could not safely signal is **kept**: it is
+                // still on the list and can still be looked at. That has its
+                // own sentence, and `refusal` is where it lives — one place
+                // for it, so the two callers cannot drift apart.
+                Err(error) => Outcome::Refused(refusal(error)),
+            }
+        }
+        _ => Outcome::Refused(t(Msg::WorkUsage).into_owned()),
+    }
+}
+
+/// The background jobs, as the host holds them now.
+async fn work_list(
+    control: &Arc<dyn atomcode_host_api::HostControl>,
+) -> Result<Vec<atomcode_host_api::BackgroundJob>, String> {
+    match control.call(HostCommand::BackgroundJobs).await {
+        Ok(HostReply::BackgroundJobs { jobs }) => Ok(jobs),
+        Ok(other) => Err(t(Msg::HostSaidSomethingElse {
+            reply: &format!("{other:?}"),
+        })
+        .into_owned()),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+/// How a job stands, in the words the screen shows.
+///
+/// A shell that has exited while something it started still holds the output
+/// is **not** done: that child may well be the one holding the port. Saying
+/// only "exited (0)" would read as "nothing is running any more", which is the
+/// exact blind spot `/work` exists to close.
+fn work_state_words(job: &atomcode_host_api::BackgroundJob) -> String {
+    use atomcode_host_api::BackgroundJobState as S;
+    let state = match &job.state {
+        S::Running => t(Msg::WorkStateRunning).into_owned(),
+        S::Exited { code } => t(Msg::WorkStateExited { code: *code }).into_owned(),
+        S::Killed => t(Msg::WorkStateKilled).into_owned(),
+        // The state enum is `#[non_exhaustive]`: a new state may be added
+        // without breaking this file. Say what is known rather than
+        // pretending to know the state.
+        _ => t(Msg::WorkStateUnknown).into_owned(),
+    };
+    if job.left_running {
+        format!("{state} {}", t(Msg::WorkLeftRunning))
+    } else {
+        state
     }
 }
 
@@ -964,6 +1207,10 @@ fn session_catalogue() -> Vec<Command> {
         // the short name people type.
         Command::said_taking("background", t(Msg::CmdTakesBg), t(Msg::CmdAboutBg))
             .with_aliases(&["bg"]),
+        // The shell commands still running — NOT the sessions above. `/bg` is a
+        // conversation out of view; `/work` is a command still going, and the
+        // two are different enough that one name would hide the other.
+        Command::said_taking("work", t(Msg::CmdTakesWork), t(Msg::CmdAboutWork)),
         // A review runs in a session of its own by default — the reviewer is a
         // whole runtime, and a review takes minutes the person's conversation is
         // not a place to wait them out in. Same road as `/background`, with the
@@ -1062,14 +1309,6 @@ fn change_word(change: atomcode_host_api::FileChange, staged: bool) -> Msg<'stat
     }
 }
 
-/// 一次拒绝,用话说。
-///
-/// 此前这儿是 `format!("{error:?}")`,于是屏上写的是「没有送达:Unavailable」
-/// —— 一个枚举的 Debug 形式,中文界面上的一个英文词,而且不告诉任何人
-/// 该怎么办。`Busy` 更难看:它会把整个结构体清单都印出来。
-///
-/// 宿主自己的话(比如「登录过期了」)另走一条事件 —— 它比这里的
-/// 分类更具体,因为 `Unavailable` 把好几种原因攒成了一种。
 /// 一份按模型分开的 token 账单。
 ///
 /// 每个模型一段,归不了属的单列在最后 —— 推给任一个模型都是编的。
@@ -1129,11 +1368,45 @@ pub(crate) fn refusal_words(error: &atomcode_kernel::event::CommandError) -> Str
     }
 }
 
+/// A refusal, in the words of this screen.
+///
+/// This used to be `format!("{error:?}")`, so the row read
+/// `没有送达:Unavailable` — an enum's Debug form, an English word on a Chinese
+/// screen, and nothing about what to do next. `Busy` was worse: it printed the
+/// whole struct.
+///
+/// The host's own words (say, 「登录过期了」) take another event — they are more
+/// specific than this classification, which folds several reasons into
+/// `Unavailable`.
+///
+/// **Which of `t` and `t_verbatim` a branch uses depends on the value, not
+/// on the branch.** `t` fills the build's own placeholders — `{user_dir}`
+/// and the like — so it is right for a sentence the build wrote and for
+/// values the build made up (`Busy`'s reason is this build's own wording).
+/// A Debug form the build derives itself counts as the build's own too
+/// (`{reason:?}`, `{other:?}`): it is our rendering of a value, not
+/// somebody's text, so the placeholders in it are ours to fill.
+/// `t_verbatim` leaves them alone, so it is right for text that came from
+/// outside: a job id, a session id, a command, a title somebody typed. An id
+/// that came back with `{user_dir}` filled in would be one the screen had
+/// renamed.
+///
+/// **`ProviderUnavailable` is not a precedent.** Its branch still speaks
+/// `{reason:?}` — a variant name, a Debug form — because no localized sentence
+/// exists for those reasons yet. That branch is one of the leftovers this
+/// function exists to remove, not an example of how to put a value on screen;
+/// do not copy it when adding a branch.
 pub(crate) fn refusal(error: HostError) -> String {
     match error {
         HostError::Busy { reason } => t(Msg::HostBusy { reason: &reason }).into_owned(),
         HostError::NotFound => t(Msg::HostNotFound).into_owned(),
-        HostError::SessionInUse { id } => t(Msg::HostSessionInUse { id: &id }).into_owned(),
+        HostError::SessionInUse { id } => t_verbatim(Msg::HostSessionInUse {
+            // **The same fence the branch below uses.** A session id is
+            // foreign text too: both layers, so it cannot carry a line
+            // break into a row of its own.
+            id: &crate::text::one_line(&crate::text::for_buffer(&id)),
+        })
+        .into_owned(),
         HostError::Unavailable => t(Msg::HostUnavailable).into_owned(),
         HostError::Stale { .. } => t(Msg::HostStale).into_owned(),
         HostError::ProviderUnavailable { reason } => t(Msg::HostNoProvider {
@@ -1141,6 +1414,13 @@ pub(crate) fn refusal(error: HostError) -> String {
         })
         .into_owned(),
         HostError::Failed { message } => message,
+        HostError::BackgroundJobKept { job_id } => t_verbatim(Msg::WorkKept {
+            // **The same fence the success branch uses.** An id is foreign
+            // text like any other: it goes through both layers, so a job id
+            // cannot carry a line break into a row of its own.
+            job_id: &crate::text::one_line(&crate::text::for_buffer(&job_id)),
+        })
+        .into_owned(),
         other => format!("{other:?}"),
     }
 }
@@ -1627,19 +1907,21 @@ impl CommandSet for SessionCommands {
                         Err(error) => Outcome::Refused(refusal(error)),
                     };
                 }
-                let events = client.events();
-                let turn = events
-                    .iter()
-                    .filter_map(|logged| match logged.event {
-                        SessionEvent::TurnStart { turn } => Some(turn),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let (turn, messages, facts) = client.with_events(|events| {
+                    let turn = events
+                        .iter()
+                        .filter_map(|logged| match logged.event {
+                            SessionEvent::TurnStart { turn } => Some(turn),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    (turn, derive_messages(events).len(), events.len())
+                });
                 let mut said = t(Msg::ContextCounts {
                     turn,
-                    messages: derive_messages(&events).len(),
-                    facts: events.len(),
+                    messages,
+                    facts,
                 })
                 .into_owned();
                 // What the screen counted is not the budget: the host packs a
@@ -1671,11 +1953,13 @@ impl CommandSet for SessionCommands {
                 Outcome::Said(said)
             }
             "transcript" => {
-                let text = derive_messages(&client.events())
-                    .iter()
-                    .map(|m| format!("{:?}: {}", m.role, first_line(&m.text)))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = client.with_events(|events| {
+                    derive_messages(events)
+                        .iter()
+                        .map(|m| format!("{:?}: {}", m.role, first_line(&m.text)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
                 Outcome::Said(if text.is_empty() {
                     t(Msg::NothingSaidYet).into_owned()
                 } else {
@@ -1718,6 +2002,14 @@ impl CommandSet for SessionCommands {
                     return Outcome::Refused(t(Msg::NoHost).into_owned());
                 };
                 background_command(&control, &root, args.trim()).await
+            }
+            // The shell commands still running — NOT the sessions above. `/bg`
+            // is a conversation out of view; `/work` is a command still going.
+            "work" => {
+                let Some(control) = control else {
+                    return Outcome::Refused(t(Msg::NoHost).into_owned());
+                };
+                work_command(&control, args.trim()).await
             }
             // A review of the current changes, in a session of its own: the
             // reviewer works while this conversation keeps going, and its answer
@@ -2118,6 +2410,27 @@ impl CommandSet for SessionCommands {
                     Ok(control) => control,
                     Err(refused) => return refused,
                 };
+                let selection = ctx
+                    .service::<crate::plugin::ProvidersSvc>()
+                    .and_then(|port| {
+                        let rows = port.rows();
+                        if let Some(row) = rows.model(wanted) {
+                            return Some(row.id.clone());
+                        }
+                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
+                        let first = hit.next()?;
+                        hit.next().is_none().then(|| first.id.clone())
+                    });
+                if let Some(level) = level {
+                    let current = client.selection();
+                    if current.as_deref() == Some(wanted)
+                        || selection
+                            .as_ref()
+                            .is_some_and(|id| current.as_ref() == Some(id))
+                    {
+                        return self.run("effort", level, ctx).await;
+                    }
+                }
                 // 换成了说哪个:网关给模型起了显示别名,提示就用别名 ——
                 // 和选择器、状态栏同一口径;没别名的仍是原来的名字。
                 let display = ctx
@@ -2146,20 +2459,6 @@ impl CommandSet for SessionCommands {
                     Ok(_) => (t(Msg::ModelSet { wanted: &display }).into_owned(), None),
                     Err(error) => return Outcome::Refused(refusal(error)),
                 };
-                // Keep the accepted exact choice available immediately for
-                // `/model <id> <effort>`. Resolve aliases and shared wire names
-                // from the runtime as well, rather than keeping a guessed row.
-                let selection = ctx
-                    .service::<crate::plugin::ProvidersSvc>()
-                    .and_then(|port| {
-                        let rows = port.rows();
-                        if let Some(row) = rows.model(wanted) {
-                            return Some(row.id.clone());
-                        }
-                        let mut hit = rows.models().iter().filter(|row| row.model == wanted);
-                        let first = hit.next()?;
-                        hit.next().is_none().then(|| first.id.clone())
-                    });
                 // An explicit choice: an add still on its way, claimed to take
                 // the session to its model, now only saves.
                 client.revoke_auto_use();
@@ -3887,15 +4186,28 @@ impl CopyWhat {
     }
 }
 
-fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Context) -> Outcome {
+/// What a `/copy` decided, before anything is handed to the clipboard.
+enum CopyOutcome {
+    /// The command cannot be answered: the words say why.
+    Refused(String),
+    /// The text to copy and the words to say about it.
+    Ready { text: String, said: String },
+}
+
+/// The text a `/copy` asks for, read from the conversation.
+///
+/// Deliberately does NOT touch the clipboard: this runs while the client's lock
+/// is held, and the clipboard write is terminal I/O. The caller does that part
+/// after the lock is released.
+fn copy_text(events: &[atomcode_kernel::session::LoggedEvent], args: &str) -> CopyOutcome {
     let Some(what) = CopyWhat::of(args) else {
-        return Outcome::Refused(t(Msg::CopyUsage).into_owned());
+        return CopyOutcome::Refused(t(Msg::CopyUsage).into_owned());
     };
     let reply = last_reply(events);
     let (text, said) = match what {
         CopyWhat::Reply => {
             if reply.is_empty() {
-                return Outcome::Refused(t(Msg::CopyNothingYet).into_owned());
+                return CopyOutcome::Refused(t(Msg::CopyNothingYet).into_owned());
             }
             let said = t(Msg::CopiedReply {
                 lines: reply.lines().count(),
@@ -3907,7 +4219,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
         block => {
             let blocks = code_blocks(&reply);
             if blocks.is_empty() {
-                return Outcome::Refused(t(Msg::CopyNoBlocks).into_owned());
+                return CopyOutcome::Refused(t(Msg::CopyNoBlocks).into_owned());
             }
             let count = blocks.len();
             let (text, n) = match block {
@@ -3915,7 +4227,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
                 CopyWhat::Block(asked) => match asked.parse::<usize>().ok().filter(|n| *n >= 1) {
                     Some(n) if n <= count => (blocks[n - 1].clone(), Some(n)),
                     _ => {
-                        return Outcome::Refused(
+                        return CopyOutcome::Refused(
                             t(Msg::CopyNoSuchBlock {
                                 count,
                                 asked: &asked,
@@ -3941,10 +4253,7 @@ fn copy(events: &[atomcode_kernel::session::LoggedEvent], args: &str, ctx: &Cont
             (text, said)
         }
     };
-    let Some(surface) = ctx.service::<crate::plugin::SurfaceSvc>() else {
-        return Outcome::Refused(t(Msg::NoClipboard).into_owned());
-    };
-    Outcome::Said(surface.copy(&text).words(said))
+    CopyOutcome::Ready { text, said }
 }
 
 /// What the model said in the last turn: every assistant message after the
@@ -4427,6 +4736,55 @@ mod tests {
         let said = refusal(HostError::Stale { current: 94956 });
         assert_eq!(said, t(Msg::HostStale));
         assert!(!said.contains("Stale") && !said.contains("94956"), "{said}");
+    }
+
+    /// A kept job's id goes through the same fence as every other id.
+    ///
+    /// **One place, not two.** The sentence that says a job was kept is
+    /// `refusal`'s, and `/work drop` falls through to it — so there is one
+    /// fence to agree on, and no second copy of it that can drift.
+    ///
+    /// **The whole id, not just a part of it.** Cleaning strips the escape
+    /// sequence; it must not strip the id along with it — a job the person
+    /// cannot name is a job they cannot look up again.
+    #[test]
+    fn a_kept_job_is_said_with_its_id_cleaned() {
+        let said = refusal(HostError::BackgroundJobKept {
+            job_id: "bg-\u{1b}[31m4".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(
+            said.contains("bg-4"),
+            "and the id is still whole — the escape was stripped, not the id: {said}"
+        );
+    }
+
+    /// A session id is foreign text too, so it gets the same two layers.
+    ///
+    /// **`t_verbatim` first.** The braces must survive: an id that came back
+    /// with `{user_dir}` filled in would be a session the screen had renamed,
+    /// and the person would look for a conversation that never existed. This
+    /// is the difference `t` and `t_verbatim` exist to keep.
+    ///
+    /// **Then the fence.** An escape sequence in an id is foreign text like
+    /// any other and must not reach the screen — while the id around it stays
+    /// whole, because a session nobody can name is one they cannot go back to.
+    #[test]
+    fn a_session_in_use_is_said_with_its_id_as_it_came() {
+        let said = refusal(HostError::SessionInUse {
+            id: "s-{user_dir}-\u{1b}[31m5".into(),
+        });
+        assert!(
+            !said.contains('\u{1b}'),
+            "the escape sequence does not reach the screen: {said:?}"
+        );
+        assert!(
+            said.contains("s-{user_dir}-5"),
+            "the braces are left alone and the id is still whole: {said}"
+        );
     }
 
     /// `/help` speaks the classic layout: a header line, then every command on
@@ -5491,13 +5849,17 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        // 带着 default 来的(F2 一步步切模型发的就是这一句):直接换好,强度交给
-        // 接口默认,不再停在挑强度那一层 —— 快捷键是快切,每按一下都要再选一次
-        // 是两个选择。
+        // The model is already selected. Choosing its default effort should
+        // only change effort, so the running turn retains the same selection.
+        let before = host.asked.lock().unwrap().len();
         match all.dispatch("/model glm default", &app.context()).await {
-            Outcome::Said(said) => assert!(said.contains("glm"), "{said}"),
+            Outcome::Said(said) => assert!(said.contains("default"), "{said}"),
             other => panic!("F2's line stopped on the level picker: {other:?}"),
         }
+        assert!(matches!(
+            &host.asked.lock().unwrap()[before..],
+            [HostCommand::SetReasoningEffort { level: None, .. }]
+        ));
 
         // 没声明的:还是那一句,不进挑强度那一层。
         match all.dispatch("/model plain", &app.context()).await {
@@ -5560,6 +5922,10 @@ mod tests {
 
         // 模型换过去了、强度那一步被拒:拒绝要说,「换成了」那句也得留着 ——
         // 只报拒绝,人会以为什么都没变,可会话已经在新模型上了。
+        assert!(matches!(
+            all.dispatch("/model plain", &app.context()).await,
+            Outcome::Said(_)
+        ));
         host.replies
             .lock()
             .unwrap()
@@ -6959,6 +7325,63 @@ mod tests {
         (app, all, surface)
     }
 
+    /// The commands over a session whose log is exactly `events`, on a screen
+    /// with **no clipboard** — the case where the refusal has to be about the
+    /// clipboard rather than about the content.
+    fn with_events_without_clipboard(
+        events: Vec<SessionEvent>,
+        host: Arc<Recording>,
+    ) -> (App, Arc<Commands>) {
+        let app = bare();
+        let client = Arc::new(crate::plugin::AgentClient::default());
+        let (commands, _agent) = tokio::sync::mpsc::unbounded_channel();
+        client.connect(commands, host);
+        client.follow("lead");
+        for (seq, event) in events.into_iter().enumerate() {
+            client.keep(&atomcode_kernel::session::Committed {
+                session: "lead".into(),
+                seq: seq as u64 + 1,
+                at: 0,
+                event,
+            });
+        }
+        let ctx = app.context();
+        let _ = ctx.provide::<crate::plugin::AgentClientSvc>(client);
+        // No `SurfaceSvc`: this screen has no clipboard at all.
+        let all = Arc::new(Commands::new());
+        let _ = all.add(Arc::new(TakeAwayCommands));
+        (app, all)
+    }
+
+    /// A screen with no clipboard says **that**, not "there is nothing to copy".
+    ///
+    /// The clipboard is the more fundamental refusal: without one there is
+    /// nothing to copy *into*, whatever the conversation holds. Answering
+    /// "there is nothing to copy yet" would point the person at the wrong thing
+    /// — their own conversation instead of their terminal.
+    ///
+    /// The conversation is **empty** on purpose: both content refusals ("nothing
+    /// to copy yet", "no code block") would fire before the clipboard one, so
+    /// only the order pins which refusal the person sees.
+    #[tokio::test]
+    async fn a_screen_without_a_clipboard_says_so_first() {
+        let (app, all) = with_events_without_clipboard(Vec::new(), Arc::new(Recording::default()));
+        let outcome = all.dispatch("/copy", &app.context()).await;
+        match outcome {
+            Outcome::Refused(reason) => {
+                assert!(
+                    reason.contains("剪贴板") || reason.contains("clipboard"),
+                    "the refusal is about the clipboard, not about the content: {reason}"
+                );
+                assert!(
+                    !reason.contains("还没有") && !reason.contains("nothing to copy"),
+                    "and not the content refusal that would come first in the wrong order: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn copy_code_keeps_yaml_source_without_its_surface_or_header() {
         let source = "services:\n  api:\n    image: server:latest\n\n    environment:\n      - WORKER_CONCURRENCY=2";
@@ -8048,6 +8471,504 @@ mod tests {
         c
     }
 
+    fn work_sheet_text(outcome: Outcome) -> String {
+        let Outcome::Do(Action::OpenSheet(sheet)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        match sheet.page {
+            crate::sheet::Page::List(list) if list.rows.is_empty() => list.empty,
+            crate::sheet::Page::List(list) => list
+                .rows
+                .iter()
+                .map(|row| format!("{} · {}", row.label, row.about))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            crate::sheet::Page::Doc(doc) => doc
+                .lines(200)
+                .iter()
+                .map(crate::frame::Line::plain)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `/work` lists the shell jobs still running, one row each.
+    ///
+    /// The host owns the table, so the screen asks and draws what it is
+    /// given — it never keeps a list of its own.
+    #[tokio::test]
+    async fn work_lists_the_jobs_the_host_holds() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-1".into(),
+                        command: "cargo build".into(),
+                        state: atomcode_host_api::BackgroundJobState::Running,
+                        started_at: 0,
+                        left_running: false,
+                        // The list is an index: it carries no output.
+                        output_tail: String::new(),
+                    },
+                    atomcode_host_api::BackgroundJob {
+                        job_id: "bg-2".into(),
+                        command: "npm run dev".into(),
+                        state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                        started_at: 0,
+                        left_running: false,
+                        output_tail: String::new(),
+                    },
+                ],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
+        assert!(said.contains("bg-1"), "{said}");
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::BackgroundJobs)
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn work_panel_search_stays_local_and_enter_opens_the_matching_job() {
+        use crate::sheet::{self, Step};
+        use crate::surface::{Key, KeyPress};
+
+        let host = Arc::new(Recording::default());
+        let job = atomcode_host_api::BackgroundJob {
+            job_id: "bg-52".into(),
+            command: "npm run dev".into(),
+            state: atomcode_host_api::BackgroundJobState::Running,
+            started_at: 0,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        host.replies.lock().unwrap().extend([
+            Ok(HostReply::BackgroundJobs {
+                jobs: vec![job.clone()],
+            }),
+            Ok(HostReply::BackgroundJobDetail { job }),
+        ]);
+        let (app, _client, all) = following(&host);
+        let Outcome::Do(Action::OpenSheet(mut panel)) = all.dispatch("/work", &app.context()).await
+        else {
+            panic!("expected a job list panel");
+        };
+        for ch in "npm".chars() {
+            assert_eq!(
+                sheet::key(&mut panel, KeyPress::plain(Key::Char(ch)), 8),
+                Step::Stay
+            );
+        }
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        let Step::Chose(command) = sheet::key(&mut panel, KeyPress::plain(Key::Enter), 8) else {
+            panic!("expected a job detail command");
+        };
+        assert_eq!(command, "/work see bg-52");
+        assert!(
+            work_sheet_text(all.dispatch(&command, &app.context()).await).contains("npm run dev")
+        );
+        assert!(matches!(
+            host.asked.lock().unwrap().as_slice(),
+            [HostCommand::BackgroundJobs, HostCommand::BackgroundJob { job_id }] if job_id == "bg-52"
+        ));
+    }
+
+    /// A command written across lines still takes exactly one row: the list is
+    /// one row per job.
+    #[tokio::test]
+    async fn work_keeps_a_multi_line_command_on_one_row() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-4".into(),
+                    command: "cargo build\n  && cargo test".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
+        assert_eq!(said.lines().count(), 1, "one row per job: {said}");
+        assert!(said.contains("cargo build && cargo test"), "{said}");
+    }
+
+    /// A command that carries terminal escapes shows the command, not the
+    /// escapes — the same fence the rest of the screen puts in front of
+    /// foreign text.
+    #[tokio::test]
+    async fn work_does_not_show_the_escapes_inside_a_command() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-5".into(),
+                    command: "\x1b[32mcargo build\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The detail keeps the command whole — the escapes go, the line
+    /// structure stays, because the detail is where the whole command belongs.
+    #[tokio::test]
+    async fn work_see_keeps_the_command_whole_but_not_its_escapes() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-6".into(),
+                    command: "\x1b[32mcargo build\n&& cargo test\x1b[0m".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: String::new(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work see bg-6", &app.context()).await);
+        assert!(said.contains("cargo build"), "{said}");
+        assert!(
+            said.contains("&& cargo test"),
+            "the command is whole: {said}"
+        );
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+    }
+
+    /// The output goes through the same fence as the command: a job's output
+    /// is foreign text like any other, and the screen's last line of defence
+    /// is here rather than in whoever produced it.
+    #[tokio::test]
+    async fn work_see_does_not_show_the_escapes_inside_the_output() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-7".into(),
+                    command: "cargo build".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: "\x1b[32mCompiling\x1b[0m".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work see bg-7", &app.context()).await);
+        assert!(said.contains("Compiling"), "{said}");
+        assert!(
+            !said.contains('\x1b'),
+            "no escape reaches the screen: {said:?}"
+        );
+        assert!(!said.contains("[32m"), "nor the rest of it: {said:?}");
+    }
+
+    /// The three states, each in its own words — and the leftover child
+    /// spelled out, since that is the fact the whole view exists for.
+    #[test]
+    fn a_job_says_which_state_it_is_in() {
+        let job = |state, left_running: bool| atomcode_host_api::BackgroundJob {
+            job_id: "bg-1".into(),
+            command: "cargo build".into(),
+            state,
+            started_at: 0,
+            left_running,
+            output_tail: String::new(),
+        };
+        use atomcode_host_api::BackgroundJobState as S;
+        assert_eq!(
+            work_state_words(&job(S::Running, false)),
+            t(Msg::WorkStateRunning)
+        );
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 3 }, false)),
+            t(Msg::WorkStateExited { code: 3 })
+        );
+        assert_eq!(
+            work_state_words(&job(S::Killed, false)),
+            t(Msg::WorkStateKilled)
+        );
+        // The leftover child says so on top of the state, not instead of it.
+        assert_eq!(
+            work_state_words(&job(S::Exited { code: 0 }, true)),
+            format!(
+                "{} {}",
+                t(Msg::WorkStateExited { code: 0 }),
+                t(Msg::WorkLeftRunning)
+            )
+        );
+    }
+
+    /// No job at all is said as such — not an empty list that reads like a
+    /// screen that failed to answer.
+    #[tokio::test]
+    async fn work_says_when_nothing_is_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs { jobs: vec![] }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
+        assert_eq!(said, t(Msg::WorkEmpty));
+    }
+
+    /// `/work drop bg-2` throws that job away — the tree stopped and the
+    /// entry gone, which is what the host reports back.
+    #[tokio::test]
+    async fn work_drop_names_the_job_it_dropped() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-2".into(),
+                signalled: true,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-2", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(
+            matches!(
+                host.asked.lock().unwrap().first(),
+                Some(HostCommand::DropBackgroundJob { job_id }) if job_id == "bg-2"
+            ),
+            "asked: {:?}",
+            host.asked.lock().unwrap()
+        );
+    }
+
+    /// A job that had already finished has nothing to stop — and the screen
+    /// says *that*, not that it stopped a tree which was already gone.
+    #[tokio::test]
+    async fn work_drop_says_when_there_was_nothing_to_stop() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-3".into(),
+                signalled: false,
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-3", &app.context()).await {
+            Outcome::Said(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkDroppedAlreadyFinished { job_id: "bg-3" }));
+    }
+
+    /// `/work see bg-2` reads one job — with what it wrote, which is the
+    /// reason a person asks about one job instead of the list.
+    #[tokio::test]
+    async fn work_see_shows_the_output_of_one_job() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 1_758_000_000_000,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work see bg-2", &app.context()).await);
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(said.contains("listening on 3000"), "{said}");
+        assert!(said.contains("started ") || said.contains(" 起"), "{said}");
+    }
+
+    /// A job with no readable start time says nothing about when it started —
+    /// no "started -" after a word that promised a time.
+    #[tokio::test]
+    async fn work_see_omits_the_start_time_when_it_is_unknown() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobDetail {
+                job: atomcode_host_api::BackgroundJob {
+                    job_id: "bg-2".into(),
+                    command: "npm run dev".into(),
+                    state: atomcode_host_api::BackgroundJobState::Running,
+                    started_at: 0,
+                    left_running: false,
+                    output_tail: "listening on 3000".into(),
+                },
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work see bg-2", &app.context()).await);
+        assert!(said.contains("bg-2"), "{said}");
+        assert!(!said.contains("started"), "no promise of a time: {said}");
+        assert!(!said.contains(" 起"), "no promise of a time: {said}");
+    }
+
+    /// A shell that exited while what it started still holds the output is
+    /// not drawn as merely "exited": that leftover child is exactly what may
+    /// still hold the port, and `/work` exists to make it visible.
+    #[tokio::test]
+    async fn work_says_when_a_job_left_its_child_running() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::BackgroundJobs {
+                jobs: vec![atomcode_host_api::BackgroundJob {
+                    job_id: "bg-3".into(),
+                    command: "npm run dev &".into(),
+                    state: atomcode_host_api::BackgroundJobState::Exited { code: 0 },
+                    started_at: 0,
+                    left_running: true,
+                    output_tail: String::new(),
+                }],
+            }));
+        let (app, _client, all) = following(&host);
+        let said = work_sheet_text(all.dispatch("/work", &app.context()).await);
+        assert!(said.contains("bg-3"), "{said}");
+        assert!(
+            said.contains(t(Msg::WorkLeftRunning).as_ref()),
+            "the leftover child is the point: {said}"
+        );
+    }
+
+    /// A job the list showed a moment ago can be gone — the model's
+    /// `bash_poll` collects it. Say that, and name the id, rather than
+    /// borrowing the "the session has been changed" sentence.
+    #[tokio::test]
+    async fn work_see_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work see bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// Same for a drop of a job that is no longer there: "no such job", not a
+    /// failure to stop something that was never running.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_is_gone() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::NotFound));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-9", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, t(Msg::WorkNoSuchJob { job_id: "bg-9" }));
+    }
+
+    /// A job the host could not safely signal is **kept**, not dropped.
+    ///
+    /// The screen says so in its own language. The host's English sentence
+    /// would otherwise land here verbatim — and a person reading a Chinese
+    /// screen would be told about it in English.
+    ///
+    /// **The id carries a placeholder-shaped text on purpose.** `t` and
+    /// `t_verbatim` differ on exactly this: `t` fills the build's own
+    /// placeholders, `t_verbatim` leaves them. The screen renders this
+    /// sentence verbatim, so an id that came back filled in would mean the
+    /// screen had rewritten what the job was called.
+    #[tokio::test]
+    async fn work_drop_says_when_the_job_was_kept() {
+        let host = Arc::new(Recording::default());
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Err(HostError::BackgroundJobKept {
+                job_id: "bg-{user_dir}".into(),
+            }));
+        let (app, _client, all) = following(&host);
+        let said = match all.dispatch("/work drop bg-4", &app.context()).await {
+            Outcome::Refused(said) => said,
+            other => panic!("{other:?}"),
+        };
+        // **`t_verbatim`, not `t`.** The screen renders this sentence
+        // verbatim, so the assertion reads it the same way — and the
+        // placeholder-shaped id makes the difference visible.
+        assert_eq!(
+            said,
+            t_verbatim(Msg::WorkKept {
+                job_id: "bg-{user_dir}"
+            })
+        );
+        assert!(
+            said.contains("{user_dir}"),
+            "the id's own braces are not replaced: {said}"
+        );
+    }
+
+    /// `/work` and `/bg` are different things, so the menu must not offer one
+    /// under the other's name.
+    #[test]
+    fn work_is_not_an_alias_of_bg() {
+        let all = builtin_for_test();
+        let commands = all.all();
+        let work = commands.iter().find(|c| c.name == "work").expect("/work");
+        let bg = commands
+            .iter()
+            .find(|c| c.name == "background")
+            .expect("/bg");
+        assert!(
+            !work.aliases.iter().any(|a| *a == "bg"),
+            "/work must not answer to /bg"
+        );
+        assert!(
+            !bg.aliases.iter().any(|a| *a == "work"),
+            "/bg must not answer to /work"
+        );
+    }
+
     #[test]
     fn the_shipped_set_mounts_without_conflicting_with_itself() {
         let c = builtin_for_test();
@@ -8773,9 +9694,13 @@ fn pick<'a>(
     typed: &str,
     verb: &str,
 ) -> Result<&'a crate::plugins::PluginRow, String> {
-    let (name, market) = match typed.split_once('@') {
-        Some((name, market)) if !name.is_empty() && !market.is_empty() => (name, Some(market)),
-        _ => (typed, None),
+    let (name, market) = if let Some(package) = typed.strip_prefix("dsh:") {
+        (package, Some(crate::plugins::DSH_SOURCE))
+    } else {
+        match typed.rsplit_once('@') {
+            Some((name, market)) if !name.is_empty() && !market.is_empty() => (name, Some(market)),
+            _ => (typed, None),
+        }
     };
     let hits: Vec<&crate::plugins::PluginRow> = rows
         .iter()
@@ -8787,7 +9712,7 @@ fn pick<'a>(
         _ => {
             let lines: Vec<String> = hits
                 .iter()
-                .map(|row| format!("  /plugin {verb} {}@{}", row.name, row.marketplace))
+                .map(|row| format!("  /plugin {verb} {}", row.id()))
                 .collect();
             Err(t(Msg::PluginAmbiguous {
                 name,
@@ -8856,6 +9781,29 @@ impl CommandSet for PluginCommands {
                 let Some(typed) = rest.first() else {
                     return Outcome::Refused(t(Msg::PluginInstallWhich).into_owned());
                 };
+                if let Some(package) = typed.strip_prefix("dsh:") {
+                    let mut registry = None;
+                    let mut builds = Vec::new();
+                    for option in rest[1..].chunks(2) {
+                        match option {
+                            [flag, value] if flag == "--registry" && registry.is_none() => {
+                                registry = Some(value.clone())
+                            }
+                            [flag, value] if flag == "--approve-build" => {
+                                builds.push(value.clone())
+                            }
+                            _ => {
+                                return Outcome::Refused(
+                                    "Expected --registry <url> or --approve-build <key>".to_owned(),
+                                )
+                            }
+                        }
+                    }
+                    return match port.dsh_install(package, scope, registry, builds).await {
+                        Ok(said) => reload_then(ctx, said).await,
+                        Err(why) => Outcome::Refused(why),
+                    };
+                }
                 let row = match pick(view.plugins(), typed, "install") {
                     Ok(row) => row,
                     Err(why) => return Outcome::Refused(why),
@@ -8961,6 +9909,12 @@ impl CommandSet for PluginCommands {
                     None => (rest, ""),
                 };
                 match action {
+                    "dsh-index" => {
+                        return match port.dsh_index(rest).await {
+                            Ok(entries) => Outcome::Said(entries),
+                            Err(why) => Outcome::Refused(why),
+                        }
+                    }
                     "list" | "" => {
                         if view.markets().is_empty() {
                             return Outcome::Said(t(Msg::MarketNoneYet).into_owned());

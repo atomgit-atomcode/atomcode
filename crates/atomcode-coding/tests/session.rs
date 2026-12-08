@@ -1162,7 +1162,7 @@ async fn the_file_begins_with_a_header_and_the_events_follow() {
     );
     assert_eq!(
         header["version"],
-        atomcode_harness::session::SESSION_FORMAT_VERSION
+        atomcode_harness::session::BASE_SESSION_FORMAT_VERSION
     );
     assert!(header["created_at"].as_u64().unwrap() > 0);
     assert!(

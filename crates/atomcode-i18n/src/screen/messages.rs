@@ -167,6 +167,7 @@ pub enum Msg<'a> {
     AppliesReload,
     AppliesReprepare,
     AppliesRestart,
+    AppliesNextWebuiStart,
 
     // ── shared widgets (`widget.rs`) ──
     ListEmpty,
@@ -493,6 +494,7 @@ pub enum Msg<'a> {
     },
     /// A provider request failed and is being sent again. The caller supplies
     /// a short localized reason; original diagnostics belong in expandable details.
+    TranscriptWebSources,
     TranscriptProviderRetry {
         reason: &'a str,
         seconds: u64,
@@ -970,6 +972,70 @@ pub enum Msg<'a> {
     BackgroundResult {
         title: &'a str,
         answer: &'a str,
+    },
+    // ── background JOBS (`/work`: the shell commands the agent started, not
+    // the sessions above) ──
+    CmdAboutWork,
+    CmdTakesWork,
+    /// 用法一行。
+    WorkUsage,
+    /// 一个后台任务都没有。
+    WorkEmpty,
+    WorkRunningStatus {
+        count: usize,
+    },
+    /// 列表的一行:任务 id、状态、命令。
+    /// 一个任务的状态词:还在跑 / 退出了(带码) / 已被停掉。
+    WorkStateRunning,
+    WorkStateExited {
+        code: i32,
+    },
+    WorkStateKilled,
+    /// 一个这版还不认识的状态 —— 宿主说的是新说法，这一版还没跟上。
+    WorkStateUnknown,
+    /// 外壳已经退出,但它起的进程还占着输出 —— 端口可能还被那个进程占着。
+    WorkLeftRunning,
+    /// 看过一个任务的详情。
+    WorkDetail {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+        started: &'a str,
+    },
+    /// 看过一个任务的详情,但不知道它什么时候起的 —— 不硬造一个「- 起」。
+    WorkDetailUntimed {
+        job_id: &'a str,
+        command: &'a str,
+        state: &'a str,
+    },
+    /// 丢掉了一个任务:drop 发出了信号。
+    ///
+    /// **信号送到了还活着的读者手里,树是按它自己的节奏倒的** —— 宿主不
+    /// 知道后来怎么了,也不该由文案去推断。
+    ///
+    /// 外壳已退出、只剩子进程的任务也走这一条:它的 state 是 Exited,但它
+    /// 起的进程还占着输出,所以 drop 照样发信号。
+    WorkDropped {
+        job_id: &'a str,
+    },
+    /// 丢掉了一个任务:没有信号能送到它那儿(读者已经在收尾,够不着了)。
+    ///
+    /// **不说树停了** —— 那棵树也许还在跑(逃出树的持有者),只是没有信号
+    /// 能送到它。
+    WorkDroppedAlreadyFinished {
+        job_id: &'a str,
+    },
+    /// 没有那个任务。
+    WorkNoSuchJob {
+        job_id: &'a str,
+    },
+    /// 任务被留下了:宿主没法安全地发信号,条目留在 `/work` 的列表里,还能看。
+    ///
+    /// **说树也许还在跑** —— 这正是它被留下的原因:信号送不进去,就没法确认
+    /// 那棵树已经停下,端口和文件也许还占着。只说「还在列表里」会让人以为这
+    /// 只是一次无害的拒绝。
+    WorkKept {
+        job_id: &'a str,
     },
     /// 停下那行的账前头那两个字:让钟点有个落处(`停下 09:37`)。没有它,`✻ 09:37`
     /// 是一个光秃秃的时刻 —— 干净收尾那行是「词 钟点 · 数字」,这边也得是同一个语序。
@@ -1698,6 +1764,9 @@ pub enum Msg<'a> {
     SelectionHasNoText,
     NothingToCopy,
     ClipboardHasNoTextShort,
+    /// A read timed out: the app that owns the clipboard did not hand over
+    /// what it put there, so neither "no picture" nor "no text" is true.
+    ClipboardUnresponsive,
     ModelCannotSeeImages {
         model: &'a str,
     },
@@ -1721,6 +1790,17 @@ pub enum Msg<'a> {
     PluginHooksIncompatible {
         id: &'a str,
     },
+    DshUserScope,
+    DshUpdateWithVersion,
+    DshTrustAction,
+    DshUntrustAction,
+    DshTrustAbout,
+    DshUntrustAbout,
+    DshTrusted,
+    DshUntrusted,
+    DshBrowserInWebUi,
+    DshRuntimeMissing,
+    DshUnavailable,
     PluginActionTrust,
     PluginActionUntrust,
     PluginActionTrustAbout,
@@ -1864,8 +1944,12 @@ pub enum Msg<'a> {
         n: usize,
     },
     LiveWaiting,
+    /// [`Msg::LiveWaiting`] after a stretch with nothing arriving: the same
+    /// words, plus how to stop if the wait is not worth it.
+    LiveWaitingLong,
     LiveThinking,
     LiveThinkingReceiving,
+    LiveThinkingExpanded,
     LiveRetryWait {
         secs: u64,
         attempt: u32,
@@ -1882,7 +1966,7 @@ pub enum Msg<'a> {
     LiveSilentFor {
         secs: u64,
     },
-    LiveRunningTools {
+    LivePendingTools {
         n: u32,
     },
     LiveElapsed {
@@ -2212,6 +2296,24 @@ pub enum Msg<'a> {
     },
     QuotaAvailableContinueManually,
     QuotaRefreshCheckingCurrentConfig,
+    // ── the CodingPlan model list, refreshed in the background ──
+    CpRefreshUpdated {
+        detail: &'a str,
+    },
+    CpRefreshAdded {
+        models: &'a str,
+    },
+    CpRefreshRemoved {
+        models: &'a str,
+    },
+    CpRefreshSwitched {
+        to: &'a str,
+    },
+    CpRefreshReloadAfterTask,
+    CpRefreshReloadFailed {
+        error: &'a str,
+    },
+    CpRefreshDetailJoiner,
     GoalQuotaWaiting {
         secs: u64,
     },
@@ -2504,6 +2606,8 @@ pub enum Msg<'a> {
     },
     FollowUpNone,
     FollowUpCleared,
+    /// A stop before the model answered took the message back into the field.
+    PromptRetracted,
     FollowUpLeadOnly,
     /// The row under an empty composer offering what might be said next. It
     /// names the key, because a dim line with no key on it reads as a label.
@@ -2523,6 +2627,11 @@ pub enum Msg<'a> {
     CompactAfterTurn,
     /// The runtime refused because it is busy (a turn, a compaction or a
     /// rebuild under way) — what the host says in place of its own words.
+    EffortPending {
+        previous: &'a str,
+        effort: &'a str,
+        next_turn: bool,
+    },
     ModelNextTurn {
         model: &'a str,
     },

@@ -7,7 +7,7 @@ use atomcode_capabilities::tools::git_index;
 use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
 use atomcode_harness::seams::{ApprovalSvc, Decision, ShellSvc, ToolsSvc, NEVER_GRANT};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
-use atomcode_plexus::{Context, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Plugin};
 use serde_json::Value;
 
 struct ReviewTool {
@@ -43,24 +43,26 @@ struct GitIndexGate {
     ctx: Context,
 }
 #[async_trait]
-impl Waterfall<ToolsExecute> for GitIndexGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
-        let refuse = |reason: &str| ToolResult {
-            call_id: exec.call.id.clone(),
-            content: format!("Refused: {reason}"),
-            is_error: true,
-            images: vec![],
+impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
+        let refuse = |reason: &str| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: format!("Refused: {reason}"),
+                is_error: true,
+                images: vec![],
+            })
         };
         let powershell =
             atomcode_capabilities::tools::powershell::is_powershell_tool(&exec.call.name);
         if !matches!(exec.call.name.as_str(), "bash" | "bash_start") && !powershell {
-            return next.run(exec).await;
+            return None;
         }
         let Ok(value) = serde_json::from_str::<Value>(&exec.call.arguments) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(command) = value.get("command").and_then(Value::as_str) else {
-            return next.run(exec).await;
+            return None;
         };
         let world = self.ctx.service::<ShellSvc>();
         let dialect = if powershell {
@@ -72,7 +74,7 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
                 .unwrap_or(atomcode_capabilities::world::ShellDialect::Bash)
         };
         let plan = match git_index::classify_in(command, dialect) {
-            Ok(None) => return next.run(exec).await,
+            Ok(None) => return None,
             Ok(Some(plan)) => plan,
             Err(reason) => return refuse(&reason),
         };
@@ -86,7 +88,7 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
             shell = native;
         }
         let review = match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
-            Ok(None) => return next.run(exec).await,
+            Ok(None) => return None,
             Ok(Some(review)) => review,
             Err(reason) => return refuse(&reason),
         };
@@ -113,7 +115,7 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
             _ => return refuse("Git index or staging candidates changed during review. Inspect the changes and retry for fresh approval."),
         }
         exec.authorization = Authorization::ByPerson;
-        next.run(exec).await
+        None
     }
 }
 
@@ -133,7 +135,8 @@ impl Plugin for GitIndexPlugin {
         "review bulk staging and the current Git index before committing"
     }
     async fn apply(&self, ctx: &Context, _: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(GitIndexGate { ctx: ctx.clone() }), true);
+        let _ = ctx
+            .on_before_waterfall::<ToolsExecute>(Arc::new(GitIndexGate { ctx: ctx.clone() }), true);
         Ok(())
     }
 }
@@ -234,7 +237,11 @@ mod tests {
             authorization,
             working_dir: root.into(),
         };
-        ctx.waterfall::<ToolsExecute, _>(&mut exec, |_| {
+        ctx.waterfall_with_result_wrappers::<ToolsExecute, _>(&mut exec, |_, wraps_result| {
+            assert!(
+                !wraps_result,
+                "Git index approval must finish before the terminal"
+            );
             Box::pin(async {
                 ToolResult {
                     content: "executed".into(),

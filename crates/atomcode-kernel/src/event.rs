@@ -492,6 +492,11 @@ pub enum AgentEvent {
         call_id: String,
         message: String,
     },
+    /// Transient file change reported by the tool after its write succeeds.
+    ToolFileEdited {
+        call_id: String,
+        edit: crate::tool::ToolFileEdit,
+    },
     ToolResult {
         result: ToolResult,
     },
@@ -510,6 +515,10 @@ pub enum AgentEvent {
         id: RequestId,
         kind: String,
         payload: serde_json::Value,
+    },
+    /// The producer stopped waiting before the driver answered.
+    RequestWithdrawn {
+        id: RequestId,
     },
     /// Per-LLM-call execution stats (perception side; mirrors the message sidecar).
     Usage(MessageMeta),

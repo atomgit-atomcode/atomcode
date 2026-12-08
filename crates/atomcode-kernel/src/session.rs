@@ -69,6 +69,12 @@ pub enum InjectionOrigin {
     Memory,
     /// A `<system-reminder>` style runtime note.
     Reminder,
+    /// Context appended by an extension. Its identity and source survive replay.
+    Extension {
+        namespace: String,
+        id: String,
+        source: serde_json::Value,
+    },
     /// Expanded instructions loaded by a person-invoked skill. The invocation
     /// itself is the user message; this body is model-visible implementation
     /// context and front ends must not present it as words the person typed.
@@ -145,6 +151,17 @@ pub struct RetryAttempt {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SessionEvent {
+    /// An extension-owned fact. The host stores the payload opaquely.
+    ExtensionFact {
+        turn: u64,
+        ns: String,
+        fact_id: String,
+        agent: String,
+        origin: serde_json::Value,
+        #[serde(rename = "type")]
+        event_type: String,
+        data: serde_json::Value,
+    },
     /// A person's explicit decision to retain original context. The source text
     /// remains solely in UserMessage; inactive records release it.
     ContextRetention {
@@ -245,6 +262,14 @@ pub enum SessionEvent {
         turn: u64,
         round: u32,
         call: ToolCall,
+    },
+    /// The call returned before the batch's ordered results were committed.
+    /// Live presentation only. The result and its output follow separately.
+    ToolExecutionFinished {
+        turn: u64,
+        round: u32,
+        call_id: String,
+        is_error: bool,
     },
     ToolResultLogged {
         turn: u64,
@@ -488,13 +513,16 @@ impl SessionEvent {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::AssistantChunk { .. } | Self::ReasoningDiscarded { .. }
+            Self::AssistantChunk { .. }
+                | Self::ReasoningDiscarded { .. }
+                | Self::ToolExecutionFinished { .. }
         )
     }
 
     pub fn turn(&self) -> u64 {
         match self {
-            Self::ContextRetention { turn, .. }
+            Self::ExtensionFact { turn, .. }
+            | Self::ContextRetention { turn, .. }
             | Self::TurnStart { turn }
             | Self::UserMessage { turn, .. }
             | Self::StepStart { turn, .. }
@@ -507,6 +535,7 @@ impl SessionEvent {
             | Self::PartialReply { turn, .. }
             | Self::Stopped { turn }
             | Self::ToolStarted { turn, .. }
+            | Self::ToolExecutionFinished { turn, .. }
             | Self::ToolResultLogged { turn, .. }
             | Self::Injected { turn, .. }
             | Self::Asked { turn, .. }
@@ -612,7 +641,19 @@ impl SessionEvent {
 /// **14** — explicit original-context retention decisions.
 /// **15** — incremental reply checkpoints and SessionInterrupted notices for
 /// recovery after an abnormal exit.
-pub const SESSION_FORMAT_VERSION: u32 = 15;
+///
+/// **16** — a tool result's pictures are kept beside the log, not in it: the
+/// fact records how many it carried (`image_count`) and the bytes live in the
+/// session's `tool-images` sidecar. Same fact, different place — but an older
+/// reader would see a tool result claiming pictures and no bytes, which is a
+/// loss it cannot detect, so the file is refused by version instead.
+///
+/// **17** — extension-owned facts and message origins, gated per session in the native index.
+pub const SESSION_FORMAT_VERSION: u32 = 17;
+
+/// Standard journal format with built-in tool image sidecars.
+pub const BASE_SESSION_FORMAT_VERSION: u32 = 16;
+pub const EXTENSION_FACT_FORMAT_VERSION: u32 = 17;
 
 /// One replacement a [`SessionEvent::MessagesRewritten`] makes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -723,7 +764,7 @@ pub struct MemberHeader {
 impl SessionHeader {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
-            version: SESSION_FORMAT_VERSION,
+            version: BASE_SESSION_FORMAT_VERSION,
             id: id.into(),
             created_at: now_ms(),
             cwd: None,
@@ -761,9 +802,10 @@ pub struct LoggedEvent {
 /// Only the tail after the turn's `TurnStart` is scanned: a settled turn's
 /// chunks never come before it.
 pub fn settle_transients(events: &mut Vec<LoggedEvent>) {
-    let (turn, round) = match events.last().map(|logged| &logged.event) {
-        Some(SessionEvent::AssistantMessage { turn, round, .. }) => (*turn, Some(*round)),
-        Some(SessionEvent::TurnEnd { turn, .. }) => (*turn, None),
+    let (turn, round, tools) = match events.last().map(|logged| &logged.event) {
+        Some(SessionEvent::AssistantMessage { turn, round, .. }) => (*turn, Some(*round), false),
+        Some(SessionEvent::StepEnd { turn, step, .. }) => (*turn, Some(*step), true),
+        Some(SessionEvent::TurnEnd { turn, .. }) => (*turn, None, false),
         _ => return,
     };
     let start = events
@@ -777,8 +819,11 @@ pub fn settle_transients(events: &mut Vec<LoggedEvent>) {
             turn: t, round: r, ..
         }
         | SessionEvent::ReasoningDiscarded { turn: t, round: r } => {
-            *t == turn && round.is_none_or(|round| *r == round)
+            !tools && *t == turn && round.is_none_or(|round| *r == round)
         }
+        SessionEvent::ToolExecutionFinished {
+            turn: t, round: r, ..
+        } => *t == turn && (round.is_none() || (tools && round == Some(*r))),
         _ => false,
     };
     if !events[start..]
@@ -1064,6 +1109,18 @@ pub fn retained_events(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEv
     })
 }
 
+/// Chronological journal after conversation rewinds. An interrupted turn is
+/// still part of this history, including the fact that withdrew its inputs.
+pub fn events_after_rewinds(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {
+    let removed = taken_back(events);
+    events.iter().filter(move |item| !removed(item.seq))
+}
+
+/// Extension facts still visible after conversation rewinds, in journal order.
+pub fn visible_extension_facts(events: &[LoggedEvent]) -> impl Iterator<Item = &LoggedEvent> {
+    events_after_rewinds(events).filter(|e| matches!(e.event, SessionEvent::ExtensionFact { .. }))
+}
+
 /// What undos took back: every fact from a `Rewound`'s target up to the
 /// `Rewound` itself. Several stack.
 fn taken_back(events: &[LoggedEvent]) -> impl Fn(SeqNo) -> bool {
@@ -1248,6 +1305,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
 
     let retained_sources = retention::active_sources(events);
     let mut projection = Projection::new();
+    let mut last_assistant_turn = None;
     if let Some((seq, summary)) = summary {
         let mut message = Message::system(summary);
         message.synthetic = true;
@@ -1319,29 +1377,14 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
         }
         match &logged.event {
             SessionEvent::Interrupted { turn, undone } => {
-                // Kept: every call the turn asked for has a result, or the next
-                // request pairs a call with nothing and a provider rejects it.
-                if !undone {
-                    let answered: std::collections::HashSet<&str> = events
-                        .iter()
-                        .filter_map(|e| match &e.event {
-                            SessionEvent::ToolResultLogged { call_id, .. } => {
-                                Some(call_id.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    for e in events.iter().filter(|e| e.event.turn() == *turn) {
-                        if let SessionEvent::AssistantMessage { tool_calls, .. } = &e.event {
-                            for call in tool_calls {
-                                if !answered.contains(call.id.as_str()) {
-                                    projection.push(
-                                        Message::tool_result(&call.id, "(cancelled)", true),
-                                        Provenance::Derived(seq),
-                                    );
-                                }
-                            }
-                        }
+                // Complete the open batch before releasing the messages that
+                // arrived during it. Call IDs can repeat in later batches.
+                if !undone && last_assistant_turn == Some(*turn) {
+                    while let Some(id) = projection.awaiting.first().cloned() {
+                        projection.push(
+                            Message::tool_result(id, "(cancelled)", true),
+                            Provenance::Derived(seq),
+                        );
                     }
                 }
                 projection.push(Message::user_interruption(), Provenance::Derived(seq));
@@ -1416,7 +1459,9 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                     // providers already handle: Anthropic merges a consecutive
                     // user run (`merge_consecutive_user`, which names this very
                     // case), OpenAI/Ollama tolerate the adjacency.
-                    InjectionOrigin::Reminder => Message::user(text),
+                    InjectionOrigin::Reminder | InjectionOrigin::Extension { .. } => {
+                        Message::user(text)
+                    }
                     InjectionOrigin::Skill { .. } => Message::user(text),
                     // The person's own words, but to a member rather than to
                     // this agent: something the member now acts on, which the
@@ -1461,6 +1506,7 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                 projection.push(message, source);
             }
             SessionEvent::AssistantMessage {
+                turn,
                 text,
                 reasoning,
                 tool_calls,
@@ -1487,12 +1533,17 @@ fn project(events: &[LoggedEvent], with_meta: bool) -> Vec<TracedMessage> {
                     message.meta = meta.clone();
                 }
                 projection.push(message, Provenance::Event(seq));
+                last_assistant_turn = Some(*turn);
             }
-            SessionEvent::PartialReply { text, .. } if !text.is_empty() => {
-                projection.push(
-                    Message::assistant(text_of(text), Vec::new()),
-                    Provenance::Event(seq),
-                );
+            SessionEvent::PartialReply { turn, text, .. } if !text.is_empty() => {
+                let message = Message::assistant(text_of(text), Vec::new());
+                let source = Provenance::Event(seq);
+                if last_assistant_turn == Some(*turn) && !projection.awaiting.is_empty() {
+                    projection.held.push(TracedMessage { message, source });
+                } else {
+                    projection.push(message, source);
+                    last_assistant_turn = Some(*turn);
+                }
             }
             SessionEvent::ToolResultLogged {
                 call_id,

@@ -29,6 +29,8 @@ mod api_auth;
 mod api_codingplan;
 mod api_config;
 mod api_cue;
+
+mod api_dsh;
 mod api_provider;
 mod api_provider_accounts;
 mod api_recap;
@@ -37,6 +39,7 @@ pub mod approval_mode;
 mod commands;
 mod display_history;
 mod git_branch;
+pub(crate) mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
 pub mod live_hub;
@@ -64,6 +67,7 @@ pub use runtime_host::{
     coding_plan_rate_limit_source, coding_provider_factory, gather_plugin_skill_dirs,
     gather_plugin_skill_dirs_for, installed_plugin_hook_source,
 };
+mod command_menu;
 pub(crate) mod live_api;
 mod tool_images;
 // 远端那一侧的「模式」徽标就是这个值。启动器(新 tui 的共享)要能核对它确实跟着
@@ -74,6 +78,7 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
+pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;
@@ -509,6 +514,9 @@ pub struct SessionDetail {
     /// a compaction that drained the transcript's todowrite calls (issue #1503).
     #[serde(default)]
     pub todos: Vec<atomcode_capabilities::session::manager::TodoSidecarItem>,
+    /// Effective state at the snapshot boundary, including explicit clears.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todo_state: Option<Vec<atomcode_capabilities::session::manager::TodoSidecarItem>>,
 }
 
 /// Global project state store (current working directory)
@@ -530,7 +538,18 @@ pub(crate) static DAEMON_PROJECT: std::sync::Mutex<Option<ProjectStateStore>> =
 
 /// One admitted `/chat` operation. Aliases include both the persisted session id
 /// and the browser-generated request id so either client protocol can stop it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatOwner {
+    Turn,
+    Menu,
+    Command,
+}
+
 struct ActiveChatOperation {
+    menu_interaction: Option<command_menu::Interaction>,
+    owner: ChatOwner,
+    finished: CancellationToken,
+    runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
     session_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
@@ -571,7 +590,33 @@ impl ActiveChatRegistry {
         session_id: Option<&str>,
         request_id: Option<&str>,
     ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
-        let mut index = self.inner.write().await;
+        self.reserve(session_id, request_id, ChatOwner::Turn).await
+    }
+
+    async fn reserve(
+        &self,
+        session_id: Option<&str>,
+        request_id: Option<&str>,
+        owner: ChatOwner,
+    ) -> Result<ActiveChatAdmission, ActiveChatAdmissionError> {
+        let mut index = loop {
+            let index = self.inner.write().await;
+            let existing = session_id
+                .and_then(|s| index.aliases.get(s))
+                .and_then(|id| index.operations.get(id));
+            if let Some(menu) = existing.filter(|op| {
+                let abandoned = op.owner != ChatOwner::Turn && op.cancellation.is_cancelled();
+                let preemptible = op.owner == ChatOwner::Menu && owner == ChatOwner::Turn;
+                op.session_id.as_deref() == session_id && (abandoned || preemptible)
+            }) {
+                let finished = menu.finished.clone();
+                menu.cancellation.cancel();
+                drop(index);
+                finished.cancelled().await;
+                continue;
+            }
+            break index;
+        };
         if session_id.is_some_and(|alias| index.aliases.contains_key(alias)) {
             return Err(ActiveChatAdmissionError::SessionBusy);
         }
@@ -593,6 +638,10 @@ impl ActiveChatRegistry {
         index.operations.insert(
             operation_id.clone(),
             ActiveChatOperation {
+                menu_interaction: None,
+                owner,
+                finished: CancellationToken::new(),
+                runtime: watch::channel(None).0,
                 session_id: session_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
@@ -627,6 +676,55 @@ impl ActiveChatRegistry {
             .aliases
             .insert(session_id.to_string(), operation_id.to_string());
         Ok(())
+    }
+
+    /// Publish the running owner's handle only under its canonical session.
+    async fn bind_runtime(
+        &self,
+        operation_id: &str,
+        session: &str,
+        handle: atomcode_coding::CodingRuntimeHandle,
+    ) -> bool {
+        let mut index = self.inner.write().await;
+        let Some(operation) = index.operations.get_mut(operation_id) else {
+            return false;
+        };
+        if operation.stopped || operation.session_id.as_deref() != Some(session) {
+            return false;
+        }
+        operation.runtime.send_replace(Some(handle));
+        true
+    }
+
+    async fn plugin_command_target(
+        &self,
+        session: &str,
+    ) -> Option<(
+        atomcode_coding::RuntimeGeneration,
+        atomcode_coding::CodingRuntimeHandle,
+    )> {
+        let (mut ready, cancelled) = {
+            let index = self.inner.read().await;
+            let operation = index.operations.get(index.aliases.get(session)?)?;
+            if operation.owner != ChatOwner::Turn
+                || operation.stopped
+                || operation.session_id.as_deref() != Some(session)
+            {
+                return None;
+            }
+            (
+                operation.runtime.subscribe(),
+                operation.cancellation.clone(),
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => None,
+            result = ready.wait_for(Option::is_some) => {
+                let handle = result.ok()?.as_ref()?.clone();
+                Some((atomcode_coding::RuntimeGeneration(handle.status().generation), handle))
+            }
+        }
     }
 
     /// Mark and cooperatively cancel an operation addressed by either alias.
@@ -671,6 +769,7 @@ impl ActiveChatRegistry {
         let Some(operation) = index.operations.remove(operation_id) else {
             return false;
         };
+        operation.finished.cancel();
         for alias in operation.aliases {
             if index
                 .aliases
@@ -690,6 +789,7 @@ impl ActiveChatRegistry {
             .await
             .operations
             .values()
+            .filter(|operation| operation.owner == ChatOwner::Turn)
             .filter_map(|operation| operation.session_id.clone())
             .collect();
         sessions.sort();
@@ -886,6 +986,20 @@ pub struct ToolCallInfo {
     pub display: String,
 }
 
+/// The `+N -M` a successful `edit_file` result shows beside its file. A
+/// history message carries no tool name (`name` is `None`); the edit's own
+/// `Edited …` preamble is what tells it apart there.
+pub(crate) fn edit_diff_stats(
+    name: Option<&str>,
+    content: &str,
+    is_error: bool,
+) -> Option<atomcode_capabilities::tools::edit::EditLineCounts> {
+    if is_error || name.is_some_and(|name| name != "edit_file") {
+        return None;
+    }
+    atomcode_capabilities::tools::edit::edit_line_counts(content)
+}
+
 /// Tool result info for API response
 #[derive(Debug, Serialize)]
 pub struct ToolResultInfo {
@@ -895,6 +1009,10 @@ pub struct ToolResultInfo {
     pub line_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageData>,
+    /// `+N -M` of a successful `edit_file` result; the summary keeps only its
+    /// first line, so the diff it counts never reaches the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
 }
 
 /// Message info for API response
@@ -1013,6 +1131,7 @@ impl MessageInfo {
                 summary,
                 line_count: msg.text.lines().count(),
                 images: msg.images.iter().cloned().map(ImageData::from).collect(),
+                diff_stats: edit_diff_stats(None, &msg.text, msg.is_error),
             }
         });
         let artifacts = extract_artifacts_from_call_fields(
@@ -1815,7 +1934,7 @@ fn catalog_entry_is_visible(
     if !entry.working_directory_available() {
         return false;
     }
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         return true;
     }
     if entry.presence == atomcode_capabilities::session::CatalogPresence::LegacyOnly {
@@ -1961,7 +2080,7 @@ fn resolve_session_in_root(
         .map(|entry| entry.as_ref().map(catalog_entry_with_project))
 }
 
-fn resolve_session_by_id(
+pub(crate) fn resolve_session_by_id(
     id_prefix: &str,
 ) -> atomcode_capabilities::session::SessionResult<Option<SessionMetaWithProject>> {
     resolve_session_in_root(
@@ -2769,6 +2888,8 @@ async fn get_session_detail(
             // (Survives compaction that drained the transcript's todowrite calls;
             // the stale marker check happens inside `read_todo_sidecar`.)
             let todos = read_todo_sidecar_for_detail(&session);
+            let todo_state =
+                atomcode_coding::session_todo_state(&session.snapshot, &storage, &session.meta.id);
             let detail = SessionDetail {
                 history_seed,
                 history_older,
@@ -2784,6 +2905,7 @@ async fn get_session_detail(
                 message_count,
                 messages,
                 todos,
+                todo_state,
             };
             Json(detail).into_response()
         }
@@ -2810,6 +2932,7 @@ struct SessionTranscript {
 /// every turn. Serves the inline timeline detail and lightweight navigation index.
 #[derive(Default, serde::Deserialize)]
 struct TranscriptQuery {
+    tool_call_id: Option<String>,
     turn_id: Option<u64>,
     turn_ids: Option<String>,
     #[serde(default)]
@@ -2820,6 +2943,13 @@ struct TranscriptQuery {
 
 impl TranscriptQuery {
     fn selected_turns(&self) -> Result<Vec<u64>, &'static str> {
+        if self
+            .tool_call_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || self.turn_ids.is_some() || self.turn_id.is_some())
+        {
+            return Err("Select one nonempty call ID or select turns");
+        }
         match (&self.turn_ids, self.turn_id) {
             (Some(_), Some(_)) => Err("Use turn_id or turn_ids, not both"),
             (None, one) => Ok(one.into_iter().collect()),
@@ -2904,8 +3034,14 @@ async fn get_session_transcript(
             )
             .join(&task_hash),
         );
-        let mut turns =
-            transcript_view::load(&manager, &task_id, &selected, query.detail, !query.summary)?;
+        let mut turns = transcript_view::load(
+            &manager,
+            &task_id,
+            &selected,
+            query.tool_call_id.as_deref(),
+            query.detail,
+            !query.summary,
+        )?;
         if query.summary {
             transcript_view::summarize(&mut turns);
         }
@@ -3649,7 +3785,7 @@ fn search_sessions_by_name_in_root(
         .entries
         .into_iter()
         .filter(|entry| {
-            entry.message_count > 0
+            entry.has_conversation()
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
@@ -4380,6 +4516,11 @@ pub struct ChatRequest {
     /// to the current runtime mode set via `/approval_mode` or `/live/mode`.
     #[serde(default)]
     pub approval_mode: Option<crate::approval_mode::ApprovalMode>,
+    /// Create the session with an isolated workspace dir (mirrors POST /sessions):
+    /// a fresh UUID is both the session id and the subdir name under the current
+    /// project dir. Only honored when `session_id` is absent.
+    #[serde(default)]
+    pub isolated_workspace: Option<bool>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -4399,6 +4540,9 @@ pub enum ChatEvent {
     ContextCompacting { active: bool },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
+    /// The kernel has started this turn and its session services are mounted.
+    #[serde(rename = "turn_started")]
+    TurnStarted,
     /// Exact provider/model resolved for this request.
     #[serde(rename = "runtime_info")]
     RuntimeInfo { provider: String, model: String },
@@ -4441,6 +4585,8 @@ pub enum ChatEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
     },
     /// Token usage update
     #[serde(rename = "tokens")]
@@ -4499,6 +4645,12 @@ pub enum ChatEvent {
         allow_all_bash: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_rule: Option<atomcode_capabilities::tools::approval::ProjectRuleProposal>,
+    },
+    /// Retire only the browser card that represented this native approval.
+    #[serde(rename = "permission_resolved")]
+    PermissionResolved {
+        call_id: String,
+        approval_id: String,
     },
     /// The model asks the user a structured question. The browser answers through
     /// `/chat/user-input`, correlated by session and native request id.
@@ -4806,6 +4958,17 @@ mod chat_event_type_tests {
                 ..
             }] if session_id == "session-1" && call_id == "call-42" && tool_name == "bash"
         ));
+        let resolved = projector.project_runtime(
+            atomcode_coding::CodingRuntimeEvent::RequestResolved {
+                id: 42,
+                kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+            },
+            "session-1",
+        );
+        assert_eq!(
+            serde_json::to_value(&resolved[0]).unwrap(),
+            serde_json::json!({"type":"permission_resolved","call_id":"call-42","approval_id":approval_id})
+        );
     }
 
     #[test]
@@ -5270,6 +5433,7 @@ impl ArtifactDetector {
 }
 
 struct ChatRuntimeProjector {
+    approvals: HashMap<u64, (String, String)>,
     permission_routes: Option<permission_bridge::PermissionResponders>,
     summary_location: Option<(PathBuf, String)>,
     summary_count: Option<u64>,
@@ -5285,6 +5449,7 @@ struct ChatRuntimeProjector {
 impl Default for ChatRuntimeProjector {
     fn default() -> Self {
         Self {
+            approvals: HashMap::new(),
             permission_routes: None,
             summary_location: None,
             summary_count: None,
@@ -5339,6 +5504,17 @@ impl ChatRuntimeProjector {
         let mut output = match event {
             CodingRuntimeEvent::Agent(event) => self.project_agent(event),
             CodingRuntimeEvent::RequestResolved { id, kind } => {
+                if kind == atomcode_capabilities::tools::APPROVAL_KIND {
+                    return self
+                        .approvals
+                        .remove(&id)
+                        .map(|(call_id, approval_id)| ChatEvent::PermissionResolved {
+                            call_id,
+                            approval_id,
+                        })
+                        .into_iter()
+                        .collect();
+                }
                 if kind == atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
                 {
                     vec![ChatEvent::UserInputResolved { request_id: id }]
@@ -5375,6 +5551,8 @@ impl ChatRuntimeProjector {
                 }) else {
                     return Vec::new();
                 };
+                self.approvals
+                    .insert(request.id, (approval.call_id.clone(), approval_id.clone()));
                 vec![ChatEvent::PermissionRequest {
                     session_id: permission_session_id.to_string(),
                     approval_id: Some(approval_id),
@@ -5548,6 +5726,7 @@ impl ChatRuntimeProjector {
                     .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
                 vec![ChatEvent::ToolCallResult {
                     id: result.call_id,
+                    diff_stats: edit_diff_stats(Some(&name), &result.content, result.is_error),
                     name,
                     output: result.content,
                     images: result.images.into_iter().map(ImageData::from).collect(),
@@ -5614,8 +5793,8 @@ impl ChatRuntimeProjector {
                 auto_resuming,
                 server_message,
             }],
-            Agent::TurnStarted { .. }
-            | Agent::ToolCallStreaming { .. }
+            Agent::TurnStarted { .. } => vec![ChatEvent::TurnStarted],
+            Agent::ToolCallStreaming { .. }
             | Agent::ToolBatchCompleted { .. }
             | Agent::Request { .. }
             | Agent::Snapshot { .. }
@@ -5710,7 +5889,64 @@ async fn chat_stream(
     // Use current project working directory if not specified
     if req.working_dir.is_none() {
         let project = state.project.read().await;
-        req.working_dir = Some(project.working_dir.clone());
+        // isolated_workspace without an explicit dir mirrors POST /sessions: the
+        // generated UUID is both the session id and the subdir name under the
+        // current project dir, so the agent's relative-path artifacts land in
+        // the isolated directory instead of the workspace root.
+        let isolated = req.isolated_workspace.unwrap_or(false);
+        if isolated {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = project.working_dir.join(&id);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to create isolated workspace dir: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            // Persist session metadata the same way POST /sessions does, so the
+            // native runtime can resolve the session from the project bucket.
+            let manager = atomcode_capabilities::session::SessionManager::for_project(
+                &dir,
+                &atomcode_coding::config::product_dirs_from_env(),
+            );
+            let lease = match manager.acquire_lease(&id) {
+                Ok(lease) => lease,
+                Err(e) => {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "error": format!("failed to create session: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let now = atomcode_capabilities::session::now_ms();
+            let mut meta =
+                atomcode_capabilities::session::SessionMeta::new(&id, dir.to_string_lossy(), now);
+            meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+            let snapshot = atomcode_kernel::message::SessionSnapshot::new(Vec::new());
+            let presentation = atomcode_capabilities::session::PresentationFile::default();
+            if let Err(e) =
+                manager.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
+            {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({
+                        "error": format!("failed to save session: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+            drop(lease);
+            req.session_id = Some(id);
+            req.working_dir = Some(dir);
+        } else {
+            req.working_dir = Some(project.working_dir.clone());
+        }
     }
 
     let admission = match state
@@ -6096,14 +6332,8 @@ async fn process_chat_request(
             conv.push(Message::user_with_images(runtime_text, images));
         }
     }
-    // Interactive approval bridged over HTTP: interactive local clients (WebUI,
-    // channel, VSCode, JetBrains) in Build and Accept Edits modes route
-    // `/chat/permission`
-    // decisions back to the native runtime producer via `pending_permissions` (see
-    // the registration in the turn task below). Plan and Auto are explicit
-    // modes and never depend on an approver.
-    let registered_permission_responder =
-        interactive_permission && approval_mode_requires_responder(approval_mode);
+    // Explicit approval (including a plugin starting a turn) can arrive in any mode.
+    let registered_permission_responder = interactive_permission;
     // Native runtime observations stay native until this daemon driver projects
     // them to the HTTP ChatEvent wire model.
     let (runtime_event_tx, mut runtime_event_rx) = mpsc::unbounded_channel();
@@ -6204,6 +6434,8 @@ async fn process_chat_request(
         tokio::spawn(async move {
             CurrentContext::scope(tel_ctx, || async move {
                 live_api::run_chat_turn_v2(
+                    active_chats,
+                    operation_id,
                     runtime_session_id,
                     conv,
                     runtime_event_tx,
@@ -7064,7 +7296,7 @@ where
         let Some(port) = start_port.checked_add(offset) else {
             break; // 触及 u16 上限
         };
-        let addr = format!("{host}:{port}");
+        let addr = webui_authority(host, port);
         match bind(addr).await {
             Ok(listener) => {
                 let actual = listener.local_addr()?.port();
@@ -7086,7 +7318,7 @@ where
             "no free port after at most {max_tries} attempts from {host}:{start_port}"
         ));
     if try_dynamic {
-        let listener = bind(format!("{host}:0")).await.map_err(|error| {
+        let listener = bind(webui_authority(host, 0)).await.map_err(|error| {
             scan_error.context(format!("failed to bind a system-assigned port: {error}"))
         })?;
         let actual = listener.local_addr()?.port();
@@ -7120,6 +7352,39 @@ fn primary_lan_ipv4() -> Option<String> {
 /// 让 webui 默认错开到 13457，端口与 token 文件一起分离，即可彻底避免
 /// （webui 的访问 URL 是生成的，端口号对用户无感；被占时仍会向上扫描）。
 pub const WEBUI_DEFAULT_PORT: u16 = atomcode_config::distribution::WEBUI_PORT;
+
+fn webui_authority(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Default and command-line launches retain the historical port scan. A port
+/// saved in config is a stable address for bookmarks and reverse proxies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebuiPort {
+    Default,
+    Preferred(u16),
+    Fixed(u16),
+}
+
+impl WebuiPort {
+    pub fn requested(self) -> Option<u16> {
+        match self {
+            Self::Default => None,
+            Self::Preferred(port) | Self::Fixed(port) => Some(port),
+        }
+    }
+
+    fn scan_limit(self) -> u16 {
+        match self {
+            Self::Fixed(_) | Self::Preferred(0) => 1,
+            _ => 100,
+        }
+    }
+}
 
 /// Launch feedback for a frontend. URLs contain credentials; do not log them.
 pub struct WebuiLaunch {
@@ -7167,7 +7432,18 @@ pub async fn launch_webui(
     sync: bool,
     open_browser: bool,
 ) -> WebuiLaunch {
-    let port = requested_port.unwrap_or(WEBUI_DEFAULT_PORT);
+    let port = requested_port.map_or(WebuiPort::Default, WebuiPort::Preferred);
+    launch_webui_with_port(host, port, sync, open_browser).await
+}
+
+/// Launch with an explicit binding policy, including fixed ports from config.
+pub async fn launch_webui_with_port(
+    host: &str,
+    requested_port: WebuiPort,
+    sync: bool,
+    open_browser: bool,
+) -> WebuiLaunch {
+    let port = requested_port.requested().unwrap_or(WEBUI_DEFAULT_PORT);
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
     //    复用时连同其绑定地址一起取出：换绑需先 /webui stop。
     let reuse = {
@@ -7181,15 +7457,23 @@ pub async fn launch_webui(
     };
 
     let (tokens, actual_port, bound_host) = if let Some((tokens, p, h)) = reuse {
+        if matches!(requested_port, WebuiPort::Fixed(port) if port != 0 && (port != p || host != h))
+        {
+            return WebuiLaunch {
+                message: format!("WebUI 已在 {h}:{p} 运行。请先执行 `/webui stop`，再启动以使用配置地址 {host}:{port}。"),
+                qr_url: None,
+                relay_target: None,
+            };
+        }
         (tokens, p, h)
     } else {
         // 2) 预绑定端口：首选 `port`，被占则递增扫描（拿到真实端口）。按请求的 host 绑定。
         let (listener, actual_port) = match bind_scanning_with(
             host,
             port,
-            100,
+            requested_port.scan_limit(),
             cfg!(windows),
-            requested_port.is_none(),
+            requested_port == WebuiPort::Default,
             |addr| tokio::net::TcpListener::bind(addr),
         )
         .await
@@ -7281,24 +7565,20 @@ pub async fn launch_webui(
         None
     };
     // 选择自动打开浏览器 + 主显示用的地址：
-    // - 回环绑定：127.0.0.1。
+    // - 回环绑定：保留绑定地址，IPv6 回环不应被替换成 IPv4。
     // - 通配绑定（0.0.0.0/::）：优先用局域网 IP —— 它在本机和其它设备上都可访问，
     //   契合 `--host 0.0.0.0` 暴露到网络的意图；用 127.0.0.1 只在本机有效、对远端
     //   设备（手机/另一台机器）打开就是连接被拒。探测不到局域网 IP 时才回退 127.0.0.1。
     // - 绑定具体非回环地址（如 Tailscale 100.x）：socket 只监听该地址，必须用它。
-    let open_host: String = if is_loopback_authority(&bound_host) {
-        "127.0.0.1".to_string()
-    } else if let Some(ip) = lan_ip.clone() {
+    let open_host: String = if let Some(ip) = lan_ip {
         ip
     } else if is_wildcard {
         "127.0.0.1".to_string()
     } else {
         bound_host.clone()
     };
-    let local_url = format!(
-        "http://{}:{}/?token={}{}",
-        open_host, actual_port, token, sync_suffix
-    );
+    let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
+    let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
     } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
@@ -7337,7 +7617,7 @@ pub async fn launch_webui(
         qr_url: webui_qr_url(&open_host, local_url),
         relay_target: Some(WebuiRelayTarget {
             port: actual_port,
-            endpoint: format!("http://{open_host}:{actual_port}"),
+            endpoint,
             token,
         }),
     }
@@ -7350,6 +7630,45 @@ fn webui_qr_url(host: &str, url: String) -> Option<String> {
 #[cfg(test)]
 mod webui_qr_tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn configured_webui_port_reports_conflict_without_trying_another_port() {
+        for (windows, error) in [(false, None), (true, Some(10013)), (true, Some(10048))] {
+            let port = WebuiPort::Fixed(20000);
+            let mut attempted = Vec::new();
+            let result = bind_scanning_with(
+                "127.0.0.1",
+                20000,
+                port.scan_limit(),
+                windows,
+                false,
+                |addr| {
+                    attempted.push(addr);
+                    std::future::ready(Err(match error {
+                        Some(code) => std::io::Error::from_raw_os_error(code),
+                        None => std::io::Error::from(std::io::ErrorKind::AddrInUse),
+                    }))
+                },
+            )
+            .await;
+            assert_eq!(attempted, ["127.0.0.1:20000"]);
+            assert!(bind_failure_hint(&result.unwrap_err(), windows).contains("--port 0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_webui_zero_requests_a_system_port() {
+        let mode = WebuiPort::Fixed(0);
+        let (_listener, actual_port) =
+            bind_scanning("127.0.0.1", mode.requested().unwrap(), mode.scan_limit())
+                .await
+                .unwrap();
+        assert_ne!(actual_port, 0);
+        assert_eq!(
+            webui_authority("::1", actual_port),
+            format!("[::1]:{actual_port}")
+        );
+    }
 
     #[test]
     fn mobile_qr_requires_an_actual_non_loopback_access_address() {
@@ -8246,6 +8565,25 @@ fn daemon_bind_failure_message(addr: &str, port: u16, err: &std::io::Error) -> S
     }
 }
 
+/// The public WebUI surface: health, the page/token handoff and every static
+/// or SPA response. Security headers belong to this assembly, not to a test's
+/// copy of it, so a request test that uses this function fails if the layer is
+/// ever dropped.
+pub(crate) fn public_webui_router() -> Router<AppState> {
+    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
+    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
+    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
+    Router::new()
+        // Health check
+        .route("/health", get(health))
+        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
+        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
+        // fallback serves SPA routes/assets and never carries a token.
+        .route("/", axum::routing::get(serve_webui_index))
+        .fallback(webui::serve_webui)
+        .layer(axum::middleware::from_fn(webui::security_headers))
+}
+
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
@@ -8417,17 +8755,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         cue_providers: api_cue::CueProviders::default(),
     };
 
-    // 公开路由（无需 token）：仅页面 + 静态资源 + 健康检查。页面必须可加载，
-    // 其中 `/` 把首次访问的 `?token=` 交接成 HttpOnly Cookie（见 serve_webui_index），
-    // 之后 SPA 的同源请求自动携带该 Cookie 完成鉴权。
-    let public = Router::new()
-        // Health check
-        .route("/health", get(health))
-        // WebUI static assets + SPA fallback (Task 3/4). The `/` route
-        // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
-        // fallback serves SPA routes/assets and never carries a token.
-        .route("/", axum::routing::get(serve_webui_index))
-        .fallback(webui::serve_webui);
+    let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
     // enforce_token=true（自持 token、写 `daemon-<port>.json`，客户端读该文件后作为
@@ -8507,6 +8835,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // Live session API (阶段②)
         .route("/live", get(live_api::live_stream))
         .route("/live/stop", post(live_api::live_stop))
+        .route(
+            "/live/stop-turn",
+            get(live_api::live_stoppable_turn).post(live_api::live_stop_turn),
+        )
         .route("/live/release", post(live_api::live_release))
         .route("/live/permission", post(live_api::live_permission))
         .route("/live/user-input", post(live_api::live_user_input))
@@ -8538,6 +8870,22 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             post(live_api::live_persona).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/chat/plugin-command-menu/answer",
+            post(command_menu::answer).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/chat/plugin-command-menu",
+            post(command_menu::open)
+                .delete(command_menu::close)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/live/plugin-commands",
+            get(live_api::list_plugin_commands)
+                .post(live_api::run_plugin_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
             "/live/spec",
             post(live_api::live_task_specs).layer(DefaultBodyLimit::max(4096)),
         )
@@ -8555,6 +8903,34 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         // Skills API
         .route("/skills", get(get_skills))
+        .route(
+            "/plugins/dsh",
+            get(api_dsh::list)
+                .post(api_dsh::change)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/plugins/dsh/index",
+            post(api_dsh::index).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/plugins/dsh/runtime",
+            post(api_dsh::install_runtime).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/plugins/dsh/browser", get(api_dsh::browser))
+        .route(
+            "/plugins/dsh/browser/command",
+            post(api_dsh::browser_command)
+                .layer(DefaultBodyLimit::max(CHAT_REQUEST_BODY_LIMIT_BYTES)),
+        )
+        .route(
+            "/plugins/dsh/browser/session",
+            post(api_dsh::browser_session),
+        )
+        .route(
+            "/plugins/dsh/browser/exchange",
+            post(api_dsh::browser_exchange).layer(DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
         .route("/hooks", get(get_hooks))
         .route(
             "/hooks/test",
@@ -9023,6 +9399,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn chat_projector_counts_the_lines_an_edit_changed() {
+        use atomcode_kernel::event::AgentEvent;
+        let mut projector = ChatRuntimeProjector::default();
+        let mut finish = |id: &str, name: &str| {
+            projector.project_agent(AgentEvent::ToolStarted {
+                call: atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            });
+            projector.project_agent(AgentEvent::ToolResult {
+                result: atomcode_kernel::tool::ToolResult {
+                    call_id: id.into(),
+                    content: "Edited a.rs (1 replacement)\n@@ -1 +1,2 @@\n-a\n+b\n+c".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            })
+        };
+        assert!(matches!(
+            finish("e1", "edit_file").as_slice(),
+            [ChatEvent::ToolCallResult { diff_stats: Some(stats), .. }]
+                if (stats.additions, stats.deletions) == (2, 1)
+        ));
+        assert!(matches!(
+            finish("b1", "bash").as_slice(),
+            [ChatEvent::ToolCallResult {
+                diff_stats: None,
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn chat_projector_keeps_output_truncation_recovery_visible() {
@@ -10172,6 +10583,93 @@ mod tests {
         }
     }
 
+    fn assert_browser_security_headers(response: &axum::response::Response) {
+        let headers = response.headers();
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+        assert_eq!(
+            headers[axum::http::HeaderName::from_static("permissions-policy")],
+            "camera=(), microphone=(), geolocation=()"
+        );
+        let csp = headers[axum::http::HeaderName::from_static("content-security-policy")]
+            .to_str()
+            .unwrap();
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "connect-src 'self'",
+        ] {
+            assert!(csp.contains(directive), "missing {directive}: {csp}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_public_router_carries_security_headers_on_handoff_and_fallbacks() {
+        use tower::ServiceExt;
+
+        let home = ScopedChatHome::new();
+        let mut state = chat_test_state(&home);
+        state.enforce_token = true;
+        state.webui_tokens.insert("good-token".into());
+        let app = public_webui_router().with_state(state);
+
+        let send = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // The one-time-token handoff is the most sensitive public response:
+        // it carries the session cookie and must have the same policy.
+        let response = send("/?token=good-token").await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert!(response.headers().contains_key(header::SET_COOKIE));
+        assert_browser_security_headers(&response);
+
+        // JSON 404 for an unknown API path still comes through the public
+        // fallback and must not lose the headers.
+        let response = send("/api/does-not-exist").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_browser_security_headers(&response);
+
+        let response = send("/some/spa/route").await;
+        if std::env::var("ATOMCODE_WEBUI_DEV").is_ok() {
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        } else if webui::is_built() {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        assert_browser_security_headers(&response);
+
+        let response = send("/?dsh-frame").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let csp = response.headers()
+            [axum::http::HeaderName::from_static("content-security-policy")]
+        .to_str()
+        .unwrap();
+        assert!(csp.contains("sandbox allow-scripts"));
+        assert!(csp.contains("frame-ancestors 'self'"));
+        assert!(csp.contains("default-src 'none'"));
+        assert!(!csp.contains("allow-same-origin"));
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn webui_index_handoff_shares_the_auth_failure_budget() {
         use tower::ServiceExt;
@@ -10607,12 +11105,34 @@ mod tests {
         assert_eq!(status.blocked, vec!["project-srv".to_string()]);
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn chat_waits_until_the_idle_menu_has_released_its_session() {
+        let registry = ActiveChatRegistry::default();
+        let menu = registry
+            .reserve(Some("session"), None, ChatOwner::Menu)
+            .await
+            .unwrap();
+        assert!(registry.active_session_ids().await.is_empty());
+        let replacement = registry.admit(Some("session"), Some("request"));
+        tokio::pin!(replacement);
+        tokio::select! {
+            _ = &mut replacement => panic!("turn acquired session before menu shutdown"),
+            _ = menu.cancellation.cancelled() => {}
+        }
+        assert!(registry.complete(&menu.operation_id).await);
+        let turn = replacement.await.unwrap();
+        assert!(!registry.complete(&menu.operation_id).await);
+        assert_eq!(registry.active_session_ids().await, ["session"]);
+        assert!(!turn.cancellation.is_cancelled());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn chat_admission_rejects_the_same_session_across_request_aliases() {
         let home = ScopedChatHome::new();
         let state = chat_test_state(&home);
         let session_id = "11111111-1111-4111-8111-111111111111";
         let request = |request_id: &str| ChatRequest {
+            isolated_workspace: None,
             reasoning_effort: None,
             message: "hold this turn".into(),
             working_dir: Some(home._dir.path().to_path_buf()),
@@ -10661,6 +11181,7 @@ mod tests {
             State(state.clone()),
             axum::Extension(SessionMode::Vscode),
             Json(ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "hold this turn".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -10918,6 +11439,7 @@ mod tests {
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "this runtime cannot acquire the held session".into(),
                 working_dir: Some(working_dir),
@@ -11254,6 +11776,74 @@ mod tests {
     }
 
     #[test]
+    fn daemon_project_listing_displays_the_title_committed_for_an_attachment_prompt() {
+        use atomcode_capabilities::session::{SessionManager, SessionMeta, StorageOwner};
+        use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_bucket = "0123456789abcdef";
+        let session_id = "ide-session";
+        let manager = SessionManager::with_root(tmp.path().join(project_bucket));
+        let lease = manager.acquire_lease(session_id).unwrap();
+        let mut meta = SessionMeta::new(session_id, tmp.path().to_string_lossy(), 1);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 1;
+        manager
+            .create_event_session(&lease, &SessionHeader::new(session_id), &meta)
+            .unwrap();
+
+        let text = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超时"
+            .to_owned();
+        let fact = |seq, event| LoggedEvent { seq, at: 0, event };
+        manager
+            .append_events(
+                &lease,
+                &[
+                    fact(1, SessionEvent::TurnStart { turn: 1 }),
+                    fact(
+                        2,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text,
+                            images: vec![],
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let listed_name = || {
+            list_sessions_in_root(tmp.path(), project_bucket, None)
+                .unwrap()
+                .remove(0)
+                .name
+        };
+        assert_eq!(listed_name(), "修复登录超时", "placeholder fallback");
+
+        let automatic_title = |title: &str| SessionEvent::Titled {
+            turn: 1,
+            title: title.to_owned(),
+            user_set: false,
+        };
+        manager
+            .append_events(&lease, &[fact(3, automatic_title("登录超时修复"))])
+            .unwrap();
+        assert_eq!(
+            listed_name(),
+            "登录超时修复",
+            "title projected from the log"
+        );
+
+        manager.rename(session_id, "登录问题排查").unwrap();
+        manager
+            .append_events(&lease, &[fact(4, automatic_title("较晚生成的标题"))])
+            .unwrap();
+        assert_eq!(listed_name(), "登录问题排查", "manual rename wins");
+    }
+
+    #[test]
     fn daemon_project_listing_marks_a_session_another_runtime_is_running() {
         use atomcode_capabilities::session::{
             SessionActivity, SessionManager, SessionMeta, StorageOwner,
@@ -11443,6 +12033,40 @@ mod tests {
         assert_eq!(sessions[0].id, "active-empty");
     }
 
+    /// #1851: the WebUI lists a session whose first turn was cut off before
+    /// it committed — the index counts 0, the log holds the conversation —
+    /// and still hides one nothing was said in.
+    #[test]
+    fn a_session_with_an_unindexed_conversation_is_listed() {
+        use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
+        let root = tempfile::tempdir().unwrap();
+        let entry = |id: &str, unindexed_conversation| CatalogEntry {
+            id: id.into(),
+            name: String::new(),
+            fork_root_id: None,
+            project_bucket: "0123456789abcdef".into(),
+            working_dir: root.path().to_path_buf(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            message_count: 0,
+            turn_count: 0,
+            presence: CatalogPresence::NativeOnly,
+            needs_newer_version: false,
+            unindexed_conversation,
+            origin: Default::default(),
+        };
+        assert!(catalog_entry_is_visible(
+            root.path(),
+            &entry("cut-off", true),
+            None
+        ));
+        assert!(!catalog_entry_is_visible(
+            root.path(),
+            &entry("empty", false),
+            None
+        ));
+    }
+
     #[test]
     fn active_catalog_identity_uses_the_physical_historical_bucket() {
         use atomcode_capabilities::session::{CatalogEntry, CatalogPresence};
@@ -11468,6 +12092,7 @@ mod tests {
             turn_count: 0,
             presence: CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
 
@@ -11477,6 +12102,7 @@ mod tests {
 
         assert_eq!(location.project_bucket, historical_bucket);
         let binding = crate::live_hub::LiveBinding {
+            hub_id: 1,
             id: 1,
             generation: 1,
             session_id: "resumed-session".into(),
@@ -11932,6 +12558,7 @@ mod tests {
             let operation_id = admission.operation_id.clone();
             process_chat_request(
                 ChatRequest {
+                    isolated_workspace: None,
                     reasoning_effort: None,
                     message: message.into(),
                     working_dir: Some(dir.to_path_buf()),
@@ -12114,6 +12741,7 @@ mod tests {
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "explain this screenshot".into(),
                 working_dir: Some(home._dir.path().to_path_buf()),
@@ -12236,6 +12864,7 @@ done
         let operation_id = admission.operation_id.clone();
         process_chat_request(
             ChatRequest {
+                isolated_workspace: None,
                 reasoning_effort: None,
                 message: "which tools do you have".into(),
                 working_dir: Some(dir.clone()),
@@ -12410,6 +13039,27 @@ done
         assert!(json.contains(r#""reset_label":"5h""#), "{json}");
         assert!(json.contains(r#""secs_until_reset":7200"#), "{json}");
         assert!(json.contains(r#""auto_resuming":false"#), "{json}");
+    }
+
+    #[test]
+    fn message_info_counts_the_lines_a_history_edit_changed() {
+        use atomcode_kernel::message::Message;
+
+        let edit = "Edited src/a.vue (1 replacement)\n--- a\n+++ b\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n keep";
+        let info = MessageInfo::from_kernel(&Message::tool_result("e1", edit, false));
+        let result = info.tool_result.expect("a tool message has a result");
+        // The summary is the first line only; the counts are what survive of the diff.
+        assert_eq!(result.summary, "Edited src/a.vue (1 replacement)");
+        let stats = result.diff_stats.expect("an edit result is counted");
+        assert_eq!(
+            (stats.additions, stats.deletions, stats.partial),
+            (2, 1, false)
+        );
+
+        let failed = MessageInfo::from_kernel(&Message::tool_result("e2", edit, true));
+        assert!(failed.tool_result.unwrap().diff_stats.is_none());
+        let plain = MessageInfo::from_kernel(&Message::tool_result("b1", "ok", false));
+        assert!(plain.tool_result.unwrap().diff_stats.is_none());
     }
 
     #[test]

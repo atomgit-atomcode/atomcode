@@ -465,6 +465,7 @@ pub(crate) struct Ledger {
     /// `Asked` facts whose request has not been put up yet.
     unshown: Vec<Recorded>,
     open: Vec<OpenAsk>,
+    requests: std::collections::BTreeMap<u64, u64>,
 }
 
 #[derive(Debug)]
@@ -488,6 +489,18 @@ struct OpenAsk {
 }
 
 impl Ledger {
+    pub(crate) fn bind_request(&mut self, request: u64, panel: u64) {
+        self.requests.insert(request, panel);
+    }
+
+    pub(crate) fn withdrawn(&mut self, request: u64) -> Vec<u64> {
+        let Some(panel) = self.requests.remove(&request) else {
+            return Vec::new();
+        };
+        self.open.retain(|item| item.ask != panel);
+        vec![panel]
+    }
+
     /// An `Asked` fact, written into `session`'s log.
     pub(crate) fn asked(&mut self, session: &str, question: &Question) {
         self.unshown.push(Recorded {
@@ -1918,6 +1931,21 @@ mod tests {
 
     /// No `Asked` (the model's own `request_user_input`): its call's result is
     /// what says it is over.
+    #[test]
+    fn a_withdrawn_request_closes_its_panel_without_a_tool_or_question_fact() {
+        let mut ledger = Ledger::default();
+        for (request, panel) in [(10, 1), (11, 2)] {
+            ledger.shown(panel, None, None);
+            ledger.bind_request(request, panel);
+        }
+        assert!(ledger.turn_ended("lead").is_empty());
+        assert_eq!(ledger.withdrawn(11), vec![2]);
+        assert!(ledger.withdrawn(11).is_empty());
+        assert_eq!(ledger.open.len(), 1);
+        assert_eq!(ledger.withdrawn(10), vec![1]);
+        assert!(ledger.open.is_empty());
+    }
+
     #[test]
     fn a_ledger_closes_an_unrecorded_question_by_its_call() {
         let mut l = Ledger::default();
