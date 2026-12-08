@@ -801,7 +801,12 @@ export async function getProject(): Promise<ProjectState> {
 }
 
 
-export interface GitBranchState { working_dir: string; branch: string | null }
+export interface GitBranchState {
+  working_dir: string;
+  branch: string | null;
+  vcs?: 'jj';
+  label?: string;
+}
 
 export async function getGitBranch(dir: string, signal?: AbortSignal): Promise<GitBranchState> {
   const response = await apiFetch(`/project/git-branch?dir=${encodeURIComponent(dir)}`, {
