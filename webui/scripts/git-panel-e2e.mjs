@@ -1,7 +1,7 @@
 // Real daemon + real Git writes through the source-control panel. No model calls.
 // Run after: npm run build && cargo build -p atomcode-daemon --bin atomcode-daemon
 // WORKBENCH_BROWSER may override the browser executable; WORKBENCH_DAEMON the binary.
-import { chromium } from "playwright";
+import { e2eLaunch } from './e2e-launch.mjs';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -60,7 +60,9 @@ await writeFile(resolve(root, "tracked.txt"), "one\ntwo changed\n");
 await writeFile(resolve(root, "added.txt"), "staged content\n");
 git(["add", "--", "added.txt"]);
 await writeFile(resolve(root, "added.txt"), "later worktree edit\n");
-await writeFile(resolve(root, "fresh.txt"), "untracked content\n");
+await mkdir(resolve(root, "logs"));
+const untrackedPath = "logs/fresh.txt";
+await writeFile(resolve(root, untrackedPath), "untracked content\n");
 await rm(resolve(root, "gone.txt"));
 
 const portServer = createServer();
@@ -153,7 +155,7 @@ try {
   };
   const row = async (path) => (await status()).find((change) => change.path === path);
 
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     ...(process.env.WORKBENCH_BROWSER ? { executablePath: process.env.WORKBENCH_BROWSER } : {}),
     headless: true,
   });
@@ -170,6 +172,30 @@ try {
   await toggle.click();
   const panel = page.locator(".workbench");
   await panel.waitFor();
+  // On phones, both tabs give the unselected list the available height.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const hint = panel.locator(".workbench-list-hint");
+  const expectListFirst = async (selector) => {
+    await hint.waitFor();
+    const list = await panel.locator(selector).boundingBox();
+    const tip = await hint.boundingBox();
+    const workspace = await panel.boundingBox();
+    assert.ok(list.height > workspace.height / 2, selector + " uses most of the viewport");
+    assert.ok(tip.height <= 54, selector + " has a compact hint");
+    assert.ok(tip.y >= list.y + list.height - 1, selector + " keeps the hint below the list");
+  };
+  await panel.locator("nav").getByRole("button", { name: "Files", exact: true }).click();
+  const fileTree = panel.locator(".workbench-tree");
+  const file = fileTree.getByRole("button", { name: /tracked\.txt/ });
+  await file.waitFor();
+  await expectListFirst(".workbench-tree");
+  await file.click();
+  await panel.locator(".workbench-preview").waitFor();
+  assert.equal(await hint.count(), 0);
+  assert.ok((await fileTree.boundingBox()).height < 250);
+  await panel.getByRole("button", { name: "Close tracked.txt", exact: true }).click();
+  await expectListFirst(".workbench-tree");
+
   await panel.locator("nav").getByRole("button", { name: "Git", exact: true }).click();
   await panel.locator(".workbench-git").waitFor();
 
@@ -184,10 +210,28 @@ try {
   await changesSection.locator(".git-row").filter({ hasText: "gone.txt" }).first().waitFor();
   assert.equal(await stagedSection.locator(".git-row").filter({ hasText: "tracked.txt" }).count(), 0);
 
+  await expectListFirst(".workbench-git-list");
+  await rowIn(changesSection, "tracked.txt").locator(".git-row-main").click();
+  await panel.locator(".workbench-git-diff .workbench-diff").waitFor();
+  assert.equal(await hint.count(), 0);
+  assert.ok((await panel.locator(".workbench-git-list").boundingBox()).height < 250);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
+  const logsHeader = changesSection.locator("summary.git-group-head").filter({ hasText: "logs/" });
+  const logRow = rowIn(changesSection, "fresh.txt");
+  await logRow.waitFor();
+  await logsHeader.click();
+  await logRow.waitFor({ state: "hidden" });
+  assert.equal((await row(untrackedPath))?.index, "?");
+  assert.equal(await rowIn(changesSection, "tracked.txt").isVisible(), true);
+
   // Discard only the later worktree edit of a file that is already staged.
   await rowIn(changesSection, "added.txt").locator('.git-row-actions button[title="Discard changes"]').click();
   await page.getByRole("button", { name: "Discard", exact: true }).click();
   await until(async () => (await row("added.txt"))?.worktree === " ", "only the staged addition remains");
+  assert.equal(await logRow.isVisible(), false);
+  await logsHeader.press("Space");
+  await logRow.waitFor();
   assert.equal(git(["show", ":added.txt"]), "staged content\n");
   assert.equal(await readFile(resolve(root, "added.txt"), "utf8"), "staged content\n");
 
@@ -217,7 +261,7 @@ try {
     }
     return false;
   }, "the commit");
-  assert.equal((await status()).length, 2, "only fresh.txt and gone.txt should be left");
+  assert.equal((await status()).length, 2, "only logs/fresh.txt and gone.txt should be left");
   await historySection.locator("button").filter({ hasText: "feat: commit from the panel" }).first().waitFor();
 
   // History detail: the commit's files and diff are shown read-only.
@@ -243,8 +287,8 @@ try {
   const dialog = page.locator(".modal-overlay, dialog, .confirm-dialog").first();
   await until(async () => (await dialog.count()) > 0, "the discard confirmation");
   await page.getByRole("button", { name: "Discard", exact: true }).click();
-  await until(() => !existsSync(resolve(root, "fresh.txt")), "the discarded file to disappear");
-  await until(async () => !(await status()).some((change) => change.path === "fresh.txt"), "the row to vanish");
+  await until(() => !existsSync(resolve(root, untrackedPath)), "the discarded file to disappear");
+  await until(async () => !(await row(untrackedPath)), "the row to vanish");
 
   // Branch creation from the toolbar switches the repository branch.
   await panel.locator(".git-branch-button").click();

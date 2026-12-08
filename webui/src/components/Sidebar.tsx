@@ -314,6 +314,14 @@ function ModelGlyph() {
   );
 }
 
+function PluginGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M3 4h3V3a2 2 0 0 1 4 0v1h3v3h.5a1.5 1.5 0 0 1 0 3H13v3H9.5v-.5a1.5 1.5 0 0 0-3 0v.5H3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 /** Bell glyph (completion notifications). */
 function BellGlyph() {
   return (
@@ -1204,6 +1212,10 @@ export function Sidebar({
         <button class="item-menu-row" onClick={() => chooseSettings('model')}>
           <ModelGlyph />
           <span>{t('settings.menuModel')}</span>
+        </button>
+        <button class="item-menu-row" onClick={() => chooseSettings('plugins')}>
+          <PluginGlyph />
+          <span>{t('plugins.title')}</span>
         </button>
         {/* 完成通知：浏览器提醒设置，用弹窗 */}
         <button class="item-menu-row" onClick={() => chooseSettings('notifications')}>

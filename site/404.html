@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>404 · AtomCode</title>
+<meta name="theme-color" content="#0f120f">
+<meta name="robots" content="noindex">
+<!-- 404 可能出现在任意路径下，资源一律用根路径 -->
+<link rel="icon" type="image/svg+xml" href="/assets/atomgit-mark.svg">
+<script>
+(() => {
+  let saved;
+  try { saved = localStorage.getItem('atomcode_theme'); } catch {}
+  const light = saved === 'light';  // 与全站一致：默认深色
+  document.documentElement.classList.toggle('light', light);
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#0f120f';
+})();
+</script>
+<style>
+/* ==================== 设计令牌（与官网一致） ==================== */
+:root{
+  --bg:#0f120f;--bg2:#141814;--ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;
+  --line:rgba(236,238,232,.075);--line2:rgba(236,238,232,.14);
+  --ph:#c6f24e;--on-accent:#0f120f;--err:#ff7a6b;
+  --k-blue:#23aeff;--k-green:#83c43e;--k-pink:#e14680;
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,'PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+  --spring:cubic-bezier(.34,1.56,.64,1);
+  color-scheme:dark;
+}
+:root.light{
+  --bg:#f4f6ed;--bg2:#fcfdf8;--ink:#20271d;--fg2:#495447;--fg3:#576251;
+  --line:rgba(32,39,29,.12);--line2:rgba(32,39,29,.2);
+  --ph:#42610f;--on-accent:#fff;--err:#a72b24;
+  --k-blue:#0a6fb3;--k-green:#47801a;--k-pink:#c02a62;
+  color-scheme:light;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100svh;display:grid;place-items:center;padding:40px max(20px,env(safe-area-inset-left));background:var(--bg);color:var(--ink);font:15px/1.6 var(--sans);
+  background-image:linear-gradient(var(--line) 1px,transparent 1px),linear-gradient(90deg,var(--line) 1px,transparent 1px);background-size:64px 64px}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:2px solid var(--ph);outline-offset:3px;border-radius:8px}
+.box{width:min(560px,100%);text-align:center}
+
+/* ==================== 像素小人 + 404 元素格 ==================== */
+.runner{display:grid;width:64px;margin:0 auto 18px}
+.runner img{grid-area:1/1;display:block;width:100%;height:auto;animation:runner .36s steps(1,end) infinite}
+.runner img+img{opacity:0;animation-delay:-.18s}
+@keyframes runner{0%{opacity:1}50%{opacity:0}}
+.el{position:relative;display:inline-grid;place-items:center;width:150px;height:150px;border:1px solid color-mix(in srgb,var(--err) 45%,transparent);border-radius:20px;background:color-mix(in srgb,var(--err) 8%,var(--bg2));box-shadow:0 0 60px color-mix(in srgb,var(--err) 18%,transparent)}
+.el small{position:absolute;left:12px;top:9px;font:500 13px var(--mono);color:var(--fg3)}
+.el b{font:700 64px/1 var(--mono);letter-spacing:-.06em;color:var(--err)}
+.el i{position:absolute;bottom:12px;font:normal 11px var(--mono);color:var(--fg3);letter-spacing:.06em}
+h1{margin-top:30px;font:600 clamp(26px,5vw,36px)/1.2 var(--sans);letter-spacing:-.02em}
+p{margin-top:10px;color:var(--fg2)}
+
+/* ==================== 终端里的报错 ==================== */
+.term{margin:26px auto 0;padding:14px 18px;border:1px solid var(--line2);border-radius:12px;background:var(--bg2);text-align:left;font:13px/1.9 var(--mono);color:var(--fg2);overflow-wrap:anywhere}
+.term .u{color:var(--ink)}.term .u::before{content:"› ";color:var(--ph)}
+.term .x{color:var(--err)}
+.term .ok{color:var(--ph)}
+
+/* ==================== 键帽式按钮（首屏三色） ==================== */
+.keys{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:28px}
+.keys a{--kc:var(--ph);display:inline-flex;align-items:center;min-height:46px;padding:0 18px;border:1px solid color-mix(in srgb,var(--kc) 45%,transparent);border-radius:10px;background:color-mix(in srgb,var(--kc) 10%,var(--bg2));color:var(--ink);font:500 14px var(--sans);box-shadow:inset 0 -3px 0 color-mix(in srgb,var(--kc) 35%,transparent);transition:transform .25s var(--spring),box-shadow .2s}
+.keys a:hover{transform:translateY(-2px)}
+.keys a:active{transform:translateY(2px);box-shadow:inset 0 -1px 0 color-mix(in srgb,var(--kc) 35%,transparent)}
+.keys .home{background:var(--ph);border-color:var(--ph);color:var(--on-accent);box-shadow:inset 0 -3px 0 rgba(0,0,0,.2)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main class="box">
+  <div class="runner" aria-hidden="true"><img src="/assets/hero/runner-1.svg" width="60" height="60" alt=""><img src="/assets/hero/runner-2.svg" width="60" height="60" alt=""></div>
+  <div class="el" aria-hidden="true"><small>404</small><b>Nf</b><i>NOT FOUND</i></div>
+  <h1 data-i="t">这个元素不在周期表里</h1>
+  <p data-i="d">页面可能已经移动或下线。旧版技能市场已迁移到 SkillHub。</p>
+  <div class="term" aria-hidden="true">
+    <div class="u" data-i="u">找回这个页面</div>
+    <div class="x" id="path">✗ 404 · page not found</div>
+    <div class="ok" data-i="ok">✓ 建议：回到首页，或打开文档 / SkillHub</div>
+  </div>
+  <nav class="keys">
+    <a class="home" href="/" data-i="h">回到首页</a>
+    <a href="/docs/zh/index.html" style="--kc:var(--k-blue)" data-i="dc" id="docLink">文档</a>
+    <a href="/skillhub/index.html" style="--kc:var(--k-green)">SkillHub</a>
+    <a href="https://atomgit.com/atomgit_atomcode/atomcode/issues" target="_blank" rel="noopener" style="--kc:var(--k-pink)" data-i="is">反馈问题 ↗</a>
+  </nav>
+</main>
+<script>
+(()=>{'use strict';
+/* ==================== 中英文 + 显示请求路径 ==================== */
+let lang='zh';
+try{lang=localStorage.getItem('ac-lang')||localStorage.getItem('atomcode_lang')||(navigator.language.startsWith('zh')?'zh':'en')}catch{}
+const EN={t:'This element is not on the table',d:'The page may have moved or been retired. The old skills market now lives in SkillHub.',u:'find this page',ok:'✓ Try the home page, the docs, or SkillHub',h:'Back home',dc:'Docs',is:'Report an issue ↗'};
+if(lang==='en'){
+  document.documentElement.lang='en';
+  document.querySelectorAll('[data-i]').forEach(el=>{const v=EN[el.dataset.i];if(v)el.textContent=v});
+  document.getElementById('docLink').href='/docs/en/index.html';
+}
+document.getElementById('path').textContent='✗ 404 · '+decodeURIComponent(location.pathname).slice(0,80);
+})();
+</script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 // Real component/browser interactions; request transport is captured locally.
 // Run with: npm run test:user-input. No daemon or model calls are made.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 
@@ -13,7 +13,7 @@ let browser;
 try {
   await server.listen();
   const address = server.httpServer.address();
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     executablePath: process.env.USER_INPUT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true,
   });

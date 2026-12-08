@@ -12,39 +12,8 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# Source of truth: [workspace.package].version in Cargo.toml — the binary
-# embeds this via env!("CARGO_PKG_VERSION"), so keying releases off it
-# guarantees the package filename matches `atomcode --version`. Git tags
-# can drift (Cargo bumped but tag not yet pushed, or vice versa).
-# ATOMCODE_VERSION env override is preserved for CI / one-off rebuilds.
-VERSION="${ATOMCODE_VERSION:-}"
-if [ -z "$VERSION" ]; then
-    CARGO_VERSION=$(awk -F'"' '
-        /^\[workspace\.package\]/ { in_section = 1; next }
-        /^\[/ { in_section = 0 }
-        in_section && /^version *=/ { print $2; exit }
-    ' Cargo.toml)
-    if [ -n "$CARGO_VERSION" ]; then
-        VERSION="v${CARGO_VERSION}"
-    fi
-fi
-if [ -z "$VERSION" ]; then
-    echo "Could not determine version. Set [workspace.package].version in Cargo.toml,"
-    echo "or override with ATOMCODE_VERSION=v1.0.0."
-    exit 1
-fi
-case "$VERSION" in
-    v[0-9]*) ;;
-    *)
-        echo "Refusing to release with non-vX.Y.Z version: '$VERSION'"
-        echo "Set ATOMCODE_VERSION=v1.2.3 if you really mean to."
-        exit 1
-        ;;
-esac
-echo "Using VERSION=${VERSION}"
-
-DIST="dist/${VERSION}"
-mkdir -p "$DIST"
+source scripts/stage-dsh-release.sh
+stage_dsh_release "${ATOMCODE_VERSION:-}"
 
 echo "=== AtomCode Release ${VERSION} ==="
 echo ""
@@ -182,8 +151,8 @@ cd "$DIST"
 shasum -a 256 atomcode-* 2>/dev/null | tee checksums.txt
 
 # Compare before replacing latest.json, so the baseline is the previous release.
-python3 "$ROOT/scripts/report-package-size.py" --artifacts "$ROOT/$DIST" \
-    --baseline "$ROOT/latest.json" --output "$ROOT/$DIST/package-size.json"
+python3 "$ROOT/scripts/report-package-size.py" --artifacts "$DIST" \
+    --baseline "$ROOT/latest.json" --output "$DIST/package-size.json"
 
 # --- latest.json (manifest for /upgrade self-update) ---
 #
@@ -244,6 +213,7 @@ emit_entry() {
         "linux-x64:atomcode-${VERSION}-linux-x64" \
         "linux-arm64:atomcode-${VERSION}-linux-arm64" \
         "ohos-arm64:atomcode-${VERSION}-ohos-arm64" \
+        "android-arm64:atomcode-${VERSION}-android-arm64" \
         "windows-x64:atomcode-${VERSION}-windows-x64.exe" \
         "windows-arm64:atomcode-${VERSION}-windows-arm64.exe"
     do
@@ -265,4 +235,4 @@ cat "$MANIFEST"
 echo ""
 echo "Done. Release artifacts in ${DIST}/"
 echo "  * Copy ${MANIFEST} to the docs repo root (next to latest.txt) so /upgrade can find it."
-ls -lh atomcode-* 2>/dev/null
+ls -lh atomcode-* dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256 2>/dev/null

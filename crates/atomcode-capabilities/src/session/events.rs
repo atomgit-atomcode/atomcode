@@ -36,22 +36,35 @@ use super::manager::{
 use super::transcript::TurnRecord;
 
 const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
+/// How much of a log [`SessionManager::logs_a_prompt`] reads before giving
+/// up: room for the header and the context injected ahead of the prompt as
+/// well as a prompt as large as a record can be. Each record is held to
+/// `MAX_JSONL_LINE_BYTES` on its own.
+const PROMPT_PROBE_BYTES: u64 = 4 * MAX_JSONL_LINE_BYTES as u64;
+pub(super) const INLINE_TOOL_IMAGE_VERSION: u32 = 15;
 
+/// Read a log's records from the start until `preview` gives a value. Each
+/// record may take up to `record_limit` bytes and all of them together up to
+/// `total_limit`, so what comes before the prompt cannot eat the prompt's own
+/// allowance.
 fn first_prompt_in_prefix(
     path: &Path,
+    record_limit: u64,
+    total_limit: u64,
     mut preview: impl FnMut(&[u8], usize) -> SessionResult<Option<String>>,
 ) -> SessionResult<Option<String>> {
     regular_file_len(path)?;
     let file = open_read_file(path)?;
     fs2::FileExt::try_lock_shared(&file).map_err(|error| io_at(path, error))?;
-    let mut reader = BufReader::new(file.take(PROMPT_PREVIEW_BYTES));
+    let mut reader = BufReader::new(file.take(total_limit));
     let mut line = Vec::new();
     for index in 0.. {
         line.clear();
-        reader
+        (&mut reader)
+            .take(record_limit)
             .read_until(b'\n', &mut line)
             .map_err(|e| io_at(path, e))?;
-        // A torn append or the last bytes of the read budget are not a record.
+        // A torn append or the last bytes of a read budget are not a record.
         if line.last() != Some(&b'\n') {
             break;
         }
@@ -86,6 +99,11 @@ struct Line {
     at: u64,
     #[serde(default)]
     event: Option<serde_json::Value>,
+    /// How many pictures the fact carried, when they are kept beside the log
+    /// rather than in it. Absent for an ordinary fact, and for a session
+    /// written before pictures moved out (whose bytes are still in the line).
+    #[serde(default)]
+    image_count: Option<usize>,
 }
 
 /// The id a session is stored under. A team member's session id is
@@ -231,7 +249,7 @@ impl SessionManager {
                 }
             }
             super::manager::atomic_write(&self.events_path(id)?, &header_line)?;
-            self.write_index_unlocked(meta)
+            self.write_index_unlocked(meta, header.version)
         })
     }
 
@@ -246,16 +264,14 @@ impl SessionManager {
         self.append_events_inner(lease, events, true)
     }
 
-    /// [`Self::append_events`], optionally leaving the todo cache untouched: a
-    /// fork copies the source log and then carries the source's sidecar, so a
-    /// rebuild from the copied facts would only be overwritten — and on a
-    /// source with no sidecar it could resurrect calls compaction drained.
-    #[cfg_attr(not(feature = "tools"), allow(unused_variables))]
+    /// [`Self::append_events`], optionally skipping projections for inherited
+    /// facts: a fork supplies its own index and copies the parent's todo sidecar.
+    /// Rebuilding todos here could resurrect calls compaction drained.
     fn append_events_inner(
         &self,
         lease: &SessionLease,
         events: &[LoggedEvent],
-        follow_sidecar: bool,
+        project_events: bool,
     ) -> SessionResult<()> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
@@ -269,35 +285,70 @@ impl SessionManager {
             if logged.event.is_transient() {
                 continue;
             }
-            buffer.extend_from_slice(&record_line(logged)?);
+            buffer.extend_from_slice(&record_line_with_images(logged, |images| {
+                if self.read_event_header(id)?.version <= INLINE_TOOL_IMAGE_VERSION {
+                    return Ok(false);
+                }
+                self.write_tool_images(lease, logged.seq, images.to_vec())?;
+                Ok(true)
+            })?);
         }
         if buffer.is_empty() {
             return Ok(());
         }
-        let path = self.events_path(id)?;
-        let mut file = retry_transient_file_access(|| open_append_file(&path))?;
-        retry_transient_file_access(|| {
-            fs2::FileExt::lock_exclusive(&file).map_err(|e| io_at(&path, e))
-        })?;
-        Self::drop_unterminated_tail(&mut file, &path)?;
-        let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
-            .unwrap_or(usize::MAX);
-        let next = current.saturating_add(buffer.len());
-        if next > MAX_JSONL_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session events",
-                limit: MAX_JSONL_BYTES,
-                actual: next,
-            });
+        let extension = events.iter().any(|item| {
+            matches!(
+                item.event,
+                SessionEvent::ExtensionFact { .. }
+                    | SessionEvent::Injected {
+                        origin: InjectionOrigin::Extension { .. },
+                        ..
+                    }
+            )
+        });
+        let append = || {
+            let path = self.events_path(id)?;
+            let mut file = retry_transient_file_access(|| open_append_file(&path))?;
+            retry_transient_file_access(|| {
+                fs2::FileExt::lock_exclusive(&file).map_err(|e| io_at(&path, e))
+            })?;
+            Self::drop_unterminated_tail(&mut file, &path)?;
+            let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
+                .unwrap_or(usize::MAX);
+            let next = current.saturating_add(buffer.len());
+            if next > MAX_JSONL_BYTES {
+                return Err(SessionStoreError::TooLarge {
+                    kind: "session events",
+                    limit: MAX_JSONL_BYTES,
+                    actual: next,
+                });
+            }
+            // The handle also carries plain write access so a torn tail can be cut
+            // off; anchor the record at the end instead of trusting the cursor.
+            file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
+            if extension {
+                let mut meta = self.read_meta(id)?;
+                if meta.format_version < atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION {
+                    meta.format_version = atomcode_kernel::session::EXTENSION_FACT_FORMAT_VERSION;
+                    self.write_index_unlocked(&meta, meta.format_version)?;
+                }
+            }
+            file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
+            drop(file);
+            Ok(())
+        };
+        // Reserve the reader version after preflight and before exposing any
+        // extension bytes. Keep the index -> journal lock order used by mutations.
+        if extension {
+            self.with_meta_lock(id, append)?;
+        } else {
+            append()?;
         }
-        // The handle also carries plain write access so a torn tail can be cut
-        // off; anchor the record at the end instead of trusting the cursor.
-        file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
-        file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
-        drop(file);
-        self.index_the_chosen_name(id, events);
+        if project_events {
+            self.index_session_title(id, events);
+        }
         #[cfg(feature = "tools")]
-        if follow_sidecar
+        if project_events
             && events.iter().any(|logged| match &logged.event {
                 SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
                 // Reconcile settled calls on interruption; undone cancellation
@@ -372,7 +423,15 @@ impl SessionManager {
             .max(floor)
             .saturating_add(1);
         let event = build(next)?;
-        let buffer = record_line(&event)?;
+        let buffer = record_line_with_images(&event, |images| {
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| io_at(&path, error))?;
+            if read_event_header_from(&mut file, &path)?.version <= INLINE_TOOL_IMAGE_VERSION {
+                return Ok(false);
+            }
+            self.write_tool_images(lease, event.seq, images.to_vec())?;
+            Ok(true)
+        })?;
         let current = usize::try_from(file.metadata().map_err(|e| io_at(&path, e))?.len())
             .unwrap_or(usize::MAX);
         let next_len = current.saturating_add(buffer.len());
@@ -389,7 +448,7 @@ impl SessionManager {
         file.seek(SeekFrom::End(0)).map_err(|e| io_at(&path, e))?;
         file.write_all(&buffer).map_err(|e| io_at(&path, e))?;
         drop(file);
-        self.index_the_chosen_name(id, std::slice::from_ref(&event));
+        self.index_session_title(id, std::slice::from_ref(&event));
         Ok(())
     }
 
@@ -884,63 +943,35 @@ impl SessionManager {
         self.write_todo_sidecar_full(id, &todos, message_count, through, &sources, baseline)
     }
 
-    /// Keep the index's name with the log's when the person names the session.
-    ///
-    /// A name the person chose is written to the log (`Titled { user_set }`) by
-    /// the screen that reads names from the log, and to the index alone by the
-    /// classic screen's `/rename`. An open reconciles the two the index's way
-    /// ([`Self::record_chosen_name`]) — so an index left holding an older name
-    /// would put that name back over a newer one the moment the session was
-    /// reopened. Written here, beside the one write every fact goes through, the
-    /// index follows the log whoever named it. Best-effort, like the index
-    /// updates beside it: the log is the authority, and it has the fact.
-    fn index_the_chosen_name(&self, id: &str, events: &[LoggedEvent]) {
-        let Some(title) = events.iter().rev().find_map(|logged| match &logged.event {
-            SessionEvent::Titled {
-                title,
-                user_set: true,
-                ..
-            } => Some(title.trim().to_string()),
-            _ => None,
-        }) else {
+    /// Project the log's name into the catalog. A classic-screen rename can
+    /// also update the index directly, so a background title must preserve it.
+    /// The log remains authoritative if this best-effort projection fails.
+    fn index_session_title(&self, id: &str, events: &[LoggedEvent]) {
+        let Some((title, user_set)) = events
+            .iter()
+            .filter_map(|logged| match &logged.event {
+                SessionEvent::Titled {
+                    title, user_set, ..
+                } if !title.trim().is_empty() => Some((title.trim(), *user_set)),
+                _ => None,
+            })
+            .max_by_key(|(_, user_set)| *user_set)
+        else {
             return;
         };
-        if title.is_empty() {
-            return;
-        }
         let _ = self.update_meta(id, |meta| {
-            meta.name = title;
-            meta.user_renamed = true;
+            if user_set || !meta.user_renamed {
+                meta.name = title.to_owned();
+                meta.user_renamed = user_set;
+                meta.ai_named |= !user_set;
+            }
         });
     }
 
     /// The header an event session was created with.
     pub fn read_event_header(&self, id: &str) -> SessionResult<SessionHeader> {
         let path = self.events_path(id)?;
-        let file = open_read_file(&path)?;
-        let mut reader = BufReader::new(file.take(MAX_JSONL_LINE_BYTES as u64 + 1));
-        let mut bytes = Vec::new();
-        reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| io_at(&path, error))?;
-        if bytes.len() > MAX_JSONL_LINE_BYTES {
-            return Err(SessionStoreError::TooLarge {
-                kind: "session event header",
-                limit: MAX_JSONL_LINE_BYTES,
-                actual: bytes.len(),
-            });
-        }
-        let missing = || SessionStoreError::Corrupt {
-            kind: "session events",
-            message: format!("{id}: no header"),
-        };
-        if bytes.last() != Some(&b'\n') {
-            return Err(missing());
-        }
-        let record: Line = super::manager::deserialize(&bytes, "session event header")?;
-        let header = record.header.ok_or_else(missing)?;
-        validate_header_version(&header)?;
-        Ok(header)
+        read_event_header_from(open_read_file(&path)?, &path)
     }
 
     /// Every stored fact of an event session, in file order.
@@ -959,17 +990,22 @@ impl SessionManager {
         let preview = if self.is_event_session(id) {
             self.first_event_prompt_preview(id)?
         } else {
-            first_prompt_in_prefix(&self.jsonl_path(id)?, |raw, _| {
-                let record: TurnRecord = super::manager::deserialize(raw, "transcript record")?;
-                if record.v > super::transcript::RECORD_VERSION {
-                    return Err(SessionStoreError::FutureSchema {
-                        kind: "transcript record",
-                        found: record.v,
-                        supported: super::transcript::RECORD_VERSION,
-                    });
-                }
-                Ok(prompt_preview(&record.user))
-            })?
+            first_prompt_in_prefix(
+                &self.jsonl_path(id)?,
+                PROMPT_PREVIEW_BYTES,
+                PROMPT_PREVIEW_BYTES,
+                |raw, _| {
+                    let record: TurnRecord = super::manager::deserialize(raw, "transcript record")?;
+                    if record.v > super::transcript::RECORD_VERSION {
+                        return Err(SessionStoreError::FutureSchema {
+                            kind: "transcript record",
+                            found: record.v,
+                            supported: super::transcript::RECORD_VERSION,
+                        });
+                    }
+                    Ok(prompt_preview(&record.user))
+                },
+            )?
         };
         let Some(preview) = preview else {
             return Ok(None);
@@ -983,9 +1019,43 @@ impl SessionManager {
     }
 
     fn first_event_prompt_preview(&self, id: &str) -> SessionResult<Option<String>> {
+        self.first_event_prompt(
+            id,
+            PROMPT_PREVIEW_BYTES,
+            PROMPT_PREVIEW_BYTES,
+            prompt_preview,
+        )
+    }
+
+    /// Whether the log records a prompt, including one whose turn never
+    /// committed. The index counts messages only when a turn commits, so a
+    /// first turn cut off by a crash leaves a conversation the index calls
+    /// empty (#1851); this is how a reader tells that apart from a session
+    /// nothing was said in. A picture-only prompt counts. Reads up to the
+    /// first prompt: any record up to the size a record can be, and at most
+    /// [`PROMPT_PROBE_BYTES`] in all.
+    ///
+    /// An `Io` error (the writer holds the log, a read failed) means "cannot
+    /// tell now", not "no prompt"; the caller decides what to do with that.
+    pub fn logs_a_prompt(&self, id: &str) -> SessionResult<bool> {
+        Ok(self
+            .first_event_prompt(id, MAX_JSONL_LINE_BYTES as u64, PROMPT_PROBE_BYTES, |_| {
+                Some(String::new())
+            })?
+            .is_some())
+    }
+
+    /// The first prompt in an event log for which `pick` gives a value.
+    fn first_event_prompt(
+        &self,
+        id: &str,
+        record_limit: u64,
+        total_limit: u64,
+        pick: impl Fn(&str) -> Option<String>,
+    ) -> SessionResult<Option<String>> {
         let path = self.events_path(id)?;
         let mut header = None;
-        first_prompt_in_prefix(&path, |raw, index| {
+        first_prompt_in_prefix(&path, record_limit, total_limit, |raw, index| {
             let line: Line = super::manager::deserialize(raw, "session events")?;
             if let Some(found) = line.header {
                 if found.version > SESSION_FORMAT_VERSION {
@@ -1001,7 +1071,7 @@ impl SessionManager {
                 }
             } else if let (Some(header), Some(_), Some(event)) = (&header, line.seq, line.event) {
                 return match event_of(event, &path, index, Some(header))? {
-                    SessionEvent::UserMessage { text, .. } => Ok(prompt_preview(&text)),
+                    SessionEvent::UserMessage { text, .. } => Ok(pick(&text)),
                     _ => Ok(None),
                 };
             }
@@ -1226,11 +1296,67 @@ impl SessionManager {
                 continue;
             }
             match (line.seq, line.event) {
-                (Some(seq), Some(event)) => events.push(LoggedEvent {
-                    seq,
-                    at: line.at,
-                    event: event_of(event, &path, index, header.as_ref())?,
-                }),
+                (Some(seq), Some(event)) => {
+                    let mut event = event_of(event, &path, index, header.as_ref())?;
+                    if let Some(count) = line.image_count {
+                        let invalid = |message: &str| SessionStoreError::Corrupt {
+                            kind: "tool images",
+                            message: format!(
+                                "{}:{} (seq {seq}): {message}",
+                                path.display(),
+                                index + 1
+                            ),
+                        };
+                        let (images, words) = match &mut event {
+                            // The first v16 writer also moved inline user pictures
+                            // during resume. Recover those records as written.
+                            SessionEvent::ToolResultLogged {
+                                images, content, ..
+                            } => (images, content),
+                            SessionEvent::UserMessage { images, text, .. } => (images, text),
+                            _ => return Err(invalid("unexpected image reference")),
+                        };
+                        // A malformed reference is the log itself being wrong:
+                        // nothing sound to read past.
+                        if count == 0 || !images.is_empty() {
+                            return Err(invalid("invalid image reference"));
+                        }
+                        // A sidecar that is gone or does not match is the
+                        // pictures being lost, not the conversation: the fact
+                        // stays, says so in its own words, and the session still
+                        // opens. Refusing it would make one deleted file cost
+                        // resume, fork, recall and every runtime write after.
+                        match self.read_tool_images(id, seq) {
+                            Ok(Some(saved))
+                                if saved.count == count && saved.images.len() == count =>
+                            {
+                                *images = saved.images;
+                            }
+                            found => {
+                                tracing::warn!(
+                                    session = id,
+                                    seq,
+                                    count,
+                                    problem = %match &found {
+                                        Ok(None) => "missing sidecar".to_string(),
+                                        Ok(Some(_)) => "sidecar image count does not match the log".to_string(),
+                                        Err(error) => error.to_string(),
+                                    },
+                                    "tool images could not be restored; the fact is kept without them"
+                                );
+                                if !words.is_empty() {
+                                    words.push_str("\n\n");
+                                }
+                                words.push_str(&lost_images_note(count));
+                            }
+                        }
+                    }
+                    events.push(LoggedEvent {
+                        seq,
+                        at: line.at,
+                        event,
+                    })
+                }
                 _ => {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
@@ -1242,9 +1368,9 @@ impl SessionManager {
         Ok((header, events))
     }
 
-    fn write_index_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
+    fn write_index_unlocked(&self, meta: &SessionMeta, version: u32) -> SessionResult<()> {
         let mut meta = meta.clone();
-        meta.format_version = meta.format_version.max(SESSION_FORMAT_VERSION);
+        meta.format_version = meta.format_version.max(version);
         let meta = &meta;
         super::manager::validate_meta(meta)?;
         let bytes = super::manager::serialize_pretty_bounded(
@@ -1252,7 +1378,10 @@ impl SessionManager {
             "session index",
             super::manager::MAX_META_BYTES,
         )?;
-        super::manager::atomic_write(&self.index_path(&meta.id)?, &bytes)
+        let path = self.index_path(&meta.id)?;
+        let result = super::manager::atomic_write(&path, &bytes);
+        self.invalidate_meta_cache_path(&path);
+        result
     }
 
     /// Fork an event session: the new one starts from every fact the source has,
@@ -1268,6 +1397,7 @@ impl SessionManager {
         let source_header = self.read_event_header(source_id)?;
         let events = self.load_events(source_id)?;
         let mut header = source_header;
+        header.version = atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION;
         header.id = destination.id().to_string();
         header.parent = Some(source_id.to_string());
         header.inherited = events.len();
@@ -1464,8 +1594,14 @@ impl SessionManager {
         #[cfg(feature = "tools")]
         let tail_moves_boundary = self.truncated_tail_moves_todo_boundary(lease.id(), mark);
         let path = self.events_path(lease.id())?;
-        let file = retry_transient_file_access(|| {
+        let mut file = retry_transient_file_access(|| {
+            // Read as well as write: after the cut, the last record the log
+            // still holds is read back from this same handle to know which
+            // sidecar entries went with the facts that were removed. A
+            // write-only handle cannot be read on Windows, which would make
+            // that boundary silently unknown.
             fs::OpenOptions::new()
+                .read(true)
                 .write(true)
                 .open(&path)
                 .map_err(|error| io_at(&path, error))
@@ -1482,6 +1618,16 @@ impl SessionManager {
             });
         }
         file.set_len(mark).map_err(|error| io_at(&path, error))?;
+        // The pictures kept beside the log belong to the facts that were just
+        // cut away. Left behind, they are bytes no fact accounts for — and the
+        // next append at those sequence numbers would read them back.
+        //
+        // `mark` is a BYTE offset, not a sequence number, so the boundary is
+        // the last sequence the log still holds: the pictures of facts at or
+        // after that one are the ones that went.
+        if let Ok(last) = Self::last_recorded_seq(&mut file, &path) {
+            self.drop_tool_images_after(lease.id(), last.map_or(0, |seq| seq.saturating_add(1)));
+        }
         drop(file);
         #[cfg(feature = "tools")]
         {
@@ -1662,6 +1808,9 @@ impl SessionManager {
             }
         }
         let mut header = SessionHeader::new(id);
+        // Conversion changes the container of an existing session. Its tool
+        // pictures stay inline, as they did in the snapshot.
+        header.version = INLINE_TOOL_IMAGE_VERSION;
         header.created_at = u64::try_from(meta.created_at).unwrap_or(0);
         header.cwd = Some(meta.working_dir.clone());
         header.parent = meta.fork_info.as_ref().map(|fork| fork.parent_id.clone());
@@ -1692,7 +1841,7 @@ impl SessionManager {
                 )?;
                 super::manager::atomic_write(&self.path_for(id, to)?, &bytes)?;
             }
-            self.write_index_unlocked(&meta)
+            self.write_index_unlocked(&meta, header.version)
         })?;
         self.move_snapshot_files_aside(id)
     }
@@ -1767,6 +1916,7 @@ impl SessionManager {
             }
             let aside = self.path_for(id, &format!("{extension}.migrated"))?;
             fs::rename(&path, &aside).map_err(|error| io_at(&path, error))?;
+            self.invalidate_meta_cache_path(&path);
         }
         Ok(())
     }
@@ -1852,6 +2002,41 @@ const SIDECARS: [(&str, &str); 4] = [
     ("rewind.txn.json", "rewind.txn"),
     ("todos.json", "todos"),
 ];
+
+/// What stands in for pictures a fact recorded but whose sidecar is gone or
+/// damaged. Written into the fact's own text, so a person reading the
+/// conversation and the model shown it both learn the pictures were there.
+fn lost_images_note(count: usize) -> String {
+    format!(
+        "[{count} image(s) could not be restored: the session's saved copy is missing or damaged]"
+    )
+}
+
+fn read_event_header_from(file: impl Read, path: &Path) -> SessionResult<SessionHeader> {
+    let mut reader = BufReader::new(file.take(MAX_JSONL_LINE_BYTES as u64 + 1));
+    let mut bytes = Vec::new();
+    reader
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| io_at(path, error))?;
+    if bytes.len() > MAX_JSONL_LINE_BYTES {
+        return Err(SessionStoreError::TooLarge {
+            kind: "session event header",
+            limit: MAX_JSONL_LINE_BYTES,
+            actual: bytes.len(),
+        });
+    }
+    let missing = || SessionStoreError::Corrupt {
+        kind: "session events",
+        message: format!("{}: no header", path.display()),
+    };
+    if bytes.last() != Some(&b'\n') {
+        return Err(missing());
+    }
+    let record: Line = super::manager::deserialize(&bytes, "session event header")?;
+    let header = record.header.ok_or_else(missing)?;
+    validate_header_version(&header)?;
+    Ok(header)
+}
 
 fn validate_header_version(header: &SessionHeader) -> SessionResult<()> {
     if header.version > SESSION_FORMAT_VERSION {
@@ -2447,13 +2632,61 @@ fn event_of(
     })
 }
 
-/// One record line of the log, newline included.
+/// One inline record, including its terminating newline.
 fn record_line(logged: &LoggedEvent) -> SessionResult<Vec<u8>> {
-    let mut line = serde_json::to_vec(&serde_json::json!({
-        "seq": logged.seq,
-        "at": logged.at,
-        "event": logged.event,
-    }))
+    serialize_record_line(logged, &logged.event, None)
+}
+
+/// Separate a tool result's pictures when its log supports the sidecar format.
+/// Resolve that policy only for the events that can actually have a sidecar.
+fn record_line_with_images(
+    logged: &LoggedEvent,
+    keep: impl FnOnce(&[atomcode_kernel::message::ImageContent]) -> SessionResult<bool>,
+) -> SessionResult<Vec<u8>> {
+    if let SessionEvent::ToolResultLogged {
+        turn,
+        round,
+        call_id,
+        content,
+        is_error,
+        images,
+    } = &logged.event
+    {
+        if !images.is_empty() && keep(images)? {
+            let event = SessionEvent::ToolResultLogged {
+                turn: *turn,
+                round: *round,
+                call_id: call_id.clone(),
+                content: content.clone(),
+                is_error: *is_error,
+                images: Vec::new(),
+            };
+            return serialize_record_line(logged, &event, Some(images.len()));
+        }
+    }
+    record_line(logged)
+}
+
+fn serialize_record_line(
+    logged: &LoggedEvent,
+    event: &SessionEvent,
+    image_count: Option<usize>,
+) -> SessionResult<Vec<u8>> {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        at: u64,
+        event: &'a SessionEvent,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_count: Option<usize>,
+        seq: SeqNo,
+    }
+
+    let mut line = serde_json::to_vec(&Record {
+        at: logged.at,
+        event,
+        image_count,
+        seq: logged.seq,
+    })
     .map_err(|error| SessionStoreError::Corrupt {
         kind: "session event",
         message: error.to_string(),
@@ -2875,6 +3108,7 @@ mod tests {
     use crate::session::manager::{PrepareResumeReplay, ResumeReplay, StorageOwner};
     use atomcode_kernel::event::StopReason;
     use atomcode_kernel::message::Message;
+    use atomcode_kernel::tool::ToolCall;
 
     const BUCKET: &str = "0123456789abcdef";
 
@@ -2932,6 +3166,172 @@ mod tests {
         );
         manager.rename("preview", "default").unwrap();
         assert_eq!(manager.first_prompt_preview("preview").unwrap(), None);
+    }
+
+    /// #1851: a first turn cut off before it committed leaves its prompt in
+    /// the log and a count of 0 in the index. The catalog finds the
+    /// conversation in the log; a session nothing was said in stays empty.
+    #[test]
+    fn a_first_turn_cut_off_before_commit_still_has_a_conversation() {
+        let (dir, manager) = store();
+        let prompt = |text: &str, images: Vec<atomcode_kernel::message::ImageContent>| {
+            vec![
+                logged(1, 0, SessionEvent::TurnStart { turn: 1 }),
+                logged(
+                    2,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: text.into(),
+                        images,
+                    },
+                ),
+            ]
+        };
+        let crashed = created(&manager, "crashed");
+        manager
+            .append_events(&crashed, &prompt("fix the build", vec![]))
+            .unwrap();
+        created(&manager, "empty");
+        // A picture with no words is still something said.
+        let picture = created(&manager, "picture");
+        let image = atomcode_kernel::message::ImageContent {
+            data: "AAAA".into(),
+            media_type: "image/png".into(),
+        };
+        manager
+            .append_events(&picture, &prompt("", vec![image]))
+            .unwrap();
+        // A first prompt past the label's 64 KiB read budget is still found.
+        let large = created(&manager, "large");
+        let big = "x".repeat(PROMPT_PREVIEW_BYTES as usize * 2);
+        manager
+            .append_events(&large, &prompt(&big, vec![]))
+            .unwrap();
+        assert_eq!(manager.first_prompt_preview("large").unwrap(), None);
+
+        for id in ["crashed", "empty", "picture", "large"] {
+            assert_eq!(manager.read_meta(id).unwrap().message_count, 0, "{id}");
+        }
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = |id: &str| scan.entries.iter().find(|e| e.id == id).unwrap();
+        assert!(entry("crashed").unindexed_conversation);
+        assert!(entry("crashed").has_conversation());
+        assert!(entry("picture").has_conversation());
+        assert!(entry("large").has_conversation());
+        assert!(!entry("empty").has_conversation());
+        assert!(!manager.logs_a_prompt("empty").unwrap());
+    }
+
+    /// A scan that meets the log locked by its writer cannot tell; it must
+    /// not keep "no conversation" in the catalog cache. Unlocking changes
+    /// neither the log's size nor its time, so a cached answer would outlive
+    /// the lock until something else in the store changed.
+    #[test]
+    fn a_log_locked_during_a_scan_is_not_cached_as_empty() {
+        let (dir, manager) = store();
+        let lease = created(&manager, "writing");
+        manager
+            .append_events(
+                &lease,
+                &[logged(
+                    1,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "first question".into(),
+                        images: vec![],
+                    },
+                )],
+            )
+            .unwrap();
+        let path = manager.events_path("writing").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        let writer = open_append_file(&path).unwrap();
+        fs2::FileExt::lock_exclusive(&writer).unwrap();
+        let scan = SessionManager::scan_catalog(dir.path());
+        let locked = scan.entries.iter().find(|e| e.id == "writing").unwrap();
+        assert!(!locked.has_conversation(), "nothing to tell while locked");
+        drop(writer);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (before.len(), before.modified().ok()),
+            (after.len(), after.modified().ok())
+        );
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = scan.entries.iter().find(|e| e.id == "writing").unwrap();
+        assert!(
+            entry.has_conversation(),
+            "the next scan reads the log again"
+        );
+    }
+
+    /// The harness writes injected context before the prompt. Each record has
+    /// its own size limit; what came before the prompt must not use up the
+    /// prompt's.
+    #[test]
+    fn a_prompt_near_the_record_limit_after_injected_context_is_found() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "context");
+        let context = "c".repeat(MAX_JSONL_LINE_BYTES / 2);
+        let prompt = "p".repeat(MAX_JSONL_LINE_BYTES - 4 * 1024);
+        manager
+            .append_events(
+                &lease,
+                &[
+                    logged(1, 0, SessionEvent::TurnStart { turn: 1 }),
+                    logged(
+                        2,
+                        0,
+                        SessionEvent::Injected {
+                            turn: 1,
+                            text: context,
+                            origin: atomcode_kernel::session::InjectionOrigin::Memory,
+                        },
+                    ),
+                    logged(
+                        3,
+                        0,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text: prompt,
+                            images: vec![],
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+        assert!(manager.logs_a_prompt("context").unwrap());
+    }
+
+    /// Once a turn commits, the index is the authority: its count is used and
+    /// the log is not read.
+    #[test]
+    fn a_committed_session_is_counted_by_its_index() {
+        let (dir, manager) = store();
+        let lease = created(&manager, "done");
+        manager
+            .append_events(
+                &lease,
+                &[logged(
+                    1,
+                    0,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "hi".into(),
+                        images: vec![],
+                    },
+                )],
+            )
+            .unwrap();
+        let mut meta = manager.read_meta("done").unwrap();
+        meta.message_count = 2;
+        meta.turn_count = 1;
+        manager.write_meta(&meta).unwrap();
+        let scan = SessionManager::scan_catalog(dir.path());
+        let entry = scan.entries.iter().find(|e| e.id == "done").unwrap();
+        assert!(!entry.unindexed_conversation);
+        assert!(entry.has_conversation());
     }
 
     #[test]
@@ -3144,6 +3544,355 @@ mod tests {
 
     fn logged(seq: u64, at: u64, event: SessionEvent) -> LoggedEvent {
         LoggedEvent { seq, at, event }
+    }
+
+    /// A tool result's pictures are kept beside the log, not in it: the fact
+    /// records how many there were, the bytes live in `tool-images`, and a
+    /// reader gets back the fact the model saw. A rollback and a fork move the
+    /// sidecar with the facts it belongs to.
+    #[test]
+    fn a_tool_results_pictures_are_kept_beside_the_log() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "shots");
+        let images = vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }];
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        };
+        manager
+            .append_events(
+                &lease,
+                &[
+                    logged(1, 10, SessionEvent::TurnStart { turn: 1 }),
+                    logged(
+                        2,
+                        11,
+                        SessionEvent::UserMessage {
+                            turn: 1,
+                            text: "look".into(),
+                            images: vec![],
+                        },
+                    ),
+                    logged(
+                        3,
+                        12,
+                        SessionEvent::AssistantMessage {
+                            turn: 1,
+                            round: 1,
+                            text: String::new(),
+                            reasoning: String::new(),
+                            tool_calls: vec![call("shot")],
+                            reasoning_blocks: vec![],
+                            meta: None,
+                        },
+                    ),
+                    logged(
+                        4,
+                        13,
+                        SessionEvent::ToolResultLogged {
+                            turn: 1,
+                            round: 1,
+                            call_id: "shot".into(),
+                            content: "a picture".into(),
+                            is_error: false,
+                            images: images.clone(),
+                        },
+                    ),
+                    logged(
+                        5,
+                        14,
+                        SessionEvent::TurnEnd {
+                            turn: 1,
+                            stop: StopReason::Stopped,
+                            error: None,
+                        },
+                    ),
+                ],
+            )
+            .unwrap();
+
+        // Not one byte of picture data reaches the log; the count says it was there.
+        let path = manager.events_path("shots").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("c2NyZWVuc2hvdA=="), "the bytes left the log");
+        assert!(raw.contains("\"image_count\":1"), "the count stays: {raw}");
+
+        // A reader projects the fact the model saw, bytes and all.
+        let events = manager.load_events("shots").unwrap();
+        let pictures = events
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pictures, images);
+
+        // A fork carries the sidecar with the facts it copied.
+        let (_, fork) = manager
+            .fork_native_session("shots", "shots-fork", 20)
+            .unwrap();
+        let forked = manager.load_events(fork.id()).unwrap();
+        let copied = forked
+            .iter()
+            .find_map(|fact| match &fact.event {
+                SessionEvent::ToolResultLogged { images, .. } => Some(images.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(copied, images, "a fork shows what the source showed");
+
+        // A rollback that cuts the fact away cuts its pictures too.
+        let forked_raw = std::fs::read_to_string(manager.events_path(fork.id()).unwrap()).unwrap();
+        let mut cut = 0;
+        for line in forked_raw.split_inclusive('\n') {
+            if serde_json::from_str::<Line>(line).unwrap().seq == Some(4) {
+                break;
+            }
+            cut += line.len();
+        }
+        assert!(cut > 0, "the fourth record is in the fork's log");
+        manager.truncate_events(&fork, cut as u64).unwrap();
+        assert!(
+            manager.read_tool_images(fork.id(), 4).unwrap().is_none(),
+            "no fact accounts for those bytes any more"
+        );
+        manager.delete(&fork).unwrap();
+
+        manager.delete(&lease).unwrap();
+    }
+
+    fn stored_picture() -> atomcode_kernel::message::ImageContent {
+        atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "c2NyZWVuc2hvdA==".into(),
+        }
+    }
+
+    fn pictured_tool_result(seq: SeqNo) -> LoggedEvent {
+        logged(
+            seq,
+            13,
+            SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: "shot".into(),
+                content: "a picture".into(),
+                is_error: false,
+                images: vec![stored_picture()],
+            },
+        )
+    }
+
+    #[test]
+    fn opening_and_appending_to_a_v15_log_keep_pictures_inline() {
+        let (_dir, manager) = store();
+        let id = "old-shots";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.version = 15;
+        manager
+            .create_event_session(&lease, &header, &meta(id))
+            .unwrap();
+        let user = logged(
+            2,
+            11,
+            SessionEvent::UserMessage {
+                turn: 1,
+                text: "look".into(),
+                images: vec![stored_picture()],
+            },
+        );
+        let first_tool = pictured_tool_result(3);
+        let mut raw = header_line(&header).unwrap();
+        raw.extend(record_line(&logged(1, 10, SessionEvent::TurnStart { turn: 1 })).unwrap());
+        raw.extend(record_line(&user).unwrap());
+        raw.extend(record_line(&first_tool).unwrap());
+        raw.extend(
+            record_line(&logged(
+                4,
+                14,
+                SessionEvent::TurnEnd {
+                    turn: 1,
+                    stop: StopReason::Stopped,
+                    error: None,
+                },
+            ))
+            .unwrap(),
+        );
+        let complete = raw.len();
+        raw.extend_from_slice(b"{\"seq\":");
+        let path = manager.events_path(id).unwrap();
+        fs::write(&path, &raw).unwrap();
+
+        manager.open_for_resume(&lease).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            raw,
+            "resume does not rewrite the log"
+        );
+
+        let appended = pictured_tool_result(5);
+        manager
+            .append_events(&lease, std::slice::from_ref(&appended))
+            .unwrap();
+        manager
+            .append_event_allocating(&lease, 5, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
+            .unwrap();
+        let updated = fs::read(&path).unwrap();
+        assert!(updated.starts_with(&raw[..complete]));
+        assert!(!String::from_utf8(updated).unwrap().contains("image_count"));
+        assert_eq!(manager.read_event_header(id).unwrap().version, 15);
+        assert_eq!(manager.read_meta(id).unwrap().format_version, 15);
+        assert!(!manager.path_for(id, "tool-images").unwrap().exists());
+        let events = manager.load_events(id).unwrap();
+        assert_eq!(events[1], user);
+        assert_eq!(events[2], first_tool);
+        assert_eq!(events[4], appended);
+        assert_eq!(events[5], pictured_tool_result(6));
+
+        let snapshot = manager.project_snapshot(id).unwrap();
+        manager
+            .commit_native_runtime_mutation(&lease, &snapshot, |_, _, _| Ok(()))
+            .unwrap();
+        assert_eq!(manager.read_meta(id).unwrap().format_version, 15);
+
+        let (_, fork) = manager.fork_native_session(id, "new-shots", 20).unwrap();
+        assert_eq!(manager.read_event_header(fork.id()).unwrap().version, 16);
+        assert_eq!(manager.load_events(fork.id()).unwrap(), events);
+        assert_eq!(
+            manager
+                .read_tool_images(fork.id(), 3)
+                .unwrap()
+                .unwrap()
+                .images,
+            vec![stored_picture()],
+        );
+    }
+
+    #[test]
+    fn the_reader_restores_sidecars_written_by_the_first_v16_writer() {
+        let (_dir, manager) = store();
+        let id = "already-written";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut header = SessionHeader::new(id);
+        header.version = 15;
+        manager
+            .create_event_session(&lease, &header, &meta(id))
+            .unwrap();
+        let user = logged(
+            2,
+            11,
+            SessionEvent::UserMessage {
+                turn: 1,
+                text: "look".into(),
+                images: vec![stored_picture()],
+            },
+        );
+        let mut raw = header_line(&header).unwrap();
+        let tool = pictured_tool_result(1);
+        for fact in [&tool, &user] {
+            let mut event = serde_json::to_value(&fact.event).unwrap();
+            event["images"] = serde_json::json!([]);
+            raw.extend(
+                serde_json::to_vec(&serde_json::json!({
+                    "seq": fact.seq, "at": fact.at, "event": event, "image_count": 1,
+                }))
+                .unwrap(),
+            );
+            raw.push(b'\n');
+            manager
+                .write_tool_images(&lease, fact.seq, vec![stored_picture()])
+                .unwrap();
+        }
+        let path = manager.events_path(id).unwrap();
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(manager.load_events(id).unwrap(), vec![tool, user]);
+    }
+
+    /// A sidecar that is gone or does not match loses the pictures, not the
+    /// session: the fact is read back without them and says so in its own
+    /// text, and every other fact is as written. A malformed reference in the
+    /// log itself is still refused.
+    #[test]
+    fn a_lost_or_mismatched_sidecar_keeps_the_fact_and_says_the_pictures_are_gone() {
+        let (_dir, manager) = store();
+        let lease = created(&manager, "broken-shots");
+        manager
+            .append_event_allocating(&lease, 0, |seq| Ok(pictured_tool_result(seq)), |_| Ok(()))
+            .unwrap();
+        let after = logged(
+            2,
+            14,
+            SessionEvent::TurnEnd {
+                turn: 1,
+                stop: StopReason::Stopped,
+                error: None,
+            },
+        );
+        manager
+            .append_events(&lease, std::slice::from_ref(&after))
+            .unwrap();
+        assert_eq!(
+            manager.load_events(lease.id()).unwrap(),
+            vec![pictured_tool_result(1), after.clone()]
+        );
+
+        let degraded = || {
+            let events = manager.load_events(lease.id()).unwrap();
+            let SessionEvent::ToolResultLogged {
+                content, images, ..
+            } = &events[0].event
+            else {
+                panic!("{events:?}");
+            };
+            assert!(images.is_empty(), "{images:?}");
+            assert_eq!(content, &format!("a picture\n\n{}", lost_images_note(1)));
+            assert_eq!(events[1], after, "the rest of the log is untouched");
+        };
+        // More pictures beside the log than the line recorded.
+        manager
+            .write_tool_images(&lease, 1, vec![stored_picture(), stored_picture()])
+            .unwrap();
+        degraded();
+        // A file whose own count disagrees with what it holds.
+        let file = manager
+            .path_for(lease.id(), "tool-images")
+            .unwrap()
+            .join("1.image");
+        let forged_count = super::super::presentation::ToolImages {
+            count: 1,
+            images: vec![stored_picture(), stored_picture()],
+        };
+        fs::write(&file, serde_json::to_vec(&forged_count).unwrap()).unwrap();
+        degraded();
+        // Unreadable.
+        fs::write(&file, b"not json").unwrap();
+        degraded();
+        // Gone.
+        manager.write_tool_images(&lease, 1, Vec::new()).unwrap();
+        degraded();
+        // And the session still takes writes: a runtime mutation reads the log.
+        let snapshot = manager.project_snapshot(lease.id()).unwrap();
+        manager
+            .commit_native_runtime_mutation(&lease, &snapshot, |_, _, _| Ok(()))
+            .unwrap();
+
+        // A reference the log itself got wrong is not a lost picture.
+        let path = manager.events_path(lease.id()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(&path, raw.replace("\"image_count\":1", "\"image_count\":0")).unwrap();
+        assert!(matches!(
+            manager.load_events(lease.id()),
+            Err(SessionStoreError::Corrupt {
+                kind: "tool images",
+                ..
+            })
+        ));
     }
 
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`
@@ -3815,7 +4564,7 @@ mod tests {
         // every runtime write after one an older build made.
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
         manager
             .update_meta("current", |meta| meta.format_version = 1)
@@ -3829,8 +4578,96 @@ mod tests {
             .unwrap();
         assert_eq!(
             manager.read_meta("current").unwrap().format_version,
-            SESSION_FORMAT_VERSION
+            atomcode_kernel::session::BASE_SESSION_FORMAT_VERSION
         );
+    }
+
+    #[test]
+    fn extension_facts_raise_only_their_own_reader_floor() {
+        for version in [15, 16] {
+            verify_extension_floors(version, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an independently built v15 reader in DSH_V15_READER"]
+    fn v15_reader_resumes_plain_history_and_refuses_extension_sessions() {
+        let reader = std::env::var_os("DSH_V15_READER").expect("set DSH_V15_READER");
+        verify_extension_floors(15, Some(std::path::Path::new(&reader)));
+    }
+
+    #[test]
+    #[ignore = "requires an independently built v16 reader in DSH_V16_READER"]
+    fn v16_reader_resumes_plain_history_and_refuses_extension_sessions() {
+        let reader = std::env::var_os("DSH_V16_READER").expect("set DSH_V16_READER");
+        verify_extension_floors(16, Some(std::path::Path::new(&reader)));
+    }
+
+    fn verify_extension_floors(version: u32, reader: Option<&std::path::Path>) {
+        for fact in [
+            SessionEvent::ExtensionFact {
+                ns: "dsh".into(),
+                turn: 0,
+                agent: "extended".into(),
+                fact_id: "receipt".into(),
+                origin: serde_json::json!({"listener":"startup"}),
+                event_type: "todo/write".into(),
+                data: serde_json::json!({"todos":[]}),
+            },
+            SessionEvent::Injected {
+                turn: 1,
+                text: "clock".into(),
+                origin: InjectionOrigin::Extension {
+                    namespace: "dsh".into(),
+                    id: "clock-msg".into(),
+                    source: serde_json::json!({"kind":"time-context"}),
+                },
+            },
+        ] {
+            check_extension_floor(fact, version, reader);
+        }
+    }
+
+    fn check_extension_floor(fact: SessionEvent, version: u32, reader: Option<&std::path::Path>) {
+        let (dir, manager) = store();
+        let create = |id| {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut header = SessionHeader::new(id);
+            header.version = version;
+            manager
+                .create_event_session(&lease, &header, &meta(id))
+                .unwrap();
+            lease
+        };
+        let plain = create("plain");
+        manager.append_events(&plain, &a_turn()).unwrap();
+        let extended = create("extended");
+        let stale = manager.read_meta("extended").unwrap();
+        manager
+            .append_events(&extended, &[logged(1, 0, fact.clone())])
+            .unwrap();
+        manager.write_meta(&stale).unwrap();
+        for lease in [&plain, &extended] {
+            let snapshot = manager.project_snapshot(lease.id()).unwrap();
+            manager
+                .commit_native_runtime_mutation(lease, &snapshot, |_, _, _| Ok(()))
+                .unwrap();
+        }
+        assert_eq!(manager.read_meta("plain").unwrap().format_version, version);
+        assert_eq!(manager.read_meta("extended").unwrap().format_version, 17);
+        assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        drop((plain, extended));
+        if let Some(reader) = reader {
+            let status = std::process::Command::new(reader)
+                .arg(dir.path().join(BUCKET))
+                .arg(version.to_string())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let lease = manager.acquire_lease("extended").unwrap();
+            manager.open_for_resume(&lease).unwrap();
+            assert_eq!(manager.load_events("extended").unwrap()[0].event, fact);
+        }
     }
 
     /// A journal an earlier build of this line kept under `sessions/harness/`
@@ -4037,6 +4874,8 @@ mod tests {
         ));
         assert!(events.iter().all(|e| e.at >= 1500), "{events:?}");
         let header = manager.read_event_header("s1").unwrap();
+        assert_eq!(header.version, 15);
+        assert_eq!(manager.read_meta("s1").unwrap().format_version, 15);
         assert_eq!(
             header.context.as_deref(),
             Some("You are AtomCode\n\n=== CONTEXT")

@@ -71,7 +71,7 @@ use atomcode_harness::session::{
 use atomcode_kernel::agent::CommandDescription;
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::{Conversation, Message, MessageMeta, Role, SessionSnapshot};
-use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Listener, Next, Plugin, Waterfall};
 use serde_json::Value;
 
 /// The session a tree's own agent is created with.
@@ -832,34 +832,35 @@ impl PlanModeLive {
 }
 
 #[async_trait]
-impl Waterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
-    async fn handle(
+impl BeforeWaterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
+    async fn before(
         &self,
         exec: &mut atomcode_harness::events::ToolExec,
-        next: Next<'_, atomcode_harness::events::ToolsExecute>,
-    ) -> atomcode_kernel::tool::ToolResult {
+    ) -> Option<atomcode_kernel::tool::ToolResult> {
         use crate::plan_mode::{plan_mcp_denied, plan_verdict, PlanVerdict};
         let Some(tool) = self
             .ctx
             .service::<atomcode_harness::seams::ToolsSvc>()
             .and_then(|tools| tools.get(&exec.call.name))
         else {
-            return next.run(exec).await;
+            return None;
         };
-        let refuse = |call_id: String, content: String| atomcode_kernel::tool::ToolResult {
-            call_id,
-            content,
-            is_error: true,
-            images: vec![],
+        let refuse = |call_id: String, content: String| {
+            Some(atomcode_kernel::tool::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+                images: vec![],
+            })
         };
         match plan_verdict(self.active(), &exec.call, &tool, self.mcp_grants.as_ref()) {
-            PlanVerdict::Proceed => next.run(exec).await,
+            PlanVerdict::Proceed => None,
             PlanVerdict::Blocked(message) => refuse(exec.call.id.clone(), message),
             PlanVerdict::Granted => {
                 // The person allowed this one in plan mode: their own answer,
                 // so a boundary below honors it.
                 exec.authorization = atomcode_harness::events::Authorization::ByPerson;
-                next.run(exec).await
+                None
             }
             PlanVerdict::AskMcp => {
                 let Some(policy) = self.ctx.service::<atomcode_harness::seams::ApprovalSvc>()
@@ -872,7 +873,7 @@ impl Waterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
                 match policy.decide(&exec.call, &asking).await {
                     atomcode_harness::seams::Decision::Allow => {
                         exec.authorization = atomcode_harness::events::Authorization::ByPerson;
-                        next.run(exec).await
+                        None
                     }
                     atomcode_harness::seams::Decision::Deny(_) => {
                         refuse(exec.call.id.clone(), plan_mcp_denied(&exec.call.name))
@@ -950,7 +951,8 @@ impl Plugin for PlanModeLivePlugin {
             ctx: ctx.clone(),
             mcp_grants: self.0.clone(),
         });
-        let _ = ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(live.clone(), true);
+        let _ =
+            ctx.on_before_waterfall::<atomcode_harness::events::ToolsExecute>(live.clone(), true);
         let _ = ctx.on_waterfall::<AgentRequest>(live, false);
         Ok(())
     }
@@ -4912,6 +4914,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let error = ctx
@@ -4959,6 +4962,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let seen = std::sync::atomic::AtomicU32::new(0);

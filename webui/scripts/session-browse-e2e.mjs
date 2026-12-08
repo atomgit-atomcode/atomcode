@@ -1,5 +1,5 @@
 // Real app, synthetic native SSE. No provider or user session is accessed.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -101,14 +101,14 @@ const server = createServer(async (req, res) => {
   if (path === '/projects' || path === '/skills') return json([]);
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(root + '/')) throw new Error('path');
+    if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
     const data = await readFile(file);
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream'); res.end(data);
   } catch { res.writeHead(404); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({ executablePath: process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const emit = event => { for (const client of clients) client.write(`data: ${JSON.stringify(event)}\n\n`); };
 const errors = [];
 try {
@@ -301,7 +301,17 @@ try {
   assert.equal(await page.locator('.interaction-dock-seat textarea').inputValue(), 'Keep this answer');
   emit({type:'user_input_resolved', request_id:42});
   await page.getByText('Give your answer', {exact:true}).waitFor({state:'detached'});
+  const memberApproval = (id) => ({type:'permission_request', request_id:id, approval_id:'token-'+id,
+    session_scoped:true, tool_name:'dsh_followup', reason:'Allow member turn '+id, call_id:'member-'+id, arguments:'{}'});
+  emit(memberApproval(43));
+  emit(memberApproval(44));
+  await page.getByText('Allow member turn 43', {exact:true}).waitFor();
   emit({type:'state', running:false});
+  await page.getByText('Allow member turn 43', {exact:true}).waitFor();
+  emit({type:'permission_resolved', request_id:43});
+  await page.getByText('Allow member turn 44', {exact:true}).waitFor();
+  await page.getByRole('button', {name:'Approve', exact:true}).click();
+  await page.getByText('Allow member turn 44', {exact:true}).waitFor({state:'detached'});
   await page.getByRole('button', {name:'Continue this session', exact:true}).waitFor();
   assert.equal(await page.getByText('Historical answer', {exact:true}).count(), 1);
   await page.getByRole('button', {name:'Return to original session', exact:true}).click();

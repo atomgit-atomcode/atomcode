@@ -1,9 +1,19 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Connect } from 'vite';
 import preact from '@preact/preset-vite';
 import { woff2FontSources } from './src/lib/fontAssets';
 
+const serveDshFrame: Connect.NextHandleFunction = (req, _res, next) => {
+  if (req.method === 'GET' && req.url === '/?dsh-frame') req.url = '/dsh-frame.html';
+  next();
+};
+
 export default defineConfig({
   plugins: [
+    {
+      name: 'dsh-frame',
+      configureServer(server) { server.middlewares.use(serveDshFrame); },
+      configurePreviewServer(server) { server.middlewares.use(serveDshFrame); },
+    },
     {
       name: 'woff2-only-fonts',
       enforce: 'pre',

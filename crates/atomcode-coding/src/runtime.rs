@@ -105,6 +105,21 @@ pub struct RunningModelIdentity {
     pub model: String,
 }
 
+/// Orders model and effort selections against writes to shared host configuration. Hold
+/// this across the runtime command and the host's save or rollback.
+pub async fn lock_model_selection_update() -> tokio::sync::MutexGuard<'static, ()> {
+    static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    UPDATE.lock().await
+}
+
+/// A change accepted during a turn. A pending model keeps its effort for that
+/// model's first request, while the current turn continues on its own model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReasoningEffortTransition {
+    pub previous: Option<atomcode_kernel::provider::ReasoningEffort>,
+    pub next_turn: bool,
+}
+
 /// Runtime facts emitted by the coding engine without depending on legacy drivers.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -193,6 +208,7 @@ pub enum CodingRuntimeEvent {
         provider: String,
         effort: Option<atomcode_kernel::provider::ReasoningEffort>,
         applicable: bool,
+        transition: Option<ReasoningEffortTransition>,
     },
     ProviderUnavailable {
         reason: ProviderUnavailableReason,
@@ -245,6 +261,22 @@ pub enum ReconfigureKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeGeneration(pub u64);
+
+#[derive(Debug, serde::Serialize)]
+pub struct PluginCommandListing {
+    #[serde(flatten)]
+    pub metadata: atomcode_harness::commands::ExternalCommandMetadata,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<String>,
+    pub description: String,
+    pub instance: String,
+}
+
+type BoundPluginCommands = (
+    Arc<atomcode_harness::agent::Agent>,
+    Vec<Arc<dyn atomcode_harness::commands::CatalogCommand>>,
+);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpStatusSnapshot {
@@ -675,6 +707,37 @@ struct PendingFollowUp {
     new_session: Option<crate::follow_up::NewSession>,
 }
 
+/// A plain turn the quota window paused, owed one continuation once the window
+/// resets — what a goal or `/loop` turn already gets. Anything the person does in
+/// between (typing, a cancel, another session, a rebuilt runtime) drops it, and
+/// dropping it stops the timer; a fire that finds it gone or stale does nothing.
+struct QuotaResume {
+    epoch: u64,
+    generation: u64,
+    session: Option<String>,
+    /// `next_turn_id` when armed: a turn started since makes this stale.
+    after_turn: u64,
+    account: String,
+    rearms: u8,
+    cancel: CancellationToken,
+}
+
+impl Drop for QuotaResume {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Past this a reset is not "the window this turn ran into" but a plan limit.
+const QUOTA_RESUME_MAX_SECS: u64 = 6 * 60 * 60;
+/// Checks after the first that still find the window closed.
+const QUOTA_RESUME_REARMS: u8 = 2;
+/// The reset a window reports is to the second; arriving on it risks a refusal.
+const QUOTA_RESUME_SLACK_SECS: u64 = 5;
+const QUOTA_RESUME_MESSAGE: &str = "[Quota recovered] The usage window that paused the previous turn has reset. \
+Continue the interrupted work from where it stopped, using the progress already in this conversation. \
+Do not restart completed steps or repeat actions that already took effect.";
+
 /// Inspection of the mounted persona contribution, separate from the full prompt.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RuntimePersonaInfo {
@@ -705,6 +768,12 @@ pub struct RuntimeRequest {
     pub kind: String,
     pub payload: serde_json::Value,
     pub snapshot: Option<Arc<SessionSnapshot>>,
+}
+
+/// An unresolved session request survives an ordinary foreground turn boundary.
+pub fn request_outlives_turn(kind: &str, payload: &serde_json::Value) -> bool {
+    (kind == APPROVAL_KIND && payload["request_scope"] == "session")
+        || atomcode_capabilities::tools::request_user_input::is_continued_question(kind, payload)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -977,6 +1046,49 @@ impl From<&str> for UserInput {
 /// runs from a front end — never a tool the model can reach.
 #[async_trait::async_trait]
 pub trait RuntimeCommands: Send + Sync {
+    /// Capture the generation and cancellation scope before asking the driver.
+    fn drive_admission(&self) -> Option<(u64, CancellationToken)> {
+        None
+    }
+    async fn cancel_followup(&self, _generation: u64, _owner: uuid::Uuid) -> Result<(), String> {
+        Err("DSH followup unavailable".into())
+    }
+    async fn inject_context(
+        &self,
+        _generation: u64,
+        _session: String,
+        _instance: Option<atomcode_harness::agent::AgentId>,
+        _text: String,
+        _stop: CancellationToken,
+    ) -> Result<(), String> {
+        Err("This host cannot inject DSH context".into())
+    }
+    async fn approved_member_turn(
+        &self,
+        _generation: u64,
+        _session: String,
+        _instance: atomcode_harness::agent::AgentId,
+        _text: String,
+        _steer: bool,
+        _stop: CancellationToken,
+        _runtime_stop: CancellationToken,
+        _admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        Err("Member followup unavailable".into())
+    }
+    async fn approved_followup(
+        &self,
+        _generation: u64,
+        _session: String,
+        _text: String,
+        _owner: uuid::Uuid,
+        _steer: bool,
+        _stop: CancellationToken,
+        _runtime_stop: CancellationToken,
+        _admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        Err("This host cannot drive a DSH followup".into())
+    }
     async fn quality_for_session(&self, _session: String, args: String) -> Result<String, String> {
         self.quality(args).await
     }
@@ -1168,7 +1280,33 @@ struct GenerationTaggedRuntimeEvent {
     event: CodingRuntimeEvent,
 }
 
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct FollowupWaiter {
+    admission: Option<oneshot::Sender<()>>,
+    steer: bool,
+    owner: uuid::Uuid,
+    stop: CancellationToken,
+    runtime_stop: CancellationToken,
+    terminal: oneshot::Sender<StopReason>,
+}
+
+impl FollowupWaiter {
+    fn await_steered_turn(mut self, receipt: atomcode_harness::agent::RequestedTurn) {
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                _ = self.runtime_stop.cancelled() => StopReason::Cancelled,
+                _ = self.terminal.closed() => return,
+                result = receipt.wait(self.stop) => result.unwrap_or(StopReason::InternalError),
+            };
+            let _ = self.terminal.send(outcome);
+        });
+    }
+}
+
 struct RuntimeEventEmitter {
+    followup_terminal: Mutex<Option<(u64, FollowupWaiter)>>,
     raw: mpsc::UnboundedSender<CodingRuntimeEvent>,
     tagged: Option<mpsc::UnboundedSender<GenerationTaggedRuntimeEvent>>,
     generation: Arc<AtomicU64>,
@@ -1210,6 +1348,7 @@ impl RuntimeEventEmitter {
         generation: Arc<AtomicU64>,
     ) -> Self {
         Self {
+            followup_terminal: Default::default(),
             raw,
             tagged,
             generation,
@@ -1313,6 +1452,24 @@ impl RuntimeEventEmitter {
     }
 
     fn send(&self, event: CodingRuntimeEvent) -> Result<(), ()> {
+        if let CodingRuntimeEvent::TurnFinished(completion) = &event {
+            let (id, outcome) = match completion {
+                TurnCompletion::Completed {
+                    turn_id, reason, ..
+                } => (*turn_id, *reason),
+                TurnCompletion::SnapshotUnavailable { turn_id, .. } => {
+                    (*turn_id, StopReason::InternalError)
+                }
+            };
+            if let Some((_, reply)) = self
+                .followup_terminal
+                .lock()
+                .unwrap()
+                .take_if(|(turn, _)| *turn == id)
+            {
+                let _ = reply.terminal.send(outcome);
+            }
+        }
         if let CodingRuntimeEvent::GoalChanged(progress) = &event {
             *self.latest_goal.lock().expect("goal projection poisoned") = Some(progress.clone());
         }
@@ -2275,6 +2432,7 @@ impl CodingRuntimeHandle {
                     extra_context: None,
                     from: None,
                     expected_session: None,
+                    followup_terminal: None,
                     done,
                 }
             }
@@ -2301,7 +2459,11 @@ impl CodingRuntimeHandle {
             }
             DriverCommand::Cancel => {
                 let (done, _result) = oneshot::channel();
-                CodingRuntimeControl::Cancel { generation, done }
+                CodingRuntimeControl::Cancel {
+                    generation,
+                    target: CancelTarget::Current,
+                    done,
+                }
             }
             DriverCommand::PauseGoal => {
                 let (done, _result) = oneshot::channel();
@@ -2333,6 +2495,7 @@ impl CodingRuntimeHandle {
                 CodingRuntimeControl::ReassembleProvider {
                     generation,
                     next,
+                    effort_only: false,
                     done,
                 }
             }
@@ -2434,6 +2597,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: None,
                 expected_session: Some(session),
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable);
@@ -2516,6 +2680,7 @@ impl CodingRuntimeHandle {
                 extra_context,
                 from: None,
                 expected_session: None,
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2542,6 +2707,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: Some(from),
                 expected_session: None,
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2567,6 +2733,7 @@ impl CodingRuntimeHandle {
                 extra_context: None,
                 from: Some(from),
                 expected_session: Some(expected_session),
+                followup_terminal: None,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -2690,7 +2857,31 @@ impl CodingRuntimeHandle {
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Cancel {
+                target: CancelTarget::Current,
                 generation: runtime_state_generation(state),
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// Read the exact turn eligible for a conversation stop at this generation.
+    pub async fn stoppable_turn(&self, generation: u64) -> Result<Option<u64>, RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::StoppableTurn { generation, done })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// Cancel only the turn named by a submit receipt. The owner checks both
+    /// fields before applying any cancellation side effects.
+    pub async fn cancel_turn(&self, generation: u64, turn: u64) -> Result<(), RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Cancel {
+                generation,
+                target: CancelTarget::Turn(turn),
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -3028,6 +3219,104 @@ impl CodingRuntimeHandle {
         Ok(crate::recap::generate_recap(provider, &snapshot.snapshot.messages, tasks).await)
     }
 
+    async fn bound_plugin_commands(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+    ) -> Result<BoundPluginCommands, RuntimeError> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::PluginCommands {
+                session,
+                generation: generation.0,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    pub async fn plugin_commands(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+    ) -> Result<Vec<PluginCommandListing>, RuntimeError> {
+        let (_, commands) = self.bound_plugin_commands(session, generation).await?;
+        Ok(commands
+            .into_iter()
+            .filter_map(|c| {
+                let instance = c.external_instance()?;
+                let d = c.describe();
+                Some(PluginCommandListing {
+                    metadata: c.external_metadata(),
+                    name: d.name,
+                    description: d.summary,
+                    usage: d.usage,
+                    instance,
+                })
+            })
+            .collect())
+    }
+
+    pub async fn run_plugin_command(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+        args: &str,
+    ) -> Result<String, RuntimeError> {
+        let (agent, command) = self
+            .bound_plugin_command(session, generation, name, instance)
+            .await?;
+        command
+            .run(agent, args)
+            .await
+            .map_err(RuntimeError::CommandRefused)
+    }
+
+    pub async fn run_plugin_command_with_receipt(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+        args: &str,
+        attachments: &[crate::CommandAttachment],
+    ) -> Result<atomcode_harness::commands::ExternalCommandExecution, RuntimeError> {
+        let (agent, command) = self
+            .bound_plugin_command(session, generation, name, instance)
+            .await?;
+        command
+            .run_external(agent, args, attachments)
+            .await
+            .map_err(RuntimeError::CommandRefused)
+    }
+
+    async fn bound_plugin_command(
+        &self,
+        session: String,
+        generation: RuntimeGeneration,
+        name: &str,
+        instance: &str,
+    ) -> Result<
+        (
+            Arc<atomcode_harness::agent::Agent>,
+            Arc<dyn atomcode_harness::commands::CatalogCommand>,
+        ),
+        RuntimeError,
+    > {
+        let (agent, commands) = self.bound_plugin_commands(session, generation).await?;
+        let command = commands
+            .into_iter()
+            .find(|c| {
+                c.describe().name == name && c.external_instance().as_deref() == Some(instance)
+            })
+            .ok_or_else(|| {
+                RuntimeError::CommandRefused("Plugin command changed or is unavailable".into())
+            })?;
+        Ok((agent, command))
+    }
+
     /// What the model can call right now, what the person turned off, and what
     /// the tree was configured without (`docs/tool-catalog-policy.md`).
     pub async fn tool_catalog(
@@ -3104,12 +3393,30 @@ impl CodingRuntimeHandle {
         &self,
         next: CodingAgentConfig,
     ) -> Result<RuntimeGeneration, RuntimeError> {
+        self.update_provider(next, false).await
+    }
+
+    /// Update the selected model's effort without replacing the running turn's
+    /// selection. The owner rejects stale provider identities.
+    pub async fn update_reasoning_effort(
+        &self,
+        next: CodingAgentConfig,
+    ) -> Result<RuntimeGeneration, RuntimeError> {
+        self.update_provider(next, true).await
+    }
+
+    async fn update_provider(
+        &self,
+        next: CodingAgentConfig,
+        effort_only: bool,
+    ) -> Result<RuntimeGeneration, RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::ReassembleProvider {
                 generation: runtime_state_generation(state),
                 next,
+                effort_only,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -3639,12 +3946,20 @@ impl CodingRuntimeHandle {
     }
 
     pub async fn start_goal(&self, condition: impl Into<UserInput>) -> Result<(), RuntimeError> {
-        let state = self.state.load(Ordering::Acquire);
+        self.start_goal_at_generation(self.status().generation, condition)
+            .await
+    }
+
+    pub async fn start_goal_at_generation(
+        &self,
+        generation: u64,
+        condition: impl Into<UserInput>,
+    ) -> Result<(), RuntimeError> {
         let (done, result) = oneshot::channel();
         let condition = condition.into();
         self.tx
             .send(CodingRuntimeControl::StartGoal {
-                generation: runtime_state_generation(state),
+                generation,
                 condition: condition.text,
                 images: condition.images,
                 done,
@@ -4121,6 +4436,13 @@ pub struct RuntimeExit {
     pub forced: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum CancelTarget {
+    Current,
+    Followup(uuid::Uuid),
+    Turn(u64),
+}
+
 /// The runtime owner side of [`CodingRuntimeHandle`].
 ///
 /// This type intentionally hides the Tokio receiver so ownership stays singular.
@@ -4196,6 +4518,7 @@ pub enum CodingRuntimeControl {
         /// thing `input` cannot carry: whose words these are.
         from: Option<String>,
         expected_session: Option<String>,
+        followup_terminal: Option<FollowupWaiter>,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
     },
     Respond {
@@ -4214,8 +4537,32 @@ pub enum CodingRuntimeControl {
         generation: u64,
         done: oneshot::Sender<Result<RuntimeSnapshotReceipt, RuntimeError>>,
     },
+    InjectContext {
+        generation: u64,
+        session: String,
+        member: Option<atomcode_harness::agent::AgentId>,
+        text: String,
+        stop: CancellationToken,
+        done: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ApprovedMemberTurn {
+        generation: u64,
+        session: String,
+        instance: atomcode_harness::agent::AgentId,
+        text: String,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+        done: oneshot::Sender<Result<atomcode_harness::agent::RequestedTurn, RuntimeError>>,
+    },
+    StoppableTurn {
+        generation: u64,
+        done: oneshot::Sender<Result<Option<u64>, RuntimeError>>,
+    },
     Cancel {
         generation: u64,
+        target: CancelTarget,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
     PauseGoal {
@@ -4320,6 +4667,11 @@ pub enum CodingRuntimeControl {
         tell: bool,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
+    PluginCommands {
+        session: String,
+        generation: u64,
+        done: oneshot::Sender<Result<BoundPluginCommands, RuntimeError>>,
+    },
     ToolCatalog {
         generation: u64,
         done: oneshot::Sender<Result<Vec<atomcode_harness::seams::ToolListing>, RuntimeError>>,
@@ -4348,6 +4700,7 @@ pub enum CodingRuntimeControl {
     ReassembleProvider {
         generation: u64,
         next: CodingAgentConfig,
+        effort_only: bool,
         done: oneshot::Sender<Result<RuntimeGeneration, RuntimeError>>,
     },
     DeactivateProvider {
@@ -4893,6 +5246,7 @@ fn spawn_runtime_owner_with_optional_agent(
         mpsc::unbounded_channel::<ControllerRetryOutcome>();
     let (loop_fire_tx, mut loop_fire_rx) =
         mpsc::unbounded_channel::<(u64, u64, u64, WakeupRequest)>();
+    let (quota_resume_tx, mut quota_resume_rx) = mpsc::unbounded_channel::<(u64, QuotaCheck)>();
     let (next_prompt_tx, mut next_prompt_rx) =
         mpsc::unbounded_channel::<NextPromptSuggestionOutcome>();
     let (team_event_tx, mut team_event_rx) = mpsc::unbounded_channel();
@@ -4945,6 +5299,7 @@ fn spawn_runtime_owner_with_optional_agent(
         // Keep each request kind until its correlated response is delivered.
         // `request_user_input` image answers need runtime-owned preprocessing.
         let mut pending_requests = BTreeMap::new();
+        let mut session_requests = BTreeSet::new();
         let mut goal_questions = goal_questions::GoalQuestions::default();
         let mut pending_policy_intervention: Option<PolicyIntervention> = None;
         let mut snapshot_waiters: Vec<RuntimeSnapshotWaiter> = Vec::new();
@@ -4975,6 +5330,8 @@ fn spawn_runtime_owner_with_optional_agent(
         // turn is one this owner keeps open after the agent finished it, and the
         // agent can open another under it (a message typed while `/loop` waits).
         let mut follow_up: Option<PendingFollowUp> = None;
+        let mut quota_resume: Option<QuotaResume> = None;
+        let mut quota_resume_epoch = 0u64;
         let mut follow_up_elapsed = std::time::Duration::ZERO;
         let mut follow_up_epoch = generation;
         let mut kernel_turn_open = false;
@@ -5053,6 +5410,19 @@ fn spawn_runtime_owner_with_optional_agent(
             {
                 follow_up = None;
             }
+            if quota_resume.as_ref().is_some_and(|pending| {
+                pending.generation != generation
+                    || pending.session.as_deref()
+                        != resources
+                            .as_ref()
+                            .and_then(|runtime| runtime.parts.session.as_ref())
+                            .map(|binding| binding.id.as_str())
+            }) || controls.stop_now().is_cancelled()
+                || !agent_available
+                || persistence_failure.is_some()
+            {
+                quota_resume = None;
+            }
 
             // A cancel is not here: it stops the turn, not the jobs the turn
             // started, so their completions still wake the model once it settles.
@@ -5117,6 +5487,18 @@ fn spawn_runtime_owner_with_optional_agent(
                     pending.cancel().await;
                 }
             }
+            // Replacement and stop paths can close a requester before its
+            // withdrawal event arrives. Retire its card exactly once.
+            session_requests.retain(|id| {
+                if pending_requests.contains_key(id) {
+                    return true;
+                }
+                let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved {
+                    id: *id,
+                    kind: APPROVAL_KIND.into(),
+                });
+                false
+            });
             if goal_questions.generation != generation {
                 goal_questions = goal_questions::GoalQuestions {
                     generation,
@@ -6075,6 +6457,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         receipt: mut driver_receipt,
                         from,
                         expected_session,
+                        followup_terminal,
                         done,
                     }) => {
                         tracing::debug!(phase = "runtime_submit_received", generation = request_generation, process_id = std::process::id(), "request preparation timing");
@@ -6105,6 +6488,31 @@ fn spawn_runtime_owner_with_optional_agent(
                             tracing::warn!(generation, reason = "policy_intervention_pending", "runtime submit refused");
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;
+                        }
+                        if let Some(waiter) = &followup_terminal {
+                            if waiter.terminal.is_closed() || waiter.stop.is_cancelled() || waiter.runtime_stop.is_cancelled() {
+                                let _ = done.send(Err(RuntimeError::Cancelled));
+                                continue;
+                            }
+                            if let Some(turn_id) = active_turn.filter(|_| waiter.steer && kernel_turn_open && held_turn.is_none() && terminal_reason.is_none() && pending_requests.is_empty() && persistence_failure.is_none() && !compaction_suspended) {
+                                let Some(target) = resources.as_ref().and_then(live_root_agent) else {
+                                    let _ = done.send(Err(RuntimeError::Unavailable));
+                                    continue;
+                                };
+                                let mut waiter = followup_terminal.expect("checked drive receipt");
+                                let turn = target.request_steer(input.text);
+                                if waiter.admission.take().is_some_and(|ack| ack.send(()).is_err()) {
+                                    let _ = done.send(Err(RuntimeError::Cancelled));
+                                    continue;
+                                }
+                                waiter.await_steered_turn(turn);
+                                let _ = done.send(Ok(SubmitReceipt::Steered { generation, turn_id }));
+                                continue;
+                            }
+                            if waiter.admission.is_some() || active_turn.is_some() || held_turn.is_some() || !pending_requests.is_empty() {
+                                let _ = done.send(Err(RuntimeError::Busy));
+                                continue;
+                            }
                         }
                         let prepared_command = if let Some((session, name)) = invocation {
                             let prepared = resources.as_ref().and_then(|r| r.harness_app.as_ref())
@@ -6230,6 +6638,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         // this conversation's policy for a turn the person never asked
                         // for.
                         if from.is_none() {
+                            // Whatever the person says now replaces "carry on when
+                            // the quota resets".
+                            quota_resume = None;
                             if follow_up.as_ref().is_some_and(|pending| pending.turn.is_some()) {
                                 follow_up = None;
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
@@ -6315,6 +6726,9 @@ fn spawn_runtime_owner_with_optional_agent(
                                 turn_id: next_turn_id,
                             }
                         };
+                        if let (Some(reply), SubmitReceipt::Started {turn_id, ..}) = (followup_terminal, receipt) {
+                            *runtime_event_tx.followup_terminal.lock().unwrap() = Some((turn_id, reply));
+                        }
                         // A steer acknowledgement is only owed when the kernel will fold
                         // this input into a live turn. With the turn HELD the agent has no
                         // turn to fold into, so no `Steered` will ever arrive — and an
@@ -6575,7 +6989,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let Some(tx) = controls.submit_tx.upgrade() else { let _ = done.send(Err(RuntimeError::Unavailable)); continue; };
                             let (submitted, accepted) = oneshot::channel();
                             let expected_session = resources.as_ref().and_then(|r| r.parts.session.as_ref()).map(|s| s.id.clone());
-                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, done: submitted }).is_err() {
+                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             }
@@ -6607,13 +7021,14 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let _ = done.send(Err(RuntimeError::DeliveryFailed));
                             } else {
+                                session_requests.remove(&id);
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved {
                                     id,
                                     kind,
                                 });
                                 if pending_requests.keys().all(|id| goal_questions.continued.contains_key(id)) {
                                     controls.state.store(
-                                        runtime_phase_state(generation, RuntimePhase::InTurn),
+                                        runtime_phase_state(generation, if active_turn.is_some() { RuntimePhase::InTurn } else { RuntimePhase::Ready }),
                                         Ordering::Release,
                                     );
                                 }
@@ -6893,6 +7308,36 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                             Ok(serde_json::json!({"prompt":follow_up.as_ref().map(|p|p.prompt.as_str()),"current_task":follow_up.as_ref().is_some_and(|p|p.turn.is_some()),"new_session":follow_up.as_ref().and_then(|p|p.new_session.as_ref()),"execution_id":follow_up.as_ref().and_then(|p|p.new_session.as_ref()).map(|o|o.id.as_str())}))
+                        })();
+                        let _ = done.send(result);
+                    }
+                    Some(CodingRuntimeControl::InjectContext { generation: requested,session,member,text,stop,done }) => {
+                        let result = (|| {
+                            if done.is_closed() || requested != generation || stop.is_cancelled() || controls.stop_now().is_cancelled() || cancel_pending || persistence_failure.is_some() || !agent_available {
+                                return Err(RuntimeError::Cancelled);
+                            }
+                            let app = resources.as_ref().and_then(|r| r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let agents = app.context().service::<atomcode_harness::seams::AgentsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let target = match member {
+                                Some(id) => agents.get(id).filter(|a| a.parent().is_some() && a.persist()),
+                                None => agents.list().into_iter().find(|a| a.parent().is_none() && a.session_id()==session),
+                            }.filter(|a| a.session_id()==session).ok_or(RuntimeError::Unavailable)?;
+                            target.inject(text, atomcode_harness::session::InjectionOrigin::Reminder);
+                            Ok(())
+                        })();
+                        let _ = done.send(result);
+                    }
+                    Some(CodingRuntimeControl::ApprovedMemberTurn {generation: requested,session,instance,text,steer,stop,runtime_stop,admission,done}) => {
+                        let result = (|| {
+                            if done.is_closed() || requested != generation || stop.is_cancelled() || runtime_stop.is_cancelled() || controls.stop_now().is_cancelled() || cancel_pending || persistence_failure.is_some() || pending_policy_intervention.is_some() || !native_protocol || !agent_available {
+                                return Err(RuntimeError::Cancelled);
+                            }
+                            let app = resources.as_ref().and_then(|r|r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let agents = app.context().service::<atomcode_harness::seams::AgentsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let member = agents.get(instance).filter(|m|m.session_id()==session && m.parent().is_some() && m.persist() && m.is_driven()).ok_or(RuntimeError::Unavailable)?;
+                            let turn = if steer { member.request_steer(text) } else { member.request_turn(text) };
+                            if admission.is_some_and(|ack| ack.send(()).is_err()) { return Err(RuntimeError::Cancelled); }
+                            Ok(turn)
                         })();
                         let _ = done.send(result);
                     }
@@ -7202,13 +7647,34 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let _ = done.send(Ok(()));
                     }
+                    Some(CodingRuntimeControl::StoppableTurn { generation: requested, done }) => {
+                        let turn = if requested != generation { Err(RuntimeError::Unavailable) }
+                            else if cancel_pending || !pending_requests.is_empty() { Ok(None) }
+                            else { Ok(active_turn) };
+                        let _ = done.send(turn);
+                    }
                     Some(CodingRuntimeControl::Cancel {
                         generation: request_generation,
+                        target,
                         done,
                     }) => {
+                        if let CancelTarget::Turn(turn) = target {
+                            if request_generation != generation || active_turn != Some(turn) || cancel_pending || !pending_requests.is_empty() {
+                                let _ = done.send(Err(RuntimeError::CommandRefused("turn is no longer current".into())));
+                                continue;
+                            }
+                        }
+                        if let CancelTarget::Followup(owner) = target {
+                            // Pending approval was withdrawn at the requester. Only
+                            // a turn actually started by this sidecar may be stopped.
+                            if request_generation != generation || !runtime_event_tx.followup_terminal.lock().unwrap().as_ref().is_some_and(|(turn, waiter)| Some(*turn) == active_turn && waiter.owner == owner) {
+                                let _ = done.send(Ok(()));
+                                continue;
+                            }
+                        }
                         // The jobs the turn started keep running, and so do
                         // their notifications: the stop is the turn's.
-                        if request_generation == generation { follow_up = None; }
+                        if request_generation == generation { follow_up = None; quota_resume = None; }
                         if request_generation == generation {
                             goal_questions.close(resources.as_ref(), &mut pending_requests, &runtime_event_tx);
                         }
@@ -7516,7 +7982,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             // The live agent is unchanged and no turn is in flight.
                             // Mode changes retain its generation; only the provider seam is patched.
                             let _ = runtime_event_tx.send(CodingRuntimeEvent::ProviderChanged { provider: runtime.config.provider_name.clone(), model: current_runtime_model(runtime).unwrap_or_default() });
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged { provider: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort, applicable: runtime.config.supports_reasoning_effort });
+                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged { provider: runtime.config.provider_name.clone(), effort: runtime.config.chat_options.reasoning_effort, applicable: runtime.config.supports_reasoning_effort, transition: None });
                         }
                         if before == RuntimeMode::Plan { mode_model_return = None; }
                         set_mode_flags(&runtime.parts, mode);
@@ -7684,6 +8150,18 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let _ = done.send(Ok((provider, tasks)));
+                    }
+                    Some(CodingRuntimeControl::PluginCommands { generation: expected, session, done }) => {
+                        let commands = (|| {
+                            if expected != generation { return Err(RuntimeError::Busy); }
+                            let app = resources.as_ref().and_then(|r| r.harness_app.as_ref()).ok_or(RuntimeError::Unavailable)?;
+                            let ctx = app.context();
+                            let agent = atomcode_harness::feed::Feed::find(&ctx, &session).filter(|agent| agent.parent().is_none()).ok_or(RuntimeError::Unavailable)?;
+                            let catalog = ctx.service::<atomcode_harness::seams::CommandsSvc>().ok_or(RuntimeError::Unavailable)?;
+                            let commands = catalog.external_for(&agent);
+                            Ok((agent, commands))
+                        })();
+                        let _ = done.send(commands);
                     }
                     Some(CodingRuntimeControl::ToolCatalog {
                         generation: request_generation,
@@ -7941,6 +8419,7 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::ReassembleProvider {
                         generation: request_generation,
                         mut next,
+                        effort_only,
                         done,
                     }) => {
                         if request_generation != generation || compaction_suspended {
@@ -7951,6 +8430,36 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
+                        let mut effort_transition = None;
+                        if effort_only {
+                            if agent.is_none() || !agent_available {
+                                resources = Some(runtime);
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
+                            }
+                            if next.provider_name != runtime.config.provider_name
+                                || next.model != runtime.config.model
+                            {
+                                resources = Some(runtime);
+                                let _ = done.send(Err(RuntimeError::Busy));
+                                continue;
+                            }
+                            let previous = runtime.config.chat_options.reasoning_effort;
+                            let effort = next.chat_options.reasoning_effort;
+                            if previous == effort {
+                                resources = Some(runtime);
+                                let _ = done.send(Ok(RuntimeGeneration(generation)));
+                                continue;
+                            }
+                            next = runtime.config.clone();
+                            next.chat_options.reasoning_effort = effort;
+                            if active_turn.is_some() {
+                                effort_transition = Some(ReasoningEffortTransition {
+                                    previous,
+                                    next_turn: turn_model_before_selection.is_some(),
+                                });
+                            }
+                        }
                         // The installed hooks and their host requirement stay with these parts.
                         next.require_approval_hook = runtime.config.require_approval_hook;
                         let routing = next
@@ -7998,6 +8507,40 @@ fn spawn_runtime_owner_with_optional_agent(
                                 continue;
                             }
                         };
+
+                        if effort_only {
+                            let result = async {
+                                let (Some(app), Some(slots)) =
+                                    (runtime.harness_app.as_mut(), runtime.harness_providers.as_ref())
+                                else {
+                                    return Err(RuntimeError::Unavailable);
+                                };
+                                crate::on_harness::update_provider_effort(
+                                    app, slots, candidate_provider.clone(), &next,
+                                ).await.map_err(RuntimeError::ReconfigureFailed)?;
+                                let _ = crate::parts::wire_side_providers(
+                                    &runtime.parts, &next, &candidate_provider,
+                                );
+                                if turn_model_before_selection.is_none() {
+                                    tell_reconfigured(
+                                        &runtime, &runtime.config, &next,
+                                        observed_tokens.map(|tokens| tokens as u64),
+                                        &runtime_event_tx,
+                                    );
+                                }
+                                runtime.config = next;
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::ReasoningEffortChanged {
+                                    provider: runtime.config.provider_name.clone(),
+                                    effort: runtime.config.chat_options.reasoning_effort,
+                                    applicable: runtime.config.supports_reasoning_effort,
+                                    transition: effort_transition,
+                                });
+                                Ok(RuntimeGeneration(generation))
+                            }.await;
+                            resources = Some(runtime);
+                            let _ = done.send(result);
+                            continue;
+                        }
 
                         // On the harness, a `/model` switch is a patch, not a
                         // rebuild.
@@ -8074,14 +8617,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let side_provider = candidate_provider.clone();
                                 if let Err(error) = crate::on_harness::swap_provider_for(
-                                    app,
-                                    slots.as_ref(),
-                                    candidate_provider,
-                                    &next.model,
-                                    Some(&next),
-                                )
-                                .await
-                                {
+                                    app, slots.as_ref(), candidate_provider, &next.model, Some(&next),
+                                ).await {
                                     // The tree is unchanged on a failed patch, so
                                     // the old provider is still behind the seam and
                                     // the session carries on with the model it had.
@@ -8200,6 +8737,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         provider,
                                         effort: reasoning_effort,
                                         applicable: reasoning_effort_applicable,
+                                        transition: None,
                                     },
                                 );
                                 let _ = runtime_event_tx.send(
@@ -8399,6 +8937,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         provider,
                                         effort: reasoning_effort,
                                         applicable: reasoning_effort_applicable,
+                                        transition: None,
                                     },
                                 );
                                 let _ = runtime_event_tx.send(
@@ -9993,6 +10532,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 extra_context: None,
                                 from: None,
                                 expected_session: None,
+                                followup_terminal: None,
                                 done: started,
                             });
                             // Only spawn the quota fetch when it could actually change the cap:
@@ -10146,6 +10686,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 extra_context: None,
                                 from: None,
                                 expected_session: None,
+                                followup_terminal: None,
                                 done: started,
                             });
                         }
@@ -10417,6 +10958,16 @@ fn spawn_runtime_owner_with_optional_agent(
                                     AgentEvent::Usage(meta),
                                 ));
                             }
+                            AgentEvent::RequestWithdrawn { id } => {
+                                session_requests.remove(&id);
+                                if let Some(kind) = pending_requests.remove(&id) {
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::RequestResolved { id, kind });
+                                    if pending_requests.keys().all(|id| goal_questions.continued.contains_key(id)) && controls.state.load(Ordering::Acquire) == runtime_phase_state(generation, RuntimePhase::WaitingApproval) {
+                                        let phase = if active_turn.is_some() { RuntimePhase::InTurn } else { RuntimePhase::Ready };
+                                        controls.state.store(runtime_phase_state(generation, phase), Ordering::Release);
+                                    }
+                                }
+                            }
                             AgentEvent::Request { id, kind, payload } => {
                                 if kind == REQUEST_USER_INPUT_KIND && goal.as_ref().is_some_and(|state| state.active) {
                                     // Only ordinary questions have a foreground deadline.
@@ -10459,6 +11010,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     // teardown will fail it closed; never claim success for a
                                     // response that did not reach the kernel.
                                 }
+                                if kind == APPROVAL_KIND && request_outlives_turn(&kind, &payload) { session_requests.insert(id); }
                                 pending_requests.insert(id, kind.clone());
                                 controls.state.store(
                                     runtime_phase_state(
@@ -10674,10 +11226,14 @@ fn spawn_runtime_owner_with_optional_agent(
                                     .or_else(|| cancel_pending.then_some(StopReason::Cancelled))
                                 {
                                     cancel_pending = false;
-                                    pending_requests.retain(|id, _| goal_questions.continued.contains_key(id));
+                                    pending_requests.retain(|id, _| session_requests.contains(id) || goal_questions.continued.contains_key(id));
                                     let stats = std::mem::take(&mut turn_stats);
                                     let turn_id = active_turn.unwrap_or_default();
                                     let mut completion_reason = reason;
+                                    // A goal or loop (even a paused one) owns what
+                                    // happens after this turn; a plain turn's quota
+                                    // resume is armed further down only without one.
+                                    let controlled = goal.is_some() || loop_state.is_some();
                                     if let Some(state) = goal.as_mut().filter(|state| state.active) {
                                         // Keep one bounded runtime-owned recap. It survives
                                         // replacement of the conversation and is attached once
@@ -10757,6 +11313,22 @@ fn spawn_runtime_owner_with_optional_agent(
                                             state.pause_for_recovery("quota account unavailable; automatic recovery paused; goal retained");
                                             keep_goal_registered = true;
                                             let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
+                                        } else if matches!(
+                                            reason,
+                                            StopReason::ProviderError
+                                                | StopReason::Timeout
+                                                | StopReason::InternalError
+                                                | StopReason::RateLimited
+                                        ) {
+                                            // The provider or the runtime failed, not the goal.
+                                            // Retrying blind would fail the same way, but ending
+                                            // it threw away hours of goal state over one bad
+                                            // request: the person's next message resumes it.
+                                            state.pause_for_recovery(format!(
+                                                "turn failed ({reason:?}); goal retained; send a message to continue"
+                                            ));
+                                            keep_goal_registered = true;
+                                            let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                                         } else {
                                             state.finish(
                                                 GoalTerminal::Failed,
@@ -10819,6 +11391,35 @@ fn spawn_runtime_owner_with_optional_agent(
                                         let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
                                         if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
                                         loop_state = None;
+                                    }
+                                    // A plain turn the quota window paused is continued
+                                    // when it resets. Only a host's window pause with a
+                                    // known reset and a bound account qualifies, and only
+                                    // where the driver shows a turn nobody typed.
+                                    if completion_reason == StopReason::RateLimited && !controlled && agent_available {
+                                        let wakes = resources.as_ref().is_some_and(|runtime| runtime.config.background_wakeups);
+                                        let bound = resources
+                                            .as_ref()
+                                            .and_then(|runtime| runtime.parts.rate_limit_source(&runtime.config.base_url))
+                                            .cloned()
+                                            .and_then(|source| source.account_id().filter(|id| !id.is_empty()).map(|account| (source, account)));
+                                        let reset = main_quota_reset_secs
+                                            .map(|reset| reset.max(main_retry_after_secs.unwrap_or(0)))
+                                            .filter(|reset| *reset <= QUOTA_RESUME_MAX_SECS);
+                                        if let (true, Some(reset), Some((source, account))) = (wakes, reset, bound) {
+                                            quota_resume_epoch = quota_resume_epoch.wrapping_add(1);
+                                            let delay = std::time::Duration::from_secs(reset + QUOTA_RESUME_SLACK_SECS);
+                                            quota_resume = Some(QuotaResume {
+                                                epoch: quota_resume_epoch,
+                                                generation,
+                                                session: resources.as_ref().and_then(|runtime| runtime.parts.session.as_ref()).map(|binding| binding.id.clone()),
+                                                after_turn: next_turn_id,
+                                                account: account.clone(),
+                                                rearms: 0,
+                                                cancel: arm_quota_resume(&quota_resume_tx, quota_resume_epoch, delay, source, account),
+                                            });
+                                            tracing::info!(generation, delay_secs = delay.as_secs(), "quota resume scheduled for a paused turn");
+                                        }
                                     }
                                     if follow_up.as_ref().is_some_and(|pending| pending.turn == Some(turn_id)) {
                                         let pending = follow_up.take().expect("matched follow-up");
@@ -10917,7 +11518,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                         ),
                                     );
                                     controls.state.store(
-                                        runtime_phase_state(generation, RuntimePhase::Ready),
+                                        runtime_phase_state(generation, if pending_requests.keys().any(|id| !goal_questions.continued.contains_key(id)) {RuntimePhase::WaitingApproval} else {RuntimePhase::Ready}),
                                         Ordering::Release,
                                     );
                                 }
@@ -10978,8 +11579,10 @@ fn spawn_runtime_owner_with_optional_agent(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
                                     Ordering::Release,
                                 );
+                                // This id belongs to the runtime lifecycle. A controller
+                                // may run several agent/log turns before this turn finishes.
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
-                                    AgentEvent::TurnStarted { turn: None },
+                                    AgentEvent::TurnStarted { turn: active_turn },
                                 ));
                             }
                             AgentEvent::ToolResult { result } => {
@@ -11099,6 +11702,60 @@ fn spawn_runtime_owner_with_optional_agent(
                         break;
                     },
                 },
+                fired = quota_resume_rx.recv(), if !kernel_turn_open && !cancel_pending && !controls.stop_now().is_cancelled() && pending_requests.is_empty() => {
+                    let Some((epoch, quota)) = fired else { continue };
+                    let Some(pending) = quota_resume.take_if(|pending| pending.epoch == epoch) else { continue };
+                    if pending.generation != generation
+                        || pending.after_turn != next_turn_id
+                        || active_turn.is_some()
+                        || held_turn.is_some()
+                        || goal.is_some()
+                        || loop_state.is_some()
+                        || !agent_available
+                        || persistence_failure.is_some()
+                        || pending_policy_intervention.is_some()
+                    {
+                        continue;
+                    }
+                    let windows = match quota {
+                        QuotaCheck::Windows { account, windows } if account == pending.account => windows,
+                        _ => {
+                            tracing::info!("quota resume dropped: the account changed or signed out");
+                            continue;
+                        }
+                    };
+                    let open = windows.as_ref().is_ok_and(|windows| !windows.is_empty() && windows.iter().all(|window| !window.quota_exhausted));
+                    if open {
+                        tracing::info!(generation, "quota window reset; continuing the paused turn");
+                        if !send_agent_command(&agent, AgentCommand::SendSyntheticMessage { text: QUOTA_RESUME_MESSAGE.into() }) {
+                            agent_available = false;
+                        }
+                        continue;
+                    }
+                    // Still closed, or the check itself failed: look again, a
+                    // bounded number of times, rather than continue into a refusal.
+                    let again = match &windows {
+                        Ok(windows) => windows.iter().filter(|window| window.quota_exhausted).map(|window| window.seconds_until_reset.max(0) as u64).max(),
+                        Err(_) => Some(60),
+                    }
+                    .filter(|reset| *reset <= QUOTA_RESUME_MAX_SECS && pending.rearms < QUOTA_RESUME_REARMS);
+                    let source = resources.as_ref().and_then(|runtime| runtime.parts.rate_limit_source(&runtime.config.base_url)).cloned();
+                    let (Some(reset), Some(source)) = (again, source) else {
+                        tracing::info!(rearms = pending.rearms, "quota resume dropped: the window did not reopen");
+                        continue;
+                    };
+                    quota_resume_epoch = quota_resume_epoch.wrapping_add(1);
+                    let delay = std::time::Duration::from_secs(reset + QUOTA_RESUME_SLACK_SECS);
+                    quota_resume = Some(QuotaResume {
+                        epoch: quota_resume_epoch,
+                        generation,
+                        session: pending.session.clone(),
+                        after_turn: pending.after_turn,
+                        account: pending.account.clone(),
+                        rearms: pending.rearms + 1,
+                        cancel: arm_quota_resume(&quota_resume_tx, quota_resume_epoch, delay, source, pending.account.clone()),
+                    });
+                }
                 // Not while a stop settles: the completion stays queued until
                 // the stopped turn has ended, then starts the next one.
                 completion = background_jobs.next(), if background_jobs.pending() && !kernel_turn_open && !cancel_pending && !controls.stop_now().is_cancelled() && pending_requests.is_empty() => {
@@ -11317,11 +11974,20 @@ fn reject_runtime_control_with_error(
         CodingRuntimeControl::PendingPolicyIntervention { done } => {
             let _ = done.send(None);
         }
+        CodingRuntimeControl::InjectContext { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        CodingRuntimeControl::ApprovedMemberTurn { done, .. } => {
+            let _ = done.send(Err(error));
+        }
         CodingRuntimeControl::Submit { done, .. } => {
             let _ = done.send(Err(error));
         }
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
+        CodingRuntimeControl::PluginCommands { done, .. } => {
+            let _ = done.send(Err(error));
+        }
         CodingRuntimeControl::ToolCatalog { done, .. }
         | CodingRuntimeControl::SwitchTool { done, .. } => {
             let _ = done.send(Err(error));
@@ -11365,6 +12031,9 @@ fn reject_runtime_control_with_error(
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::ModelSelection { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        CodingRuntimeControl::StoppableTurn { done, .. } => {
             let _ = done.send(Err(error));
         }
         CodingRuntimeControl::Mode { done, .. } => {
@@ -12123,6 +12792,31 @@ fn arm_goal_quota_retry(
     });
 }
 
+/// Wait out a paused turn's quota window, then report what the account says.
+/// The returned token stops the wait; [`QuotaResume`] cancels it when dropped.
+fn arm_quota_resume(
+    tx: &mpsc::UnboundedSender<(u64, QuotaCheck)>,
+    epoch: u64,
+    delay: std::time::Duration,
+    source: Arc<dyn crate::rate_limit::RateLimitWindowSource>,
+    account: String,
+) -> CancellationToken {
+    let tx = tx.clone();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {},
+            quota = async {
+                tokio::time::sleep(delay).await;
+                checked_quota(source, account).await
+            } => { let _ = tx.send((epoch, quota)); }
+        }
+    });
+    cancel
+}
+
 fn arm_goal_retry(
     tx: &mpsc::UnboundedSender<ControllerRetryOutcome>,
     generation: u64,
@@ -12495,6 +13189,7 @@ fn harness_host_state(
         compaction_checkpoint: parts.snapshot_hook(),
         summary_provider: Some(parts.side_provider_slot()),
         model: Some(config.model.clone()),
+        reasoning_effort: config.chat_options.reasoning_effort,
         // `from_config` is the one constructor that carries the parsed file along;
         // a runtime built from a hand-made config was configured by no file.
         config_file: config
@@ -12655,7 +13350,7 @@ fn tree_inputs(
     // the host brought, in its order and after everything else, so a host's
     // patch is the last word on any row — except the explicit model-only catalog
     // closure below, which no layer may reopen.
-    let mut extra = vec![crate::on_harness::config_rows(config)?];
+    let mut extra = vec![crate::on_harness::runtime_config_rows(config)?];
     if prepare.review_delegate.is_some() {
         extra.push(
             atomcode_plexus::Layer::new().insert(atomcode_plexus::Entry::named("review-handoff")),
@@ -13138,6 +13833,133 @@ fn reload_skills_live(runtime: &RuntimeResources) -> Result<usize, ()> {
 
 #[async_trait::async_trait]
 impl RuntimeCommands for CodingRuntimeHandle {
+    fn drive_admission(&self) -> Option<(u64, CancellationToken)> {
+        Some((
+            self.status().generation,
+            self.stop.lock().expect("stop poisoned").clone(),
+        ))
+    }
+
+    async fn cancel_followup(&self, generation: u64, owner: uuid::Uuid) -> Result<(), String> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Cancel {
+                generation,
+                target: CancelTarget::Followup(owner),
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        result
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())
+    }
+
+    async fn inject_context(
+        &self,
+        generation: u64,
+        session: String,
+        member: Option<atomcode_harness::agent::AgentId>,
+        text: String,
+        stop: CancellationToken,
+    ) -> Result<(), String> {
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::InjectContext {
+                generation,
+                session,
+                member,
+                text,
+                stop,
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        result
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())
+    }
+    async fn approved_member_turn(
+        &self,
+        generation: u64,
+        session: String,
+        instance: atomcode_harness::agent::AgentId,
+        text: String,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        let (done, receipt) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::ApprovedMemberTurn {
+                generation,
+                session,
+                instance,
+                text,
+                steer,
+                stop: stop.clone(),
+                runtime_stop: runtime_stop.clone(),
+                admission,
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        let turn = receipt
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())?;
+        tokio::select! {
+            biased;
+            _ = runtime_stop.cancelled() => Ok(StopReason::Cancelled),
+            result = turn.wait(stop) => result,
+        }
+    }
+
+    async fn approved_followup(
+        &self,
+        generation: u64,
+        session: String,
+        text: String,
+        owner: uuid::Uuid,
+        steer: bool,
+        stop: CancellationToken,
+        runtime_stop: CancellationToken,
+        admission: Option<oneshot::Sender<()>>,
+    ) -> Result<StopReason, String> {
+        let (terminal, finished) = oneshot::channel();
+        let (done, receipt) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Submit {
+                generation,
+                input: UserInput::from(text),
+                invocation: None,
+                receipt: None,
+                extra_context: None,
+                from: None,
+                expected_session: Some(session),
+                followup_terminal: Some(FollowupWaiter {
+                    admission,
+                    steer,
+                    owner,
+                    stop,
+                    runtime_stop,
+                    terminal,
+                }),
+                done,
+            })
+            .map_err(|_| "runtime closed")?;
+        match receipt
+            .await
+            .map_err(|_| "runtime closed")?
+            .map_err(|e| e.to_string())?
+        {
+            SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. } => {
+                finished.await.map_err(|_| "runtime replaced".to_string())
+            }
+            _ => Err("followup did not start a new turn".into()),
+        }
+    }
+
     async fn quality_for_session(&self, session: String, args: String) -> Result<String, String> {
         CodingRuntimeHandle::quality_for_session(self, Some(session), args)
             .await
@@ -19867,6 +20689,161 @@ mod tests {
         runtime.handle.shutdown().await.unwrap();
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn effort_applies_to_the_next_request_but_a_new_model_waits_for_the_next_turn() {
+        use atomcode_kernel::provider::{ChatOptions, ReasoningEffort};
+        use atomcode_kernel::stream::{ProviderError, StreamEvent};
+        use futures::{stream, StreamExt};
+
+        type Request = (String, Option<ReasoningEffort>);
+        struct Factory {
+            requests: mpsc::UnboundedSender<Request>,
+            starts: Arc<std::sync::atomic::AtomicUsize>,
+            release: [Arc<tokio::sync::Notify>; 2],
+        }
+        struct Provider {
+            model: String,
+            factory: Factory,
+        }
+        impl CodingProviderFactory for Factory {
+            fn build(
+                &self,
+                config: &CodingAgentConfig,
+                _: Option<&str>,
+            ) -> Result<Arc<dyn LlmProvider>, crate::ProviderBuildError> {
+                Ok(Arc::new(Provider {
+                    model: config.model.clone(),
+                    factory: Self {
+                        requests: self.requests.clone(),
+                        starts: self.starts.clone(),
+                        release: self.release.clone(),
+                    },
+                }))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmProvider for Provider {
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[atomcode_kernel::tool::ToolDef],
+                options: &ChatOptions,
+            ) -> Result<stream::BoxStream<'static, StreamEvent>, ProviderError> {
+                let number = self.factory.starts.fetch_add(1, Ordering::Relaxed);
+                self.factory
+                    .requests
+                    .send((self.model.clone(), options.reasoning_effort))
+                    .unwrap();
+                let release = self.factory.release.get(number).cloned();
+                Ok(Box::pin(
+                    stream::once(async move {
+                        let event = if let Some(release) = release {
+                            release.notified().await;
+                            StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                                id: format!("read-{number}"),
+                                name: "read_file".into(),
+                                arguments: format!(r#"{{"path":"note-{number}.txt"}}"#),
+                            })
+                        } else {
+                            StreamEvent::TextDelta("done".into())
+                        };
+                        stream::iter([event, StreamEvent::Done { truncated: false }])
+                    })
+                    .flatten(),
+                ))
+            }
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        for number in 0..2 {
+            std::fs::write(project.path().join(format!("note-{number}.txt")), "note").unwrap();
+        }
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let release = std::array::from_fn(|_| Arc::new(tokio::sync::Notify::new()));
+        let mut start = native_start(false);
+        start.agent.working_dir = project.path().into();
+        start.agent.chat_options.reasoning_effort = Some(ReasoningEffort::Low);
+        start.provider_factory = Arc::new(Factory {
+            requests,
+            starts: Default::default(),
+            release: release.clone(),
+        });
+        let mut next = start.agent.clone();
+        let mut runtime = CodingRuntime::start(start).await.unwrap();
+
+        runtime
+            .handle
+            .submit(UserInput::from("read two notes"))
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap(),
+            ("test".into(), Some(ReasoningEffort::Low))
+        );
+        let generation = runtime.handle.status().generation;
+        next.chat_options.reasoning_effort = None;
+        assert_eq!(
+            runtime
+                .handle
+                .update_reasoning_effort(next.clone())
+                .await
+                .unwrap(),
+            RuntimeGeneration(generation),
+        );
+        loop {
+            match runtime.events.recv().await.unwrap().event {
+                CodingRuntimeEvent::ReasoningEffortChanged {
+                    effort: None,
+                    transition: Some(change),
+                    ..
+                } => {
+                    assert_eq!(change.previous, Some(ReasoningEffort::Low));
+                    assert!(!change.next_turn);
+                    break;
+                }
+                CodingRuntimeEvent::ProviderSelectionPending { .. } => {
+                    panic!("an effort-only update must not announce a model switch");
+                }
+                _ => {}
+            }
+        }
+        release[0].notify_one();
+        assert_eq!(received.recv().await.unwrap(), ("test".into(), None));
+        assert!(runtime.handle.current_turn_model().await.unwrap().is_none());
+
+        next.model = "replacement".into();
+        next.provider_name = "replacement".into();
+        next.chat_options.reasoning_effort = Some(ReasoningEffort::High);
+        runtime
+            .handle
+            .reassemble_provider(next.clone())
+            .await
+            .unwrap();
+        next.chat_options.reasoning_effort = Some(ReasoningEffort::Medium);
+        runtime.handle.update_reasoning_effort(next).await.unwrap();
+        release[1].notify_one();
+        assert_eq!(received.recv().await.unwrap(), ("test".into(), None));
+        while !matches!(
+            runtime.events.recv().await.unwrap().event,
+            CodingRuntimeEvent::TurnFinished(_)
+        ) {}
+
+        runtime
+            .handle
+            .submit(UserInput::from("another turn"))
+            .await
+            .unwrap();
+        assert_eq!(
+            received.recv().await.unwrap(),
+            ("replacement".into(), Some(ReasoningEffort::Medium))
+        );
+        runtime.handle.shutdown().await.unwrap();
+    }
+
     /// Stopping the loop does not stop the turn the person opened under it.
     ///
     /// The hold is this owner's bookkeeping, not work: with a turn the agent
@@ -20263,6 +21240,52 @@ mod tests {
             } if snapshot.as_ref() == &kept
         ));
         assert_eq!(handle.status().phase, RuntimePhase::Ready);
+        kernel_events
+            .send(AgentEvent::TurnStarted { turn: None })
+            .unwrap();
+        while !matches!(
+            runtime_events.recv().await.expect("runtime open"),
+            CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. })
+        ) {}
+        let generation = handle.status().generation;
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), Some(2));
+        assert!(handle.stoppable_turn(generation + 1).await.is_err());
+        for (requested_generation, turn) in [(generation, 1), (generation + 1, 2)] {
+            assert!(matches!(
+                handle.cancel_turn(requested_generation, turn).await,
+                Err(RuntimeError::CommandRefused(_))
+            ));
+            assert!(kernel_commands.try_recv().is_err());
+            assert!(!handle.stop.lock().unwrap().is_cancelled());
+        }
+        kernel_events
+            .send(AgentEvent::Request {
+                id: 7,
+                kind: "test-question".into(),
+                payload: serde_json::Value::Null,
+            })
+            .unwrap();
+        while !matches!(
+            runtime_events.recv().await.expect("runtime open"),
+            CodingRuntimeEvent::Request(RuntimeRequest { id: 7, .. })
+        ) {}
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), None);
+        assert!(matches!(
+            handle.cancel_turn(generation, 2).await,
+            Err(RuntimeError::CommandRefused(_))
+        ));
+        assert!(kernel_commands.try_recv().is_err());
+        handle.respond(7, serde_json::Value::Null).await.unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Respond { id: 7, .. })
+        ));
+        assert_eq!(handle.stoppable_turn(generation).await.unwrap(), Some(2));
+        handle.cancel_turn(generation, 2).await.unwrap();
+        assert!(matches!(
+            kernel_commands.recv().await,
+            Some(AgentCommand::Cancel)
+        ));
         handle.shutdown().await.unwrap();
     }
 
@@ -22301,7 +23324,8 @@ type = "openai"
             CodingRuntimeEvent::ReasoningEffortChanged {
                 ref provider,
                 effort: None,
-                applicable: false
+                applicable: false,
+                transition: None,
             } if provider == "next-provider"
         ));
         assert_eq!(fourth.generation, 1);

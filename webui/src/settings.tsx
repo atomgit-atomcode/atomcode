@@ -23,7 +23,7 @@ const FONT_SCALE_FACTORS: Record<FontScale, number> = {
 };
 
 /** Which settings dialog to open from the sidebar settings menu. */
-export type SettingsSection = 'theme' | 'language' | 'model' | 'remote' | 'notifications';
+export type SettingsSection = 'theme' | 'language' | 'model' | 'remote' | 'notifications' | 'plugins';
 
 type TParams = Record<string, string | number>;
 
@@ -141,6 +141,10 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
       {children}
     </Ctx.Provider>
   );
+}
+
+export function useLanguage(): Lang {
+  return useContext(Ctx)?.lang ?? readLang();
 }
 
 export function useSettings(): SettingsCtx {

@@ -292,3 +292,34 @@ impl DisplayImages {
         self.text_sha256 == format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 }
+
+/// The pictures one tool call produced, kept beside the log rather than in it.
+///
+/// **Why a sidecar.** A tool may return pictures (`read_file` on an image), and
+/// the model is shown them: the bytes are model-visible, so the log has to
+/// account for them (`docs/adr/0024` §14). But base64 bytes are enormous — a
+/// screenshot is hundreds of kilobytes, and a session that looked at a few dozen
+/// pictures carried tens of megabytes of base64 in its `.events` file, in the
+/// log's memory copy, and again in every front end that kept the facts.
+///
+/// So the log keeps the fact and the *count*; the bytes live here, one bounded
+/// file per committed sequence, exactly like the user attachments above
+/// ([`DisplayImages`]). The difference is the direction of the guarantee:
+/// a user's picture is display-only (the model sees a caption), while a tool's
+/// picture IS shown to the model, so these bytes are read back when the
+/// conversation is projected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolImages {
+    /// How many pictures the tool produced. The log records this, so a reader
+    /// knows pictures existed even before it has fetched the bytes.
+    pub count: usize,
+    pub images: Vec<atomcode_kernel::message::ImageContent>,
+}
+impl ToolImages {
+    pub fn new(images: Vec<atomcode_kernel::message::ImageContent>) -> Self {
+        Self {
+            count: images.len(),
+            images,
+        }
+    }
+}

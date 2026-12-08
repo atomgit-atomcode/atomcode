@@ -581,7 +581,7 @@ fn load_roles(dirs: &[RoleDir]) -> Result<(Vec<Role>, Vec<(String, String)>), St
 /// no reason anyone could state.
 ///
 /// It is not a widening in a tree that did not ask for it: this list is
-/// resolved BY NAME against the parent's live catalog at spawn, so a tree
+/// resolved BY NAME against the parent's live catalog, so a tree
 /// without the `tool-web` row — which is off in `bundle::DEFAULTS`, and mounts
 /// nothing at all in offline mode — simply has no web tool to hand down. The
 /// child can reach exactly as far as its parent was allowed to.
@@ -1427,7 +1427,6 @@ impl TeamTool {
             .ctx()
             .service::<ToolsSvc>()
             .ok_or("the lead has no tool catalog")?;
-        let restricted = Arc::new(ToolBox::new());
         let mut tool_names = tools_for(&role);
         if let (Some(servers), Some(registry)) = (
             &role.allowed_mcp_servers,
@@ -1451,6 +1450,12 @@ impl TeamTool {
             );
         }
         let has_queries = tool_names.iter().any(|name| query::is_query_name(name));
+        let inherited_names = tool_names
+            .iter()
+            .filter(|name| !query::is_query_name(name))
+            .cloned()
+            .collect();
+        let restricted = Arc::new(ToolBox::restricted(parent_tools.clone(), inherited_names));
         for tool_name in tool_names {
             if query::is_query_name(&tool_name) {
                 let registry = lead
@@ -1475,8 +1480,6 @@ impl TeamTool {
                     catalog: Arc::downgrade(&parent_tools),
                     evidence: Arc::new(store.team_evidence(&lead_session, &name)),
                 }))?;
-            } else if let Some(tool) = parent_tools.get(&tool_name) {
-                restricted.register(tool)?;
             }
         }
         let told = Arc::new(Mutex::new(ReportReceipt::default()));

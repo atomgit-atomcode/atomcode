@@ -79,6 +79,36 @@ TUI 会显示轻提示，不会因为启动技能的普通回执被隐藏而丢�
 
 显式配置的目录不存在、目录读取失败或 skill 解析失败时，会显示路径和原因。默认兼容目录不存在是正常情况，不告警。轻量重载不重复报告未变化的失败；修复后诊断消失，之后再次发生会重新报告。同名覆盖保留在状态详情中，不当作启动错误。
 
+## 离线检查
+
+`atomcode skill check` 在启动前检查 skill 文件。它使用运行时同一个加载器。
+
+不带路径时，它检查用户目录、项目目录、`[skills].extra_dirs` 和当前项目可见的已安装插件。插件技能和命令沿用运行时的命名空间。显式配置文件读取失败、TOML 语法错误、`[skills]` 配置无效或额外目录不可读时，命令退出 1。离线检查只读取 `[skills]` 配置，不会改写配置文件。
+带路径时，它可以检查单文件、目录式 skill，或包含多个 skill 的目录。
+
+```text
+atomcode skill check
+atomcode skill check path/to/skill path/to/other
+atomcode skill check --json
+atomcode skill check --strict
+```
+
+检查项：
+
+- frontmatter 格式和结束分隔符；
+- skill 名称；
+- 同名覆盖；
+- `allowed-tools` 工具名；
+- 目录式 skill 引用的 `scripts/`、`references/`、`assets/`、`templates/` 文件。
+
+每条诊断包含文件路径，能定位到声明时同时显示行号。错误退出 1。警告不改变退出码。
+`--strict` 让警告也退出 1。`--json` 输出同一份报告。
+
+未知工具名只是警告。MCP 和插件工具是动态的，检查器不验证它们。
+正文中指向捆绑资源的 Markdown 链接和 `${CLAUDE_SKILL_DIR}` 引用指向缺失文件时会报错。代码围栏里的 Markdown 示例链接会跳过。
+反引号里的相对路径是警告，因为它可能指向另一个 skill 的资源。
+
+
 `/status` 中的指令和 skill 来源反映运行时实际加载记录。指令正文在当前上下文创建时读取，不监视磁盘。文件编辑、更名或删除后，状态详情会标出磁盘变化，当前已加载的旧指令仍保留。轻量 skill 重载不刷新指令正文；恢复会话或完整重建运行时会重新加载指令。
 
 同目录的项目指令按 `.atomcode.md`、`ATOMCODE.md`、`AGENTS.md`、`CLAUDE.md`、`claude.md` 的顺序选择首个存在文件。其余候选会提示被遮蔽。所选文件为空或不可读会单独提示，保持原有不回退语义。大小写不敏感文件系统上指向同一文件的候选不重复报告。

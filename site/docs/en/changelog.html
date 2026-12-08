@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Changelog · AtomCode Docs</title>
 <meta name="description" content="Browse AtomCode features, fixes and related issues by release.">
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="Changelog · AtomCode Docs">
+<meta property="og:description" content="Browse AtomCode features, fixes and related issues by release.">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.2.10</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -32,22 +38,22 @@
 <div class="dl">
   <!-- ==================== 侧栏 ==================== -->
   <aside class="ds" id="ds" aria-label="Menu">
-<div class="sg"><div class="sg-t">Overview</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Overview</div>
 <a class="sl" href="./index.html"><i>Ac</i><span>Docs home</span></a>
 </div>
-<div class="sg"><div class="sg-t">Start</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Start</div>
 <a class="sl" href="./getting-started.html"><i>Qs</i><span>Quickstart</span></a>
 <a class="sl" href="./login.html"><i>Lg</i><span>Login methods</span></a>
 <a class="sl" href="./configuration.html"><i>Cf</i><span>Configuration</span></a>
 </div>
-<div class="sg"><div class="sg-t">Usage</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">Usage</div>
 <a class="sl" href="./basic-usage.html"><i>Bu</i><span>Basic usage</span></a>
 <a class="sl" href="./slash-commands.html"><i>Sc</i><span>Slash commands</span></a>
 <a class="sl" href="./keybindings.html"><i>Kb</i><span>Keybindings</span></a>
 <a class="sl" href="./sessions.html"><i>Ud</i><span>Sessions & undo</span></a>
 <a class="sl" href="./interactive-questions.html"><i>Iq</i><span>Interactive questions</span></a>
 </div>
-<div class="sg"><div class="sg-t">Advanced</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">Advanced</div>
 <a class="sl" href="./tools.html"><i>Tl</i><span>Built-in tools</span></a>
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
@@ -59,10 +65,10 @@
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
 </div>
-<div class="sg"><div class="sg-t">Help</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
 </div>
-<div class="sg"><div class="sg-t">Releases</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Releases</div>
 <a class="sl on" href="./changelog.html" aria-current="page"><i>Cl</i><span>Changelog</span></a>
 </div>
   </aside>
@@ -70,17 +76,12 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Releases</span><span>/</span><b>Changelog</b><em>80 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Releases</span><span>/</span><b>Changelog</b><em>79 min read</em></div>
     <article class="prose" id="prose">
 <h1>Changelog</h1>
 <p class="lede">Browse AtomCode features, fixes and related issues by release.</p>
 <p><a href="https://atomgit.com/atomgit_atomcode/atomcode/releases">View releases and downloads ↗</a></p>
-<details class="release-jump"><summary>Browse by version</summary><ul><li><a href="#v5.2.10">v5.2.10</a></li><li><a href="#v5.2.9">v5.2.9</a></li><li><a href="#v5.2.8">v5.2.8</a></li><li><a href="#v5.2.7">v5.2.7</a></li><li><a href="#v5.2.6">v5.2.6</a></li><li><a href="#v5.2.5">v5.2.5</a></li><li><a href="#v5.2.4">v5.2.4</a></li><li><a href="#v5.2.3">v5.2.3</a></li><li><a href="#v5.2.2">v5.2.2</a></li><li><a href="#v5.1.0">v5.1.0</a></li><li><a href="#v5.0.9">v5.0.9</a></li><li><a href="#v5.0.8">v5.0.8</a></li><li><a href="#v5.0.7">v5.0.7</a></li><li><a href="#v5.0.6">v5.0.6</a></li><li><a href="#v5.0.5">v5.0.5</a></li><li><a href="#v5.0.4">v5.0.4</a></li><li><a href="#v5.0.3">v5.0.3</a></li><li><a href="#v5.0.2">v5.0.2</a></li><li><a href="#v5.0.1">v5.0.1</a></li><li><a href="#v5.0.0">v5.0.0</a></li><li><a href="#v4.26.0">v4.26.0</a></li><li><a href="#v4.25.9">v4.25.9</a></li><li><a href="#v4.25.8">v4.25.8</a></li><li><a href="#v4.25.7">v4.25.7</a></li><li><a href="#v4.25.6">v4.25.6</a></li><li><a href="#v4.25.5">v4.25.5</a></li><li><a href="#v4.25.4">v4.25.4</a></li><li><a href="#v4.25.3">v4.25.3</a></li><li><a href="#v4.25.2">v4.25.2</a></li><li><a href="#v4.25.1">v4.25.1</a></li><li><a href="#v4.25.0">v4.25.0</a></li><li><a href="#v4.24.2">v4.24.2</a></li><li><a href="#v4.24.1">v4.24.1</a></li><li><a href="#v4.24.0">v4.24.0</a></li><li><a href="#v4.23.3">v4.23.3</a></li><li><a href="#v4.23.2">v4.23.2</a></li><li><a href="#v4.23.1">v4.23.1</a></li><li><a href="#v4.23.0">v4.23.0</a></li><li><a href="#v4.22.3">v4.22.3</a></li></ul></details>
-<h2 id="v5.2.10">v5.2.10 <time datetime="2026-11-30">2026-11-30</time></h2>
-<h3>Overview</h3>
-<p>A security release; everyone should upgrade. Commands that come with a project (<code>.hooks.json</code>, and the shell snippets and tool grants of project skills and commands) no longer take effect on their own. Review and authorize them with <code>atomcode trust</code>.</p>
-<h3>Changes</h3>
-<ul><li><strong>A project&#x27;s commands need authorization</strong>: <code>.hooks.json</code> in a project is not loaded until authorized, in the TUI, <code>-p</code>, ACP and the daemon alike. An authorization is for this directory and the file&#x27;s exact content; a change or another directory needs a new one. A session says when it left hooks out. <strong>If you rely on project hooks to block or audit, authorize them after upgrading.</strong></li><li><strong>Project skills and commands too</strong>: until authorized, `<code> !</code>command<code> </code><code> stays text and </code>allowed-tools` grants nothing; they can still be read and used. Skills in your user directory and installed plugins are unaffected.</li><li><strong>New <code>atomcode trust</code></strong>: lists what a project wants to run and asks. <code>--yes</code> is for automation that has reviewed the files; <code>--revoke</code> takes it back.</li><li><strong>Skill shell snippets follow Bash deny rules</strong>: a denied command does not run, and what a command prints is only ever text.</li><li><strong>A staged upgrade can no longer downgrade</strong>: at startup only a staged version newer than the running one is applied; anything else is discarded. Before, a leftover package could replace a newer, manually installed version at the next launch.</li></ul>
+<details class="release-jump"><summary>Browse by version</summary><ul><li><a href="#v5.2.9">v5.2.9</a></li><li><a href="#v5.2.8">v5.2.8</a></li><li><a href="#v5.2.7">v5.2.7</a></li><li><a href="#v5.2.6">v5.2.6</a></li><li><a href="#v5.2.5">v5.2.5</a></li><li><a href="#v5.2.4">v5.2.4</a></li><li><a href="#v5.2.3">v5.2.3</a></li><li><a href="#v5.2.2">v5.2.2</a></li><li><a href="#v5.1.0">v5.1.0</a></li><li><a href="#v5.0.9">v5.0.9</a></li><li><a href="#v5.0.8">v5.0.8</a></li><li><a href="#v5.0.7">v5.0.7</a></li><li><a href="#v5.0.6">v5.0.6</a></li><li><a href="#v5.0.5">v5.0.5</a></li><li><a href="#v5.0.4">v5.0.4</a></li><li><a href="#v5.0.3">v5.0.3</a></li><li><a href="#v5.0.2">v5.0.2</a></li><li><a href="#v5.0.1">v5.0.1</a></li><li><a href="#v5.0.0">v5.0.0</a></li><li><a href="#v4.26.0">v4.26.0</a></li><li><a href="#v4.25.9">v4.25.9</a></li><li><a href="#v4.25.8">v4.25.8</a></li><li><a href="#v4.25.7">v4.25.7</a></li><li><a href="#v4.25.6">v4.25.6</a></li><li><a href="#v4.25.5">v4.25.5</a></li><li><a href="#v4.25.4">v4.25.4</a></li><li><a href="#v4.25.3">v4.25.3</a></li><li><a href="#v4.25.2">v4.25.2</a></li><li><a href="#v4.25.1">v4.25.1</a></li><li><a href="#v4.25.0">v4.25.0</a></li><li><a href="#v4.24.2">v4.24.2</a></li><li><a href="#v4.24.1">v4.24.1</a></li><li><a href="#v4.24.0">v4.24.0</a></li><li><a href="#v4.23.3">v4.23.3</a></li><li><a href="#v4.23.2">v4.23.2</a></li><li><a href="#v4.23.1">v4.23.1</a></li><li><a href="#v4.23.0">v4.23.0</a></li><li><a href="#v4.22.3">v4.22.3</a></li></ul></details>
 <h2 id="v5.2.9">v5.2.9 <time datetime="2026-11-26">2026-11-26</time></h2>
 <h3>Overview</h3>
 <p>This release is about teamwork, long-session stability and everyday controls. Team members can hand work over to each other under an explicit authorization instead of routing everything through the lead; members can opt into request budgets and task cost accounting. Sessions gain cross-project browsing and resume, previews and cleanup of old sessions, and a write guard — an existing file the session never touched is no longer overwritten. The review text from before a compaction can be expanded again. A long turn can be asked for a recap when it ends, and the workbench can browse and download the files in a session&#x27;s workspace.</p>

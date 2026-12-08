@@ -49,6 +49,7 @@ export function historyMessages(turn: TranscriptTurn): HistoryMessage[] {
         id: tool.id, name: tool.name, args: tool.args,
         status: tool.result === null ? 'incomplete' : tool.is_error ? 'error' : 'done',
         output: tool.result ?? undefined,
+        ...(tool.dsh_presentation === undefined ? {} : {dshPresentation: tool.dsh_presentation}),
       } });
     }
   } else {

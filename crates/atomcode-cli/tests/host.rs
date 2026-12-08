@@ -796,6 +796,95 @@ async fn resume_distinguishes_an_empty_session_from_a_missing_one() {
     );
 }
 
+/// #1851: a first turn cut off by a crash (killed process, power loss) never
+/// commits, so the index still counts no message — but the log holds the
+/// turn. The session is listed, resumes, and shows what was said.
+#[tokio::test]
+async fn a_session_whose_first_turn_was_cut_off_is_listed_and_resumed() {
+    use atomcode_capabilities::session::{SessionManager, SessionMeta};
+    use atomcode_kernel::session::{LoggedEvent, SessionEvent, SessionHeader};
+    let env = env();
+    let mut connection = connected(&env).await;
+    let source = connection.session.clone();
+    let manager = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let target = "cut-off-first-turn";
+    let lease = manager.acquire_lease(target).unwrap();
+    let mut meta = SessionMeta::new(target, env.project.path().to_string_lossy().as_ref(), 1);
+    meta.owner = atomcode_capabilities::session::manager::StorageOwner::Native;
+    manager
+        .create_event_session(&lease, &SessionHeader::new(target), &meta)
+        .unwrap();
+    let logged = |seq, event| LoggedEvent { seq, at: 0, event };
+    manager
+        .append_events(
+            &lease,
+            &[
+                logged(1, SessionEvent::TurnStart { turn: 1 }),
+                logged(
+                    2,
+                    SessionEvent::UserMessage {
+                        turn: 1,
+                        text: "remember mango".into(),
+                        images: vec![],
+                    },
+                ),
+                logged(
+                    3,
+                    SessionEvent::AssistantMessage {
+                        turn: 1,
+                        round: 1,
+                        text: "noted, reading the files".into(),
+                        reasoning: String::new(),
+                        tool_calls: vec![],
+                        reasoning_blocks: vec![],
+                        meta: None,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    drop(lease);
+    assert_eq!(manager.read_meta(target).unwrap().message_count, 0);
+
+    let Ok(HostReply::Sessions { sessions, .. }) = connection
+        .control
+        .call(HostCommand::ListSessions { working_dir: None })
+        .await
+    else {
+        panic!("a listing");
+    };
+    assert!(
+        sessions.iter().any(|s| s.id == target),
+        "{target} is listed: {sessions:#?}"
+    );
+    assert_eq!(
+        connection
+            .control
+            .call(HostCommand::Resume {
+                session: source,
+                target: target.into(),
+            })
+            .await,
+        Ok(HostReply::SessionChanged {
+            session: target.into()
+        })
+    );
+    let _ = quiet(&mut connection).await;
+    connection
+        .commands
+        .send(subscribe(&target.to_string()))
+        .unwrap();
+    let history = quiet(&mut connection).await;
+    assert_eq!(
+        user_messages(&history, &target.to_string()),
+        vec!["remember mango".to_string()],
+        "{history:#?}"
+    );
+}
+
 #[tokio::test]
 async fn an_empty_project_listing_explains_other_history_and_local_scan_issues() {
     use atomcode_capabilities::session::SessionManager;

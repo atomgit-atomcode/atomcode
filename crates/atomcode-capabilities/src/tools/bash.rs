@@ -5,9 +5,8 @@
 //! flags it (a faithful port of the production destructive-command classifier —
 //! privilege escalation, recursive force deletes, `find -delete`, `dd`, fork bombs,
 //! destructive git, remote-script-piped-to-shell, …); everything else is `Safe`.
-//! Dropped vs production: streamed stdout (no event channel in the neutral context),
-//! first-error-signature capture, telemetry, and the setsid/process-group reaping
-//! (the neutral version kills the direct child via `kill_on_drop`).
+//! Foreground output is captured for the tool result and previewed through
+//! the executing call's progress sink when a driver is listening.
 
 use super::bash_workspace_gate::scan_redirect_writes;
 use super::sensitive_path::SensitivePaths;
@@ -42,6 +41,8 @@ const _: () = assert!(
     MAX_CAPTURED_BYTES * 2 + 64 * 1024 <= crate::tools::output_artifact::MAX_ARTIFACT_BYTES
 );
 
+#[cfg(feature = "dsh")]
+pub mod batch;
 mod exit_diagnostic;
 #[cfg(any(windows, test))]
 mod windows_diagnostics;
@@ -149,7 +150,8 @@ unsafe fn detach_child_from_controlling_tty() {
 /// `detach_child_from_controlling_tty`) without widening their visibility.
 pub(crate) mod background;
 pub use background::{
-    observe_completion, BackgroundCompletion, BashKillTool, BashPollTool, BashStartTool,
+    drop_job, job_detail, list_jobs, observe_completion, BackgroundCompletion, BashKillTool,
+    BashPollTool, BashStartTool, DropOutcome, JobInfo, JobState,
 };
 
 /// `bash`, run in whichever execution world it was handed.
@@ -235,6 +237,8 @@ impl BashTool {
 struct Args {
     command: String,
     #[serde(default)]
+    dsh_batch: Option<serde_json::Value>,
+    #[serde(default)]
     timeout: Option<u64>,
     #[serde(default)]
     output_tail_lines: Option<u64>,
@@ -285,6 +289,7 @@ impl Tool for BashTool {
     fn risk(&self, args: &str) -> RiskLevel {
         // Parse the command out of args; a parse failure is conservatively Risky.
         match serde_json::from_str::<Args>(args) {
+            Ok(a) if a.dsh_batch.is_some() => RiskLevel::Risky,
             Ok(a) => {
                 if check_destructive_command(&a.command).is_some() {
                     RiskLevel::Risky
@@ -316,6 +321,7 @@ impl Tool for BashTool {
     /// SAME command still matches an existing command-scoped grant.
     fn always_grant_scope(&self, args: &str) -> String {
         match serde_json::from_str::<Args>(args) {
+            Ok(a) if a.dsh_batch.is_some() => super::credential_bash_gate::grant_scope(args),
             Ok(a) => shell_always_grant_scope(&self.sensitive, args, &a.command),
             Err(_) => args.to_string(),
         }
@@ -334,6 +340,9 @@ impl Tool for BashTool {
     /// what `bash_workspace_verdict` keys destructive `grantable:false` on — the raw
     /// substring form misses `/etc`, `.bashrc`, `*.key/.crt`, …).
     fn allow_all_group(&self, args: &str) -> Option<String> {
+        if serde_json::from_str::<Args>(args).is_ok_and(|a| a.dsh_batch.is_some()) {
+            return None;
+        }
         let sensitive = self.sensitive.references(args)
             || super::bash_workspace_gate::args_name_sensitive_destructive_target(
                 &self.sensitive,
@@ -347,10 +356,14 @@ impl Tool for BashTool {
     fn parallel_safe(&self, args: &str) -> bool {
         serde_json::from_str::<Args>(args)
             .ok()
-            .map(|a| is_read_only_bash(&a.command))
+            .map(|a| a.dsh_batch.is_none() && is_read_only_bash(&a.command))
             .unwrap_or(false)
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
+        #[cfg(feature = "dsh")]
+        if let Some(result) = batch::execute(self, args, ctx).await {
+            return result;
+        }
         let a: Args = match serde_json::from_str(args) {
             Ok(a) => a,
             Err(e) => {
@@ -360,6 +373,9 @@ impl Tool for BashTool {
                 ))
             }
         };
+        if a.dsh_batch.is_some() {
+            return err("Missing batch shell approval context");
+        }
         let output_preview = self
             .output_preview
             .as_ref()
@@ -418,10 +434,7 @@ impl Tool for BashTool {
             // The limit is on the command running, not on reading what it left
             // behind: a timeout landing in the post-exit drain would kill what the
             // command had just started and call a finished command a timeout.
-            res = process.collect_within_capped(
-                Some(dur),
-                Some(MAX_CAPTURED_BYTES),
-            ) => match res {
+            res = collect_with_live_output(process.as_ref(), dur, &ctx.progress) => match res {
                 Ok(Some(collected)) => {
                     let stdout = self.world.decode_capture(collected.stdout);
                     let stderr = self.world.decode_capture(collected.stderr);
@@ -467,6 +480,109 @@ impl Tool for BashTool {
             }
             None => result,
         }
+    }
+}
+
+async fn collect_with_live_output(
+    process: &dyn crate::world::Process,
+    limit: Duration,
+    progress: &atomcode_kernel::tool::ProgressSink,
+) -> Result<Option<crate::world::CappedCollected>, String> {
+    use crate::world::Chunk;
+
+    if !progress.is_active() {
+        return process
+            .collect_within_capped(Some(limit), Some(MAX_CAPTURED_BYTES))
+            .await;
+    }
+
+    let mut stdout = LivePipe::default();
+    let mut stderr = LivePipe::default();
+    let mut remaining = 128;
+    let mut emit = |mut text: String| {
+        if !text.is_empty() && remaining > 0 {
+            const MAX_CHUNK_BYTES: usize = 16 * 1024;
+            if text.len() > MAX_CHUNK_BYTES {
+                text.truncate(text.floor_char_boundary(MAX_CHUNK_BYTES));
+                text.push_str("\n[Live output chunk truncated]\n");
+            }
+            remaining -= 1;
+            progress.emit(text);
+            if remaining == 0 {
+                progress.emit("\n[Live output limit reached]\n");
+            }
+        }
+    };
+    let result = process
+        .collect_within_capped_observing(
+            Some(limit),
+            Some(MAX_CAPTURED_BYTES),
+            Some(&mut |chunk: &Chunk| match chunk {
+                Chunk::Stdout(bytes) => emit(stdout.push(bytes, false, false)),
+                Chunk::Stderr(bytes) => emit(stderr.push(bytes, false, true)),
+            }),
+        )
+        .await;
+    emit(stdout.push(&[], true, false));
+    emit(stderr.push(&[], true, true));
+    result
+}
+
+#[derive(Clone, Copy, Default)]
+enum LiveEscape {
+    #[default]
+    Text,
+    Esc,
+    Csi,
+    ControlString,
+    StringEsc,
+}
+
+struct LivePipe {
+    pending: Vec<u8>,
+    escape: LiveEscape,
+    line_start: bool,
+}
+
+impl Default for LivePipe {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            escape: LiveEscape::Text,
+            line_start: true,
+        }
+    }
+}
+
+impl LivePipe {
+    fn push(&mut self, bytes: &[u8], eof: bool, stderr: bool) -> String {
+        let Some(text) = decode_stream_chunk(&mut self.pending, bytes, eof) else {
+            return String::new();
+        };
+        let mut visible = String::new();
+        for ch in text.chars() {
+            use LiveEscape::*;
+            self.escape = match (self.escape, ch) {
+                (Text, '\x1b') => Esc,
+                (Text, '\u{009b}') | (Esc, '[') => Csi,
+                (Text, '\u{0090}' | '\u{0098}' | '\u{009d}' | '\u{009e}' | '\u{009f}')
+                | (Esc, 'P' | 'X' | ']' | '^' | '_') => ControlString,
+                (Esc, _) | (Csi, '\x40'..='\x7e') => Text,
+                (ControlString | StringEsc, '\x07' | '\u{009c}') | (StringEsc, '\\') => Text,
+                (ControlString | StringEsc, '\x1b') => StringEsc,
+                (StringEsc, _) => ControlString,
+                (Text, ch) if !ch.is_control() || matches!(ch, '\n' | '\t') => {
+                    if self.line_start && stderr && ch != '\n' {
+                        visible.push_str("[stderr] ");
+                    }
+                    self.line_start = ch == '\n';
+                    visible.push(ch);
+                    Text
+                }
+                (state, _) => state,
+            };
+        }
+        visible
     }
 }
 
@@ -3256,6 +3372,13 @@ pub(crate) fn sigkill_pgroup(pgid: i32) {
 #[derive(Default)]
 pub struct LocalShell;
 
+// Batch collectors drain continuously. Hold one queue slot until the consumer
+// takes its chunk, bounding stdout and stderr together before tail retention.
+type PipeChunk = (
+    crate::world::Chunk,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
 /// A live child of [`LocalShell`], plus the two things needed to kill its whole
 /// tree without borrowing it.
 ///
@@ -3267,10 +3390,11 @@ pub struct LocalShell;
 struct LocalProcess {
     /// One stream, both pipes, in arrival order. Behind a lock because the seam
     /// hands out `&self`; only one consumer drains at a time.
-    chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<crate::world::Chunk>>,
+    chunks: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<PipeChunk>>,
     /// The pipe readers. What happens to them when the handle goes depends on
     /// how the shell ended — see [`Drop`](#impl-Drop-for-LocalProcess).
     pumps: Vec<tokio::task::JoinHandle<()>>,
+    input_writer: Option<tokio::task::JoinHandle<()>>,
     /// The shell exited by itself (as opposed to never having been waited on,
     /// or being killed). Read by `Drop`, which cannot take the async lock.
     exited: std::sync::atomic::AtomicBool,
@@ -3284,6 +3408,8 @@ struct LocalProcess {
 }
 
 struct ChildState {
+    #[cfg(unix)]
+    background_leader_held: bool,
     #[cfg(not(target_os = "windows"))]
     child: Option<PgroupChild>,
     #[cfg(target_os = "windows")]
@@ -3298,7 +3424,8 @@ struct ChildState {
 /// character, and a lossy decode that yields "" must not be mistaken for EOF.
 async fn pump<R>(
     mut pipe: R,
-    tx: tokio::sync::mpsc::UnboundedSender<crate::world::Chunk>,
+    tx: tokio::sync::mpsc::UnboundedSender<PipeChunk>,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
     wrap: fn(Vec<u8>) -> crate::world::Chunk,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -3313,7 +3440,11 @@ async fn pump<R>(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if let Some(sender) = &tx {
-                    if sender.send(wrap(buf[..n].to_vec())).is_err() {
+                    let slot = match &slots {
+                        Some(slots) => slots.clone().acquire_owned().await.ok(),
+                        None => None,
+                    };
+                    if sender.send((wrap(buf[..n].to_vec()), slot)).is_err() {
                         tx = None;
                     }
                 }
@@ -3330,6 +3461,16 @@ impl crate::world::Shell for LocalShell {
         } else {
             crate::world::ShellDialect::Bash
         }
+    }
+
+    async fn spawn_batch(
+        &self,
+        command: &str,
+        options: &crate::world::SpawnOptions,
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
+        let cmd = build_command(command).map_err(crate::world::SpawnError::Unsupported)?;
+        spawn_local_batch(cmd, options, stdin).await
     }
 
     async fn spawn_program(
@@ -3440,6 +3581,36 @@ pub(crate) async fn spawn_local_command(
         cmd.env("PYTHONUTF8", "1");
         cmd.env("PYTHONIOENCODING", "utf-8");
     }
+    cmd.envs(options.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(unix)]
+    if let Some(env) = crate::askpass::current_env() {
+        apply_askpass_env(&mut cmd, env);
+    }
+    spawn_child(cmd, options, None, None).await
+}
+
+pub(crate) async fn spawn_local_batch(
+    mut cmd: tokio::process::Command,
+    options: &crate::world::SpawnOptions,
+    stdin: Option<Vec<u8>>,
+) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
+    cmd.env_clear()
+        .envs(options.env.iter().map(|(k, v)| (k, v)));
+    spawn_child(
+        cmd,
+        options,
+        stdin,
+        Some(Arc::new(tokio::sync::Semaphore::new(16))),
+    )
+    .await
+}
+
+async fn spawn_child(
+    mut cmd: tokio::process::Command,
+    options: &crate::world::SpawnOptions,
+    stdin: Option<Vec<u8>>,
+    slots: Option<Arc<tokio::sync::Semaphore>>,
+) -> Result<Arc<dyn crate::world::Process>, crate::world::SpawnError> {
     // No console-window flash per command on Windows: in headless/daemon mode (e.g.
     // the WeChat clawbot bridge) there's no console to inherit, so each cmd.exe would
     // otherwise allocate a NEW console window on the desktop. No-op off Windows.
@@ -3447,23 +3618,17 @@ pub(crate) async fn spawn_local_command(
     if let Some(cwd) = &options.cwd {
         cmd.current_dir(cwd);
     }
-    for (key, value) in &options.env {
-        cmd.env(key, value);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true); // dropping the handle SIGKILLs the child
+    cmd.stdin(if stdin.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
 
-    // Unix only: detach from the controlling tty so neither the child nor a
-    // grandchild (ssh, git hooks) can grab /dev/tty and fight the TUI, and inject
-    // the askpass env vars so password prompts use our secure modal. Full detach
-    // (setsid + TIOCNOTTY) shared with run_shell via `detach_child_from_controlling_tty`.
     #[cfg(unix)]
     {
-        if let Some(env) = crate::askpass::current_env() {
-            apply_askpass_env(&mut cmd, env);
-        }
         unsafe {
             cmd.pre_exec(|| {
                 detach_child_from_controlling_tty();
@@ -3475,25 +3640,19 @@ pub(crate) async fn spawn_local_command(
     #[cfg(windows)]
     windows_diagnostics::log_spawn(cmd.as_std());
 
-    // `mut` is consumed on Windows, where the child is not rebound below.
-    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| crate::world::SpawnError::Failed(format!("failed to spawn shell: {e}")))?;
-
-    // Reap the WHOLE shell process tree (mvn → java, pipeline sub-shells,
-    // busybox applets) on kill — not just the direct child, which is all
-    // `kill_on_drop` covers.
-    //
-    // Windows: a kill-on-close Job Object, held by the handle. An explicit
-    // `kill()` terminates the job; if that never happens (or atomcode dies)
-    // dropping the handle closes it → KILL_ON_JOB_CLOSE reaps the tree anyway.
-    //
-    // Unix: the setsid pre_exec made the shell its own pgroup leader
-    // (pgid == pid), so `killpg(pgid)` reaches the grandchildren that
-    // `kill_on_drop` (direct child only) would otherwise orphan.
-    #[cfg(target_os = "windows")]
-    let job = crate::process_utils::assign_child_to_kill_on_close_job(&child);
+    let spawn_error = |e| crate::world::SpawnError::Failed(format!("failed to spawn shell: {e}"));
+    #[cfg(windows)]
+    let (mut child, job) = if slots.is_some() {
+        let (child, job) =
+            crate::process_utils::spawn_batch_in_job(&mut cmd).map_err(spawn_error)?;
+        (child, Some(job))
+    } else {
+        let child = cmd.spawn().map_err(spawn_error)?;
+        let job = crate::process_utils::assign_child_to_kill_on_close_job(&child);
+        (child, job)
+    };
+    #[cfg(not(windows))]
+    let child = cmd.spawn().map_err(spawn_error)?;
     #[cfg(target_os = "windows")]
     let pid = child.id();
     #[cfg(not(target_os = "windows"))]
@@ -3501,12 +3660,21 @@ pub(crate) async fn spawn_local_command(
     #[cfg(not(target_os = "windows"))]
     let pgid = child.pgid();
 
+    let input_writer = stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            // A command may intentionally finish before it consumes all input.
+            // Its exit status remains authoritative; dropping the pipe sends EOF.
+            let _ = pipe.write_all(&bytes).await;
+        })
+    });
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut pumps = Vec::with_capacity(2);
     if let Some(out) = child.stdout.take() {
         pumps.push(tokio::spawn(pump(
             out,
             tx.clone(),
+            slots.clone(),
             crate::world::Chunk::Stdout,
         )));
     }
@@ -3514,6 +3682,7 @@ pub(crate) async fn spawn_local_command(
         pumps.push(tokio::spawn(pump(
             errs,
             tx.clone(),
+            slots,
             crate::world::Chunk::Stderr,
         )));
     }
@@ -3522,8 +3691,11 @@ pub(crate) async fn spawn_local_command(
     Ok(std::sync::Arc::new(LocalProcess {
         chunks: tokio::sync::Mutex::new(rx),
         pumps,
+        input_writer,
         exited: std::sync::atomic::AtomicBool::new(false),
         state: tokio::sync::Mutex::new(ChildState {
+            #[cfg(unix)]
+            background_leader_held: false,
             child: Some(child),
             exit: None,
         }),
@@ -3547,6 +3719,9 @@ impl Drop for LocalProcess {
     /// Anything else — never waited on, killed by a timeout or a cancel — had
     /// its tree taken down with it, and the readers go now, as they always did.
     fn drop(&mut self) {
+        if let Some(writer) = &self.input_writer {
+            writer.abort();
+        }
         if self.exited.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -3556,16 +3731,59 @@ impl Drop for LocalProcess {
     }
 }
 
+/// Observe the leader without reaping it, reserving its process-group
+/// identity while the background reader still owns a stop-capable handle.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+fn observe_local_exit(pgid: i32) -> std::io::Result<Option<crate::world::Exit>> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pgid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    Ok(Some(if info.si_code == libc::CLD_EXITED {
+        crate::world::Exit {
+            code: Some(status),
+            signal: None,
+        }
+    } else {
+        crate::world::Exit {
+            code: None,
+            signal: Some(status),
+        }
+    }))
+}
+
 #[async_trait]
 impl crate::world::Process for LocalProcess {
     async fn next_chunk(&self) -> Option<crate::world::Chunk> {
-        self.chunks.lock().await.recv().await
+        self.chunks
+            .lock()
+            .await
+            .recv()
+            .await
+            .map(|(bytes, _slot)| bytes)
     }
 
     async fn wait(&self) -> Result<crate::world::Exit, String> {
         let mut state = self.state.lock().await;
         if let Some(exit) = state.exit {
             return Ok(exit);
+        }
+        #[cfg(unix)]
+        {
+            state.background_leader_held = false;
         }
         let Some(child) = state.child.as_mut() else {
             return Err("the process handle was already consumed".to_string());
@@ -3597,9 +3815,63 @@ impl crate::world::Process for LocalProcess {
             signal,
         };
         state.exit = Some(exit);
+        if let Some(writer) = &self.input_writer {
+            writer.abort();
+        }
         self.exited
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(exit)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    async fn wait_for_background_exit(&self) -> Result<crate::world::Exit, String> {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let Ok(mut exits) = signal(SignalKind::child()) else {
+            return self.wait().await;
+        };
+        loop {
+            {
+                let mut state = self.state.lock().await;
+                if let Some(exit) = state.exit {
+                    return Ok(exit);
+                }
+                match observe_local_exit(self.pgid) {
+                    Ok(Some(exit)) => {
+                        if let Some(child) = state.child.as_mut() {
+                            // Cancellation can drop the reader before its final reap.
+                            child.terminated = true;
+                        }
+                        state.background_leader_held = true;
+                        return Ok(exit);
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if exits.recv().await.is_none() {
+                break;
+            }
+        }
+        self.wait().await
+    }
+
+    async fn signal_background(&self, shell_exited: bool) -> bool {
+        #[cfg(unix)]
+        {
+            let state = self.state.lock().await;
+            // Keep the wait and the signal serialized. An open output pipe
+            // alone cannot authenticate a process group after the leader is reaped.
+            let target_owned = state.background_leader_held
+                || (!shell_exited && state.child.as_ref().is_some_and(|child| !child.terminated));
+            target_owned && unsafe { libc::killpg(self.pgid, libc::SIGKILL) == 0 }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = shell_exited;
+            self.job.as_ref().is_some_and(|job| job.terminate())
+        }
     }
 
     async fn kill(&self) {
@@ -3609,6 +3881,50 @@ impl crate::world::Process for LocalProcess {
         sigkill_pgroup(self.pgid);
         #[cfg(target_os = "windows")]
         crate::process_utils::kill_windows_tree(&self.job, self.pid);
+    }
+
+    async fn cancel_batch(&self) -> Result<crate::world::Exit, String> {
+        // Once wait has reaped the leader, its numeric PID can be reused.
+        // Only signal an unreaped group or a Windows job we still own.
+        #[cfg(unix)]
+        if !self.exited.load(std::sync::atomic::Ordering::Acquire) {
+            self.kill().await;
+        }
+        #[cfg(windows)]
+        let job = if let Some(job) = &self.job {
+            job.begin_confirmed_termination()?;
+            job
+        } else {
+            if !self.exited.load(std::sync::atomic::Ordering::Acquire) {
+                self.kill().await;
+            }
+            return Err("no job handle to confirm batch cancellation".into());
+        };
+        let observe = async {
+            let exit = self.wait().await?;
+            loop {
+                #[cfg(unix)]
+                if unsafe { libc::killpg(self.pgid, 0) } == -1 {
+                    let e = std::io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::ESRCH) {
+                        return Ok(exit);
+                    }
+                    // Darwin can report EPERM while a killed member is exiting.
+                    // Only ESRCH confirms absence; bound the observation below.
+                    if e.raw_os_error() != Some(libc::EPERM) {
+                        return Err(e.to_string());
+                    }
+                }
+                #[cfg(windows)]
+                if job.termination_confirmed()? {
+                    return Ok(exit);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), observe)
+            .await
+            .map_err(|_| "could not confirm that the shell process range is empty".to_string())?
     }
 
     /// SIGTERM the group → 200ms grace → SIGKILL the group. 200ms is empirical:
@@ -3786,6 +4102,68 @@ pub async fn run_shell(
     }
 }
 
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn windows_batch_cancel_waits_for_both_observed_processes() {
+    use crate::world::{Shell, SpawnOptions};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tree.ps1"),
+        include_str!("../../../../integrations/dsh/fixtures/shell-tree.ps1"),
+    )
+    .unwrap();
+    let process = LocalShell
+        .spawn_batch(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File tree.ps1",
+            &SpawnOptions {
+                cwd: Some(dir.path().into()),
+                env: std::env::vars().collect(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Real processes advance independently of Tokio's clock. Keep their native
+    // handles open across cancellation so a reused numeric PID cannot pass.
+    let pids = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match std::fs::read_to_string(dir.path().join("shell-pids")) {
+                Ok(ids) => break ids,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    })
+    .await
+    .expect("PowerShell did not publish its process tree");
+    let handles: Vec<_> = pids
+        .split_whitespace()
+        .map(|id| unsafe {
+            let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, id.parse().unwrap());
+            assert!(!raw.is_null(), "{}", std::io::Error::last_os_error());
+            let handle = OwnedHandle::from_raw_handle(raw);
+            assert_eq!(WaitForSingleObject(handle.as_raw_handle(), 0), WAIT_TIMEOUT);
+            handle
+        })
+        .collect();
+    assert_eq!(handles.len(), 2);
+    process.cancel_batch().await.unwrap();
+    for handle in handles {
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) },
+            WAIT_OBJECT_0
+        );
+    }
+}
+
 /// The `shell` seam, exercised through this machine's world. These are the
 /// claims the handle shape exists to make; the tool-level tests above cover
 /// what the tool does with it.
@@ -3814,6 +4192,56 @@ mod seam_tests {
         assert_eq!(collected.stderr, b"err");
         assert_eq!(collected.exit.code, Some(3));
         assert!(!collected.exit.success());
+    }
+
+    #[tokio::test]
+    async fn batch_shell_sends_literal_input_closes_stdin_and_uses_its_own_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = SpawnOptions {
+            cwd: Some(directory.path().into()),
+            env: vec![("BATCH_LABEL".into(), "explicit".into())],
+        };
+        // More than a pipe buffer: waiting for the write before returning the
+        // handle would deadlock this child, which waits for the caller before reading.
+        let mut input = vec![b'z'; 512 * 1024];
+        input.extend_from_slice(b"\0\n$HOME");
+        let child = LocalShell
+            .spawn_batch(
+                r#"while [ ! -e ready ]; do /bin/sleep 0.01; done; printf '%s/%s' "$BATCH_LABEL" "${GIT_TERMINAL_PROMPT-unset}" >&2; /bin/cat"#,
+                &options,
+                Some(input.clone()),
+            )
+            .await
+            .unwrap();
+        std::fs::write(directory.path().join("ready"), b"").unwrap();
+        let receipt = child.collect().await.unwrap();
+        assert_eq!(receipt.stdout, input);
+        assert_eq!(receipt.stderr, b"explicit/unset");
+        assert_eq!(receipt.exit.code, Some(0));
+        let child = LocalShell
+            .spawn_batch("exit 7", &options, Some(vec![0; 512 * 1024]))
+            .await
+            .unwrap();
+        assert_eq!(child.collect().await.unwrap().exit.code, Some(7));
+    }
+
+    #[tokio::test]
+    async fn batch_shell_remains_cancellable_with_a_blocked_input_writer() {
+        let child = LocalShell
+            .spawn_batch(
+                "printf ready; exec /bin/sleep 30",
+                &here(),
+                Some(vec![0; 1024 * 1024]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            child.next_chunk().await,
+            Some(Chunk::Stdout(b"ready".to_vec()))
+        );
+        child.kill().await;
+        assert_eq!(child.wait().await.unwrap().signal, Some(libc::SIGKILL));
+        assert!(child.next_chunk().await.is_none());
     }
 
     /// Something the command left running holds stdout open. The command has
@@ -4119,6 +4547,22 @@ fn apply_askpass_env_sets_sudo_ssh_vars() {
 mod tests {
     use super::*;
     use atomcode_kernel::tool::ToolContext;
+
+    #[test]
+    fn live_pipe_strips_split_control_sequences_and_preserves_partial_text() {
+        let mut pipe = super::LivePipe::default();
+        assert_eq!(pipe.push(b"first \x1b]52;private", false, false), "first ");
+        assert_eq!(pipe.push(b" payload\x1b", false, false), "");
+        assert_eq!(pipe.push(b"\\\x1b[31msecond", false, false), "second");
+        assert_eq!(pipe.push(b" half\x1b[0m\n", false, false), " half\n");
+
+        let mut stderr = super::LivePipe::default();
+        assert_eq!(stderr.push(b"par", false, true), "[stderr] par");
+        assert_eq!(
+            stderr.push(b"tial\nnext\n", false, true),
+            "tial\n[stderr] next\n"
+        );
+    }
 
     #[test]
     fn capped_utf16_keeps_the_text_and_reports_the_gap() {

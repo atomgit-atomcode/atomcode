@@ -59,13 +59,45 @@ test('searchFiles URL-encodes the dir and the raw @ token, returns matches', asy
   }
 });
 
+test('a refused live stop keeps its session scope and does not retry', async () => {
+  const requests: unknown[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url), JSON.parse(String(init?.body))]);
+    return Response.json({ accepted: false });
+  };
+  try {
+    const { postLiveStop } = await import('./api.ts');
+    await assert.rejects(postLiveStop('session/A&B'), /rejected/);
+    assert.deepEqual(requests, [['/live/stop', {session_id:'session/A&B'}]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('a stop bound to a turn never falls back to the current turn', async () => {
+  const requests: Array<[string, unknown]> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    requests.push([String(url),JSON.parse(String(init?.body))]);
+    return Response.json({accepted:false});
+  };
+  try {
+    const {postLiveStop} = await import('./api.ts');
+    await assert.rejects(postLiveStop('s',{binding_id:'process:3',generation:1,turn_id:9}), /rejected/);
+    assert.deepEqual(requests,[['/live/stop-turn',{session_id:'s',binding_id:'process:3',generation:1,turn_id:9}]]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('postLiveMessage does not send approval_mode because live mode is global', async () => {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
     calls.push({ url: String(url), init });
     return new Response(
-      '{"accepted":true,"disposition":"steered","generation":3,"turn_id":7}',
+      '{"accepted":true,"disposition":"steered","generation":3,"turn_id":7,"binding_id":"process:9"}',
       { status: 200 },
     );
   }) as typeof fetch;
@@ -83,7 +115,7 @@ test('postLiveMessage does not send approval_mode because live mode is global', 
       session_id: 'session-1',
       client_input_id: 'input-1',
     });
-    assert.deepEqual(receipt, { disposition: 'steered', generation: 3, turn_id: 7 });
+    assert.deepEqual(receipt, { disposition: 'steered', generation: 3, turn_id: 7, binding_id: 'process:9' });
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -471,9 +503,41 @@ test('streamChat rejects a clean EOF without an authoritative terminal', async (
     const events: unknown[] = [];
     await assert.rejects(
       () => streamChat({ message: 'hello' }, (event) => events.push(event)),
-      /ended before an authoritative terminal/i,
+      { name: 'ApiStreamInterruptedError' },
     );
     assert.deepEqual(events, [{ type: 'text', content: 'partial' }]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('streamChat counts SSE keepalives and rejects a silently stalled response', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const originalFetch = globalThis.fetch;
+  const { streamChat } = await import('./api.ts');
+  const { readable, writable } = new TransformStream<Uint8Array>();
+  const writer = writable.getWriter();
+  let streamSignal: AbortSignal | undefined;
+  globalThis.fetch = async (_url, init) => {
+    streamSignal = init?.signal ?? undefined;
+    streamSignal?.addEventListener('abort', () => { void writer.abort(streamSignal?.reason); }, { once: true });
+    return new Response(readable);
+  };
+
+  try {
+    const events: unknown[] = [];
+    const pending = streamChat({ message: 'hello' }, event => events.push(event));
+    const failure = assert.rejects(pending, { name: 'ApiStreamInterruptedError' });
+    const encoder = new TextEncoder();
+    await writer.write(encoder.encode('data: {"type":"text","content":"partial"}\n\n'));
+    t.mock.timers.tick(30000);
+    await writer.write(encoder.encode(': ping\n\n'));
+    t.mock.timers.tick(44999);
+    assert.equal(streamSignal?.aborted, false);
+    t.mock.timers.tick(1);
+    await failure;
+    assert.deepEqual(events, [{ type: 'text', content: 'partial' }]);
+    assert.equal(readable.locked, false);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1053,6 +1117,44 @@ test('live approval answers carry the one-shot request identity', async () => {
     const { postLivePermission } = await import('./api.ts');
     assert.deepEqual(await postLivePermission('allow_persist', 'mcp__s__tool', 'call-1', 'approval-1'), { accepted: false });
     assert.deepEqual(body, { decision: 'allow_persist', tool_name: 'mcp__s__tool', call_id: 'call-1', approval_id: 'approval-1' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+/// The answers name the session they are about.
+///
+/// A pending request's id is counted per runtime, so two sessions can hold the
+/// same number — an answer without the session would go to whichever session
+/// held that number first. Losing the session silently turns that into
+/// "answered the wrong session", so the pass-through is pinned here.
+test('live answers name the session they are about', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies: unknown[] = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response('{"accepted":true,"released":true}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const { postLivePermission, postLiveUserInput, postLiveStop } = await import('./api.ts');
+    await postLivePermission('allow', 'mcp__s__tool', 'call-1', 'approval-1', 'session-a');
+    await postLiveUserInput({ request_id: 42, declined: false, selected: [], text: null }, 'session-a');
+    await postLiveStop('session-a');
+    assert.deepEqual(bodies[0], {
+      decision: 'allow',
+      tool_name: 'mcp__s__tool',
+      call_id: 'call-1',
+      approval_id: 'approval-1',
+      session_id: 'session-a',
+    });
+    assert.deepEqual(bodies[1], {
+      request_id: 42,
+      declined: false,
+      selected: [],
+      text: null,
+      session_id: 'session-a',
+    });
+    assert.deepEqual(bodies[2], { session_id: 'session-a' });
   } finally {
     globalThis.fetch = originalFetch;
   }

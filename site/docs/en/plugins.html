@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Plugin System · AtomCode Docs</title>
 <meta name="description" content="One-line install of community plugin bundles — skills, commands, and hooks — over git, Claude Code compatible.">
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="Plugin System · AtomCode Docs">
+<meta property="og:description" content="One-line install of community plugin bundles — skills, commands, and hooks — over git, Claude Code compatible.">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og-en.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="Menu" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.2.10</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>Search docs…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">Home</a>
@@ -32,22 +38,22 @@
 <div class="dl">
   <!-- ==================== 侧栏 ==================== -->
   <aside class="ds" id="ds" aria-label="Menu">
-<div class="sg"><div class="sg-t">Overview</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Overview</div>
 <a class="sl" href="./index.html"><i>Ac</i><span>Docs home</span></a>
 </div>
-<div class="sg"><div class="sg-t">Start</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Start</div>
 <a class="sl" href="./getting-started.html"><i>Qs</i><span>Quickstart</span></a>
 <a class="sl" href="./login.html"><i>Lg</i><span>Login methods</span></a>
 <a class="sl" href="./configuration.html"><i>Cf</i><span>Configuration</span></a>
 </div>
-<div class="sg"><div class="sg-t">Usage</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">Usage</div>
 <a class="sl" href="./basic-usage.html"><i>Bu</i><span>Basic usage</span></a>
 <a class="sl" href="./slash-commands.html"><i>Sc</i><span>Slash commands</span></a>
 <a class="sl" href="./keybindings.html"><i>Kb</i><span>Keybindings</span></a>
 <a class="sl" href="./sessions.html"><i>Ud</i><span>Sessions & undo</span></a>
 <a class="sl" href="./interactive-questions.html"><i>Iq</i><span>Interactive questions</span></a>
 </div>
-<div class="sg"><div class="sg-t">Advanced</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">Advanced</div>
 <a class="sl" href="./tools.html"><i>Tl</i><span>Built-in tools</span></a>
 <a class="sl" href="./subagents.html"><i>Sa</i><span>Subagents</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>Approvals</span></a>
@@ -59,10 +65,10 @@
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>Remote access</span></a>
 </div>
-<div class="sg"><div class="sg-t">Help</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">Help</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>FAQ</span></a>
 </div>
-<div class="sg"><div class="sg-t">Releases</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">Releases</div>
 <a class="sl" href="./changelog.html"><i>Cl</i><span>Changelog</span></a>
 </div>
   </aside>
@@ -75,6 +81,22 @@
 <h1 id="plugin-system">Plugin System</h1>
       <p class="lede">A plugin is a bundle of skills / commands / hooks distributed over a git repository. One <code>/plugin install</code> drops someone else's workflow into AtomCode and you can use it immediately. AtomCode's plugin protocol is compatible with Claude Code — CC-ecosystem plugin repos install and run out of the box.</p>
       <p>To install from your shell, use <code>atomcode plugin install &lt;plugin&gt;@&lt;marketplace&gt;</code> with the name published in the marketplace manifest. A bare plugin name must match exactly one entry across registered marketplaces.</p>
+
+      <h2 id="dsh-plugins">Load a DSH plugin</h2>
+      <p>In a DSH-enabled build, put Node 24 (24.9 or newer in the 24 series) and pnpm on the PATH used to launch AtomCode. Open <strong>Settings → DSH plugins</strong> in the WebUI. On a fresh installation, choose a plugin directly. AtomCode downloads and verifies the matching DSH runtime when you install the plugin. If an existing plugin reports a missing runtime, choose <strong>Install DSH runtime</strong>.</p>
+      <p>If installing the runtime returns HTTP 404, check <code>atomcode --version</code> and ask the release operator to verify that the matching version directory on the update mirror contains <code>dsh-runtime.tar.gz</code>. Install the selected plugin once the runtime download succeeds.</p>
+      <ol>
+        <li>Enter the npm package and version you want, such as <code>dsh-pet@0.4.9</code>, and choose <strong>Install</strong>. For a Git repository, use <code>git+https://host/owner/repo.git#FULL_COMMIT_SHA</code> in the same field. Replace the placeholder after the hash sign with the full 40-character hash from the repository’s commit details. If installation reports <code>Pending build approvals</code>, review the build script at that commit, enter the exact reported key in the build approval field, and choose <strong>Install</strong> again. The v0.4.9 pet repository keeps its package in the <code>dsh-pet/</code> subdirectory and builds its browser entry during packaging. In the macOS Git install check with Node 24.22.3, the plugin reported TS2322 while generating type declarations. To use the verified picker and chat, install the published <code>dsh-pet@0.4.9</code> here. For a plugin in a subdirectory, append <code>&amp;path:/packages/plugin-directory</code> after the full commit hash to select the package relative to the repository root.</li>
+        <li>Choose <strong>Trust this version</strong> to run that package’s Node code with your local user permissions. For Pet chat, also choose <strong>Allow model access</strong>. Calls use your session’s model and can incur charges.</li>
+        <li>In a saved WebUI session, enter <code>/pet</code> to select a pet. Open <strong>Pet chat</strong> in the workspace panel, or press <kbd>⌘⇧P</kbd> from the composer on macOS.</li>
+      </ol>
+      <p>In synchronized chat, if an enabled plugin registers the DSH stop-response shortcut, press <kbd>Esc</kbd> twice in the same composer or message region to stop the current reply. Changing sessions, moving focus or opening an approval clears the first press.</p>
+      <p>The same package can be selected from the command line:</p>
+      <pre><code>atomcode plugin install dsh:dsh-pet@0.4.9
+atomcode plugin trust dsh:dsh-pet
+atomcode plugin allow-dsh-model dsh-pet
+atomcode plugin list</code></pre>
+      <p>Use <strong>Revoke model access</strong> to withdraw the model grant or <strong>Revoke trust</strong> to stop loading that version. The plugin list reports missing services and unsupported browser slots.</p>
 
       <h2 id="core-concepts">Core concepts</h2>
       <ul>

@@ -19,7 +19,7 @@ use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
 use atomcode_harness::plugins::policy::AsRisky;
 use atomcode_harness::seams::{ApprovalSvc, Decision, ToolsSvc};
 use atomcode_kernel::tool::{Tool, ToolResult};
-use atomcode_plexus::{Context, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Plugin};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -43,8 +43,8 @@ struct CredentialShell {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for CredentialShell {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for CredentialShell {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         use atomcode_capabilities::tools::credential_bash_gate::{
             credential_shell_verdict, grant_scope, CredentialShellVerdict,
             CREDENTIAL_BASH_DENIAL_REASON,
@@ -53,7 +53,7 @@ impl Waterfall<ToolsExecute> for CredentialShell {
         // precisely to be stopped here, so a presumed authorization — an allow
         // rule, a hook, a gate calling the call benign — does not pass.
         if exec.authorization.by_person() {
-            return next.run(exec).await;
+            return None;
         }
         let policy = self.ctx.service::<ApprovalSvc>();
         // No `approval` row mounted is this shell's "nobody to ask": the same
@@ -65,14 +65,16 @@ impl Waterfall<ToolsExecute> for CredentialShell {
             &exec.call.arguments,
             policy.is_some(),
         );
-        let refuse = |reason: &str| ToolResult {
-            call_id: exec.call.id.clone(),
-            content: format!("Refused: {reason}"),
-            is_error: true,
-            images: vec![],
+        let refuse = |reason: &str| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: format!("Refused: {reason}"),
+                is_error: true,
+                images: vec![],
+            })
         };
         match verdict {
-            CredentialShellVerdict::NotOurs => return next.run(exec).await,
+            CredentialShellVerdict::NotOurs => return None,
             // `strict`: refused, and the turn ends here — another spelling of
             // the same command would be just as unsafe to try. The person gets
             // the recovery choice as a logged fact; the loop's stopping
@@ -111,7 +113,7 @@ impl Waterfall<ToolsExecute> for CredentialShell {
             return refuse(CREDENTIAL_BASH_DENIAL_REASON);
         };
         let Some(tool) = toolbox.get(&exec.call.name) else {
-            return next.run(exec).await;
+            return None;
         };
         let asking: Arc<dyn Tool> = Arc::new(AsRisky {
             name: format!("{} (credential access)", tool.name()),
@@ -124,7 +126,7 @@ impl Waterfall<ToolsExecute> for CredentialShell {
         match policy.decide(&exec.call, &asking).await {
             Decision::Allow => {
                 exec.authorization = Authorization::ByPerson;
-                next.run(exec).await
+                None
             }
             Decision::Deny(why) => refuse(&format!("{CREDENTIAL_BASH_DENIAL_REASON} ({why})")),
         }
@@ -200,7 +202,7 @@ impl Plugin for CredentialShellPlugin {
                 ))
             }
         };
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(CredentialShell {
                 ctx: ctx.clone(),
                 policy,
@@ -235,8 +237,8 @@ struct WriteApproval {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for WriteApproval {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for WriteApproval {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         use atomcode_capabilities::tools::write_approval::{write_verdict, WriteVerdict};
         // This row guards a boundary AND a convenience, so the short-circuit
         // cannot come before the verdict that tells them apart. A sensitive
@@ -244,7 +246,7 @@ impl Waterfall<ToolsExecute> for WriteApproval {
         // grant it, so a presumed authorization certainly may not. Everything
         // else is an ordinary prompt an allow rule is entitled to skip.
         if exec.authorization.by_person() {
-            return next.run(exec).await;
+            return None;
         }
         // The row's own setting, or the person's live switch when a host
         // provides one: either is a yes.
@@ -266,12 +268,12 @@ impl Waterfall<ToolsExecute> for WriteApproval {
         )
         .await;
         let (grantable, scope) = match verdict {
-            WriteVerdict::NotOurs => return next.run(exec).await,
+            WriteVerdict::NotOurs => return None,
             // The gate's own judgement — in-workspace, or accept-edits — not
             // anyone's answer. Say so downstream so no later gate asks.
             WriteVerdict::Allow(_) => {
                 exec.authorization = Authorization::Presumed;
-                return next.run(exec).await;
+                return None;
             }
             WriteVerdict::Ask { grantable, scope } => (grantable, scope),
         };
@@ -279,16 +281,16 @@ impl Waterfall<ToolsExecute> for WriteApproval {
         // presumed authorization is allowed to skip it. Ungrantable means the
         // sensitive half, and falls through to ask however it was marked.
         if grantable && exec.authorization.settled() {
-            return next.run(exec).await;
+            return None;
         }
         let (Some(policy), Some(toolbox)) = (
             self.ctx.service::<ApprovalSvc>(),
             self.ctx.service::<ToolsSvc>(),
         ) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(tool) = toolbox.get(&exec.call.name) else {
-            return next.run(exec).await;
+            return None;
         };
         let asking: Arc<dyn Tool> = Arc::new(AsRisky {
             name: if grantable {
@@ -305,14 +307,14 @@ impl Waterfall<ToolsExecute> for WriteApproval {
                 // The person said yes: say so downstream, or the ordinary
                 // approval behind this row asks the same question again.
                 exec.authorization = Authorization::ByPerson;
-                next.run(exec).await
+                None
             }
-            Decision::Deny(why) => ToolResult {
+            Decision::Deny(why) => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!("Refused: {why}"),
                 is_error: true,
                 images: vec![],
-            },
+            }),
         }
     }
 }
@@ -349,7 +351,7 @@ impl Plugin for WriteApprovalPlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         let working_dir = std::path::PathBuf::from(row.working_dir.as_deref().unwrap_or("."));
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(WriteApproval {
                 ctx: ctx.clone(),
                 working_dir,
@@ -389,8 +391,8 @@ struct BashWorkspace {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for BashWorkspace {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for BashWorkspace {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         use atomcode_capabilities::tools::bash_workspace_gate::{
             bash_workspace_verdict, BashWorkspaceVerdict,
         };
@@ -399,16 +401,16 @@ impl Waterfall<ToolsExecute> for BashWorkspace {
         // commands this would otherwise catch are a boundary, and they are
         // caught above by `sensitive-paths` and `tool-credential-shell`.
         if exec.authorization.settled() {
-            return next.run(exec).await;
+            return None;
         }
         let (Some(policy), Some(toolbox)) = (
             self.ctx.service::<ApprovalSvc>(),
             self.ctx.service::<ToolsSvc>(),
         ) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(tool) = toolbox.get(&exec.call.name) else {
-            return next.run(exec).await;
+            return None;
         };
         let verdict = bash_workspace_verdict(
             &self.sensitive,
@@ -421,7 +423,7 @@ impl Waterfall<ToolsExecute> for BashWorkspace {
         let (grantable, scope) = match verdict {
             // In-workspace is a DEFER, not an allow: a recursive `rm` is still risky
             // and must reach the ordinary approval behind us.
-            BashWorkspaceVerdict::Defer => return next.run(exec).await,
+            BashWorkspaceVerdict::Defer => return None,
             BashWorkspaceVerdict::Ask { grantable, scope } => (grantable, scope),
         };
         let asking: Arc<dyn Tool> = Arc::new(AsRisky {
@@ -437,14 +439,14 @@ impl Waterfall<ToolsExecute> for BashWorkspace {
         match policy.decide(&exec.call, &asking).await {
             Decision::Allow => {
                 exec.authorization = Authorization::ByPerson;
-                next.run(exec).await
+                None
             }
-            Decision::Deny(why) => ToolResult {
+            Decision::Deny(why) => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!("Refused: a destructive command was not approved ({why})"),
                 is_error: true,
                 images: vec![],
-            },
+            }),
         }
     }
 }
@@ -478,7 +480,7 @@ impl Plugin for BashWorkspacePlugin {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
         let working_dir = std::path::PathBuf::from(row.working_dir.as_deref().unwrap_or("."));
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(BashWorkspace {
                 ctx: ctx.clone(),
                 working_dir,

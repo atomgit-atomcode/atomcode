@@ -23,6 +23,7 @@
 //! background reminder would keep an idle agent billing forever. It waits in
 //! the inbox until a real message carries it in.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -532,12 +533,71 @@ pub struct StoodDown {
 pub enum BetweenTurns {
     /// A turn is open (or stopping): the facts would land inside it.
     TurnOpen,
+    /// A synchronous listener tried to edit inside an existing idle edit.
+    Publishing,
 }
 
 /// The single door into an agent.
 #[derive(Default)]
 pub struct Inbox {
     queue: Mutex<VecDeque<InboxItem>>,
+    requested: Mutex<VecDeque<QueuedTurn>>,
+}
+
+/// A scoped input and the completion receipt for the turn that claims it.
+struct QueuedTurn {
+    steer: bool,
+    text: String,
+    running: Arc<Mutex<Option<CancellationToken>>>,
+    terminal: tokio::sync::oneshot::Sender<atomcode_kernel::event::StopReason>,
+}
+
+/// A receipt for exactly one locally requested turn. Dropping it withdraws
+/// the queued input or cancels only the token minted for its claimed turn.
+pub struct RequestedTurn {
+    agent: std::sync::Weak<Agent>,
+    running: Arc<Mutex<Option<CancellationToken>>>,
+    terminal: tokio::sync::oneshot::Receiver<atomcode_kernel::event::StopReason>,
+}
+
+impl RequestedTurn {
+    fn cancel(&self) {
+        if let Some(agent) = self.agent.upgrade() {
+            let mut queue = agent.inbox.requested.lock().unwrap();
+            if let Some(i) = queue
+                .iter()
+                .position(|item| Arc::ptr_eq(&item.running, &self.running))
+            {
+                let item = queue.remove(i).expect("queued turn");
+                let _ = item
+                    .terminal
+                    .send(atomcode_kernel::event::StopReason::Cancelled);
+                return;
+            }
+        }
+        if let Some(token) = self.running.lock().unwrap().take() {
+            token.cancel();
+        }
+    }
+
+    pub async fn wait(
+        mut self,
+        stop: CancellationToken,
+    ) -> Result<atomcode_kernel::event::StopReason, String> {
+        let result = tokio::select! {
+            biased;
+            result = &mut self.terminal => result,
+            _ = stop.cancelled() => { self.cancel(); (&mut self.terminal).await }
+        };
+        self.running.lock().unwrap().take();
+        result.map_err(|_| "member turn ended without a receipt".into())
+    }
+}
+
+impl Drop for RequestedTurn {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 impl Inbox {
@@ -609,6 +669,25 @@ impl Inbox {
             });
     }
 
+    pub(crate) fn claim_requested(
+        &self,
+        claimed: &mut Claimed,
+        continuing: bool,
+        turn: CancellationToken,
+    ) -> Option<tokio::sync::oneshot::Sender<atomcode_kernel::event::StopReason>> {
+        let mut queue = self.requested.lock().unwrap();
+        let at = queue.iter().position(|item| !continuing || item.steer)?;
+        let item = queue.remove(at)?;
+        // An input folded into another turn cannot take ownership of its token.
+        if !continuing {
+            *item.running.lock().unwrap() = Some(turn);
+        }
+        drop(queue);
+        claimed.message = Some(item.text);
+        claimed.injections.extend(self.claim_injections());
+        Some(item.terminal)
+    }
+
     /// Take one message and every injection queued ahead of or alongside it.
     ///
     /// Injections with no message behind them stay put: they are context, and
@@ -616,8 +695,13 @@ impl Inbox {
     /// second one becomes the next step rather than being merged into this one —
     /// the model should see them in the order they were sent.
     pub fn claim(&self) -> Claimed {
+        self.claim_for_step(false)
+    }
+
+    /// A continuing model step can claim context even without a new message.
+    pub(crate) fn claim_for_step(&self, continuing: bool) -> Claimed {
         let mut queue = self.queue.lock().expect("inbox poisoned");
-        if !queue.iter().any(|i| matches!(i, InboxItem::Message { .. })) {
+        if !continuing && !queue.iter().any(|i| matches!(i, InboxItem::Message { .. })) {
             return Claimed::default();
         }
         let mut claimed = Claimed::default();
@@ -668,8 +752,20 @@ impl Inbox {
     /// For a person's stop ([`Agent::stand_down`]): a message still waiting here
     /// would open the next turn the moment the stopped one ends.
     pub fn withdraw_messages(&self) -> Vec<InboxItem> {
-        let mut queue = self.queue.lock().expect("inbox poisoned");
         let mut taken = Vec::new();
+        for item in self.requested.lock().unwrap().drain(..) {
+            let _ = item
+                .terminal
+                .send(atomcode_kernel::event::StopReason::Cancelled);
+            taken.push(InboxItem::Message {
+                text: item.text,
+                origin: MessageOrigin::User,
+                images: vec![],
+                receipt: None,
+                context: None,
+            });
+        }
+        let mut queue = self.queue.lock().expect("inbox poisoned");
         queue.retain(|item| {
             if matches!(item, InboxItem::Message { .. }) {
                 taken.push(item.clone());
@@ -684,6 +780,9 @@ impl Inbox {
     /// Is there a message waiting — something that should wake or extend a turn?
     /// Whether a message from `origin` is waiting.
     pub fn waiting_from(&self, origin: MessageOrigin) -> bool {
+        if origin == MessageOrigin::User && !self.requested.lock().unwrap().is_empty() {
+            return true;
+        }
         self.queue
             .lock()
             .expect("inbox poisoned")
@@ -702,6 +801,13 @@ impl Inbox {
     }
 
     pub fn has_waking_input(&self) -> bool {
+        self.has_steering_input() || !self.requested.lock().unwrap().is_empty()
+    }
+
+    pub(crate) fn has_steering_input(&self) -> bool {
+        if self.requested.lock().unwrap().iter().any(|item| item.steer) {
+            return true;
+        }
         self.queue
             .lock()
             .expect("inbox poisoned")
@@ -710,7 +816,8 @@ impl Inbox {
     }
 
     pub fn len(&self) -> usize {
-        self.queue.lock().expect("inbox poisoned").len()
+        let ordinary = self.queue.lock().expect("inbox poisoned").len();
+        ordinary + self.requested.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -734,15 +841,16 @@ pub struct Agent {
     cwd: Option<PathBuf>,
     parent: Option<String>,
     seed_len: usize,
+    resumed: bool,
     persist: bool,
     /// What was mounted for this agent alone, torn down when it is removed.
     world: Mutex<Vec<Disposable>>,
     creation_error: Mutex<Option<String>>,
     status: RwLock<AgentStatus>,
-    /// Held across a status move and its announcement, so moves are announced
-    /// in the order they happened. Separate from `status` so a listener may
-    /// still read it.
-    moving: Mutex<()>,
+    /// Serializes status moves with between-turn edits. The flag detects a
+    /// listener reentering an edit on this thread while it is being published.
+    moving: parking_lot::ReentrantMutex<Cell<bool>>,
+    status_outbox: Mutex<StatusOutbox>,
     /// The token the *current* turn runs under.
     ///
     /// Per turn, not per agent. A token that outlives the turn it stopped makes
@@ -764,6 +872,20 @@ pub struct Agent {
     /// drives the agent lets go of it.
     commands:
         Mutex<Option<tokio::sync::mpsc::WeakUnboundedSender<atomcode_kernel::event::AgentCommand>>>,
+}
+
+#[derive(Default)]
+struct StatusOutbox {
+    pending: VecDeque<AgentChange>,
+    draining: bool,
+}
+
+struct PublishingEdit<'a>(&'a Cell<bool>);
+
+impl Drop for PublishingEdit<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
 }
 
 impl Agent {
@@ -864,8 +986,15 @@ impl Agent {
     pub fn note(&self, text: impl Into<String>, origin: InjectionOrigin) {
         let text = text.into();
         {
-            let _moving = self.moving.lock().expect("agent status poisoned");
+            let moving = self.moving.lock();
             if self.status() == AgentStatus::Idle {
+                if moving.replace(true) {
+                    // A listener is already publishing an idle edit for this
+                    // agent. Let the next turn claim this note as an injection.
+                    self.inbox.inject(text, origin);
+                    return;
+                }
+                let _publishing = PublishingEdit(&moving);
                 crate::session::commit(
                     &self.ctx,
                     &self.session,
@@ -891,25 +1020,57 @@ impl Agent {
         *self.status.read().expect("agent status poisoned")
     }
 
-    pub(crate) fn set_status(&self, status: AgentStatus) {
-        self.move_status(|_| Some(status));
+    /// Move the status if `to` says where, and announce a real move.
+    fn move_status(
+        &self,
+        to: impl FnOnce(AgentStatus) -> Option<AgentStatus>,
+        on_move: impl FnOnce(),
+    ) -> bool {
+        // Keep other threads from opening a turn before this move is published.
+        // A listener on this thread can queue another move behind the current one.
+        let moving = self.moving.lock();
+        let current = self.status();
+        let Some(next) = to(current).filter(|next| *next != current) else {
+            return false;
+        };
+        assert!(
+            !moving.get(),
+            "a session commit listener cannot open or close a turn during an idle edit"
+        );
+        on_move();
+        *self.status.write().expect("agent status poisoned") = next;
+        let start_drain = {
+            let mut outbox = self.status_outbox.lock().expect("status outbox poisoned");
+            outbox.pending.push_back(self.change());
+            !std::mem::replace(&mut outbox.draining, true)
+        };
+        if start_drain {
+            self.drain_status();
+        }
+        true
     }
 
-    /// Move the status if `to` says where, and announce a real move.
-    fn move_status(&self, to: impl FnOnce(AgentStatus) -> Option<AgentStatus>) {
-        let _moving = self.moving.lock().expect("agent status poisoned");
-        let moved = {
-            let mut status = self.status.write().expect("agent status poisoned");
-            match to(*status) {
-                Some(next) if next != *status => {
-                    *status = next;
-                    true
-                }
-                _ => false,
+    fn drain_status(&self) {
+        loop {
+            let change = {
+                let mut outbox = self.status_outbox.lock().expect("status outbox poisoned");
+                let Some(change) = outbox.pending.pop_front() else {
+                    outbox.draining = false;
+                    return;
+                };
+                change
+            };
+            // Restore the drainer slot if a listener unwinds. Other status
+            // transitions can still publish once the panic has been handled.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.ctx.emit::<AgentStatusChanged>(&change);
+            })) {
+                let mut outbox = self.status_outbox.lock().expect("status outbox poisoned");
+                outbox.pending.clear();
+                outbox.draining = false;
+                drop(outbox);
+                std::panic::resume_unwind(panic);
             }
-        };
-        if moved {
-            self.ctx.emit::<AgentStatusChanged>(&self.change());
         }
     }
 
@@ -973,6 +1134,33 @@ impl Agent {
         sender.is_some_and(|sender| sender.send(command).is_ok())
     }
 
+    /// Queue a separate turn and follow its terminal through this agent’s existing pump.
+    pub fn request_turn(self: &Arc<Self>, text: String) -> RequestedTurn {
+        self.queue_requested(text, false)
+    }
+
+    /// Give the nearest model step an input. When idle it opens its own turn.
+    pub fn request_steer(self: &Arc<Self>, text: String) -> RequestedTurn {
+        self.queue_requested(text, true)
+    }
+
+    fn queue_requested(self: &Arc<Self>, text: String, steer: bool) -> RequestedTurn {
+        let (terminal, receipt) = tokio::sync::oneshot::channel();
+        let running = Arc::new(Mutex::new(None));
+        self.inbox.requested.lock().unwrap().push_back(QueuedTurn {
+            steer,
+            text,
+            running: running.clone(),
+            terminal,
+        });
+        self.woke();
+        RequestedTurn {
+            agent: Arc::downgrade(self),
+            running,
+            terminal: receipt,
+        }
+    }
+
     /// Whether a pump drives this agent.
     pub fn is_driven(&self) -> bool {
         self.commands
@@ -1002,28 +1190,33 @@ impl Agent {
     /// means. It does not queue: a cancel that arrives before a turn opens is
     /// not held against that turn.
     pub fn cancel(&self) {
-        // Idle edits hold `moving` while synchronous persistence listeners run.
-        // A failed listener may request cancellation; idle has no turn to stop,
-        // and reacquiring that same lock would deadlock the edit and its owner.
+        self.stop_turn(false);
+    }
+
+    fn stop_turn(&self, person: bool) {
+        // A synchronous persistence listener can cancel while holding the log's
+        // publication lock. An idle agent has nothing to stop, and an idle edit
+        // may be holding `moving` while waiting to publish to that same log.
         if self.status() == AgentStatus::Idle {
             return;
         }
-        // Only a turn can be stopping. An idle agent marked stopping stayed so
-        // until its next turn opened, and a front end showed it stopping all
-        // that while.
-        self.move_status(|now| (now == AgentStatus::Working).then_some(AgentStatus::Stopping));
-        self.cancel.read().expect("cancel token poisoned").cancel();
+        self.move_status(
+            |now| (now == AgentStatus::Working).then_some(AgentStatus::Stopping),
+            || {
+                if person {
+                    self.interrupted.store(true, Ordering::SeqCst);
+                }
+                let token = self.cancel_token();
+                token.cancel();
+            },
+        );
     }
 
     /// Cancel on a person's behalf: the turn stops, and the history is told so.
     /// [`Agent::cancel`] is the harness stopping a turn for its own reasons
     /// (reconfiguring, shutting down), which abandons nothing.
     pub fn interrupt(&self) {
-        if self.status() == AgentStatus::Working {
-            self.interrupted
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        self.cancel();
+        self.stop_turn(true);
     }
 
     /// [`interrupt`](Self::interrupt), from a driver that knows it has started
@@ -1118,11 +1311,16 @@ impl Agent {
     /// Every loop implementation calls this, because "which token is this turn
     /// running under" is the agent's fact, not the driver's.
     pub fn begin_turn(&self) -> CancellationToken {
-        self.interrupted
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let fresh = CancellationToken::new();
-        *self.cancel.write().expect("cancel token poisoned") = fresh.clone();
-        self.set_status(AgentStatus::Working);
+        if !self.move_status(
+            |_| Some(AgentStatus::Working),
+            || {
+                self.interrupted.store(false, Ordering::SeqCst);
+                *self.cancel.write().expect("cancel token poisoned") = fresh.clone();
+            },
+        ) {
+            return self.cancel_token();
+        }
         // Stopped before it opened: it opens stopped, and the person's stop is
         // recorded as theirs.
         if self
@@ -1141,8 +1339,10 @@ impl Agent {
     /// `cancelled()` answer a question about a turn that has already ended, and
     /// every observer between turns would read the agent as stopping.
     pub fn end_turn(&self) {
-        *self.cancel.write().expect("cancel token poisoned") = CancellationToken::new();
-        self.set_status(AgentStatus::Idle);
+        self.move_status(
+            |_| Some(AgentStatus::Idle),
+            || *self.cancel.write().expect("cancel token poisoned") = CancellationToken::new(),
+        );
     }
 
     /// Commit `events` to this agent's log between turns, or not at all.
@@ -1162,10 +1362,14 @@ impl Agent {
         &self,
         facts: impl FnOnce(&SessionLog) -> Vec<SessionEvent>,
     ) -> Result<(), BetweenTurns> {
-        let _moving = self.moving.lock().expect("agent status poisoned");
+        let moving = self.moving.lock();
         if self.status() != AgentStatus::Idle {
             return Err(BetweenTurns::TurnOpen);
         }
+        if moving.replace(true) {
+            return Err(BetweenTurns::Publishing);
+        }
+        let _publishing = PublishingEdit(&moving);
         for event in facts(&self.session) {
             crate::session::commit(&self.ctx, &self.session, event);
         }
@@ -1189,6 +1393,9 @@ impl Agent {
     /// How many of the log's events were inherited (fork) or restored (resume).
     pub fn seed_len(&self) -> usize {
         self.seed_len
+    }
+    pub fn was_resumed(&self) -> bool {
+        self.resumed
     }
     pub fn persist(&self) -> bool {
         self.persist
@@ -1307,11 +1514,13 @@ impl Agents {
             cwd: req.cwd,
             parent: req.parent,
             seed_len,
+            resumed: req.resume,
             persist: req.persist,
             world: Mutex::new(world),
             creation_error: Mutex::new(None),
             status: RwLock::new(AgentStatus::Idle),
-            moving: Mutex::new(()),
+            moving: Default::default(),
+            status_outbox: Mutex::default(),
             cancel: RwLock::new(CancellationToken::new()),
             interrupted: std::sync::atomic::AtomicBool::new(false),
             cancel_ahead: std::sync::atomic::AtomicBool::new(false),
@@ -1365,11 +1574,15 @@ impl Agents {
     /// by whoever owns the fibers mounted into it.
     /// Forget an agent and tear down what was mounted for it alone.
     pub fn remove(&self, id: AgentId) -> Option<Arc<Agent>> {
-        let removed = self
-            .agents
-            .write()
-            .expect("agent registry poisoned")
-            .remove(&id);
+        // A publisher that checked this incarnation while holding its log can
+        // finish notifying persistence before the session ID is reused.
+        let agent = self.get(id)?;
+        let removed = agent.session.with_publication(|| {
+            self.agents
+                .write()
+                .expect("agent registry poisoned")
+                .remove(&id)
+        });
         if let Some(agent) = &removed {
             let world: Vec<Disposable> =
                 std::mem::take(&mut *agent.world.lock().expect("agent world poisoned"));

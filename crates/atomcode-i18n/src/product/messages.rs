@@ -2175,6 +2175,7 @@ pub enum Msg<'a> {
     CliHelpDir,
     CliHelpPrompt,
     CliHelpPromptFile,
+    CliHelpImage,
     CliHelpVerbose,
     CliHelpDev,
     CliHelpNoTelemetry,
@@ -2354,6 +2355,7 @@ pub enum Msg<'a> {
     AppliesAgentReassemble,
     AppliesCapabilityReprepare,
     AppliesNextStartup,
+    AppliesNextWebuiStart,
     NoSuchSettingCli {
         id: &'a str,
     },

@@ -1,9 +1,8 @@
 // crates/atomcode-core/src/coding_plan/sync_marker.rs
 //
-// Persist the last time `/codingplan` successfully wrote provider entries
-// to `config.toml`. The monitor (tuix side) reads this to decide whether
-// to surface a "list has changed, re-run /codingplan" hint when server
-// state drifts from local config > 24h later.
+// Persist the last time the CodingPlan model list was successfully written
+// to `config.toml` (by `/login` or a background refresh). The TUI's
+// background refresh reads it to decide whether the list is due again.
 //
 // The file lives next to `config.toml`, in the user tree the caller hands in,
 // and carries a single ISO-8601 timestamp. Any I/O failure —
@@ -42,11 +41,23 @@ pub fn read_last_sync(user_dir: &Path) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(std::time::Duration::from_secs(marker.last_sync_unix_secs))
 }
 
+/// Whether the model list is due a background refresh: never synced, synced
+/// at least `interval` before `now`, or stamped in the future (a clock that
+/// was moved back must not hold refreshes off until it catches up).
+pub fn refresh_due(user_dir: &Path, interval: std::time::Duration, now: SystemTime) -> bool {
+    match read_last_sync(user_dir) {
+        None => true,
+        Some(last) => now
+            .duration_since(last)
+            .map_or(true, |elapsed| elapsed >= interval),
+    }
+}
+
 /// Write the current wall-clock as the last-sync timestamp. Creates the
 /// parent directory if missing. On any I/O failure returns an error so
 /// the caller (the `/codingplan` persist path) can log it — but callers
 /// should NOT treat a failed marker write as fatal: the provider config
-/// already landed on disk in that case, only the monitor hint is lost.
+/// already landed on disk in that case, only the refresh schedule is off.
 pub fn write_last_sync_now(user_dir: &Path) -> std::io::Result<()> {
     let path = marker_path(user_dir);
     if let Some(parent) = path.parent() {
@@ -108,6 +119,20 @@ mod tests {
         let home = ScopedHome::new();
         // No write — file doesn't exist.
         assert!(read_last_sync(home.path()).is_none());
+    }
+
+    #[test]
+    fn refresh_is_due_when_never_synced_or_stale_but_not_when_fresh() {
+        let home = ScopedHome::new();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        assert!(refresh_due(home.path(), day, SystemTime::now()));
+
+        write_last_sync_now(home.path()).expect("write");
+        let now = SystemTime::now();
+        assert!(!refresh_due(home.path(), day, now));
+        assert!(refresh_due(home.path(), day, now + day));
+        // A stamp ahead of the clock counts as stale, not as fresh forever.
+        assert!(refresh_due(home.path(), day, now - day));
     }
 
     #[test]

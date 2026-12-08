@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 
 const root = resolve(import.meta.dirname, '../dist');
 const id = 'recap-fixture';
@@ -63,7 +63,7 @@ const server = createServer(async (req, res) => {
   if (path === '/chat/active' || path === '/projects' || path === '/skills' || path.startsWith('/workbench/')) return json([]);
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    assert.ok(file.startsWith(root + '/'));
+    assert.ok(file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/'));
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream');
     res.end(await readFile(file));
   } catch {
@@ -72,7 +72,7 @@ const server = createServer(async (req, res) => {
   }
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
-const browser = await chromium.launch({
+const browser = await e2eLaunch({
   executablePath: process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   headless: true,
 });

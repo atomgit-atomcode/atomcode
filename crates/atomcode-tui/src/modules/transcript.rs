@@ -19,6 +19,8 @@ use crate::content::{
     SkillBlock, ToolCallBlock, ToolImage, TurnEndBlock, TurnStats, UserSaid,
 };
 use crate::module::Producer;
+mod sources;
+use sources::Sources;
 
 pub const ID: &str = "transcript";
 
@@ -60,6 +62,7 @@ struct Open {
     /// The last thing the turn in flight said, for whether it stopped on a
     /// question to the person.
     last_reply: String,
+    sources: Sources,
     /// Expanded slash-invoked skills arrive before their compact user message
     /// in the authoritative log. Hold them long enough to draw them under that
     /// invocation, where a tool result would appear.
@@ -178,6 +181,11 @@ fn origin_label(origin: &InjectionOrigin) -> String {
         InjectionOrigin::Peer { .. } => t(Msg::InjectedFromLead).into_owned(),
         InjectionOrigin::Memory => "memory".into(),
         InjectionOrigin::Reminder => "reminder".into(),
+        InjectionOrigin::Extension {
+            namespace, source, ..
+        } => source["kind"]
+            .as_str()
+            .map_or_else(|| namespace.clone(), |kind| format!("{namespace}/{kind}")),
         InjectionOrigin::Skill { name } => format!("skill:{name}"),
         InjectionOrigin::Continuation => "continuation".into(),
         InjectionOrigin::InternalNudge => "nudge".into(),
@@ -203,7 +211,7 @@ pub(crate) fn origin_kind(origin: &InjectionOrigin) -> &'static str {
         InjectionOrigin::Peer { outside: true, .. } => "injected:background",
         InjectionOrigin::Peer { .. } => "injected:peer",
         InjectionOrigin::Memory => "injected:memory",
-        InjectionOrigin::Reminder => "injected:reminder",
+        InjectionOrigin::Reminder | InjectionOrigin::Extension { .. } => "injected:reminder",
         InjectionOrigin::Skill { .. } => "injected:skill",
         InjectionOrigin::Continuation => "injected:continuation",
         InjectionOrigin::InternalNudge => "injected:nudge",
@@ -223,7 +231,8 @@ impl Producer for Transcript {
         let Some((id, block)) = open.calls.get_mut(call_id) else {
             return false;
         };
-        if block.progress.as_deref() == Some(message) {
+        if !matches!(block.outcome, Outcome::Pending) || block.progress.as_deref() == Some(message)
+        {
             return false;
         }
         block.progress = Some(message.to_owned());
@@ -306,12 +315,14 @@ impl Producer for Transcript {
                 open.started_at = Some(logged.at);
                 open.touched_plan = false;
                 open.last_reply.clear();
+                open.sources = Sources::default();
             }
             SessionEvent::Rewound { to, scope, .. } => {
                 if scope.takes_back_conversation() {
                     open.skill_uses.retain(|(seq, _, _)| seq < to);
                     open.skills.clear();
                     open.skill_notices.clear();
+                    open.sources = Sources::default();
                 }
                 let to_turn = self
                     .turns
@@ -535,6 +546,9 @@ impl Producer for Transcript {
                 round,
             } => {
                 let at = Coord::new(*turn, *round);
+                if !text.trim().is_empty() {
+                    open.last_reply = text.clone();
+                }
                 match open.thought.take() {
                     Some((id, _)) => {
                         out.settle(id);
@@ -555,6 +569,20 @@ impl Producer for Transcript {
                 }
             }
 
+            SessionEvent::ToolExecutionFinished {
+                call_id, is_error, ..
+            } => {
+                if let Some((id, block)) = open.calls.get_mut(call_id) {
+                    let outcome = if *is_error {
+                        Outcome::Failed(String::new())
+                    } else {
+                        Outcome::Ok(String::new())
+                    };
+                    *block = block.with(outcome);
+                    out.amend(*id, Arc::new(block.clone()));
+                }
+            }
+
             SessionEvent::ToolResultLogged {
                 call_id,
                 content,
@@ -562,6 +590,10 @@ impl Producer for Transcript {
                 images,
                 ..
             } => {
+                let Open { calls, sources, .. } = &mut *open;
+                if let Some((_, block)) = calls.get(call_id) {
+                    sources.collect(&block.name, &block.args, content, *is_error);
+                }
                 let named = open
                     .calls
                     .get(call_id)
@@ -904,6 +936,11 @@ impl Producer for Transcript {
                     out.amend(id, Arc::new(block.with(Outcome::Interrupted)));
                     out.settle(id);
                 }
+                if let Some(sources) =
+                    std::mem::take(&mut open.sources).without_mentioned_links(&open.last_reply)
+                {
+                    out.emit(at, Arc::new(sources));
+                }
                 // The turn's duration: the gap between this reading and the one
                 // stamped at `TurnStart`, both on the log's own clock. A turn
                 // with no recorded start (a log that predates the stamp) reports
@@ -1237,6 +1274,102 @@ mod tests {
             t.absorb(&conformance::logged(i, f), &mut w);
         }
         s
+    }
+
+    #[test]
+    fn web_sources_follow_the_reply_and_skip_links_already_present() {
+        let message = |text: &str, tool_calls| SessionEvent::AssistantMessage {
+            turn: 1,
+            round: 1,
+            text: text.into(),
+            reasoning: String::new(),
+            tool_calls,
+            reasoning_blocks: Vec::new(),
+            meta: None,
+        };
+        let stream = fold(&[
+            SessionEvent::TurnStart { turn: 1 },
+            message("", vec![atomcode_kernel::tool::ToolCall {
+                id: "search".into(), name: "web_search".into(), arguments: "{}".into()
+            }]),
+            SessionEvent::ToolResultLogged {
+                turn: 1, round: 1, call_id: "search".into(), is_error: false, images: Vec::new(),
+                content: "Title: Already linked\nURL: https://example.com/cited\n\nTitle: Additional reading\nURL: https://example.org/read".into(),
+            },
+            message("See [the cited page](https://example.com/cited).", vec![]),
+            SessionEvent::TurnEnd {
+                turn: 1, stop: atomcode_harness::seams::StopReason::Stopped, error: None,
+            },
+        ]);
+        let blocks = stream.slots();
+        let index = blocks
+            .iter()
+            .position(|slot| slot.block().kind() == "web_sources")
+            .unwrap();
+        assert_eq!(blocks[index - 1].block().kind(), "assistant");
+        let lines = blocks[index]
+            .block()
+            .content
+            .lines(&crate::block::RenderCtx::bare(80));
+        assert_eq!(lines[1].plain(), "- Additional reading");
+        assert!(lines[1]
+            .spans
+            .iter()
+            .any(|span| span.link.as_deref() == Some("https://example.org/read")));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn a_finished_call_changes_its_marker_before_the_batch_returns() {
+        let mut facts = vec![
+            SessionEvent::AssistantMessage {
+                turn: 1,
+                round: 1,
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: ["slow", "fast"]
+                    .into_iter()
+                    .map(|name| atomcode_kernel::tool::ToolCall {
+                        id: name.into(),
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    })
+                    .collect(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            },
+            SessionEvent::ToolExecutionFinished {
+                turn: 1,
+                round: 1,
+                call_id: "fast".into(),
+                is_error: false,
+            },
+        ];
+        let tool_text = |facts: &[SessionEvent]| {
+            let ctx = crate::block::RenderCtx::bare(80);
+            fold(facts)
+                .slots()
+                .iter()
+                .filter_map(|slot| slot.block().content.as_tool_call())
+                .map(|tool| crate::block::Content::reading_text(tool, &ctx))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let pending = tool_text(&facts);
+        assert!(pending.contains("⋯ slow"), "{pending}");
+        assert!(pending.contains("✓ fast"), "{pending}");
+
+        facts.push(SessionEvent::ToolResultLogged {
+            turn: 1,
+            round: 1,
+            call_id: "fast".into(),
+            content: "result from the fast tool".into(),
+            is_error: false,
+            images: Vec::new(),
+        });
+        let settled = tool_text(&facts);
+        assert_eq!(settled.matches("✓ fast").count(), 1, "{settled}");
+        assert!(settled.contains("result from the fast tool"), "{settled}");
     }
 
     #[test]

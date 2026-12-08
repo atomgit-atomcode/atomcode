@@ -1,6 +1,6 @@
 // Real approval component and HTTP payloads; no daemon, provider or project writes.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 
@@ -8,7 +8,7 @@ const server = await createServer({ root: fileURLToPath(new URL('..', import.met
 let browser;
 try {
   await server.listen();
-  browser = await chromium.launch({ executablePath: process.env.PERMISSION_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await e2eLaunch({ executablePath: process.env.PERMISSION_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const page = await browser.newPage({ viewport: { width: 900, height: 850 } });
   const errors = [];
   const submitted = [];

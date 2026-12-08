@@ -50,6 +50,9 @@ pub mod datalog;
 /// Dependency-free, so it is always available regardless of capability features.
 pub mod reminder;
 
+/// Extract user-authored text from IDE prompts with inline attachments.
+pub mod attachment_prompt;
+
 /// JSONC comment stripping shared by the hand-edited JSON configs (`.mcp.json`,
 /// `.hooks.json`). Dependency-free, so it is always available.
 pub mod jsonc;
@@ -84,6 +87,10 @@ pub use product_dirs::ProductDirs;
 /// `capabilities` owns them without depending on `core`. `shell_command` +
 /// `is_running_as_admin` mirror core's copies until core is retired (see module doc).
 pub mod process_utils;
+
+/// Multiplexed transport for the optional Node DSH host.
+#[cfg(feature = "dsh")]
+pub mod dsh;
 
 /// Bounded symbolic Git HEAD lookup for frontend display.
 pub mod git_branch;

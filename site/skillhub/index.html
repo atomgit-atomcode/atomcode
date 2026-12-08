@@ -4,8 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>SkillHub · AtomCode 技能元素库</title>
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
 <meta name="description" content="AtomCode SkillHub：发现、搜索并安装 AtomCode 插件与 Skills。官方目录 + 社区技能，一条命令装进你的智能体。">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="SkillHub · AtomCode 技能元素库">
+<meta property="og:description" content="发现、搜索并安装 AtomCode 插件与 Skills。官方目录 + 社区技能，一条命令装进你的智能体。">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../assets/atomgit-mark.svg">
 <script>
 (() => {
@@ -13,7 +19,7 @@
   try { saved = localStorage.getItem('atomcode_theme'); } catch (e) {}
   const light = saved === 'light';  // 默认深色，只有用户手动切过浅色才用浅色
   document.documentElement.classList.toggle('light', light);
-  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#050605';
+  document.querySelector('meta[name="theme-color"]').content = light ? '#f4f6ed' : '#0f120f';
 })();
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -22,9 +28,9 @@
 <style>
 /* ==================== 设计令牌（与官网 v5 同源） ==================== */
 :root{
-  --bg:#050605;--bg2:#0a0c0a;--bg3:#101310;--bg4:#151915;
+  --bg:#0f120f;--bg2:#141814;--bg3:#1a1f1a;--bg4:#20261f;
   --ink:#eceee8;--fg2:#a3a99f;--fg3:#848d80;--fg4:#71796f;
-  --ink-rgb:236,238,232;--overlay-rgb:8,10,8;--accent-rgb:198,242,78;
+  --ink-rgb:236,238,232;--overlay-rgb:15,18,15;--accent-rgb:198,242,78;
   --line:rgba(var(--ink-rgb),.075);--line2:rgba(var(--ink-rgb),.14);--line3:rgba(var(--ink-rgb),.24);
   --ph:#c6f24e;--ph2:#3fae5f;--on-accent:#050605;--on-ink:#050605;--accent-hover:#d6ff66;
   --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
@@ -84,12 +90,19 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .hero{position:relative;padding:calc(var(--hh) + 80px) var(--pad) 40px;max-width:1500px;margin:0 auto}
 .eyebrow{font:12px var(--mono);color:var(--ph);letter-spacing:.06em;margin-bottom:18px}
 .eyebrow b{font-weight:500;color:var(--fg3)}
+/* 首屏右上角：官网 3D 控制台的静态渲染，深浅主题各一张 */
+.hero-art{position:absolute;right:var(--pad);top:calc(var(--hh) + 40px);width:clamp(220px,24vw,360px);pointer-events:none;transform:rotate(-4deg);filter:drop-shadow(0 24px 40px rgba(0,0,0,.4))}
+.hero-art img{display:block;width:100%;height:auto}
+.hero-art .l,.light .hero-art .d{display:none}.light .hero-art .l{display:block}
+.light .hero-art{filter:drop-shadow(0 18px 30px rgba(16,19,15,.14))}
+@media (max-width:1100px){.hero-art{width:200px;opacity:.9}}
+@media (max-width:760px){.hero-art{display:none}}
 .hero h1{font:600 clamp(40px,6.4vw,96px)/1.02 var(--sans);letter-spacing:-.045em;color:var(--ink);max-width:14ch}
 .hero h1 .dim{color:transparent;-webkit-text-stroke:1px rgba(var(--ink-rgb),.32)}
 .hero-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:40px;align-items:end;margin-top:34px}
 .lead{max-width:560px;font-size:17px;color:var(--fg2)}
 .lead code{color:var(--ph);font-size:.92em}
-.stats{display:flex;gap:0;border:1px solid var(--line2);border-radius:12px;overflow:hidden;background:rgba(10,12,10,.6)}
+.stats{display:flex;gap:0;border:1px solid var(--line2);border-radius:12px;overflow:hidden;background:rgba(var(--overlay-rgb),.6)}
 .stats div{padding:14px 20px;border-left:1px solid var(--line)}
 .stats div:first-child{border-left:0}
 .stats b{display:block;font:600 26px/1.1 var(--mono);color:var(--ink);letter-spacing:-.03em}
@@ -178,6 +191,11 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .sent{height:1px}
 .empty{display:none;max-width:1500px;margin:20px auto;padding:80px var(--pad);text-align:center;font:13px var(--mono);color:var(--fg3)}
 .empty b{display:block;margin-bottom:10px;font:700 64px/1 var(--mono);color:var(--fg4);letter-spacing:-.06em}
+/* 空状态：首屏同款像素小人原地小跑 */
+.runner{display:grid;width:64px;margin:0 auto 18px}
+.runner img{grid-area:1/1;display:block;width:100%;height:auto;animation:runner .36s steps(1,end) infinite}
+.runner img+img{opacity:0;animation-delay:-.18s}
+@keyframes runner{0%{opacity:1}50%{opacity:0}}
 .empty.on{display:block}
 
 /* ==================== 详情抽屉 ==================== */
@@ -311,6 +329,7 @@ footer nav a:hover{color:var(--ph)}
 <main>
 <!-- ==================== 首屏 ==================== -->
 <section class="hero">
+  <div class="hero-art" aria-hidden="true"><img class="d" src="../assets/hero/console-dark.webp" width="400" height="408" alt=""><img class="l" src="../assets/hero/console-light.webp" width="400" height="408" alt="" loading="lazy"></div>
   <div class="eyebrow">§ SKILLHUB <b>·</b> <span data-i="h.ey">技能元素库</span></div>
   <h1 data-i="h.t">给智能体<br>装上<span class="dim">新元素</span></h1>
   <div class="hero-row">
@@ -343,7 +362,7 @@ footer nav a:hover{color:var(--ph)}
 
 <div class="grid" id="grid"></div>
 <div class="sent" id="sent"></div>
-<div class="empty" id="empty"><b>∅</b><span data-i="m.empty">没有匹配的技能，换个关键词试试</span></div>
+<div class="empty" id="empty"><div class="runner" aria-hidden="true"><img src="../assets/hero/runner-1.svg" width="60" height="60" alt=""><img src="../assets/hero/runner-2.svg" width="60" height="60" alt=""></div><span data-i="m.empty">没有匹配的技能，换个关键词试试</span></div>
 </main>
 
 <footer>
@@ -653,7 +672,7 @@ function syncTheme(){
   themeBtn.textContent=light?'☾':'☀';
   const label=light?L('切换到深色','Switch to dark'):L('切换到浅色','Switch to light');
   themeBtn.setAttribute('aria-label',label);themeBtn.title=label;
-  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#050605';
+  $('meta[name="theme-color"]').content=light?'#f4f6ed':'#0f120f';
 }
 themeBtn.addEventListener('click',()=>{
   const light=!document.documentElement.classList.contains('light');

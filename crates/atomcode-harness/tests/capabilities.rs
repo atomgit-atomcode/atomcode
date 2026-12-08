@@ -141,7 +141,7 @@ async fn a_command_without_a_skill_is_only_a_direct_command() {
         .run(agent.clone(), "task")
         .await
         .unwrap();
-    assert_eq!(agent.claim_injections()[0].0, "COMMAND task");
+    assert_eq!(agent.inbox().claim().injections[0].0, "COMMAND task");
     assert!(catalog
         .find("skills", &agent)
         .unwrap()
@@ -223,21 +223,21 @@ async fn a_plugin_command_keeps_the_bare_name_over_a_local_single_file_skill() {
             .run(agent.clone(), "task")
             .await
             .unwrap();
-        assert_eq!(agent.claim_injections()[0].0, "PLUGIN COMMAND task");
+        assert_eq!(agent.inbox().claim().injections[0].0, "PLUGIN COMMAND task");
         catalog
             .find("local:tidy", &agent)
             .unwrap()
             .run(agent.clone(), "task")
             .await
             .unwrap();
-        assert_eq!(agent.claim_injections()[0].0, "LOCAL SKILL task");
+        assert_eq!(agent.inbox().claim().injections[0].0, "LOCAL SKILL task");
         catalog
             .find("skills", &agent)
             .unwrap()
             .run(agent.clone(), "tidy task")
             .await
             .unwrap();
-        assert_eq!(agent.claim_injections()[0].0, "LOCAL SKILL task");
+        assert_eq!(agent.inbox().claim().injections[0].0, "LOCAL SKILL task");
         assert_eq!(
             registry.get("tidy").unwrap().template,
             "LOCAL SKILL $ARGUMENTS"
@@ -292,13 +292,13 @@ async fn same_named_commands_and_skills_keep_their_own_content_and_visibility() 
                         .run(agent.clone(), "task")
                         .await
                         .unwrap();
-                    assert_eq!(agent.claim_injections()[0].0, "COMMAND task");
+                    assert_eq!(agent.inbox().claim().injections[0].0, "COMMAND task");
                 }
                 let skills_command = catalog.find("skills", &agent).unwrap();
                 let result = skills_command.run(agent.clone(), "changelog task").await;
                 assert_eq!(result.is_ok(), !hidden_skill);
                 if !hidden_skill {
-                    assert_eq!(agent.claim_injections()[0].0, "SKILL task");
+                    assert_eq!(agent.inbox().claim().injections[0].0, "SKILL task");
                     let described = catalog.find(alias, &agent).unwrap().describe();
                     assert_eq!(described.summary, "skill workflow");
                 }
@@ -343,14 +343,14 @@ async fn same_named_commands_and_skills_keep_their_own_content_and_visibility() 
                     .run(agent.clone(), "task")
                     .await
                     .unwrap();
-                assert_eq!(agent.claim_injections()[0].0, "NEW COMMAND task");
+                assert_eq!(agent.inbox().claim().injections[0].0, "NEW COMMAND task");
                 catalog
                     .find("skills", &agent)
                     .unwrap()
                     .run(agent.clone(), "changelog task")
                     .await
                     .unwrap();
-                assert_eq!(agent.claim_injections()[0].0, "NEW SKILL task");
+                assert_eq!(agent.inbox().claim().injections[0].0, "NEW SKILL task");
                 assert!(catalog.find("memory", &agent).is_some());
                 registry.reload_dirs(&[], &[]);
                 plugins::capabilities::register_skill_commands(&ctx, &registry).unwrap();
@@ -616,6 +616,10 @@ async fn skills_with_names_on_it_runs_them_together_rather_than_listing() {
     assert!(!agent
         .inbox()
         .waiting_from(atomcode_harness::agent::MessageOrigin::User));
+    assert!(agent.inbox().claim().injections.is_empty());
+
+    skills().run(agent.clone(), "plan withdrawn").await.unwrap();
+    agent.stand_down();
     assert!(agent.inbox().claim().injections.is_empty());
 
     let said = skills()

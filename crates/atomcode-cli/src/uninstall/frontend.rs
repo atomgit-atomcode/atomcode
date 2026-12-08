@@ -69,11 +69,15 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         std::process::exit(EXIT_USER_DECLINED as i32);
     }
 
+    // Held until this function returns, through the cleanup below.
+    let webui_service = lock_webui_service();
     if tty_mode {
-        if !confirm_and_kill_running_processes()? {
+        if !confirm_and_kill_running_processes(&webui_service)? {
             eprintln!("aborted: running processes were not terminated.");
             std::process::exit(EXIT_USER_DECLINED as i32);
         }
+    } else {
+        remove_webui_service(&webui_service);
     }
 
     let ctx = build_context(&plan)?;
@@ -113,12 +117,50 @@ fn decision_mode(args: &Args, tty: bool) -> DecisionMode {
     DecisionMode::Tty
 }
 
-fn confirm_and_kill_running_processes() -> anyhow::Result<bool> {
+/// Take the WebUI service lock for the rest of the uninstall: an install
+/// started from another terminal in the middle would interleave with the
+/// cleanup. Nothing has been changed when this fails.
+fn lock_webui_service() -> crate::webui_service::OperationLock {
+    match crate::webui_service::lock_operation() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("atomcode uninstall: {error:#} 未做任何清理。");
+            std::process::exit(EXIT_PARTIAL_FAIL as i32);
+        }
+    }
+}
+
+/// Remove the resident WebUI service, if any. Runs once the uninstall is
+/// confirmed and before processes are killed: a login agent would start a
+/// killed WebUI server again, and its copy of the binary would outlive the
+/// uninstall. When that fails nothing else is removed: the service may still
+/// be registered or running from under the files.
+fn remove_webui_service(lock: &crate::webui_service::OperationLock) {
+    let removed = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::webui_service::remove_if_installed(lock))
+    });
+    match removed {
+        Ok(Some(message)) => println!("{message}"),
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!(
+                "atomcode uninstall: WebUI 常驻服务卸载失败，未做其他清理：{error:#}\n\
+                 处理后重试，或先运行 atomcode webui --uninstall-service。"
+            );
+            std::process::exit(EXIT_PARTIAL_FAIL as i32);
+        }
+    }
+}
+
+fn confirm_and_kill_running_processes(
+    webui_service: &crate::webui_service::OperationLock,
+) -> anyhow::Result<bool> {
     use super::actions::{kill_process, list_atomcode_processes};
     use std::io::{BufRead, Write};
 
     let procs = list_atomcode_processes();
     if procs.is_empty() {
+        remove_webui_service(webui_service);
         return Ok(true);
     }
 
@@ -133,7 +175,9 @@ fn confirm_and_kill_running_processes() -> anyhow::Result<bool> {
     if !line.trim().eq_ignore_ascii_case("y") {
         return Ok(false);
     }
-    for p in procs {
+    remove_webui_service(webui_service);
+    // The service's server is gone by now; killing its old pid would fail.
+    for p in list_atomcode_processes() {
         if let Err(e) = kill_process(p.pid) {
             #[cfg(windows)]
             {

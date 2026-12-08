@@ -683,6 +683,14 @@ body {
   margin-left: 4px;
   vertical-align: text-bottom;
 }
+.assistant-waiting-dots {
+  display: flex;
+  width: fit-content;
+  margin-block-start: 8px;
+}
+.assistant-waiting-dots:first-child {
+  margin-block-start: 0;
+}
 .waiting-dot {
   width: 5px;
   height: 5px;
@@ -794,6 +802,7 @@ body {
 .tool-annotation.success { color: var(--app-success-foreground); }
 .tool-annotation.background, .tool-annotation.neutral { color: var(--app-secondary-foreground); }
 .tool-poll-count { flex-shrink: 0; color: var(--app-secondary-foreground); font-size: .75rem; }
+.tool-diff-stats { display: flex; gap: 4px; flex-shrink: 0; font-size: .75rem; font-variant-numeric: tabular-nums; }
 .tool-poll-attempt { grid-column: 1 / -1; padding: 6px 10px; border-top: 1px solid var(--app-input-border); color: var(--app-secondary-foreground); font-size: .75rem; }
 
 .tool-annotation.error { color: var(--app-error-foreground); }
@@ -2231,6 +2240,11 @@ body {
 /* === Turn-blocking interaction dock ===
    Approval, structured questions, and policy recovery take over the composer
    instead of covering the transcript with a full-screen modal. */
+/* The native decision remains reachable even under a viewport-sized plugin. */
+body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-shell-overlay {
+  visibility: hidden;
+}
+
 .interaction-dock-seat {
   width: 100%;
   min-width: 0;
@@ -2560,6 +2574,34 @@ body {
 .field-group { display: flex; flex-direction: column; gap: 6px; }
 .field-hint { font-size: 0.75rem; color: var(--app-secondary-foreground); }
 .field-hint code { font-family: var(--app-monospace-font-family); }
+
+.dsh-plugin-dialog.modal-card { width: min(680px, 100%); }
+@media (min-width: 769px) and (pointer: fine) {
+  .dsh-plugin-dialog .modal-header { cursor: move; user-select: none; }
+}
+.dsh-plugin-dialog summary { cursor: pointer; }
+.dsh-plugin-dialog .field-row { align-items: center; }
+.dsh-plugin-dialog .field-row .menu-input { min-width: 0; }
+.dsh-plugin-dialog .field-row .btn { flex-shrink: 0; }
+.dsh-index-options > :not(summary) { margin-block-start: 6px; }
+.dsh-plugin-list-status .btn { margin-inline-start: auto; }
+.dsh-plugin-dialog .modal-error,
+.dsh-plugin-dialog details p { overflow-wrap: anywhere; }
+.dsh-package-card {
+  padding: 12px;
+  gap: 10px;
+  border: 1px solid var(--app-menu-border);
+  border-radius: var(--corner-radius-medium);
+}
+.dsh-package-heading,
+.dsh-package-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dsh-package-heading strong { overflow-wrap: anywhere; }
+.dsh-package-next { font-size: 0.875rem; }
+.dsh-package-details > :not(summary) { margin-block-start: 6px; }
+.dsh-plugin-settings-frame {
+  height: clamp(260px, 56vh, 560px);
+  height: clamp(260px, 56dvh, 560px);
+}
 
 /* --- Segmented control (theme / language pickers in settings) --- */
 .segmented {
@@ -4180,11 +4222,15 @@ body {
   .live-goal-actions button { min-height: 32px; }
 }
 
-.goal-recovery-status {
+.goal-recovery-status,
+.chat-recovery-status {
   padding: 8px 12px;
   color: var(--text-muted);
   font-size: 12px;
   line-height: 1.5;
+}
+.chat-recovery-status {
+  color: var(--app-error-foreground, currentColor);
 }
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
@@ -4458,6 +4504,24 @@ body {
 .session-hover-card-directory svg { flex-shrink: 0; margin-top: 3px; }
 .session-hover-card-directory span { overflow-wrap: anywhere; min-width: 0; }
 
+
+/* Sources sit with the completed reply and remain visible when tools are folded. */
+.web-sources {
+  margin-block: 14px 6px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--app-border-subtle);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+.web-sources-heading { color: var(--app-secondary-foreground); font-weight: 600; }
+.web-sources ul { margin-block: 4px 0; padding-inline-start: 1.25rem; list-style: disc; }
+.web-sources li::marker { color: var(--app-tertiary-foreground); }
+.web-sources a {
+  color: var(--app-link-color);
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
 
 /* A completed turn keeps its answer visible; its transcript stays expandable. */
 .turn-process-toggle {

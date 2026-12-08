@@ -450,6 +450,14 @@ impl ApplyPatchTool {
                 return Err(json!({"status":"failed","file":target.path,"error":error,"restored_or_unchanged":restored,"uncertain":uncertain,"not_attempted":record.targets[i+1..].iter().map(|t| &t.path).collect::<Vec<_>>(),"retry":"verify current states first; never blindly reapply"}).to_string());
             }
         }
+        for (target, path) in record.targets.iter().zip(&paths).take(8) {
+            if let (Ok(before), Ok(after)) = (
+                std::str::from_utf8(&target.before),
+                std::str::from_utf8(&target.after),
+            ) {
+                ctx.progress.report_file_edit(path, before, after);
+            }
+        }
         Ok(json!({"status":"applied","file_paths":args.file_paths,"patch_sha256":format!("{:x}",Sha256::digest(&record.patch))}).to_string())
     }
 }
@@ -604,6 +612,14 @@ mod failure_tests {
         }
         async fn read_bytes(&self, p: &Path) -> Result<Vec<u8>, FsError> {
             self.inner.read_bytes(p).await
+        }
+        async fn read_byte_range(
+            &self,
+            path: &Path,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, FsError> {
+            self.inner.read_byte_range(path, offset, length).await
         }
         async fn write_bytes(&self, p: &Path, b: &[u8]) -> Result<(), FsError> {
             if p.file_name().is_some_and(|n| n == "b") {

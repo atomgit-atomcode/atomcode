@@ -24,7 +24,10 @@ use std::sync::OnceLock;
 
 pub(crate) use crate::approval_mode::ApprovalMode;
 
-pub(crate) fn fallback_approval_decision(mode: ApprovalMode) -> PermissionDecision {
+pub(crate) fn fallback_approval_decision(mode: ApprovalMode, explicit: bool) -> PermissionDecision {
+    if explicit {
+        return PermissionDecision::Deny;
+    }
     match mode {
         // AcceptEdits auto-approval is implemented by WriteApprovalGate. Any
         // request that still reaches the driver requires a real approver
@@ -71,6 +74,19 @@ fn live_current_working_dir(fallback: &Path) -> std::path::PathBuf {
     crate::native_live::binding()
         .map(|binding| binding.working_dir)
         .unwrap_or_else(|_| fallback.to_path_buf())
+}
+
+/// The working directory a request about `session` is served from.
+///
+/// A request that **names** a session is about that session, so it belongs to
+/// that session's directory — not to the daemon's current one, which may be
+/// another project's. Loading a session from the wrong directory gives it the
+/// wrong project, and replacing a runtime that is serving it tears that one
+/// down.
+fn live_working_dir_for(session: Option<&str>, fallback: &Path) -> std::path::PathBuf {
+    session
+        .and_then(crate::native_live::working_dir_of)
+        .unwrap_or_else(|| live_current_working_dir(fallback))
 }
 
 struct AuthoritativeTerminal {
@@ -422,6 +438,42 @@ fn send_chat_runtime_error(
     )));
 }
 
+// Keep the native stream ordered while the HTTP driver is waiting for a person.
+// A requester can withdraw without cancelling the turn (for example a plugin signal).
+struct ChatRuntimeEvents {
+    source: atomcode_coding::runtime::CodingRuntimeEvents,
+    buffered: std::collections::VecDeque<CodingRuntimeEvent>,
+}
+
+impl ChatRuntimeEvents {
+    async fn recv(&mut self) -> Option<CodingRuntimeEvent> {
+        if let Some(event) = self.buffered.pop_front() {
+            return Some(event);
+        }
+        self.source.recv().await.map(|e| e.event)
+    }
+
+    async fn wait_for_withdrawal(&mut self, request: &atomcode_coding::RuntimeRequest) {
+        let outlives_turn =
+            atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload);
+        let closes = |event: &CodingRuntimeEvent| {
+            matches!(event, CodingRuntimeEvent::RequestResolved {id,..} if *id == request.id)
+                || matches!(event, CodingRuntimeEvent::RuntimeStopped(_))
+                || (!outlives_turn && matches!(event, CodingRuntimeEvent::TurnFinished(_)))
+        };
+        if self.buffered.iter().any(closes) {
+            return;
+        }
+        while let Some(envelope) = self.source.recv().await {
+            let done = closes(&envelope.event);
+            self.buffered.push_back(envelope.event);
+            if done {
+                return;
+            }
+        }
+    }
+}
+
 async fn await_chat_user_input_response(
     rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
     request_timeout: Option<std::time::Duration>,
@@ -509,6 +561,8 @@ pub(crate) enum ChatTurnEvent {
 /// (`None` = apply [`fallback_approval_decision`] for the selected mode). The kernel
 /// snapshot is written back to `conv` so the caller persists the completed turn.
 pub(crate) async fn run_chat_turn_v2(
+    active_chats: crate::ActiveChatRegistry,
+    operation_id: String,
     session_id: String,
     conv: Arc<Mutex<Vec<KernelMessage>>>,
     runtime_event_tx: mpsc::UnboundedSender<ChatTurnEvent>,
@@ -571,7 +625,7 @@ pub(crate) async fn run_chat_turn_v2(
     };
     let CodingRuntime {
         handle,
-        mut events,
+        events,
         task,
         ..
     } = runtime;
@@ -601,6 +655,14 @@ pub(crate) async fn run_chat_turn_v2(
         return;
     }
 
+    active_chats
+        .bind_runtime(&operation_id, &session_id, handle.clone())
+        .await;
+
+    let mut events = ChatRuntimeEvents {
+        source: events,
+        buffered: Default::default(),
+    };
     let mut cancelled = false;
     // The runtime's event task sends every startup warning before any other
     // event (its first act, no awaits between sends), so leading
@@ -617,7 +679,7 @@ pub(crate) async fn run_chat_turn_v2(
             }
             ev = events.recv() => ev,
         };
-        let Some(ev) = ev.map(|event| event.event) else {
+        let Some(ev) = ev else {
             send_chat_runtime_error(
                 &runtime_event_tx,
                 "coding runtime event stream closed before turn terminal",
@@ -637,15 +699,24 @@ pub(crate) async fn run_chat_turn_v2(
                     let _ = handle.respond(request.id, serde_json::Value::Null).await;
                     continue;
                 };
-                permission_routes.pending_call(&session_id, Some(&approval.call_id));
+                let explicit = request.payload["requires_explicit_approval"] == true;
+                let responder = perm_rx.as_mut().filter(|_| explicit || crate::approval_mode_requires_responder(approval_mode));
+                if responder.is_some() {
+                    permission_routes.pending_call(&session_id, Some(&approval.call_id));
+                }
                 // Capture identity before publishing: a fast HTTP client may consume
                 // the route as soon as it sees the projected permission event.
                 let expected_approval_id = permission_routes.approval_id(&session_id, &approval.call_id);
-                let interactive = perm_rx.is_some();
                 emit(CodingRuntimeEvent::Request(request.clone()));
-                let mut answer = match &mut perm_rx {
-                    None => fallback_approval_decision(approval_mode).into(),
+                let mut answer = match responder {
+                    None => fallback_approval_decision(approval_mode, explicit).into(),
+                    Some(_) if expected_approval_id.is_none() => PermissionDecision::Deny.into(),
                     Some(rx) => tokio::select! {
+                        biased;
+                        _ = events.wait_for_withdrawal(&request) => {
+                            permission_routes.pending_call(&session_id, None);
+                            continue;
+                        }
                         // A request can already be queued when the outer loop
                         // observes cancellation. Its wait must still fail closed.
                         _ = cancel.cancelled() => {
@@ -653,7 +724,16 @@ pub(crate) async fn run_chat_turn_v2(
                             let _ = handle.cancel().await;
                             PermissionDecision::Deny.into()
                         }
-                        answer = rx.recv() => answer.unwrap_or(PermissionDecision::Deny.into()),
+                        answer = async {
+                            // A withdrawn route may already have enqueued its HTTP reply.
+                            while let Some(answer) = rx.recv().await {
+                                if answer.approval_id == expected_approval_id
+                                    && answer.call_id.as_deref() == Some(&approval.call_id) {
+                                    return answer;
+                                }
+                            }
+                            PermissionDecision::Deny.into()
+                        } => answer,
                     },
                 };
                 permission_routes.pending_call(&session_id, None);
@@ -664,9 +744,6 @@ pub(crate) async fn run_chat_turn_v2(
                         cancelled = true;
                         let _ = handle.cancel().await;
                     }
-                    answer = PermissionDecision::Deny.into();
-                } else if interactive && (answer.call_id.as_deref() != Some(approval.call_id.as_str())
-                    || expected_approval_id.is_none() || answer.approval_id != expected_approval_id) {
                     answer = PermissionDecision::Deny.into();
                 }
                 // "Always allow this MCP tool" is carried out by this runtime — the
@@ -710,6 +787,11 @@ pub(crate) async fn run_chat_turn_v2(
                 let answer = await_chat_user_input_response(rx, coding_cfg.request_timeout);
                 tokio::pin!(answer);
                 let value = tokio::select! {
+                    biased;
+                    _ = events.wait_for_withdrawal(&request) => {
+                        responders.unregister(&session_id, request.id);
+                        continue;
+                    }
                     _ = cancel.cancelled() => {
                         cancelled = true;
                         let _ = handle.cancel().await;
@@ -825,6 +907,8 @@ pub(crate) enum LiveWireEvent {
         history_older: Option<crate::display_history::Cursor>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary_count: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        todo_state: Option<Vec<atomcode_capabilities::session::manager::TodoSidecarItem>>,
         messages: Vec<crate::MessageInfo>,
         session_id: String,
         /// 会话名（Session.name）。让 App 端首次扫码连接就能在顶部显示
@@ -862,6 +946,8 @@ pub(crate) enum LiveWireEvent {
         provider: String,
         effort: Option<String>,
         applicable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        transition: Option<LiveEffortTransition>,
     },
     /// 审批模式切换（build / accept_edits / bypass / plan）——
     /// webui 各 tab 的「模式」pill 据此同步。
@@ -911,6 +997,8 @@ pub(crate) enum LiveWireEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<crate::ImageData>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_stats: Option<atomcode_capabilities::tools::edit::EditLineCounts>,
     },
     #[serde(rename = "tokens")]
     Tokens {
@@ -943,6 +1031,9 @@ pub(crate) enum LiveWireEvent {
     PersistenceWarning { message: String },
     #[serde(rename = "permission_request")]
     PermissionRequest {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_scoped: bool,
         approval_id: String,
         tool_name: String,
         reason: String,
@@ -972,6 +1063,8 @@ pub(crate) enum LiveWireEvent {
         /// Whether to offer the "type your own answer" row (single question). Default true.
         custom: bool,
     },
+    #[serde(rename = "permission_resolved")]
+    PermissionResolved { request_id: u64 },
     #[serde(rename = "user_input_resolved")]
     UserInputResolved { request_id: u64 },
     #[serde(rename = "policy_intervention")]
@@ -1120,6 +1213,8 @@ impl NativeLiveWireProjector {
                 if kind == atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
                 {
                     LiveWireEvent::UserInputResolved { request_id }
+                } else if kind == APPROVAL_KIND {
+                    LiveWireEvent::PermissionResolved { request_id }
                 } else {
                     return None;
                 }
@@ -1155,6 +1250,11 @@ impl NativeLiveWireProjector {
                         .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
                     LiveWireEvent::ToolResult {
                         id: result.call_id,
+                        diff_stats: crate::edit_diff_stats(
+                            Some(&name),
+                            &result.content,
+                            result.is_error,
+                        ),
                         name,
                         output: result.content,
                         images: result
@@ -1251,8 +1351,14 @@ impl NativeLiveWireProjector {
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok());
                     let approval_id = request.payload.get("approval_id")?.as_str()?.to_owned();
+                    let session_scoped = atomcode_coding::runtime::request_outlives_turn(
+                        &request.kind,
+                        &request.payload,
+                    );
                     let approval: ApprovalRequest = serde_json::from_value(request.payload).ok()?;
                     LiveWireEvent::PermissionRequest {
+                        request_id: request.id,
+                        session_scoped,
                         approval_id,
                         tool_name: approval.tool,
                         reason: approval
@@ -1364,10 +1470,15 @@ impl NativeLiveWireProjector {
                 provider,
                 effort,
                 applicable,
+                transition,
             }) => LiveWireEvent::ReasoningEffort {
                 provider,
                 effort: effort.map(|value| value.as_str().to_string()),
                 applicable,
+                transition: transition.map(|change| LiveEffortTransition {
+                    previous: change.previous.map(|level| level.as_str().into()),
+                    next_turn: change.next_turn,
+                }),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::SessionNameSuggested { name }) => {
                 LiveWireEvent::SessionRenamed {
@@ -1673,7 +1784,7 @@ pub(crate) async fn live_stream(
     let working_dir = { state.project.read().await.working_dir.clone() };
     let sid = parse_session_id(q.session_id);
     let join = match crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
+        live_working_dir_for(sid.as_deref(), &working_dir),
         state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(live_current_approval_mode()),
@@ -1819,6 +1930,11 @@ pub(crate) async fn live_stream(
             history_older,
             summary_count,
             messages: snapshot_messages,
+            todo_state: atomcode_coding::session_todo_state(
+                &join.snapshot,
+                &display_manager,
+                &join.binding.session_id,
+            ),
             session_id: join.binding.session_id.clone(),
             session_name,
             project_hash,
@@ -1855,8 +1971,11 @@ pub(crate) async fn live_stream(
         }
     }
     for observation in join.replay {
-        if let Some(w) = projector.project(observation.event) {
-            let _ = tx.send((projector.session_id.clone(), w));
+        if let Some(mut wire) = projector.project(observation.event) {
+            if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
+                *transition = None;
+            }
+            let _ = tx.send((projector.session_id.clone(), wire));
         }
     }
     let binding_id = join.binding.id;
@@ -2171,7 +2290,7 @@ pub(crate) async fn live_message(
         .clone()
         .unwrap_or_else(live_current_provider);
     let join = match crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
+        live_working_dir_for(sid.as_deref(), &working_dir),
         state.telemetry.clone(),
         bootstrap_provider,
         native_runtime_mode(live_current_approval_mode()),
@@ -2316,6 +2435,7 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "started",
+            "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,
             "provider": provider_name,
@@ -2327,6 +2447,7 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "steered",
+            "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,
             "provider": provider_name,
@@ -2380,8 +2501,155 @@ fn split_live_inputs(
 }
 
 /// POST /live/stop — cancel the turn shared by the TUI and synchronized webui tabs.
-pub(crate) async fn live_stop() -> impl IntoResponse {
-    let accepted = crate::native_live::cancel_confirmed().await.is_ok();
+///
+/// The body may name the session to stop. A body that cannot be read is
+/// **refused**, not treated as "no session named": the request meant to stop
+/// one session, and silently stopping the daemon's current one — another
+/// window's — is the opposite of what was asked.
+///
+/// The body is read as bytes and parsed here rather than through
+/// `Option<Json<…>>`: that extractor turns a malformed body into `None`, which
+/// is exactly the "no session named" case above. An **empty** body still means
+/// "no session named" — that is what a client that names nothing sends.
+pub(crate) async fn live_stop(body: axum::body::Bytes) -> impl IntoResponse {
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(reason) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "accepted": false, "error": reason })),
+            )
+                .into_response();
+        }
+    };
+    let accepted = crate::native_live::cancel_confirmed_for(session)
+        .await
+        .is_ok();
+    Json(serde_json::json!({ "accepted": accepted })).into_response()
+}
+
+/// The session a request names, read out of its body.
+///
+/// `Ok(None)` for an empty body (no session named) or a body that does not
+/// mention the field at all.
+///
+/// `Err` for a body that cannot be read, **and for a field that is there but of
+/// the wrong type**: `"session_id": 42` is a mistake, and answering it as "no
+/// session named" would act on the daemon's current session — another window's.
+fn read_named_session(body: &axum::body::Bytes, field: &str) -> Result<Option<String>, String> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|error| format!("the request body could not be read: {error}"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(error) => {
+            // A body that does not even start like JSON is an **older client**
+            // sending something else — it named no session, and the historical
+            // meaning of that is "the daemon's current one". A body that *does*
+            // start like JSON but does not parse is a malformed request, and
+            // saying so beats acting on a session nobody named.
+            if !trimmed.starts_with('{') {
+                return Ok(None);
+            }
+            return Err(format!("the request body could not be read: {error}"));
+        }
+    };
+    // A body that is not an **object** cannot name a session — and an older
+    // client sends one (it has no named-session convention to follow). It
+    // named no session, and the historical meaning of that is the daemon's
+    // current one — the same as a body that *is* an object without the field.
+    //
+    // A field that **is** there but of the wrong type is a different thing:
+    // that client meant to name a session and got it wrong, and saying so
+    // beats acting on a session nobody named.
+    let Some(object) = value.as_object() else {
+        return Ok(None);
+    };
+    let Some(named) = object.get(field) else {
+        return Ok(None);
+    };
+    if named.is_null() {
+        return Ok(None);
+    }
+    let session = named
+        .as_str()
+        .ok_or_else(|| format!("`{field}` must be a session id, not {}", kind_of(named)))?;
+    // An empty or blank id names no session — that is what a client that names
+    // nothing sends.
+    Ok(parse_session_id(Some(session.to_string())))
+}
+
+/// What a JSON value is, for a message that says what was wrong with it.
+fn kind_of(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveTurnStop {
+    session_id: String,
+    binding_id: String,
+    generation: u64,
+    turn_id: u64,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveSessionScope {
+    session_id: String,
+}
+
+pub(crate) async fn live_stoppable_turn(
+    axum::extract::Query(query): axum::extract::Query<LiveSessionScope>,
+) -> impl IntoResponse {
+    use crate::live_hub::HubError;
+    use axum::http::StatusCode;
+    let (status, body) = match crate::native_live::stoppable_turn(&query.session_id).await {
+        Ok(Some((binding, turn_id))) => (
+            StatusCode::OK,
+            serde_json::json!({
+                "binding_id": binding.receipt_id(), "generation": binding.generation, "turn_id": turn_id
+            }),
+        ),
+        Ok(None) => (StatusCode::OK, serde_json::Value::Null),
+        Err(
+            HubError::StaleBinding | HubError::Unbound | HubError::RuntimeGenerationChanged { .. },
+        ) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({"error":"live session binding changed"}),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error":"live runtime unavailable"}),
+        ),
+    };
+    (
+        status,
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(body),
+    )
+}
+
+pub(crate) async fn live_stop_turn(Json(target): Json<LiveTurnStop>) -> impl IntoResponse {
+    let accepted = crate::native_live::cancel_turn(
+        &target.session_id,
+        &target.binding_id,
+        target.generation,
+        target.turn_id,
+    )
+    .await
+    .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
 }
 
@@ -2390,10 +2658,29 @@ pub(crate) async fn live_stop() -> impl IntoResponse {
 /// (`cancel_confirmed`, which is gated on `turn_active` and refuses a runtime the
 /// hub no longer counts as mid-turn), this is unconditional. See
 /// `native_live::force_release`. (Feedback B12.)
-pub(crate) async fn live_release() -> impl IntoResponse {
-    match crate::native_live::force_release().await {
-        Ok(released) => Json(serde_json::json!({ "released": released })),
-        Err(reason) => Json(serde_json::json!({ "released": false, "error": reason })),
+///
+/// The body may name the session to release. Without it, the daemon releases
+/// whichever session it last served — which may be another window's, so a
+/// window that knows its own session should say so.
+pub(crate) async fn live_release(body: axum::body::Bytes) -> impl IntoResponse {
+    // Read by hand, like `/live/stop`: a malformed body is a mistake, and
+    // answering it as "no session named" would release whichever session the
+    // daemon last served — another window's.
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(reason) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "released": false, "error": reason })),
+            )
+                .into_response();
+        }
+    };
+    match crate::native_live::force_release(session).await {
+        Ok(released) => Json(serde_json::json!({ "released": released })).into_response(),
+        Err(reason) => {
+            Json(serde_json::json!({ "released": false, "error": reason })).into_response()
+        }
     }
 }
 
@@ -2453,6 +2740,7 @@ pub(crate) async fn live_provider(
     State(state): State<AppState>,
     Json(req): Json<LiveProviderReq>,
 ) -> impl IntoResponse {
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     let working_dir = { state.project.read().await.working_dir.clone() };
     let config = match Config::load(&Config::default_path()) {
         Ok(config) => config,
@@ -2474,7 +2762,7 @@ pub(crate) async fn live_provider(
         Ok(join) => join,
         Err(crate::live_hub::HubError::Unbound) => {
             match crate::native_live::ensure_headless_runtime(
-                live_current_working_dir(&working_dir),
+                live_working_dir_for(requested_session_id.as_deref(), &working_dir),
                 state.telemetry.clone(),
                 req.provider.clone(),
                 native_runtime_mode(live_current_approval_mode()),
@@ -2678,11 +2966,17 @@ fn parse_live_reasoning_effort(raw: Option<&str>) -> Result<Option<String>, Stri
         .ok_or_else(|| format!("invalid reasoning_effort: {value}"))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct LiveEffortTransition {
+    previous: Option<String>,
+    next_turn: bool,
+}
+
 /// POST /live/reasoning_effort — webui 设置当前模型实例的 reasoning_effort。
 ///
 /// 与 /live/provider 同源：持久化进目标 provider 的 `config.reasoning_effort`，
-/// 下一轮 turn 经 `build_turn_parts` → `create_provider` 自动生效——live 与
-/// /chat 两条路径都现读 config，故两端都会跟随。模型实例必须由配置或内置
+/// 若该实例正在 live runtime 中，则同时更新其后续模型请求。独立 /chat
+/// 在下一次提交时读到持久化配置。模型实例必须由配置或内置
 /// CodingPlan 能力声明支持；服务端同时校验取值。
 pub(crate) async fn live_reasoning_effort(
     State(state): State<AppState>,
@@ -2698,6 +2992,7 @@ pub(crate) async fn live_reasoning_effort(
                 .into_response();
         }
     };
+    let _update = atomcode_coding::runtime::lock_model_selection_update().await;
     let store = atomcode_config::ConfigStore::default_store();
     let requested = req.provider;
     let mut target = String::new();
@@ -2779,7 +3074,10 @@ pub(crate) async fn live_reasoning_effort(
     };
     let config = commit.snapshot.config.clone();
 
-    if let Ok(binding) = crate::native_live::binding() {
+    if let Some(binding) = crate::native_live::binding()
+        .ok()
+        .filter(|binding| binding.provider == target)
+    {
         let runtime_config = chat_runtime_config(
             &config,
             &target,
@@ -2788,7 +3086,7 @@ pub(crate) async fn live_reasoning_effort(
         );
         let reload_result = match crate::native_live::provider_fingerprint(&config, &target) {
             Ok(fingerprint) => {
-                crate::native_live::reload_provider(
+                crate::native_live::update_reasoning_effort(
                     &binding,
                     crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
                     fingerprint,
@@ -2841,6 +3139,13 @@ pub(crate) struct LivePermissionReq {
     pub _tool_name: Option<String>,
     #[serde(default)]
     pub call_id: Option<String>,
+    /// Which session's approval this answers.
+    ///
+    /// Needed because a pending request's id is counted **per runtime**: two
+    /// sessions can hold the same number, so looking the id up across every hub
+    /// would answer whichever came first — another session's approval.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Carry out "always allow this MCP tool" through `handle` — the runtime the
@@ -2896,10 +3201,19 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
     use atomcode_capabilities::tools::{
         parse_permission_decision, PermissionDecision, APPROVAL_KIND,
     };
+    // The session whose approval this answers. A pending request's id is
+    // counted per runtime, so two sessions can hold the same number: looking it
+    // up across every hub would answer whichever came first — another
+    // session's approval.
+    let session = parse_session_id(req.session_id.clone());
+    let pending = match session.as_deref() {
+        Some(session) => crate::native_live::pending_approval_of(session),
+        None => crate::native_live::pending_of_kind(APPROVAL_KIND),
+    };
     // Answer the approval the runtime is actually waiting on — nothing pending,
     // nothing to answer and nothing to grant. A stale tab replaying an answer
     // must not leave a lasting "always allow" behind.
-    let Some((id, payload)) = crate::native_live::pending_of_kind(APPROVAL_KIND) else {
+    let Some((id, payload)) = pending else {
         return Json(serde_json::json!({ "accepted": false }));
     };
     if req.decision == "allow_project"
@@ -2931,15 +3245,27 @@ pub(crate) async fn live_permission(Json(req): Json<LivePermissionReq>) -> impl 
     let (Some(token), Some(call_id)) = (req.approval_id.as_deref(), req.call_id.as_deref()) else {
         return Json(serde_json::json!({"accepted": false}));
     };
-    let ok = crate::native_live::respond_approval_confirmed(
-        id,
-        token,
-        call_id,
-        value,
-        req.decision == "allow_persist",
-    )
-    .await
-    .is_ok();
+    let ok = match session.as_deref() {
+        Some(session) => crate::native_live::respond_approval_confirmed_in(
+            session,
+            id,
+            token,
+            call_id,
+            value,
+            req.decision == "allow_persist",
+        )
+        .await
+        .is_ok(),
+        None => crate::native_live::respond_approval_confirmed(
+            id,
+            token,
+            call_id,
+            value,
+            req.decision == "allow_persist",
+        )
+        .await
+        .is_ok(),
+    };
     Json(serde_json::json!({ "accepted": ok }))
 }
 
@@ -2950,6 +3276,13 @@ pub(crate) struct UserInputAnswerReq {
     pub declined: bool,
     #[serde(default)]
     pub selected: Vec<String>,
+    /// Which session's question this answers.
+    ///
+    /// A pending request's id is counted **per runtime**, so two sessions can
+    /// hold the same number; without this, the answer would go to whichever
+    /// session held that number first.
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
     /// Present for a multi-question batch: one response object per question. When set,
@@ -2983,8 +3316,13 @@ pub(crate) async fn live_user_input(
 ) -> impl IntoResponse {
     // Batch answer (webui stepper) → `{ "responses": [...] }`; single → the flat shape.
     let request_id = req.request_id;
+    let session = parse_session_id(req.session_id.clone());
     let value = req.into_response_value();
-    match crate::native_live::respond_confirmed(request_id, value).await {
+    let answered = match session.as_deref() {
+        Some(session) => crate::native_live::respond_confirmed_in(session, request_id, value).await,
+        None => crate::native_live::respond_confirmed(request_id, value).await,
+    };
+    match answered {
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
@@ -3056,32 +3394,48 @@ pub(crate) async fn live_goal_start(
     if condition.is_empty() {
         return Json(serde_json::json!({"accepted": false, "error": "goal condition is empty"}));
     }
-    // When the TUI owns the embedded runtime, route through its command
-    // boundary as well. The TUI keeps a presentation/input Goal state of its
-    // own; dispatching only a Runtime control would make App and TUI diverge
-    // (App enters Goal, but the next TUI submit is ordinary text).
-    if crate::native_live::embedded_binding().is_some() {
-        let command = format!("/goal {condition}");
-        let accepted = crate::native_live::send_remote_command(command);
-        return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
-    }
-    let working_dir = { state.project.read().await.working_dir.clone() };
     let sid = parse_session_id(req.session_id);
-    if let Err(error) = crate::native_live::ensure_headless_runtime(
-        live_current_working_dir(&working_dir),
-        state.telemetry.clone(),
-        live_current_provider(),
-        native_runtime_mode(live_current_approval_mode()),
-        sid,
-    )
-    .await
-    {
-        return Json(serde_json::json!({"accepted": false, "error": error}));
+    let binding = if let Some(binding) = crate::native_live::embedded_binding() {
+        // Keep unscoped mobile requests on the existing TUI command path.
+        // A named request must keep its generation through command execution.
+        if sid.is_none() {
+            let command = format!("/goal {condition}");
+            let accepted = crate::native_live::send_remote_command(command);
+            return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+        }
+        binding
+    } else {
+        let working_dir = { state.project.read().await.working_dir.clone() };
+        // A request that names a session is served from that session's own
+        // directory, not from the daemon's current one — `ensure_headless_runtime`
+        // then resolves the session's isolated directory on top of it.
+        match crate::native_live::ensure_headless_runtime(
+            live_working_dir_for(sid.as_deref(), &working_dir),
+            state.telemetry.clone(),
+            live_current_provider(),
+            native_runtime_mode(live_current_approval_mode()),
+            sid.clone(),
+        )
+        .await
+        {
+            Ok(join) => join.binding,
+            Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+        }
+    };
+    if sid.as_ref().is_some_and(|id| id != &binding.session_id) {
+        return Json(
+            serde_json::json!({"accepted": false, "error": "The live session has changed"}),
+        );
     }
-    let accepted =
-        crate::native_live::dispatch(atomcode_coding::DriverCommand::StartGoal(condition.into()))
-            .is_ok();
-    Json(serde_json::json!({"accepted": accepted}))
+    match crate::native_live::start_goal(&binding, condition).await {
+        Ok(()) => Json(serde_json::json!({"accepted": true})),
+        Err(crate::live_hub::HubError::RuntimeRejected(message)) => {
+            Json(serde_json::json!({"accepted": false, "error": message}))
+        }
+        Err(_) => {
+            Json(serde_json::json!({"accepted": false, "error": "The live session has changed"}))
+        }
+    }
 }
 
 /// POST /live/goal/stop —— stop the native Goal controller (not just one turn).
@@ -3133,9 +3487,24 @@ pub(crate) async fn live_goal_arm(State(_state): State<AppState>) -> impl IntoRe
 /// 手动压缩。派发 `DriverCommand::Compact(None)` 到 live hub；压缩结果经既有的
 /// `NativeLiveWireProjector`（CompactionFinished → Warning）回流到各视图。
 /// 返回 `{"accepted": bool}`：false 表示当前没有绑定的实时运行时（无可压缩对象）。
-pub(crate) async fn live_compact(State(_state): State<AppState>) -> impl IntoResponse {
-    let accepted =
-        crate::native_live::dispatch(atomcode_coding::DriverCommand::Compact(None)).is_ok();
+pub(crate) async fn live_compact(
+    State(_state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    // The session the compaction is about. A client that names none means the
+    // daemon's current one — what this always meant. A client that names one
+    // means **that** session: with more than one live, "the current one" is
+    // whichever was served last, and compacting that would be another
+    // window's work.
+    let session = match read_named_session(&body, "session_id") {
+        Ok(session) => session,
+        Err(error) => return Json(serde_json::json!({ "accepted": false, "error": error })),
+    };
+    let accepted = crate::native_live::dispatch_in_session(
+        session.as_deref(),
+        atomcode_coding::DriverCommand::Compact(None),
+    )
+    .is_ok();
     Json(serde_json::json!({ "accepted": accepted }))
 }
 
@@ -3242,6 +3611,47 @@ mod tests {
         assert_eq!(json["success"], false);
         assert_eq!(json["output"], "captured");
         assert_eq!(json["id"], "picture-call");
+    }
+
+    /// An `edit_file` result carries its `+N -M` on the wire; a failed edit and
+    /// another tool printing the same diff do not.
+    #[test]
+    fn an_edit_result_crosses_the_live_wire_with_its_line_counts() {
+        let mut projector = NativeLiveWireProjector::default();
+        let mut result = |id: &str, name: &str, is_error: bool| {
+            let start = atomcode_kernel::event::AgentEvent::ToolStarted {
+                call: atomcode_kernel::tool::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            };
+            projector.project(crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::Agent(start),
+            ));
+            let event = atomcode_kernel::event::AgentEvent::ToolResult {
+                result: atomcode_kernel::tool::ToolResult {
+                    call_id: id.into(),
+                    content: "Edited src/a.vue (1 replacement)\n--- a\n+++ b\n@@ -1,3 +1,4 @@\n keep\n-old\n+new\n+more\n keep".into(),
+                    is_error,
+                    images: Vec::new(),
+                },
+            };
+            serde_json::to_value(
+                &projector
+                    .project(crate::live_hub::LiveViewEvent::Runtime(
+                        atomcode_coding::CodingRuntimeEvent::Agent(event),
+                    ))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let json = result("e1", "edit_file", false);
+        assert_eq!(json["diff_stats"]["additions"], 2);
+        assert_eq!(json["diff_stats"]["deletions"], 1);
+        assert!(json["diff_stats"].get("partial").is_none());
+        assert!(result("e2", "edit_file", true).get("diff_stats").is_none());
+        assert!(result("b1", "bash", false).get("diff_stats").is_none());
     }
 
     #[test]
@@ -3647,20 +4057,31 @@ mod tests {
 
     #[test]
     fn fallback_approval_is_closed_for_prompt_required_modes() {
+        for mode in [
+            ApprovalMode::Build,
+            ApprovalMode::Auto,
+            ApprovalMode::Plan,
+            ApprovalMode::AcceptEdits,
+        ] {
+            assert!(matches!(
+                fallback_approval_decision(mode, true),
+                PermissionDecision::Deny
+            ));
+        }
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Plan),
+            fallback_approval_decision(ApprovalMode::Plan, false),
             PermissionDecision::Deny
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::AcceptEdits),
+            fallback_approval_decision(ApprovalMode::AcceptEdits, false),
             PermissionDecision::Deny
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Build),
+            fallback_approval_decision(ApprovalMode::Build, false),
             PermissionDecision::AllowOnce
         ));
         assert!(matches!(
-            fallback_approval_decision(ApprovalMode::Auto),
+            fallback_approval_decision(ApprovalMode::Auto, false),
             PermissionDecision::AllowOnce
         ));
     }
@@ -4442,6 +4863,223 @@ mod patch_upload_tests {
             .await
             .unwrap();
         assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PluginCommandTarget {
+    #[default]
+    Live,
+    Chat,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PluginCommandQuery {
+    session_id: String,
+    menu_id: Option<String>,
+    #[serde(default)]
+    target: PluginCommandTarget,
+}
+
+impl PluginCommandTarget {
+    async fn resolve(
+        &self,
+        state: &AppState,
+        session: &str,
+    ) -> Result<
+        (
+            atomcode_coding::RuntimeGeneration,
+            atomcode_coding::CodingRuntimeHandle,
+        ),
+        crate::live_hub::HubError,
+    > {
+        match self {
+            Self::Live => crate::native_live::plugin_command_target(session),
+            Self::Chat => state
+                .active_chats
+                .plugin_command_target(session)
+                .await
+                .ok_or(crate::live_hub::HubError::RuntimeUnavailable),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct PluginCommandRequest {
+    #[serde(default, rename = "submittedAttachments")]
+    attachments: Vec<atomcode_coding::CommandAttachment>,
+    #[serde(default)]
+    receipt: bool,
+    #[serde(default)]
+    interactive: bool,
+    menu_id: Option<String>,
+    #[serde(default)]
+    target: PluginCommandTarget,
+    session_id: String,
+    name: String,
+    instance: String,
+    args: String,
+}
+
+impl PluginCommandRequest {
+    async fn run_text(
+        self,
+        handle: &atomcode_coding::CodingRuntimeHandle,
+        generation: atomcode_coding::RuntimeGeneration,
+    ) -> Result<String, atomcode_coding::RuntimeError> {
+        if self.attachments.is_empty() {
+            return handle
+                .run_plugin_command(
+                    self.session_id,
+                    generation,
+                    &self.name,
+                    &self.instance,
+                    &self.args,
+                )
+                .await;
+        }
+        handle
+            .run_plugin_command_with_receipt(
+                self.session_id,
+                generation,
+                &self.name,
+                &self.instance,
+                &self.args,
+                &self.attachments,
+            )
+            .await?
+            .into_text()
+            .map_err(atomcode_coding::RuntimeError::CommandRefused)
+    }
+}
+
+pub(crate) fn plugin_command_error(error: impl std::fmt::Debug) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::CONFLICT,
+        Json(serde_json::json!({"error":format!("{error:?}")})),
+    )
+        .into_response()
+}
+
+pub(crate) async fn list_plugin_commands(
+    State(state): State<AppState>,
+    axum::extract::Query(req): axum::extract::Query<PluginCommandQuery>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let target = match (&req.target, &req.menu_id) {
+        (PluginCommandTarget::Chat, Some(id)) => state
+            .active_chats
+            .menu_command_target(&req.session_id, id)
+            .await
+            .ok_or(crate::live_hub::HubError::RuntimeUnavailable),
+        (PluginCommandTarget::Live, Some(_)) => return plugin_command_error("wrong menu target"),
+        (_, None) => req.target.resolve(&state, &req.session_id).await,
+    };
+    let (generation, handle) = match target {
+        Ok(target) => target,
+        Err(error) => return plugin_command_error(error),
+    };
+    match handle.plugin_commands(req.session_id, generation).await {
+        Ok(commands) => Json(commands).into_response(),
+        Err(error) => plugin_command_error(error),
+    }
+}
+
+pub(crate) async fn run_plugin_command(
+    State(state): State<AppState>,
+    Extension(client_mode): Extension<atomcode_telemetry::SessionMode>,
+    Json(req): Json<PluginCommandRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if req.interactive
+        && (req.receipt
+            || !matches!(req.target, PluginCommandTarget::Chat)
+            || req.menu_id.is_none()
+            || !crate::client_interactive_permission(
+                client_mode,
+                state.enforce_token,
+                &state.bind_host,
+            ))
+    {
+        return plugin_command_error("interactive command unavailable");
+    }
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let interaction = req
+        .interactive
+        .then(|| crate::command_menu::Interaction::new(tx.clone()));
+    let menu = if let Some(id) = &req.menu_id {
+        if !matches!(req.target, PluginCommandTarget::Chat) {
+            return plugin_command_error("wrong menu target");
+        }
+        match state
+            .active_chats
+            .claim_menu(&req.session_id, id, interaction)
+            .await
+        {
+            Some((generation, handle, cancel)) => Some((generation, handle, cancel.drop_guard())),
+            None => return plugin_command_error("command menu expired"),
+        }
+    } else {
+        None
+    };
+    let (generation, handle) = if let Some((generation, handle, _)) = &menu {
+        (*generation, handle.clone())
+    } else {
+        match req.target.resolve(&state, &req.session_id).await {
+            Ok(target) => target,
+            Err(error) => return plugin_command_error(error),
+        }
+    };
+    if req.interactive {
+        let cancel = menu.unwrap().2.disarm();
+        let guard = cancel.clone().drop_guard();
+        tokio::spawn(async move {
+            let event = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => serde_json::json!({"type":"error","error":"command cancelled"}),
+                result = req.run_text(&handle, generation) => match result {
+                    Ok(text) => serde_json::json!({"type":"result","text":text}),
+                    Err(error) => serde_json::json!({"type":"error","error":format!("{error:?}")}),
+                }
+            };
+            cancel.cancel();
+            let _ = tx.send(event);
+        });
+        let stream = futures::stream::unfold(Some((rx, guard)), |state| async move {
+            let (mut rx, guard) = state?;
+            let value = rx.recv().await?;
+            let terminal = matches!(value["type"].as_str(), Some("result" | "error"));
+            let event = Event::default().data(value.to_string());
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (!terminal).then_some((rx, guard)),
+            ))
+        });
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+    if req.receipt {
+        return match handle
+            .run_plugin_command_with_receipt(
+                req.session_id,
+                generation,
+                &req.name,
+                &req.instance,
+                &req.args,
+                &req.attachments,
+            )
+            .await
+        {
+            Ok(execution) => Json(execution).into_response(),
+            Err(error) => plugin_command_error(error),
+        };
+    }
+    match req.run_text(&handle, generation).await {
+        Ok(text) => Json(serde_json::json!({"text":text})).into_response(),
+        Err(error) => plugin_command_error(error),
     }
 }
 

@@ -536,7 +536,20 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                     self.anchor(req, through, &response);
                     return Ok(response);
                 }
-                Err(error) if error.context_overflow => {
+                // A bare 400 after the resend `llm-retry` already gave it: the
+                // likeliest cause left is a window the gateway would not name.
+                Err(mut error)
+                    if error.context_overflow
+                        || (error.is_empty_bad_request() && req.empty_bad_requests > 0) =>
+                {
+                    if !error.context_overflow {
+                        tracing::info!(
+                            turn = req.turn,
+                            round = req.round,
+                            "empty HTTP 400 after a resend; compacting as for a context overflow"
+                        );
+                        error.context_overflow = true;
+                    }
                     self.forget_anchor();
                     if attempt < self.max_attempts {
                         if let Err(why) =
@@ -686,17 +699,6 @@ impl Plugin for RequestTimeoutPlugin {
 
 // ---- reasoning hygiene --------------------------------------------------
 
-/// Placeholders some adapters emit when a thinking model produced no usable
-/// reasoning. They are not content, and storing them means echoing them back
-/// next turn as though the model had said them.
-const FILLER: &[&str] = &[
-    "·",
-    "(no reasoning detected)",
-    "(no reasoning recorded)",
-    "no reasoning detected",
-    "no reasoning recorded",
-];
-
 /// Strips filler from the reasoning channel.
 ///
 /// It matters more than it looks: reasoning is echoed back to a thinking model
@@ -713,21 +715,11 @@ impl Waterfall<AgentRequest> for ReasoningFilter {
         next: Next<'_, AgentRequest>,
     ) -> Result<ModelResponse, RequestError> {
         let mut response = next.run(req).await?;
-        if response.reasoning.is_empty() {
-            return Ok(response);
+        if response.reasoning_blocks.is_empty()
+            && atomcode_kernel::stream::is_reasoning_placeholder(&response.reasoning)
+        {
+            response.reasoning.clear();
         }
-        let mut cleaned = response.reasoning.clone();
-        for marker in FILLER {
-            if cleaned.contains(marker) {
-                cleaned = cleaned.replace(marker, "");
-            }
-        }
-        let cleaned = cleaned.trim();
-        response.reasoning = if cleaned.is_empty() {
-            String::new()
-        } else {
-            cleaned.to_string()
-        };
         Ok(response)
     }
 }
