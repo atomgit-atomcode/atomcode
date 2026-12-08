@@ -144,6 +144,15 @@ fn extract_targets(diff: &str) -> Vec<Target> {
     let mut in_hunk = false;
 
     for line in diff.lines() {
+        // `diff --git` can never be hunk content (content lines start with '+', '-', ' ' or
+        // '\\'), so it ALWAYS ends the current hunk — exactly like the annotator and the line
+        // counter already treat it. Without this unconditional reset the gate below latches
+        // `in_hunk` forever after the first hunk, every later file's `+++` header is read as
+        // content, and that file's targets are credited to the first changed file.
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
         if !in_hunk {
             if let Some(rest) = line.strip_prefix("+++ ") {
                 let path = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
@@ -152,9 +161,6 @@ fn extract_targets(diff: &str) -> Vec<Target> {
                 } else {
                     path.to_string()
                 };
-                continue;
-            }
-            if line.starts_with("diff --git ") {
                 continue;
             }
             if !crate::diff::is_hunk_header(line) {
@@ -221,6 +227,13 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
     let mut in_hunk = false;
 
     for line in diff.lines() {
+        // Same boundary as `extract_targets`: `diff --git` always ends the hunk, so the
+        // state must reset unconditionally or every later file's checks get credited to the
+        // first changed file.
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
         if !in_hunk {
             if let Some(rest) = line.strip_prefix("+++ ") {
                 flush_lifecycle_hunk(&current_file, &hunk_lines, &mut checks);
@@ -231,9 +244,6 @@ fn lifecycle_contract_checks(diff: &str) -> Vec<String> {
                     path.to_string()
                 };
                 hunk_lines.clear();
-                continue;
-            }
-            if line.starts_with("diff --git ") {
                 continue;
             }
             if !crate::diff::is_hunk_header(line) {
@@ -564,6 +574,75 @@ diff --git a/crates/atomcode-tuix/src/event_loop/mod.rs b/crates/atomcode-tuix/s
         assert!(
             targets.iter().all(|t| t.file == "src/a.rs"),
             "every target belongs to the real changed file: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn in_hunk_state_does_not_leak_across_the_next_file_section() {
+        // `diff --git` always ends the hunk. If the state latched `in_hunk` forever, the
+        // second file's `+++` header would be read as content and its symbols credited to
+        // the FIRST changed file — multi-file diffs regress.
+        let diff = r#"diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,1 +1,2 @@ fn alpha_one() {
++let a = 1;
+diff --git a/src/c.rs b/src/c.rs
+--- a/src/c.rs
++++ b/src/c.rs
+@@ -10,2 +10,3 @@ fn handle_goal_event() {
++let c = 2;
+"#;
+
+        let targets = extract_targets(diff);
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.file == "src/a.rs" && t.symbol == "alpha_one"),
+            "first file keeps its own target: {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.file == "src/c.rs" && t.symbol == "handle_goal_event"),
+            "second file's target must not be credited to the first: {targets:?}"
+        );
+        assert!(
+            !targets
+                .iter()
+                .any(|t| t.file == "src/a.rs" && t.symbol == "handle_goal_event"),
+            "second file's symbol leaking into the first file means the hunk state latched: {targets:?}"
+        );
+    }
+
+    #[test]
+    fn lifecycle_checks_are_attributed_to_the_file_they_belong_to_in_a_multi_file_diff() {
+        // Same latched-state failure, observed through the lifecycle checks path.
+        let diff = r#"diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,1 +1,2 @@ fn alpha_one() {
++let a = 1;
+diff --git a/src/c.rs b/src/c.rs
+--- a/src/c.rs
++++ b/src/c.rs
+@@ -10,2 +10,3 @@ fn handle_c() {
+-                self.finish_turn(reason, messages);
++                self.finish_turn(reason, messages);
++                self.emit(goal_update_ev(&g));
+"#;
+
+        let plan = render_review_impact_plan(diff);
+        assert!(
+            plan.lines()
+                .any(|l| l.contains("reorders a terminal event") && l.contains("src/c.rs")),
+            "the reordering check belongs to src/c.rs: {plan}"
+        );
+        assert!(
+            !plan
+                .lines()
+                .any(|l| l.contains("reorders a terminal event") && l.contains("src/a.rs")),
+            "the reordering check must not be credited to src/a.rs: {plan}"
         );
     }
 }
