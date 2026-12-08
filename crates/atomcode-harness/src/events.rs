@@ -48,7 +48,7 @@ pub struct ModelRequest {
     /// person sent. A recovery policy reads it to know that "no content" is an
     /// answer here — the model has nothing to add — and not a provider failing.
     pub answering_a_nudge: bool,
-    /// Earlier reasoning-only stops in this turn to omit from this recovery
+    /// Reasoning-only stops already retried in this turn to omit from this
     /// request, including if a later listener reprojects it from the log.
     pub omitted_reasoning_rounds: Vec<u32>,
     /// Bare 400s (see [`RequestError::is_empty_bad_request`]) this request was

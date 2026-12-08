@@ -47,19 +47,17 @@ off, writing the remaining content INCREMENTALLY to a file (append the next sect
 
 const REASONING_NUDGE: &str =
     "Your last response exhausted its output budget during reasoning without producing an answer. \
-Use the reasoning already done to take the next concrete step or give a concise answer. \
-Avoid restarting the analysis or repeating it.";
+Make the next necessary tool call or give a concise answer.";
 
 const ENDED_IN_REASONING_NUDGE: &str = "\
-Your last response ended after reasoning, with no answer and no tool call, so nothing was done. \
-Do not restart or repeat the analysis. Take the next concrete step now: call a tool or give a \
-concise answer. If the work is large, do only its first part in this response (for example, \
+Your last response ended after reasoning, with no answer and no tool call. \
+Take the next concrete step now: call a tool or give a concise answer. \
+If the work is large, do only its next part in this response (for example, \
 write the first section of a file and add the rest with later edits) instead of working \
 everything out before acting.";
 
 const SECOND_REASONING_STOP_NUDGE: &str = "\
-Do only one thing now: make the next necessary tool call, or give a one-sentence conclusion. \
-Do not repeat the analysis.";
+Do only one thing now: make the next necessary tool call, or give a one-sentence conclusion.";
 
 fn no_visible_progress(response: &ModelResponse) -> bool {
     response.text.trim().is_empty()
@@ -160,7 +158,8 @@ struct Row {
     /// Override the budget for responses without visible progress. Defaults
     /// to two for a reasoning-only stop and one for an output-limit cut.
     /// Reasoning-only stops are capped at three.
-    max_reasoning_continuations: Option<u32>,
+    #[serde(alias = "max_reasoning_continuations")]
+    max_no_progress_continuations: Option<u32>,
     /// A host setting for normal reasoning-only stops.
     max_reasoning_stop_continuations: Option<u32>,
     /// Ask the person before giving up on a cut-off answer: going on resumes it
@@ -180,7 +179,7 @@ impl Default for Row {
     fn default() -> Self {
         Self {
             max_continuations: default_max(),
-            max_reasoning_continuations: None,
+            max_no_progress_continuations: None,
             max_reasoning_stop_continuations: None,
             checkpoint: false,
             max_reasoning_output_tokens: default_reasoning_output_ceiling(),
@@ -273,18 +272,28 @@ pub(crate) fn truncation_is_redump(prev: &str, curr: &str) -> bool {
 #[derive(Default)]
 struct RecoveryState {
     seen: u32,
-    no_progress_seen: u32,
+    output_limit_no_progress_seen: u32,
+    reasoning_stops_seen: u32,
     omitted_reasoning_rounds: Vec<u32>,
     next_effort: Option<ReasoningEffort>,
     next_max_tokens: Option<u32>,
     last: Option<String>,
 }
 
+impl RecoveryState {
+    fn clear_streak(&mut self) {
+        *self = Self {
+            omitted_reasoning_rounds: std::mem::take(&mut self.omitted_reasoning_rounds),
+            ..Self::default()
+        };
+    }
+}
+
 /// Notices a truncated response and queues the resume nudge as a logged fact.
 struct OnTruncation {
     ctx: Context,
     max_continuations: u32,
-    max_reasoning_continuations: Option<u32>,
+    max_no_progress_continuations: Option<u32>,
     max_reasoning_stop_continuations: Option<u32>,
     checkpoint: bool,
     max_reasoning_output_tokens: u32,
@@ -301,7 +310,7 @@ impl OnTruncation {
             .clone()
     }
 
-    /// New turns, completed responses and removal clear only this session.
+    /// A new turn or agent removal clears this session's request omissions.
     fn reset(&self, session: &str) {
         self.states
             .lock()
@@ -469,7 +478,10 @@ impl Waterfall<AgentRequest> for OnTruncation {
         // with a nudge.
         let ended_in_reasoning = response.ended_in_reasoning && !req.answering_a_nudge;
         if !response.truncated && !ended_in_reasoning {
-            self.reset(session.id());
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_streak();
             return Ok(response);
         }
 
@@ -498,22 +510,28 @@ impl Waterfall<AgentRequest> for OnTruncation {
         let (seen, attempt, limit) = {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.seen = state.seen.saturating_add(1);
-            let (attempt, limit) = if no_visible_progress(&response) {
-                state.no_progress_seen = state.no_progress_seen.saturating_add(1);
-                let limit = if ended_in_reasoning {
+            let (attempt, limit) = if ended_in_reasoning {
+                state.reasoning_stops_seen = state.reasoning_stops_seen.saturating_add(1);
+                (
+                    state.reasoning_stops_seen,
                     self.max_reasoning_stop_continuations
-                        .or(self.max_reasoning_continuations)
+                        .or(self.max_no_progress_continuations)
                         .unwrap_or(DEFAULT_REASONING_STOP_RETRIES)
-                        .min(MAX_REASONING_STOP_RETRIES)
-                } else {
-                    self.max_reasoning_continuations.unwrap_or(1)
-                };
-                (state.no_progress_seen, limit.min(self.max_continuations))
+                        .min(MAX_REASONING_STOP_RETRIES),
+                )
+            } else if no_visible_progress(&response) {
+                state.output_limit_no_progress_seen =
+                    state.output_limit_no_progress_seen.saturating_add(1);
+                (
+                    state.output_limit_no_progress_seen,
+                    self.max_no_progress_continuations.unwrap_or(1),
+                )
             } else {
-                state.no_progress_seen = 0;
+                state.output_limit_no_progress_seen = 0;
+                state.reasoning_stops_seen = 0;
                 (state.seen, self.max_continuations)
             };
-            (state.seen, attempt, limit)
+            (state.seen, attempt, limit.min(self.max_continuations))
         };
         if seen > self.max_continuations || attempt > limit {
             response.truncated = self
@@ -733,7 +751,7 @@ impl Plugin for TruncationPlugin {
         let on_truncation = Arc::new(OnTruncation {
             ctx: ctx.clone(),
             max_continuations: row.max_continuations,
-            max_reasoning_continuations: row.max_reasoning_continuations,
+            max_no_progress_continuations: row.max_no_progress_continuations,
             max_reasoning_stop_continuations: row.max_reasoning_stop_continuations,
             checkpoint: row.checkpoint,
             max_reasoning_output_tokens: row.max_reasoning_output_tokens,

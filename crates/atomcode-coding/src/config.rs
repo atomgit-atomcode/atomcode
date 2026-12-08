@@ -589,7 +589,7 @@ pub fn describe_config_file_for(
          - `[quality]` `enabled` (default false), `[[quality.gates]]` with unique `name`, explicit shell `command`, and `timeout_secs` (1–300, default 60). Independent of approval mode; `/quality on|off|status|evidence|waive <reason>` controls ordinary-task checks. No automatic rollback or commit. Commands still obey tool approvals.\n\
          - `[coding]` `auto_review` (default true; false removes automatic pre-handoff review guidance while retaining explicit reviews; `ATOMCODE_AUTO_REVIEW` overrides), \
          `max_rounds` (per turn; 0 = no cap; `ATOMCODE_TURN_MAX_ROUNDS` wins), \
-         `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–3, default 2; configure via /config), \
+         `max_reasoning_continuations` (automatic retries after a reasoning-only stop; 0–{max_reasoning_stop_retries}, default {default_reasoning_stop_retries}; configure via /config), \
          `repeat_stop_rounds` (stop a turn after this many rounds of the very same tool \
          calls; default 6, 0 = never; a round that waited a minute or more is not counted) \
          and `shell_guard_policy`: a shell command that reaches for credentials is asked \
@@ -633,6 +633,8 @@ pub fn describe_config_file_for(
          `describe_self` with `aspect: settings` lists the settings that are safe to \
          edit and when each takes effect.",
         file = config_file.display(),
+        max_reasoning_stop_retries = atomcode_config::config::MAX_REASONING_STOP_RETRIES,
+        default_reasoning_stop_retries = atomcode_config::config::DEFAULT_REASONING_STOP_RETRIES,
     )
 }
 
@@ -1415,7 +1417,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(recovery["max_reasoning_stop_continuations"], 0);
-        assert!(recovery.get("max_reasoning_continuations").is_none());
+        assert!(recovery.get("max_no_progress_continuations").is_none());
     }
 
     /// The mounted `code_review` row builds its reviewer from
