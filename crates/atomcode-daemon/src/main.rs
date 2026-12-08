@@ -143,9 +143,17 @@ async fn main() {
     atomcode_config::distribution::bootstrap_home();
 
     // A standalone daemon process never runs the CLI's locale bootstrap, so
-    // resolve from the environment here — otherwise the product locale stays
-    // En for the whole process and the zh summaries stay English.
-    atomcode_i18n::product::set_locale(atomcode_i18n::product::resolve_initial_locale(None, None));
+    // resolve from the environment AND the config's language field here —
+    // otherwise the product locale ignores the user's configured language and
+    // the zh summaries stay English.
+    let config_language = atomcode_config::config::Config::load(
+        &atomcode_config::config::Config::default_path(),
+    )
+    .ok()
+    .and_then(|cfg| cfg.language);
+    atomcode_i18n::product::set_locale(atomcode_i18n::product::resolve_initial_locale(
+        None, config_language,
+    ));
 
     // On Windows, when built as a GUI-subsystem binary (windows_subsystem = "windows"),
     // there is no default console. If launched from a terminal (cmd.exe / PowerShell),

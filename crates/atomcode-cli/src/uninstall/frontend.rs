@@ -39,11 +39,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         DecisionMode::Tty => None,
         DecisionMode::Flag(d) => Some(d),
         DecisionMode::AbortNoTty => {
-            eprintln!(
-                "atomcode uninstall: refusing to run interactively without a TTY.\n\
-                 Pass one of: --yes (use defaults), --purge (delete everything),\n\
-                              --keep-data (binary only), --dry-run."
-            );
+            eprintln!("{}", t(Msg::UninstallNoTty));
             std::process::exit(EXIT_BAD_ARGS as i32);
         }
     };
@@ -66,7 +62,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     };
 
     if !final_decisions.binary {
-        eprintln!("atomcode uninstall: cannot uninstall without removing binary; aborted.");
+        eprintln!("{}", t(Msg::UninstallBinaryRequired));
         std::process::exit(EXIT_USER_DECLINED as i32);
     }
 
@@ -74,7 +70,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let webui_service = lock_webui_service();
     if tty_mode {
         if !confirm_and_kill_running_processes(&webui_service)? {
-            eprintln!("aborted: running processes were not terminated.");
+            eprintln!("{}", t(Msg::UninstallAbortedProcesses));
             std::process::exit(EXIT_USER_DECLINED as i32);
         }
     } else {
@@ -125,7 +121,12 @@ fn lock_webui_service() -> crate::webui_service::OperationLock {
     match crate::webui_service::lock_operation() {
         Ok(lock) => lock,
         Err(error) => {
-            eprintln!("atomcode uninstall: {error:#} 未做任何清理。");
+            eprintln!(
+                "{}",
+                t(Msg::UninstallLockFailed {
+                    error: &format!("{error:#}"),
+                })
+            );
             std::process::exit(EXIT_PARTIAL_FAIL as i32);
         }
     }

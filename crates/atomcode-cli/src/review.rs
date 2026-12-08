@@ -207,7 +207,8 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                     println!("{}", render_json(&[], "No changes to review.", None)?);
                 } else {
                     println!("{}", t(Msg::ReviewNoChanges));
-                }                return Ok(());
+                }
+                return Ok(());
             }
             let label = format!("{} changed line(s)", diff.lines().count());
             // Changed-file set (from the `+++` lines) — drives rule matching AND the
@@ -401,8 +402,12 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     }
     if let Some(u) = run.usage {
         eprintln!(
-            "— tokens — prompt {} / completion {} / cached {}",
-            u.prompt, u.completion, u.cached
+            "{}",
+            t(Msg::ReviewTokens {
+                prompt: u.prompt,
+                completion: u.completion,
+                cached: u.cached,
+            })
         );
     }
 

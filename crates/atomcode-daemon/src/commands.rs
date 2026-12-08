@@ -368,8 +368,16 @@ async fn exec_fork(
     session_id: Option<&str>,
     arg: &str,
 ) -> anyhow::Result<CommandResult> {
-    anyhow::ensure!(arg.trim().is_empty(), "Usage: /fork");
-    let source = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for fork"))?;
+    anyhow::ensure!(
+        arg.trim().is_empty(),
+        "{}",
+        atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUsage)
+    );
+    let source = session_id.ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::ForkSessionIdRequired
+        ))
+    })?;
     if let Ok(binding) = crate::native_live::binding() {
         if binding.session_id == source {
             let result = crate::native_live::fork_session(&binding)
@@ -379,19 +387,23 @@ async fn exec_fork(
                     use crate::live_hub::HubError;
                     let message = match e {
                         HubError::ActiveTurn => {
-                            "Finish the current task and pending interactions before forking."
-                                .to_owned()
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkBusy)
+                                .into_owned()
                         }
                         HubError::StaleBinding
                         | HubError::StaleEvent
                         | HubError::RuntimeGenerationChanged { .. } => {
-                            "The current session changed. Retry /fork in the selected conversation."
-                                .to_owned()
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkStaleBinding)
+                                .into_owned()
                         }
                         HubError::RuntimeRejected(reason) => {
-                            format!("Could not fork the conversation: {reason}")
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkRejected {
+                                reason: &reason,
+                            })
+                            .into_owned()
                         }
-                        _ => "Cannot fork this conversation now. Reopen it and retry.".to_owned(),
+                        _ => atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUnavailable)
+                            .into_owned(),
                     };
                     anyhow::anyhow!(message)
                 })?;
@@ -417,7 +429,11 @@ async fn exec_fork(
         }
         Err(error) => return Err(error),
     }
-    .ok_or_else(|| anyhow::anyhow!("session not found"))?;
+    .ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::ForkSessionNotFound
+        ))
+    })?;
     let id = uuid::Uuid::new_v4().to_string();
     let (_, _lease) = native.manager.branch_native_session(
         &native.lease,

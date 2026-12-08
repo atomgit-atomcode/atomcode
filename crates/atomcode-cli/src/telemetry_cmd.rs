@@ -83,7 +83,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
     if let Ok(json) = std::fs::read_to_string(&health_path) {
         if let Ok(h) = serde_json::from_str::<atomcode_telemetry::CountersSnapshot>(&json) {
             let last_post = if h.last_post_unix_ms == 0 {
-                "never".to_string()
+                t(Msg::TelemetryLastNever).into_owned()
             } else {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -91,11 +91,20 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
                     .unwrap_or(0);
                 let secs_ago = ((now_ms - h.last_post_unix_ms) / 1000).max(0);
                 if secs_ago < 60 {
-                    format!("{}s ago", secs_ago)
+                    t(Msg::TelemetryLastSeconds {
+                        secs: secs_ago as u64,
+                    })
+                    .into_owned()
                 } else if secs_ago < 3600 {
-                    format!("{}min ago", secs_ago / 60)
+                    t(Msg::TelemetryLastMinutes {
+                        mins: (secs_ago / 60) as u64,
+                    })
+                    .into_owned()
                 } else {
-                    format!("{}h ago", secs_ago / 3600)
+                    t(Msg::TelemetryLastHours {
+                        hours: (secs_ago / 3600) as u64,
+                    })
+                    .into_owned()
                 }
             };
             let skb = format!("{:.1}", h.bytes_sent as f64 / 1024.0);

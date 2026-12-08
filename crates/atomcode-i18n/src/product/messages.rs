@@ -2742,6 +2742,40 @@ pub enum Msg<'a> {
     UninstallKeep,
     UninstallGroupDeclined,
     UninstallBanner,
+    UninstallNoTty,
+    UninstallBinaryRequired,
+    UninstallAbortedProcesses,
+    UninstallLockFailed {
+        error: &'a str,
+    },
+    ReviewTokens {
+        prompt: u32,
+        completion: u32,
+        cached: u32,
+    },
+    TelemetryLastNever,
+    TelemetryLastSeconds {
+        secs: u64,
+    },
+    TelemetryLastMinutes {
+        mins: u64,
+    },
+    TelemetryLastHours {
+        hours: u64,
+    },
+    CloudNonRegularFile {
+        path: &'a str,
+    },
+    CloudReadFailed {
+        path: &'a str,
+    },
+    CloudMcpInvalidJson,
+    CloudMcpServerExists,
+    CloudMissingParentDir,
+    CloudPathNotUtf8,
+    CloudMcpChangedDuringPreinstall,
+    CloudDepsNotInstalled,
+    CloudCacheNotDirectory,
     UninstallProceed {
         suffix: &'a str,
     },
@@ -2783,4 +2817,13 @@ pub enum Msg<'a> {
     },
     IdleTimeoutDisabled,
     ForkProjectionWarning,
+    ForkUsage,
+    ForkSessionIdRequired,
+    ForkBusy,
+    ForkStaleBinding,
+    ForkRejected {
+        reason: &'a str,
+    },
+    ForkUnavailable,
+    ForkSessionNotFound,
 }

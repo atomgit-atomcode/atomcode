@@ -149,11 +149,19 @@ fn skill_path(dirs: &ProductDirs) -> PathBuf {
 }
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            bail!("refusing non-regular file: {}", path.display())
-        }
+        Ok(meta) if !meta.file_type().is_file() => bail!(
+            "{}",
+            t(Msg::CloudNonRegularFile {
+                path: &path.display().to_string(),
+            })
+        ),
         Ok(_) => Ok(Some(
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+            std::fs::read_to_string(path).with_context(|| {
+                t(Msg::CloudReadFailed {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?,
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -161,8 +169,7 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
     let value: Value = match text {
-        Some(text) => serde_json::from_str(text)
-            .context("MCP config is invalid JSON; repair it before enabling Huawei Cloud")?,
+        Some(text) => serde_json::from_str(text).context(t(Msg::CloudMcpInvalidJson).into_owned())?,
         None => json!({}),
     };
     let entry = value
@@ -171,17 +178,22 @@ fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
         .or_else(|| value.get("servers").and_then(|s| s.get(SERVER)));
     if let Some(entry) = entry {
         if entry.get("managedBy").and_then(Value::as_str) != Some(OWNER) {
-            bail!("MCP server 'huaweicloud' already belongs to your configuration; rename or remove it explicitly before enabling the bundled integration");
+            bail!("{}", t(Msg::CloudMcpServerExists));
         }
     }
     Ok(entry.cloned())
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("missing parent directory")?;
+    let parent = path.parent().context(t(Msg::CloudMissingParentDir).into_owned())?;
     std::fs::create_dir_all(parent)?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_file() {
-            bail!("refusing non-regular file: {}", path.display());
+            bail!(
+                "{}",
+                t(Msg::CloudNonRegularFile {
+                    path: &path.display().to_string(),
+                })
+            );
         }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -270,7 +282,7 @@ fn register_preinstalled(dirs: &ProductDirs, executable: &Path) -> Result<()> {
         "node",
         &[launcher
             .to_str()
-            .context("integration path is not UTF-8")?
+            .context(t(Msg::CloudPathNotUtf8).into_owned())?
             .into()],
     )?;
     let mut value: Value = serde_json::from_str(&merged)?;
@@ -281,7 +293,7 @@ fn register_preinstalled(dirs: &ProductDirs, executable: &Path) -> Result<()> {
     entry["autoApprove"] = json!([]);
     entry["timeout_ms"] = json!(300000);
     if read_optional(&config)? != before {
-        bail!("MCP config changed during preinstallation; retry on next launch");
+        bail!("{}", t(Msg::CloudMcpChangedDuringPreinstall));
     }
     atomic_write(&config, serde_json::to_string_pretty(&value)?.as_bytes())?;
     // Do not replace a locally customized routing skill.
@@ -353,13 +365,13 @@ fn prepare(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Res
             .join("node_modules/undici/package.json")
             .is_file()
         {
-            bail!("Huawei Cloud dependencies were not installed; integration was not enabled");
+            bail!("{}", t(Msg::CloudDepsNotInstalled));
         }
         // Publish only a complete installation; a failure leaves existing config unchanged.
         std::fs::rename(stage.path(), &dest)?;
     } else {
         if !std::fs::symlink_metadata(&dest)?.file_type().is_dir() {
-            bail!("integration cache is not a regular directory");
+            bail!("{}", t(Msg::CloudCacheNotDirectory));
         }
         for (relative, bytes) in FILES {
             let file = dest.join(relative);

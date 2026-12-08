@@ -8680,9 +8680,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // Step 3: Print telemetry status line (R2.6) — suppressed in quiet (TUI) mode.
     if !quiet {
         match &resolved.state {
-            TelemetryState::Enabled => println!("Telemetry: enabled"),
+            TelemetryState::Enabled => println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::TelemetryStatusEnabled)
+            ),
             TelemetryState::Disabled(reason) => {
-                println!("Telemetry: disabled (reason: {})", reason)
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::TelemetryStatusDisabled {
+                        reason: &reason.to_string(),
+                    })
+                )
             }
         }
     }
