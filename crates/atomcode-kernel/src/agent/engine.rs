@@ -278,15 +278,45 @@ const TRUNCATED_TOOLCALL_COACH: &str =
      the first chunk, then append the rest with successive edit_file calls; for a large \
      file, create it then grow it section by section).";
 
-// A legacy gateway can leave a bare closing tag after a placeholder. Match
-// the assembled reasoning so a closing tag in an individual delta stays intact.
-fn has_legacy_reasoning_tail(reasoning: &str) -> bool {
-    reasoning.split_once('<').is_some_and(|(placeholder, _)| {
-        reasoning[placeholder.len()..]
-            .trim()
-            .eq_ignore_ascii_case("</parameter>")
+const LEGACY_REASONING_TAG: &str = "</parameter>";
+
+// A legacy gateway can leave a bare closing tag after a placeholder. Only
+// remove it when the entire prefix before the tag consists of placeholders.
+fn reasoning_without_legacy_tail(reasoning: &str) -> &str {
+    if let Some((placeholder, _)) = reasoning.split_once('<') {
+        let tail = &reasoning[placeholder.len()..];
+        if tail
+            .get(..LEGACY_REASONING_TAG.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(LEGACY_REASONING_TAG))
             && crate::stream::is_reasoning_placeholder(placeholder)
-    })
+        {
+            return tail[LEGACY_REASONING_TAG.len()..].trim_start();
+        }
+    }
+    reasoning
+}
+
+fn pending_reasoning_prefix(reasoning: &str, verified: usize) -> Option<usize> {
+    let suffix = crate::stream::reasoning_after_placeholders(&reasoning[verified..]);
+    let offset = reasoning.len() - suffix.len();
+    if crate::stream::is_reasoning_placeholder_prefix(suffix) {
+        return Some(offset);
+    }
+    // A closing tag can straddle deltas and be followed by more filler.
+    // Keep buffering until the body is distinguishable from placeholders.
+    if suffix.starts_with('<') && crate::stream::is_reasoning_placeholder(&reasoning[..offset]) {
+        let tag_len = suffix.len().min(LEGACY_REASONING_TAG.len());
+        if suffix
+            .get(..tag_len)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(&LEGACY_REASONING_TAG[..tag_len]))
+            && crate::stream::is_reasoning_placeholder_prefix(
+                crate::stream::reasoning_after_placeholders(&suffix[tag_len..]),
+            )
+        {
+            return Some(offset);
+        }
+    }
+    None
 }
 
 fn strip_reasoning_protocol_fragments(reasoning: String) -> String {
@@ -2030,6 +2060,16 @@ impl RunningAgent {
         });
     }
 
+    fn emit_pending_reasoning(&self, prefix: &mut Option<usize>, reasoning: &str) {
+        if prefix.is_some() {
+            let text = reasoning_without_legacy_tail(reasoning);
+            if !text.trim().is_empty() && !crate::stream::is_reasoning_placeholder(text) {
+                *prefix = None;
+                self.rt.emit(AgentEvent::Reasoning(text.to_owned()));
+            }
+        }
+    }
+
     /// Persist only the replay-safe, fully assembled portion of a failed stream.
     /// `ToolCallDelta` is display-only and never enters `pending_calls`; complete calls
     /// are retained but paired with synthetic error results so resume cannot execute
@@ -2042,13 +2082,17 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
     ) {
-        let mut partial_reasoning = strip_reasoning_protocol_fragments(reasoning.to_owned());
-        if reasoning_blocks.is_empty()
-            && (crate::stream::is_reasoning_placeholder(&partial_reasoning)
-                || has_legacy_reasoning_tail(&partial_reasoning))
-        {
-            partial_reasoning.clear();
-        }
+        let partial_reasoning = strip_reasoning_protocol_fragments(reasoning.to_owned());
+        let partial_reasoning = if reasoning_blocks.is_empty() {
+            let text = reasoning_without_legacy_tail(&partial_reasoning);
+            if crate::stream::is_reasoning_placeholder(text) {
+                ""
+            } else {
+                text
+            }
+        } else {
+            &partial_reasoning
+        };
         if assistant_text.is_empty() && partial_reasoning.is_empty() && pending_calls.is_empty() {
             return;
         }
@@ -2066,7 +2110,8 @@ impl RunningAgent {
             partial.reasoning = None;
             partial.reasoning_blocks.clear();
         } else {
-            partial.reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
+            partial.reasoning =
+                (!partial_reasoning.is_empty()).then(|| partial_reasoning.to_owned());
             partial.reasoning_blocks = reasoning_blocks.to_vec();
         }
         convo.push(partial);
@@ -2806,6 +2851,7 @@ impl RunningAgent {
                 let ev = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                         self.finish_cancelled(
                             convo,
                             rollback_len,
@@ -2876,6 +2922,7 @@ impl RunningAgent {
                         }
                         if saw_stream_content {
                             let progress_len = convo.messages.len();
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3030,6 +3077,9 @@ impl RunningAgent {
                             if suppress_internal_stream {
                                 continue;
                             }
+                            if assistant_text.is_empty() {
+                                self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            }
                             assistant_text.push_str(&t);
                             self.rt.emit(AgentEvent::TextDelta(t));
                         }
@@ -3065,18 +3115,13 @@ impl RunningAgent {
                             if let Some(verified) = reasoning_prefix {
                                 // A delta containing only "·" may be part of real
                                 // text. Wait until the accumulated prefix resolves.
-                                reasoning_prefix = crate::stream::reasoning_placeholder_prefix(
-                                    &reasoning[verified..],
-                                )
-                                .map(|len| verified + len)
-                                .or_else(|| {
-                                    has_legacy_reasoning_tail(&reasoning).then_some(verified)
-                                });
+                                reasoning_prefix = pending_reasoning_prefix(&reasoning, verified);
                                 if reasoning_prefix.is_none() {
-                                    let text = if reasoning.len() == t.len() {
+                                    let visible = reasoning_without_legacy_tail(&reasoning);
+                                    let text = if visible.len() == t.len() {
                                         t
                                     } else {
-                                        reasoning.clone()
+                                        visible.to_owned()
                                     };
                                     self.rt.emit(AgentEvent::Reasoning(text));
                                 }
@@ -3161,6 +3206,7 @@ impl RunningAgent {
                         // but do not auto-retry this partially-consumed stream. A 429 before
                         // the first content event remains safe to retry below.
                         if saw_stream_content {
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3271,6 +3317,7 @@ impl RunningAgent {
                             && !saw_tool_stream
                             && partial_stream_recoveries < MAX_PARTIAL_STREAM_RECOVERIES;
                         if saw_stream_content {
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3370,19 +3417,22 @@ impl RunningAgent {
             // never catch this: an empty 200 OPENS successfully (`Ok`), so it is
             // neither a retryable `Err` nor a context overflow.
             let had_reasoning = !reasoning.trim().is_empty();
-            let reasoning = strip_reasoning_protocol_fragments(reasoning);
-            saw_suppressed_reasoning_filler |= had_reasoning && reasoning.trim().is_empty();
-            let is_placeholder = reasoning_blocks.is_empty()
-                && (crate::stream::is_reasoning_placeholder(&reasoning)
-                    || has_legacy_reasoning_tail(&reasoning));
-            if reasoning_prefix.is_some() && !reasoning.is_empty() && !is_placeholder {
-                self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
+            let mut cleaned_reasoning = strip_reasoning_protocol_fragments(reasoning);
+            if reasoning_blocks.is_empty() {
+                let text = reasoning_without_legacy_tail(&cleaned_reasoning);
+                if text.len() != cleaned_reasoning.len() {
+                    cleaned_reasoning.drain(..cleaned_reasoning.len() - text.len());
+                }
             }
-            let mut cleaned_reasoning = if is_placeholder {
-                String::new()
-            } else {
-                reasoning
-            };
+            saw_suppressed_reasoning_filler |= had_reasoning && cleaned_reasoning.trim().is_empty();
+            let is_placeholder = reasoning_blocks.is_empty()
+                && crate::stream::is_reasoning_placeholder(&cleaned_reasoning);
+            if is_placeholder {
+                cleaned_reasoning.clear();
+            } else if reasoning_prefix.is_some() && !cleaned_reasoning.trim().is_empty() {
+                self.rt
+                    .emit(AgentEvent::Reasoning(cleaned_reasoning.clone()));
+            }
             let filler_only_reasoning = saw_stream_content
                 && assistant_text.trim().is_empty()
                 && pending_calls.is_empty()

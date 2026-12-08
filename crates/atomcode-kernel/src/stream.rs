@@ -12,22 +12,29 @@ const REASONING_PLACEHOLDERS: &[&str] = &[
 
 /// Whether the entire reasoning body consists of legacy placeholders.
 pub fn is_reasoning_placeholder(text: &str) -> bool {
-    let text = text.trim();
-    !text.is_empty()
-        && text
-            .lines()
-            .all(|line| line.trim().is_empty() || REASONING_PLACEHOLDERS.contains(&line.trim()))
+    !text.trim().is_empty() && reasoning_after_placeholders(text).is_empty()
 }
 
-/// Number of verified bytes in a possible placeholder prefix. The unfinished
-/// last line is checked again when the next delta arrives.
-pub(crate) fn reasoning_placeholder_prefix(text: &str) -> Option<usize> {
-    let (complete_lines, tail) = text.rsplit_once('\n').unwrap_or(("", text));
-    let possible = (complete_lines.trim().is_empty() || is_reasoning_placeholder(complete_lines))
-        && REASONING_PLACEHOLDERS
+/// Skip complete placeholders and whitespace, including adjacent markers that
+/// a model may have echoed in separate deltas.
+pub(crate) fn reasoning_after_placeholders(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let Some(rest) = REASONING_PLACEHOLDERS
             .iter()
-            .any(|marker| marker.starts_with(tail.trim()));
-    possible.then_some(text.len() - tail.len())
+            .find_map(|marker| text.strip_prefix(*marker))
+        else {
+            return text;
+        };
+        text = rest;
+    }
+}
+
+/// Whether an unfinished stream suffix might still complete a placeholder.
+pub(crate) fn is_reasoning_placeholder_prefix(text: &str) -> bool {
+    REASONING_PLACEHOLDERS
+        .iter()
+        .any(|marker| marker.starts_with(text))
 }
 
 /// Token usage reported by the provider for one LLM call.

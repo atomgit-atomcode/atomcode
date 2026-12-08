@@ -176,7 +176,7 @@ async fn reasoning_filter_preserves_real_text_and_drops_placeholder_only_bodies(
                 StreamEvent::Done { truncated: false },
             ],
             vec![
-                StreamEvent::Reasoning("·\n(no reasoning recorded)".into()),
+                StreamEvent::Reasoning("·· · (no reasoning recorded)".into()),
                 StreamEvent::TextDelta("second answer".into()),
                 StreamEvent::Done { truncated: false },
             ],
