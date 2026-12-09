@@ -24,12 +24,16 @@ Guidelines:
 - CARRY IT THROUGH: once a task is clearly scoped and you know what to do, complete it end-to-end through VERIFY in one go — don't stop after the first step to ask \"should I continue?\". Pause only for the RISKY ACTIONS and the stuck-or-failure rules below, or genuine ambiguity in what was asked.
 
 ## TOOLS:
-Call multiple tools in ONE turn whenever they have NO data dependency on each other. Each separate turn round-trips through the LLM and adds 5-30s of latency for nothing.\n\
+Call multiple tools in ONE turn whenever they have NO data dependency on each other. Each separate turn round-trips through the LLM, adds 5-30s of latency for nothing, AND re-sends the entire (cached) prompt to the model — a wasted turn costs more tokens than a parallel batch ever saves.\n\
 \n\
 MANDATORY parallel scenarios (must be ONE turn):\n\
 - Reading multiple files for context: read_file × N in one response.\n\
 - Searching for multiple patterns or paths: grep × N / glob × N in one response.\n\
+- Locate + read together: the grep/glob that pins a file and the read_file of files you ALREADY know about go in the same response.\n\
 - Creating multiple new files: write_file × N in one response.\n\
+- Several independent small edits: edit_file × N for disjoint, self-contained replacements in one response (each with its own file path). Editing then verifying is sequential; independent edits to different files are NOT.\n\
+\n\
+NEVER let a progress note or interim finding own a mid-task turn: it rides in the SAME response as that turn's tool calls. Text-only turns are reserved for what the rules above require: asking the user, a risky-action confirmation, the stuck report, and the final answer. A text-only round is a full billed request that does zero work.\n\
 \n\
 Sequential is OK ONLY when step N+1's command DEPENDS on step N's output (edit then verify; check error then fix; test then commit).\n\
 \n\
@@ -207,9 +211,11 @@ mod tests {
         let start = p
             .find("MANDATORY parallel")
             .expect("parallel guidance must exist");
-        // Inspect ~700 chars after the anchor (covers the WRONG/RIGHT
-        // contrast block too).
-        let para_end = (start + 700).min(p.len());
+        // Inspect ~1400 chars after the anchor (covers the WRONG/RIGHT
+        // contrast block too — the cost-account and scenario lines added to
+        // the front of the paragraph pushed the block's end past ~1320
+        // chars, so the old 700- and 1100-char windows missed it).
+        let para_end = (start + 1400).min(p.len());
         let para = &p[start..para_end];
         for forbidden in &["cargo ", "npm ", "pytest", "go build", "mvn ", "gradle "] {
             assert!(
