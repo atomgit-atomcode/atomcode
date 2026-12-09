@@ -20,7 +20,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::proc::{drain_and_wait, ChildSpec, ManagedChild, WaitOutcome};
+use super::proc::{
+    output_too_large, try_drain_and_wait, ChildSpec, ManagedChild, WaitOutcome, MAX_PROTOCOL_BYTES,
+};
+use super::MAX_OUTPUT_BYTES;
 use super::{
     PermissionMode, SubagentBackend, SubagentCapabilities, SubagentError, SubagentKind,
     SubagentResult, SubagentRun, SubagentStopReason,
@@ -228,16 +231,30 @@ impl SubagentBackend for ClaudeCodeBackend {
         // parse at the end (do NOT stream raw JSON as activity).
         let mut buf = String::new();
         let (outcome, stderr_tail) =
-            drain_and_wait(&mut child, self.timeout, &req.cancel, |line| {
+            try_drain_and_wait(&mut child, self.timeout, &req.cancel, |line| {
+                if buf.len() + line.len() + 1 > MAX_PROTOCOL_BYTES {
+                    return Err(output_too_large());
+                }
                 buf.push_str(&line);
                 buf.push('\n');
+                Ok(())
             })
             .await
-            .map_err(|e| SubagentError::SpawnFailed(e.to_string()))?;
+            .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
 
+        let mut parsed = parse_result(&buf);
+        if parsed.text.len() > MAX_OUTPUT_BYTES {
+            if matches!(outcome, WaitOutcome::Exited(_)) {
+                return Err(SubagentError::ProtocolError(output_too_large().to_string()));
+            }
+            let mut end = MAX_OUTPUT_BYTES;
+            while !parsed.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            parsed.text.truncate(end);
+        }
         match outcome {
             WaitOutcome::Exited(status) => {
-                let parsed = parse_result(&buf);
                 if !status.success() || parsed.is_error {
                     if let Some(error) = self
                         .classify_failure(&parsed.text)
@@ -258,13 +275,8 @@ impl SubagentBackend for ClaudeCodeBackend {
                     Ok(result(parsed.text, SubagentStopReason::Completed))
                 }
             }
-            WaitOutcome::TimedOut => {
-                Ok(result(parse_result(&buf).text, SubagentStopReason::Timeout))
-            }
-            WaitOutcome::Cancelled => Ok(result(
-                parse_result(&buf).text,
-                SubagentStopReason::Cancelled,
-            )),
+            WaitOutcome::TimedOut => Ok(result(parsed.text, SubagentStopReason::Timeout)),
+            WaitOutcome::Cancelled => Ok(result(parsed.text, SubagentStopReason::Cancelled)),
         }
     }
 }

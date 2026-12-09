@@ -15,11 +15,12 @@
 //! subprocess primitive; the Codex / Claude Code adapters (T1.3 / T1.4) build on
 //! it.
 
+use std::io;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +28,17 @@ use super::SubagentError;
 
 /// Keep at most this many bytes of stderr for a failure message.
 pub const STDERR_TAIL_CAP: usize = 2000;
+
+/// A raw line or Claude response can include JSON escaping and metadata in
+/// addition to the answer. Bound the envelope separately from the final text.
+pub(super) const MAX_PROTOCOL_BYTES: usize = 1024 * 1024;
+
+pub(super) fn output_too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "external agent output exceeded the size limit",
+    )
+}
 
 /// Grace to reap the child AFTER both its pipes have closed. Once stdout+stderr
 /// hit EOF the process is exiting; this bounds the wait for the exit status
@@ -254,18 +266,34 @@ impl ManagedChild {
 /// the exit status. Each stdout line is handed to `on_stdout_line`; stderr is
 /// accumulated into a capped tail returned alongside the outcome.
 ///
-/// Shared by the Codex and Claude Code adapters. On cancel/timeout the tree is
+/// Shared by the external CLI adapters. On cancel/timeout the tree is
 /// killed and the corresponding outcome is returned immediately (the caller
 /// decides what partial output to surface). `stdout`/`stderr` are taken from the
 /// child; call before `wait`.
-pub async fn drain_and_wait<F: FnMut(String)>(
+pub async fn drain_and_wait(
+    child: &mut ManagedChild,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    mut on_stdout_line: impl FnMut(String),
+) -> io::Result<(WaitOutcome, String)> {
+    try_drain_and_wait(child, timeout, cancel, |line| {
+        on_stdout_line(line);
+        Ok(())
+    })
+    .await
+}
+
+/// A fallible stdout handler can stop the child immediately on a protocol error.
+pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
     child: &mut ManagedChild,
     timeout: Duration,
     cancel: &CancellationToken,
     mut on_stdout_line: F,
 ) -> std::io::Result<(WaitOutcome, String)> {
-    let mut out_lines = child.take_stdout().map(|s| BufReader::new(s).lines());
-    let mut err_lines = child.take_stderr().map(|s| BufReader::new(s).lines());
+    let mut out_lines = child.take_stdout().map(BufReader::new);
+    let mut err_lines = child.take_stderr().map(BufReader::new);
+    let mut out_line = Vec::new();
+    let mut err_line = Vec::new();
     let mut stderr_tail = String::new();
     let mut stdout_done = out_lines.is_none();
     let mut stderr_done = err_lines.is_none();
@@ -283,29 +311,78 @@ pub async fn drain_and_wait<F: FnMut(String)>(
                 child.kill_tree();
                 return Ok((WaitOutcome::TimedOut, stderr_tail));
             }
-            line = next_line(&mut out_lines), if !stdout_done => match line {
-                Some(l) => on_stdout_line(l),
-                None => stdout_done = true,
-            },
-            line = next_line(&mut err_lines), if !stderr_done => match line {
-                Some(l) => push_tail(&mut stderr_tail, &l),
-                None => stderr_done = true,
+            line = next_line(&mut out_lines, &mut out_line), if !stdout_done => {
+                match line.and_then(|line| {
+                    if let Some(line) = line {
+                        on_stdout_line(line)?;
+                    } else {
+                        stdout_done = true;
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        child.kill_tree();
+                        return Err(io::Error::new(error.kind(), format!("reading agent stdout: {error}")));
+                    }
+                }
+            }
+            line = next_line(&mut err_lines, &mut err_line), if !stderr_done => match line {
+                Ok(Some(line)) => push_tail(&mut stderr_tail, &line),
+                Ok(None) => stderr_done = true,
+                Err(error) => {
+                    child.kill_tree();
+                    return Err(io::Error::new(error.kind(), format!("reading agent stderr: {error}")));
+                }
             },
         }
     }
     // Pipes closed → the process is exiting; reap with a short grace (not the
     // full timeout again) while still honoring cancel.
-    let outcome = child.wait_or_kill(POST_DRAIN_GRACE, cancel).await?;
+    let outcome = child
+        .wait_or_kill(POST_DRAIN_GRACE, cancel)
+        .await
+        .map_err(|error| {
+            child.kill_tree();
+            io::Error::new(error.kind(), format!("waiting for agent exit: {error}"))
+        })?;
     Ok((outcome, stderr_tail))
 }
 
-/// Await the next line of an optional reader; parks forever when `None` (the
-/// caller guards the select branch so a parked future is never polled).
-async fn next_line<R: AsyncBufRead + Unpin>(lines: &mut Option<Lines<R>>) -> Option<String> {
-    match lines {
-        Some(l) => l.next_line().await.ok().flatten(),
-        None => std::future::pending().await,
+/// Keep pending bytes outside the future so another select branch can
+/// interrupt a partial read without losing any of the line.
+async fn next_line<R: AsyncBufRead + Unpin>(
+    reader: &mut Option<R>,
+    pending: &mut Vec<u8>,
+) -> io::Result<Option<String>> {
+    let Some(reader) = reader else {
+        return Ok(None);
+    };
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let data_len = newline.unwrap_or(chunk.len());
+        if pending.len() + data_len > MAX_PROTOCOL_BYTES {
+            return Err(output_too_large());
+        }
+        pending.extend_from_slice(&chunk[..data_len]);
+        reader.consume(data_len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if pending.last() == Some(&b'\r') {
+                pending.pop();
+            }
+            break;
+        }
     }
+    String::from_utf8(std::mem::take(pending))
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Append a line to a capped stderr tail (keeping the LAST [`STDERR_TAIL_CAP`]
@@ -351,8 +428,43 @@ const SIGKILL: i32 = 9;
 
 #[cfg(test)]
 mod unit_tests {
-    use super::push_tail;
-    use super::STDERR_TAIL_CAP;
+    use super::*;
+
+    #[tokio::test]
+    async fn line_reader_distinguishes_invalid_output_and_eof() {
+        let mut reader = Some(BufReader::new(&b"first\r\n\xff\nlast"[..]));
+        let mut pending = Vec::new();
+        assert_eq!(
+            next_line(&mut reader, &mut pending)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("first")
+        );
+        let error = next_line(&mut reader, &mut pending).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            next_line(&mut reader, &mut pending)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("last")
+        );
+        assert!(next_line(&mut reader, &mut pending)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn line_reader_bounds_unterminated_records() {
+        let bytes = vec![b'x'; MAX_PROTOCOL_BYTES + 1];
+        let mut reader = Some(BufReader::new(bytes.as_slice()));
+        let mut pending = Vec::new();
+        let error = next_line(&mut reader, &mut pending).await.unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        assert!(pending.len() <= MAX_PROTOCOL_BYTES);
+    }
 
     #[test]
     fn push_tail_keeps_last_bytes_on_char_boundary() {
