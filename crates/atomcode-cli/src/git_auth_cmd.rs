@@ -155,10 +155,14 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
     match command {
         GitAuthCli::Remember { key, lifetime } => {
             use std::io::IsTerminal;
-            anyhow::ensure!(std::io::stdin().is_terminal() && std::io::stderr().is_terminal(), "{}", t(Msg::GitAuthRememberTerminalOnly));
-            let secret = zeroize::Zeroizing::new(rpassword::prompt_password(
-                t(Msg::GitAuthPassphrasePrompt),
-            )?);
+            anyhow::ensure!(
+                std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+                "{}",
+                t(Msg::GitAuthRememberTerminalOnly)
+            );
+            let secret = zeroize::Zeroizing::new(rpassword::prompt_password(t(
+                Msg::GitAuthPassphrasePrompt,
+            ))?);
             tokio::task::spawn_blocking(move || {
                 atomcode_auth::git_ssh::remember(&root, &key, lifetime, secret)
             })

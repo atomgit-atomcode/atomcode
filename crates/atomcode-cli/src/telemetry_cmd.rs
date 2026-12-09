@@ -25,7 +25,12 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
     match &resolved.state {
         TelemetryState::Enabled => println!("{}", t(Msg::TelemetryStatusEnabled)),
         TelemetryState::Disabled(r) => {
-            println!("{}", t(Msg::TelemetryStatusDisabled { reason: &r.to_string() }))
+            println!(
+                "{}",
+                t(Msg::TelemetryStatusDisabled {
+                    reason: &r.to_string()
+                })
+            )
         }
     }
     let cfg_enabled = match cfg.enabled {
@@ -116,7 +121,12 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
                     last: &last_post,
                 })
             );
-            println!("{}", t(Msg::TelemetryTracked { events: h.events_tracked }));
+            println!(
+                "{}",
+                t(Msg::TelemetryTracked {
+                    events: h.events_tracked
+                })
+            );
             if h.events_dropped_mpsc + h.events_dropped_disk > 0 {
                 println!(
                     "{}",
@@ -210,7 +220,12 @@ pub fn clear(atomcode_dir: &std::path::Path) -> Result<()> {
             })
         );
     } else {
-        println!("{}", t(Msg::TelemetryCleared { removed: stats.removed }));
+        println!(
+            "{}",
+            t(Msg::TelemetryCleared {
+                removed: stats.removed
+            })
+        );
     }
     Ok(())
 }

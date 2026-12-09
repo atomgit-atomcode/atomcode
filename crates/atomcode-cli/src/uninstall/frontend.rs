@@ -185,7 +185,13 @@ fn confirm_and_kill_running_processes(
         if let Err(e) = kill_process(p.pid) {
             #[cfg(windows)]
             {
-                eprintln!("{}", t(Msg::UninstallKillFailed { pid: p.pid, error: &e.to_string() }));
+                eprintln!(
+                    "{}",
+                    t(Msg::UninstallKillFailed {
+                        pid: p.pid,
+                        error: &e.to_string()
+                    })
+                );
                 return Ok(false); // Windows: must succeed or rename will fail
             }
             #[cfg(not(windows))]
@@ -273,12 +279,7 @@ fn prompt_user(plan: &super::scan::Plan) -> anyhow::Result<Option<Decisions>> {
 
     println!("{}", t(Msg::UninstallBanner));
 
-    let g1 = ask_group(
-        plan,
-        Group::Binary,
-        &t(Msg::UninstallGroupBinaryQ),
-        true,
-    )?;
+    let g1 = ask_group(plan, Group::Binary, &t(Msg::UninstallGroupBinaryQ), true)?;
     if !g1 {
         eprintln!("{}", t(Msg::UninstallGroupDeclined));
         return Ok(None);
@@ -289,12 +290,7 @@ fn prompt_user(plan: &super::scan::Plan) -> anyhow::Result<Option<Decisions>> {
         &t(Msg::UninstallGroupCredentialsQ),
         false,
     )?;
-    let g3 = ask_group(
-        plan,
-        Group::State,
-        &t(Msg::UninstallGroupStateQ),
-        true,
-    )?;
+    let g3 = ask_group(plan, Group::State, &t(Msg::UninstallGroupStateQ), true)?;
 
     println!("{}", t(Msg::UninstallSummaryHeader));
     summarize_decision(plan, Group::Binary, true);
@@ -337,7 +333,12 @@ fn ask_group(
         );
     }
     let prompt_suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
-    print!("{}", t(Msg::UninstallProceed { suffix: prompt_suffix }));
+    print!(
+        "{}",
+        t(Msg::UninstallProceed {
+            suffix: prompt_suffix
+        })
+    );
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;

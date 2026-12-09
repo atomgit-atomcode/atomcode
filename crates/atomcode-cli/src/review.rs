@@ -384,7 +384,13 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
 
     // Live trace on stderr (stdout stays clean for findings / --json). The run is one LLM
     // turn loop — without this the terminal looks frozen while the model thinks + calls tools.
-    eprintln!("{}", t(Msg::ReviewTrace { label: &trace_label, model: &model_label }));
+    eprintln!(
+        "{}",
+        t(Msg::ReviewTrace {
+            label: &trace_label,
+            model: &model_label
+        })
+    );
     let run = run_review_streaming(agent, task).await;
 
     // Trace summary: tool-usage profile + token spend — exactly what you need to optimize.

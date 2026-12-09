@@ -187,9 +187,9 @@ fn load_command_session_view(
 ) -> anyhow::Result<crate::legacy_convert::CatalogSessionView> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
     crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?.ok_or_else(|| {
-        anyhow::anyhow!(atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonSessionNotFound {
-            id,
-        }))
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::DaemonSessionNotFound { id }
+        ))
     })
 }
 
@@ -405,24 +405,25 @@ async fn exec_fork(
                             })
                             .into_owned()
                         }
-                        _ => atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUnavailable)
-                            .into_owned(),
+                        _ => {
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUnavailable)
+                                .into_owned()
+                        }
                     };
                     anyhow::anyhow!(message)
                 })?;
             return Ok(CommandResult::Fork {
-                session_id: result
-                    .changed
-                    .session_id
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(atomcode_i18n::product::t(
-                            atomcode_i18n::product::Msg::ForkSessionIdentityMissing
-                        ))
-                    })?,
+                session_id: result.changed.session_id.ok_or_else(|| {
+                    anyhow::anyhow!(atomcode_i18n::product::t(
+                        atomcode_i18n::product::Msg::ForkSessionIdentityMissing
+                    ))
+                })?,
                 source_id: source.into(),
-                warning: result
-                    .projection_error
-                    .map(|e| { tracing::warn!(error = ?e, "fork committed but live projection failed"); atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkProjectionWarning).into_owned() }),
+                warning: result.projection_error.map(|e| {
+                    tracing::warn!(error = ?e, "fork committed but live projection failed");
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkProjectionWarning)
+                        .into_owned()
+                }),
             });
         }
     }

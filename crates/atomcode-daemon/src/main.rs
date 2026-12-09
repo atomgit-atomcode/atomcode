@@ -146,13 +146,13 @@ async fn main() {
     // resolve from the environment AND the config's language field here —
     // otherwise the product locale ignores the user's configured language and
     // the zh summaries stay English.
-    let config_language = atomcode_config::config::Config::load(
-        &atomcode_config::config::Config::default_path(),
-    )
-    .ok()
-    .and_then(|cfg| cfg.language);
+    let config_language =
+        atomcode_config::config::Config::load(&atomcode_config::config::Config::default_path())
+            .ok()
+            .and_then(|cfg| cfg.language);
     atomcode_i18n::product::set_locale(atomcode_i18n::product::resolve_initial_locale(
-        None, config_language,
+        None,
+        config_language,
     ));
 
     // On Windows, when built as a GUI-subsystem binary (windows_subsystem = "windows"),

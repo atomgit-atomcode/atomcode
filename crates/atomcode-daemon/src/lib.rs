@@ -8687,9 +8687,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             TelemetryState::Disabled(reason) => {
                 println!(
                     "{}",
-                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::TelemetryStatusDisabled {
-                        reason: &reason.to_string(),
-                    })
+                    atomcode_i18n::product::t(
+                        atomcode_i18n::product::Msg::TelemetryStatusDisabled {
+                            reason: &reason.to_string(),
+                        }
+                    )
                 )
             }
         }
@@ -9096,9 +9098,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     if !quiet {
         println!(
             "{}",
-            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonListening {
-                addr: &addr,
-            })
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonListening { addr: &addr })
         );
         println!(
             "{}",

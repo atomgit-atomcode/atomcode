@@ -1,8 +1,8 @@
 //! Opt-in bundled Huawei Cloud MCP. Installation is local; live ownership stays in coding.
 use anyhow::{bail, Context, Result};
-use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_capabilities::mcp::merge_stdio_mcp_server_into_text;
 use atomcode_capabilities::ProductDirs;
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use clap::Subcommand;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -155,21 +155,21 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
                 path: &path.display().to_string(),
             })
         ),
-        Ok(_) => Ok(Some(
-            std::fs::read_to_string(path).with_context(|| {
-                t_verbatim(Msg::CloudReadFailed {
-                    path: &path.display().to_string(),
-                })
-                .into_owned()
-            })?,
-        )),
+        Ok(_) => Ok(Some(std::fs::read_to_string(path).with_context(|| {
+            t_verbatim(Msg::CloudReadFailed {
+                path: &path.display().to_string(),
+            })
+            .into_owned()
+        })?)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
     let value: Value = match text {
-        Some(text) => serde_json::from_str(text).context(t(Msg::CloudMcpInvalidJson).into_owned())?,
+        Some(text) => {
+            serde_json::from_str(text).context(t(Msg::CloudMcpInvalidJson).into_owned())?
+        }
         None => json!({}),
     };
     let entry = value
@@ -184,7 +184,9 @@ fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
     Ok(entry.cloned())
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context(t(Msg::CloudMissingParentDir).into_owned())?;
+    let parent = path
+        .parent()
+        .context(t(Msg::CloudMissingParentDir).into_owned())?;
     std::fs::create_dir_all(parent)?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_file() {
@@ -470,7 +472,12 @@ fn status(dirs: &ProductDirs) -> Result<()> {
     } else {
         t(Msg::CloudDepsNotReady)
     };
-    println!("{}", t(Msg::CloudDependencies { dependencies: &dependencies }));
+    println!(
+        "{}",
+        t(Msg::CloudDependencies {
+            dependencies: &dependencies
+        })
+    );
     let grants = entry.as_ref().is_some_and(|entry| {
         entry["trust"] == true
             || entry["autoApprove"]

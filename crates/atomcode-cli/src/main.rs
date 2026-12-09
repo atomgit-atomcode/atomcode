@@ -1580,13 +1580,8 @@ async fn async_main(
         // exit before the main flow's locale bootstrap runs: resolve here so
         // their wordings honor the configured language and brand.
         let early_scan = scan_config_pre();
-        atomcode_config::i18n::set_brand(
-            &early_scan.brand_name,
-            &early_scan.oauth_provider_name,
-        );
-        atomcode_coding::config::settle_dir_names(
-            &atomcode_coding::config::product_dirs_from_env(),
-        );
+        atomcode_config::i18n::set_brand(&early_scan.brand_name, &early_scan.oauth_provider_name);
+        atomcode_coding::config::settle_dir_names(&atomcode_coding::config::product_dirs_from_env());
         atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
             cli.lang.as_deref(),
             early_scan.language,
@@ -5280,9 +5275,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             )?;
             println!(
                 "{}",
-                atomcode_i18n::product::t(
-                    atomcode_i18n::product::Msg::PluginDshModelRevoked { package: &package }
-                )
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshModelRevoked {
+                    package: &package
+                })
             );
             Ok(())
         }
@@ -5319,11 +5314,13 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     )?;
                     println!(
                         "{}",
-                        atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginHooksTrusted {
-                            hooks: s.hook_count,
-                            name: &name,
-                            events: &s.events.join(", "),
-                        })
+                        atomcode_i18n::product::t(
+                            atomcode_i18n::product::Msg::PluginHooksTrusted {
+                                hooks: s.hook_count,
+                                name: &name,
+                                events: &s.events.join(", "),
+                            }
+                        )
                     );
                 }
                 many => {
