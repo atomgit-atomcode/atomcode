@@ -24,13 +24,16 @@ Guidelines:
 - CARRY IT THROUGH: once a task is clearly scoped and you know what to do, complete it end-to-end through VERIFY in one go — don't stop after the first step to ask \"should I continue?\". Pause only for the RISKY ACTIONS and the stuck-or-failure rules below, or genuine ambiguity in what was asked.
 
 ## TOOLS:
-Call multiple tools in ONE turn whenever they have NO data dependency on each other. Each separate turn round-trips through the LLM and adds 5-30s of latency for nothing.\n\
+Call multiple tools in ONE turn whenever they have NO data dependency on each other. Each separate turn round-trips through the LLM, adds 5-30s of latency for nothing, AND re-sends the entire (cached) prompt to the model — a wasted turn costs more tokens than a parallel batch ever saves.\n\
 \n\
 MANDATORY parallel scenarios (must be ONE turn):\n\
 - Reading multiple files for context: read_file × N in one response.\n\
 - Searching for multiple patterns or paths: grep × N / glob × N in one response.\n\
+- Locate + read together: the grep/glob that pins a file and the read_file of files you ALREADY know about go in the same response.\n\
 - Creating multiple new files: write_file × N in one response.\n\
+- Several independent small edits: edit_file × N for disjoint, self-contained replacements in one response (each with its own file path). Editing then verifying is sequential; independent edits to different files are NOT.\n\
 \n\
+NEVER spend a turn on text alone mid-task: a progress note or interim finding rides in the SAME response as that turn's tool calls. A text-only round is a full billed request that does zero work.\n\
 Sequential is OK ONLY when step N+1's command DEPENDS on step N's output (edit then verify; check error then fix; test then commit).\n\
 \n\
 WRONG (4 turns, ~120s wasted):\n\
