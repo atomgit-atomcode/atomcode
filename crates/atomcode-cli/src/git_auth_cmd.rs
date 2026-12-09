@@ -124,10 +124,21 @@ pub(crate) async fn status_text(root: &Path) -> anyhow::Result<String> {
     Ok(format!(
         "{}\n{}\n{}\n{}",
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthSshAgent {
-            agent: &format!("{:?}", report.ssh_agent),
+            // snake_case, not Debug: a PascalCase enum name inside a localized
+            // sentence reads as English machine noise in the zh output.
+            agent: match report.ssh_agent {
+                AgentStatus::IdentitiesLoaded => "identities_loaded",
+                AgentStatus::NoIdentities => "no_identities",
+                AgentStatus::Unavailable => "unavailable",
+                AgentStatus::ProbeFailed => "probe_failed",
+            },
         }),
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthCredHelper {
-            helper: &format!("{:?}", report.credential_helper),
+            helper: match report.credential_helper {
+                HelperStatus::SettingPresent => "setting_present",
+                HelperStatus::NoSetting => "no_setting",
+                HelperStatus::ProbeFailed => "probe_failed",
+            },
         }),
         atomcode_i18n::product::t(atomcode_i18n::product::Msg::GitAuthRegistered {
             registered: active,

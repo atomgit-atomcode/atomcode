@@ -186,8 +186,11 @@ fn load_command_session_view(
     id: &str,
 ) -> anyhow::Result<crate::legacy_convert::CatalogSessionView> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
-    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?
-        .ok_or_else(|| anyhow::anyhow!("session {id:?} not found"))
+    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?.ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonSessionNotFound {
+            id,
+        }))
+    })
 }
 
 fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<CommandResult> {

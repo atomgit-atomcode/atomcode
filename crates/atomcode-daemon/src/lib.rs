@@ -9094,8 +9094,16 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // 启动横幅（监听地址 + API 端点清单）仅在非 quiet 模式打印。TUI 内 `/webui`
     // 走 quiet 路径，由 ensure_server_and_open 单独返回一行干净的浏览器地址。
     if !quiet {
-        println!("AtomCode API server listening on http://{}", addr);
-        println!("\nAPI endpoints:");
+        println!(
+            "{}",
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonListening {
+                addr: &addr,
+            })
+        );
+        println!(
+            "{}",
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonApiEndpoints)
+        );
         println!("  GET    /health                        - Health check");
         println!("  GET    /project                        - Get current working directory");
         println!(

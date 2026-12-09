@@ -2839,6 +2839,13 @@ pub enum Msg<'a> {
         package: &'a str,
     },
     TelemetryStatusDefaultTrue,
+    DaemonSessionNotFound {
+        id: &'a str,
+    },
+    DaemonListening {
+        addr: &'a str,
+    },
+    DaemonApiEndpoints,
     PluginDshTrusted {
         package: &'a str,
         digest: &'a str,
