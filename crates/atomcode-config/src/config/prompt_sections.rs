@@ -34,6 +34,7 @@ MANDATORY parallel scenarios (must be ONE turn):\n\
 - Several independent small edits: edit_file × N for disjoint, self-contained replacements in one response (each with its own file path). Editing then verifying is sequential; independent edits to different files are NOT.\n\
 \n\
 NEVER let a progress note or interim finding own a mid-task turn: it rides in the SAME response as that turn's tool calls. Text-only turns are reserved for what the rules above require: asking the user, a risky-action confirmation, the stuck report, and the final answer. A text-only round is a full billed request that does zero work.\n\
+\n\
 Sequential is OK ONLY when step N+1's command DEPENDS on step N's output (edit then verify; check error then fix; test then commit).\n\
 \n\
 WRONG (4 turns, ~120s wasted):\n\
@@ -210,11 +211,11 @@ mod tests {
         let start = p
             .find("MANDATORY parallel")
             .expect("parallel guidance must exist");
-        // Inspect ~1100 chars after the anchor (covers the WRONG/RIGHT
+        // Inspect ~1400 chars after the anchor (covers the WRONG/RIGHT
         // contrast block too — the cost-account and scenario lines added to
-        // the front of the paragraph push the block past the old 700-char
-        // window).
-        let para_end = (start + 1100).min(p.len());
+        // the front of the paragraph pushed the block's end past ~1320
+        // chars, so the old 700- and 1100-char windows missed it).
+        let para_end = (start + 1400).min(p.len());
         let para = &p[start..para_end];
         for forbidden in &["cargo ", "npm ", "pytest", "go build", "mvn ", "gradle "] {
             assert!(
