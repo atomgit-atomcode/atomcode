@@ -361,7 +361,20 @@ pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
 #[derive(Default)]
 struct PendingLine {
     bytes: Vec<u8>,
-    discarding: bool,
+    discarded_bytes: usize,
+}
+
+impl PendingLine {
+    fn log_discarded_record(&mut self) {
+        let bytes = std::mem::take(&mut self.discarded_bytes);
+        if bytes != 0 {
+            tracing::debug!(
+                bytes,
+                limit_bytes = MAX_PROTOCOL_BYTES,
+                "skipped oversized external agent stdout record"
+            );
+        }
+    }
 }
 
 async fn next_line<R: AsyncBufRead + Unpin>(
@@ -375,6 +388,7 @@ async fn next_line<R: AsyncBufRead + Unpin>(
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
+            pending.log_discarded_record();
             if pending.bytes.is_empty() {
                 return Ok(None);
             }
@@ -382,22 +396,25 @@ async fn next_line<R: AsyncBufRead + Unpin>(
         }
         let newline = chunk.iter().position(|byte| *byte == b'\n');
         let data_len = newline.unwrap_or(chunk.len());
-        if !pending.discarding {
+        if pending.discarded_bytes != 0 {
+            pending.discarded_bytes = pending.discarded_bytes.saturating_add(data_len);
+        } else {
             if pending.bytes.len() + data_len <= MAX_PROTOCOL_BYTES {
                 pending.bytes.extend_from_slice(&chunk[..data_len]);
             } else {
                 match overflow {
                     LineOverflow::Error => return Err(output_too_large()),
                     LineOverflow::Skip => {
+                        pending.discarded_bytes = pending.bytes.len() + data_len;
                         pending.bytes.clear();
-                        pending.discarding = true;
                     }
                 }
             }
         }
         reader.consume(data_len + usize::from(newline.is_some()));
         if newline.is_some() {
-            if std::mem::take(&mut pending.discarding) {
+            if pending.discarded_bytes != 0 {
+                pending.log_discarded_record();
                 continue;
             }
             if pending.bytes.last() == Some(&b'\r') {
@@ -430,7 +447,17 @@ async fn read_stderr_chunk<R: AsyncRead + Unpin>(
 }
 
 fn decode_stderr_tail(bytes: &[u8]) -> String {
-    let mut tail = String::from_utf8_lossy(bytes).into_owned();
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut tail = String::with_capacity(decoded.len());
+    for (index, line) in decoded.split('\n').enumerate() {
+        if index != 0 {
+            tail.push('\n');
+        }
+        // CRLF ends a line. A bare CR redraws that line from the beginning.
+        if let Some(latest) = line.trim_end_matches('\r').rsplit('\r').next() {
+            tail.push_str(latest);
+        }
+    }
     cap_stderr_tail(&mut tail);
     tail
 }
@@ -551,7 +578,7 @@ mod unit_tests {
         while read_stderr_chunk(&mut reader, &mut tail).await.unwrap() {}
         let tail = decode_stderr_tail(&tail);
         assert!(tail.contains('\u{fffd}'));
-        assert!(tail.ends_with(": diagnostic\r\n"));
+        assert!(tail.ends_with(": diagnostic\n"));
     }
 
     #[tokio::test]
@@ -565,8 +592,13 @@ mod unit_tests {
             assert!(tail.len() <= STDERR_TAIL_CAP);
         }
         let tail = decode_stderr_tail(&tail);
-        assert!(tail.ends_with("progress finished\nlast diagnostic"));
-        assert_eq!(tail.len(), STDERR_TAIL_CAP);
+        assert_eq!(tail, "progress finished\nlast diagnostic");
+    }
+
+    #[test]
+    fn stderr_normalizes_crlf_and_keeps_the_latest_progress_update() {
+        let bytes = b"first\r\n10%\r50%\r100%\r\nerror\nlast update\r";
+        assert_eq!(decode_stderr_tail(bytes), "first\n100%\nerror\nlast update");
     }
 
     #[test]
