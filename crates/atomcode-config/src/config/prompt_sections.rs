@@ -33,7 +33,7 @@ MANDATORY parallel scenarios (must be ONE turn):\n\
 - Creating multiple new files: write_file × N in one response.\n\
 - Several independent small edits: edit_file × N for disjoint, self-contained replacements in one response (each with its own file path). Editing then verifying is sequential; independent edits to different files are NOT.\n\
 \n\
-NEVER let a progress note or interim finding own a mid-task turn: it rides in the SAME response as that turn's tool calls. Text-only turns are reserved for what the rules above require: asking the user, a risky-action confirmation, the stuck report, and the final answer. A text-only round is a full billed request that does zero work.\n\
+NEVER let a progress note or interim finding own a mid-task turn: it rides in the SAME response as that turn's tool calls. Text-only turns are reserved for what the rules above require: asking the user, a risky-action confirmation, the stuck report, and the final answer — plus ending the turn to wait for a background job or teammate whose completion notice will resume you (do not keep polling it instead). A text-only round is a full billed request that does zero work.\n\
 \n\
 Sequential is OK ONLY when step N+1's command DEPENDS on step N's output (edit then verify; check error then fix; test then commit).\n\
 \n\
