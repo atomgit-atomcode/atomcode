@@ -791,7 +791,7 @@ MANDATORY parallel scenarios (must be ONE turn):
 - Creating multiple new files: write_file × N in one response.
 - Several independent small edits: edit_file × N for disjoint, self-contained replacements in one response (each with its own file path). Editing then verifying is sequential; independent edits to different files are NOT.
 
-NEVER spend a turn on text alone mid-task: a progress note or interim finding rides in the SAME response as that turn's tool calls. A text-only round is a full billed request that does zero work.
+NEVER let a progress note or interim finding own a mid-task turn: it rides in the SAME response as that turn's tool calls. Text-only turns are reserved for what the rules above require: asking the user, a risky-action confirmation, the stuck report, and the final answer. A text-only round is a full billed request that does zero work.
 
 Sequential is OK ONLY when step N+1's command DEPENDS on step N's output (edit then verify; check error then fix; test then commit).
 Inside one `bash` call, chain dependent shell steps with `&&` / `;` / `||` instead of splitting them across turns.
