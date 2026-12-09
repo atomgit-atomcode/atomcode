@@ -8585,6 +8585,15 @@ pub(crate) fn public_webui_router() -> Router<AppState> {
 }
 
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
+    run_server_inner(opts, false).await
+}
+
+/// Start the standalone daemon, resolving its process locale from the startup config.
+pub async fn run_standalone_server(opts: ServerOpts) -> anyhow::Result<()> {
+    run_server_inner(opts, true).await
+}
+
+async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<()> {
     let root = atomcode_coding::config::product_dirs_from_env()
         .user()
         .to_path_buf();
@@ -8649,6 +8658,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             None
         }
     };
+    if standalone {
+        let config_language = startup_config.as_ref().and_then(|config| config.language);
+        atomcode_i18n::product::set_locale(atomcode_i18n::product::resolve_initial_locale(
+            None,
+            config_language,
+        ));
+    }
     // An embedded TUI has already published its live mode. A standalone daemon
     // seeds the same default before accepting chat/live requests.
     if native_live::binding().is_err() {

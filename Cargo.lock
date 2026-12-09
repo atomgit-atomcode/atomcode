@@ -560,6 +560,7 @@ dependencies = [
  "atomcode-coding",
  "atomcode-codingplan",
  "atomcode-config",
+ "atomcode-i18n",
  "atomcode-kernel",
  "atomcode-schedule",
  "atomcode-telemetry",
