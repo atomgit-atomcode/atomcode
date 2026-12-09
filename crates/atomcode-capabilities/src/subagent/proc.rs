@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -276,11 +276,17 @@ pub async fn drain_and_wait(
     cancel: &CancellationToken,
     mut on_stdout_line: impl FnMut(String),
 ) -> io::Result<(WaitOutcome, String)> {
-    try_drain_and_wait(child, timeout, cancel, |line| {
+    try_drain_and_wait(child, timeout, cancel, LineOverflow::Error, |line| {
         on_stdout_line(line);
         Ok(())
     })
     .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LineOverflow {
+    Error,
+    Skip,
 }
 
 /// A fallible stdout handler can stop the child immediately on a protocol error.
@@ -288,15 +294,15 @@ pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
     child: &mut ManagedChild,
     timeout: Duration,
     cancel: &CancellationToken,
+    line_overflow: LineOverflow,
     mut on_stdout_line: F,
 ) -> std::io::Result<(WaitOutcome, String)> {
     let mut out_lines = child.take_stdout().map(BufReader::new);
-    let mut err_lines = child.take_stderr().map(BufReader::new);
-    let mut out_line = Vec::new();
-    let mut err_line = Vec::new();
-    let mut stderr_tail = String::new();
+    let mut stderr = child.take_stderr();
+    let mut out_line = PendingLine::default();
+    let mut stderr_tail = Vec::new();
     let mut stdout_done = out_lines.is_none();
-    let mut stderr_done = err_lines.is_none();
+    let mut stderr_done = stderr.is_none();
 
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
@@ -305,13 +311,13 @@ pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
             biased;
             _ = cancel.cancelled() => {
                 child.kill_tree();
-                return Ok((WaitOutcome::Cancelled, stderr_tail));
+                return Ok((WaitOutcome::Cancelled, decode_stderr_tail(&stderr_tail)));
             }
             _ = &mut deadline => {
                 child.kill_tree();
-                return Ok((WaitOutcome::TimedOut, stderr_tail));
+                return Ok((WaitOutcome::TimedOut, decode_stderr_tail(&stderr_tail)));
             }
-            line = next_line(&mut out_lines, &mut out_line), if !stdout_done => {
+            line = next_line(&mut out_lines, &mut out_line, line_overflow), if !stdout_done => {
                 match line.and_then(|line| {
                     if let Some(line) = line {
                         on_stdout_line(line)?;
@@ -327,12 +333,13 @@ pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
                     }
                 }
             }
-            line = next_line(&mut err_lines, &mut err_line), if !stderr_done => match line {
-                Ok(Some(line)) => push_tail(&mut stderr_tail, &line),
-                Ok(None) => stderr_done = true,
+            read = read_stderr_chunk(&mut stderr, &mut stderr_tail), if !stderr_done => match read {
+                Ok(true) => {}
+                Ok(false) => stderr_done = true,
                 Err(error) => {
-                    child.kill_tree();
-                    return Err(io::Error::new(error.kind(), format!("reading agent stderr: {error}")));
+                    tracing::debug!(%error, "could not read remaining external agent stderr");
+                    stderr = None;
+                    stderr_done = true;
                 }
             },
         }
@@ -346,14 +353,21 @@ pub(super) async fn try_drain_and_wait<F: FnMut(String) -> io::Result<()>>(
             child.kill_tree();
             io::Error::new(error.kind(), format!("waiting for agent exit: {error}"))
         })?;
-    Ok((outcome, stderr_tail))
+    Ok((outcome, decode_stderr_tail(&stderr_tail)))
 }
 
-/// Keep pending bytes outside the future so another select branch can
-/// interrupt a partial read without losing any of the line.
+/// Keep pending bytes and the discard state outside the future so another
+/// select branch can interrupt a partial read without losing the record boundary.
+#[derive(Default)]
+struct PendingLine {
+    bytes: Vec<u8>,
+    discarding: bool,
+}
+
 async fn next_line<R: AsyncBufRead + Unpin>(
     reader: &mut Option<R>,
-    pending: &mut Vec<u8>,
+    pending: &mut PendingLine,
+    overflow: LineOverflow,
 ) -> io::Result<Option<String>> {
     let Some(reader) = reader else {
         return Ok(None);
@@ -361,28 +375,64 @@ async fn next_line<R: AsyncBufRead + Unpin>(
     loop {
         let chunk = reader.fill_buf().await?;
         if chunk.is_empty() {
-            if pending.is_empty() {
+            if pending.bytes.is_empty() {
                 return Ok(None);
             }
             break;
         }
         let newline = chunk.iter().position(|byte| *byte == b'\n');
         let data_len = newline.unwrap_or(chunk.len());
-        if pending.len() + data_len > MAX_PROTOCOL_BYTES {
-            return Err(output_too_large());
+        if !pending.discarding {
+            if pending.bytes.len() + data_len <= MAX_PROTOCOL_BYTES {
+                pending.bytes.extend_from_slice(&chunk[..data_len]);
+            } else {
+                match overflow {
+                    LineOverflow::Error => return Err(output_too_large()),
+                    LineOverflow::Skip => {
+                        pending.bytes.clear();
+                        pending.discarding = true;
+                    }
+                }
+            }
         }
-        pending.extend_from_slice(&chunk[..data_len]);
         reader.consume(data_len + usize::from(newline.is_some()));
         if newline.is_some() {
-            if pending.last() == Some(&b'\r') {
-                pending.pop();
+            if std::mem::take(&mut pending.discarding) {
+                continue;
+            }
+            if pending.bytes.last() == Some(&b'\r') {
+                pending.bytes.pop();
             }
             break;
         }
     }
-    String::from_utf8(std::mem::take(pending))
+    String::from_utf8(std::mem::take(&mut pending.bytes))
         .map(Some)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Diagnostics may contain arbitrary bytes or progress updates without newlines.
+/// Keep a rolling byte tail and decode once, so UTF-8 split across reads survives.
+async fn read_stderr_chunk<R: AsyncRead + Unpin>(
+    reader: &mut Option<R>,
+    tail: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let Some(reader) = reader else {
+        return Ok(false);
+    };
+    let mut chunk = [0; 8192];
+    let count = reader.read(&mut chunk).await?;
+    let start = count.saturating_sub(STDERR_TAIL_CAP);
+    let excess = (tail.len() + count).saturating_sub(STDERR_TAIL_CAP);
+    tail.drain(..excess.min(tail.len()));
+    tail.extend_from_slice(&chunk[start..count]);
+    Ok(count != 0)
+}
+
+fn decode_stderr_tail(bytes: &[u8]) -> String {
+    let mut tail = String::from_utf8_lossy(bytes).into_owned();
+    cap_stderr_tail(&mut tail);
+    tail
 }
 
 /// Append a line to a capped stderr tail (keeping the LAST [`STDERR_TAIL_CAP`]
@@ -390,6 +440,10 @@ async fn next_line<R: AsyncBufRead + Unpin>(
 pub fn push_tail(tail: &mut String, line: &str) {
     tail.push_str(line);
     tail.push('\n');
+    cap_stderr_tail(tail);
+}
+
+fn cap_stderr_tail(tail: &mut String) {
     if tail.len() > STDERR_TAIL_CAP {
         let mut idx = tail.len() - STDERR_TAIL_CAP;
         while idx < tail.len() && !tail.is_char_boundary(idx) {
@@ -433,24 +487,26 @@ mod unit_tests {
     #[tokio::test]
     async fn line_reader_distinguishes_invalid_output_and_eof() {
         let mut reader = Some(BufReader::new(&b"first\r\n\xff\nlast"[..]));
-        let mut pending = Vec::new();
+        let mut pending = PendingLine::default();
         assert_eq!(
-            next_line(&mut reader, &mut pending)
+            next_line(&mut reader, &mut pending, LineOverflow::Error)
                 .await
                 .unwrap()
                 .as_deref(),
             Some("first")
         );
-        let error = next_line(&mut reader, &mut pending).await.unwrap_err();
+        let error = next_line(&mut reader, &mut pending, LineOverflow::Error)
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(
-            next_line(&mut reader, &mut pending)
+            next_line(&mut reader, &mut pending, LineOverflow::Error)
                 .await
                 .unwrap()
                 .as_deref(),
             Some("last")
         );
-        assert!(next_line(&mut reader, &mut pending)
+        assert!(next_line(&mut reader, &mut pending, LineOverflow::Error)
             .await
             .unwrap()
             .is_none());
@@ -460,10 +516,57 @@ mod unit_tests {
     async fn line_reader_bounds_unterminated_records() {
         let bytes = vec![b'x'; MAX_PROTOCOL_BYTES + 1];
         let mut reader = Some(BufReader::new(bytes.as_slice()));
-        let mut pending = Vec::new();
-        let error = next_line(&mut reader, &mut pending).await.unwrap_err();
+        let mut pending = PendingLine::default();
+        let error = next_line(&mut reader, &mut pending, LineOverflow::Error)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("size limit"));
-        assert!(pending.len() <= MAX_PROTOCOL_BYTES);
+        assert!(pending.bytes.len() <= MAX_PROTOCOL_BYTES);
+    }
+
+    #[tokio::test]
+    async fn line_reader_resumes_after_an_oversized_record() {
+        let mut bytes = vec![b'x'; MAX_PROTOCOL_BYTES + 1];
+        bytes.extend_from_slice(b"\nanswer\n");
+        bytes.resize(bytes.len() + MAX_PROTOCOL_BYTES + 1, b'y');
+        let mut reader = Some(BufReader::new(bytes.as_slice()));
+        let mut pending = PendingLine::default();
+        assert_eq!(
+            next_line(&mut reader, &mut pending, LineOverflow::Skip)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("answer")
+        );
+        assert!(next_line(&mut reader, &mut pending, LineOverflow::Skip)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stderr_accepts_gbk_bytes_alongside_utf8() {
+        let mut reader = Some(&b"\xd6\xd0\xce\xc4: diagnostic\r\n"[..]);
+        let mut tail = Vec::new();
+        while read_stderr_chunk(&mut reader, &mut tail).await.unwrap() {}
+        let tail = decode_stderr_tail(&tail);
+        assert!(tail.contains('\u{fffd}'));
+        assert!(tail.ends_with(": diagnostic\r\n"));
+    }
+
+    #[tokio::test]
+    async fn stderr_drains_long_progress_and_keeps_the_last_diagnostic() {
+        let mut bytes = b"start\r".to_vec();
+        bytes.resize(MAX_PROTOCOL_BYTES * 2, b'x');
+        bytes.extend_from_slice(b"\rprogress finished\nlast diagnostic");
+        let mut reader = Some(bytes.as_slice());
+        let mut tail = Vec::new();
+        while read_stderr_chunk(&mut reader, &mut tail).await.unwrap() {
+            assert!(tail.len() <= STDERR_TAIL_CAP);
+        }
+        let tail = decode_stderr_tail(&tail);
+        assert!(tail.ends_with("progress finished\nlast diagnostic"));
+        assert_eq!(tail.len(), STDERR_TAIL_CAP);
     }
 
     #[test]

@@ -21,7 +21,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::proc::{
-    output_too_large, try_drain_and_wait, ChildSpec, ManagedChild, WaitOutcome, MAX_PROTOCOL_BYTES,
+    output_too_large, try_drain_and_wait, ChildSpec, LineOverflow, ManagedChild, WaitOutcome,
+    MAX_PROTOCOL_BYTES,
 };
 use super::MAX_OUTPUT_BYTES;
 use super::{
@@ -230,17 +231,22 @@ impl SubagentBackend for ClaudeCodeBackend {
         // `--output-format json` emits a single result object; buffer stdout and
         // parse at the end (do NOT stream raw JSON as activity).
         let mut buf = String::new();
-        let (outcome, stderr_tail) =
-            try_drain_and_wait(&mut child, self.timeout, &req.cancel, |line| {
+        let (outcome, stderr_tail) = try_drain_and_wait(
+            &mut child,
+            self.timeout,
+            &req.cancel,
+            LineOverflow::Error,
+            |line| {
                 if buf.len() + line.len() + 1 > MAX_PROTOCOL_BYTES {
                     return Err(output_too_large());
                 }
                 buf.push_str(&line);
                 buf.push('\n');
                 Ok(())
-            })
-            .await
-            .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
+            },
+        )
+        .await
+        .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
 
         let mut parsed = parse_result(&buf);
         if parsed.text.len() > MAX_OUTPUT_BYTES {

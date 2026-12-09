@@ -20,7 +20,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::proc::{output_too_large, try_drain_and_wait, ChildSpec, ManagedChild, WaitOutcome};
+use super::proc::{
+    output_too_large, try_drain_and_wait, ChildSpec, LineOverflow, ManagedChild, WaitOutcome,
+};
 use super::MAX_OUTPUT_BYTES;
 use super::{
     PermissionMode, SubagentBackend, SubagentCapabilities, SubagentError, SubagentEvent,
@@ -295,8 +297,14 @@ impl SubagentBackend for CodexBackend {
         // Unparseable lines are skipped.
         let mut final_msg = String::new();
         let mut turn_failure = None;
-        let (outcome, stderr_tail) =
-            try_drain_and_wait(&mut child, self.timeout, &req.cancel, |line| {
+        // A command event can carry a large output payload. Skip oversized
+        // JSONL records and keep reading for the final message or failure.
+        let (outcome, stderr_tail) = try_drain_and_wait(
+            &mut child,
+            self.timeout,
+            &req.cancel,
+            LineOverflow::Skip,
+            |line| {
                 if let Some(activity) = codex_activity_from_json_line(&line) {
                     req.emit(SubagentEvent::Activity(activity));
                 }
@@ -310,9 +318,10 @@ impl SubagentBackend for CodexBackend {
                     turn_failure = Some(error);
                 }
                 Ok(())
-            })
-            .await
-            .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
+            },
+        )
+        .await
+        .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
 
         // `-o` file first (schema-stable); fall back to the streamed agent_message
         // so a missing/empty `-o` never yields a silently empty answer.
@@ -594,16 +603,26 @@ exit 0
     }
 
     // Stub that emits an agent_message via JSONL but writes NO `-o` file → the
-    // streamed message is the fallback answer (no silent-empty result).
+    // streamed message is the fallback answer even after oversized JSONL and
+    // non-UTF-8 diagnostics.
     #[cfg(unix)]
     #[tokio::test]
-    async fn run_falls_back_to_stream_when_output_file_is_empty() {
+    async fn run_falls_back_to_stream_after_oversized_record() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("codex-noout.sh");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nprintf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"FALLBACK ANSWER\"}}\\n'\nexit 0\n",
+            r#"#!/bin/sh
+printf '\326\320\316\304: diagnostic\n' >&2
+head -c 1048577 /dev/zero | tr '\000' 'p' >&2
+printf '\rprogress finished\n' >&2
+printf '%s' '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"'
+head -c 1048577 /dev/zero | tr '\000' 'x'
+printf '%s\n' '"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"FALLBACK ANSWER"}}'
+exit 0
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
