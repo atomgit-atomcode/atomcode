@@ -22,6 +22,7 @@ fn status_uses_only_local_probes_and_never_prints_probe_output_or_creates_a_prof
         .current_dir(root.path())
         .env("PATH", &bins)
         .env("ATOMCODE_HOME", &profile)
+        .env("LC_ALL", "en_US.UTF-8")
         .env("SSH_AUTH_SOCK", root.path().join("not-a-real-agent"))
         .output()
         .unwrap();
@@ -51,6 +52,7 @@ fn status_distinguishes_empty_and_unreachable_agents_and_missing_helpers() {
             .current_dir(root.path())
             .env("PATH", root.path())
             .env("ATOMCODE_HOME", root.path().join("profile"))
+            .env("LC_ALL", "en_US.UTF-8")
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -68,6 +70,7 @@ fn remember_refuses_piped_secrets_and_unlock_without_registrations_is_side_effec
         .unwrap()
         .args(["git-auth", "remember", "--key", "nonexistent-key"])
         .env("ATOMCODE_HOME", &profile)
+        .env("LC_ALL", "en_US.UTF-8")
         .write_stdin("test-only-secret\n")
         .output()
         .unwrap();
@@ -79,6 +82,7 @@ fn remember_refuses_piped_secrets_and_unlock_without_registrations_is_side_effec
         .unwrap()
         .args(["git-auth", "unlock"])
         .env("ATOMCODE_HOME", &profile)
+        .env("LC_ALL", "en_US.UTF-8")
         .output()
         .unwrap();
     assert!(output.status.success());

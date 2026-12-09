@@ -39,6 +39,17 @@ pub fn t_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
     substitute_placeholders(raw)
 }
 
+/// Translate a message for variants that carry free-form text (model output,
+/// user-supplied paths): the table renders the sentence, but the `{…}`
+/// placeholder substitution is skipped so literal braces in the carried text
+/// survive verbatim.
+pub fn t_verbatim(msg: Msg<'_>) -> Cow<'static, str> {
+    match current_locale() {
+        Locale::En => en::en(msg),
+        Locale::ZhCn => zh_cn::zh_cn(msg),
+    }
+}
+
 /// Split a user message into what the person typed and the VL caption the
 /// runtime folded in, when there is one. `None` for an ordinary message.
 ///

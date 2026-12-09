@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
+use atomcode_i18n::product::{t, Msg};
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -1575,6 +1576,21 @@ async fn async_main(
             eprintln!("AtomCode error: --image applies to the main headless coding agent");
             std::process::exit(2);
         }
+        // The early-dispatch subcommands (git-auth, browser, sessions, skill)
+        // exit before the main flow's locale bootstrap runs: resolve here so
+        // their wordings honor the configured language and brand.
+        let early_scan = scan_config_pre();
+        atomcode_config::i18n::set_brand(
+            &early_scan.brand_name,
+            &early_scan.oauth_provider_name,
+        );
+        atomcode_coding::config::settle_dir_names(
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
+            cli.lang.as_deref(),
+            early_scan.language,
+        ));
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
@@ -4885,18 +4901,25 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 .filter(|s| !s.trusted)
                 .collect();
             if !untrusted.is_empty() {
-                println!("Untrusted plugin hooks (not loaded):");
+                println!("{}", t(Msg::UntrustedHooksHeader));
                 for s in &untrusted {
                     if s.hash.starts_with("invalid:") {
-                        println!("  {} — incompatible hooks: {} · repair the script entry point or disable this plugin", s.plugin_id, s.hash);
+                        println!(
+                            "{}",
+                            t(Msg::UntrustedHooksInvalid {
+                                plugin: &s.plugin_id,
+                                hash: &s.hash,
+                            })
+                        );
                         continue;
                     }
                     println!(
-                        "  {} — {} hook(s) [{}] · run: atomcode plugin trust {}",
-                        s.plugin,
-                        s.hook_count,
-                        s.events.join(", "),
-                        s.plugin
+                        "{}",
+                        t(Msg::UntrustedHooksLine {
+                            plugin: &s.plugin,
+                            count: s.hook_count,
+                            events: &s.events.join(", "),
+                        })
                     );
                 }
                 println!();
@@ -5241,7 +5264,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &package,
                 true,
             )?;
-            println!("Allowed session-model calls for the trusted version of `{package}`.");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshModelAllowed {
+                    package: &package,
+                })
+            );
             Ok(())
         }
         PluginCli::DenyDshModel { package } => {
@@ -5250,7 +5278,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &package,
                 false,
             )?;
-            println!("Revoked session-model access for `{package}`.");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(
+                    atomcode_i18n::product::Msg::PluginDshModelRevoked { package: &package }
+                )
+            );
             Ok(())
         }
         PluginCli::Trust { name } => {
@@ -5259,7 +5292,13 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     &atomcode_coding::config::product_dirs_from_env(),
                     package,
                 )?;
-                println!("Trusted DSH package `{package}` for local Node execution [{digest}].");
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrusted {
+                        package: &package,
+                        digest: &digest,
+                    })
+                );
                 return Ok(());
             }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
@@ -5279,10 +5318,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         &s.hash,
                     )?;
                     println!(
-                        "Trusted {} hook(s) from `{}` [{}].",
-                        s.hook_count,
-                        name,
-                        s.events.join(", ")
+                        "{}",
+                        atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginHooksTrusted {
+                            hooks: s.hook_count,
+                            name: &name,
+                            events: &s.events.join(", "),
+                        })
                     );
                 }
                 many => {
@@ -5302,7 +5343,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     &atomcode_coding::config::product_dirs_from_env(),
                     package,
                 )?;
-                println!("Revoked DSH trust for `{package}`.");
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrustRevoked {
+                        package,
+                    })
+                );
                 return Ok(());
             }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
@@ -5320,7 +5366,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         atomcode_coding::config::product_dirs_from_env().user(),
                         &s.plugin_id,
                     )?;
-                    println!("Untrusted hooks from `{name}`.");
+                    println!("{}", t(Msg::UntrustedHooksUntrusted { name: &name }));
                 }
                 many => {
                     let mut msg = format!("plugin `{name}` has hooks in multiple installations:\n");

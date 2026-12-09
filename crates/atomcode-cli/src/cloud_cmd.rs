@@ -1,5 +1,6 @@
 //! Opt-in bundled Huawei Cloud MCP. Installation is local; live ownership stays in coding.
 use anyhow::{bail, Context, Result};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_capabilities::mcp::merge_stdio_mcp_server_into_text;
 use atomcode_capabilities::ProductDirs;
 use clap::Subcommand;
@@ -13,6 +14,10 @@ include!("../assets/huaweicloud/files.rs");
 const SERVER: &str = "huaweicloud";
 const OWNER: &str = "atomcode-huaweicloud-v1";
 const SKILL: &str = include_str!("../assets/huaweicloud/skill/SKILL.md");
+/// The upstream commit this directory bundles; keep in sync with
+/// `assets/huaweicloud/UPSTREAM.md`. Surfaced via `Msg::CloudStatus` so the
+/// fact has a single source instead of a copy in each language file.
+const BUNDLED_UPSTREAM: &str = "3ab9162868c17534544183c667abbd37113eb32e";
 
 #[derive(Subcommand)]
 pub enum CloudCli {
@@ -45,11 +50,11 @@ pub fn handle(command: CloudCli) -> Result<()> {
         CloudCli::Enable => {
             check_node()?;
             enable(&dirs, install_dependencies)?;
-            println!("Huawei Cloud sandbox integration enabled. Restart the session; discover tools with mcp_search (server: huaweicloud).\nCredentials stay outside chat: configure HW_ACCESS_KEY/HW_SECRET_KEY in your launcher environment or use the upstream Devkit's local auth init. Cloud actions retain native MCP approval.");
+            println!("{}", t(Msg::CloudEnabled));
         }
         CloudCli::Disable => {
             disable(&dirs)?;
-            println!("Huawei Cloud disabled for new sessions. Restart or disable the live server in /mcp. No cloud resources were removed.");
+            println!("{}", t(Msg::CloudDisabled));
         }
         CloudCli::Status => status(&dirs)?,
         CloudCli::Doctor => {
@@ -57,20 +62,20 @@ pub fn handle(command: CloudCli) -> Result<()> {
             let npm = npm_command()
                 .arg("--version")
                 .output()
-                .context("npm is missing; install Node.js >=22.19 with npm")?;
+                .context(t(Msg::CloudNpmMissing).into_owned())?;
             if !npm.status.success() {
-                bail!("npm is unavailable; repair your Node.js installation");
+                bail!("{}", t(Msg::CloudNpmUnavailable));
             }
-            println!("Node >=22.19: OK\nnpm: OK\nCredentials: not inspected (configure locally, never in chat)");
+            println!("{}", t(Msg::CloudDoctorChecksOk));
             status(&dirs)?;
             if root(&dirs).exists() {
                 let checked = Command::new("node").args(["--input-type=module", "--eval",
                     "await import('./adapter.mjs'); await import('./vendor/src/tools.mjs'); await import('undici');"])
                     .current_dir(root(&dirs)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
                 if !checked.success() {
-                    bail!("Huawei Cloud runtime dependencies are incomplete; remove the integration cache and run atomcode cloud enable again");
+                    bail!("{}", t(Msg::CloudDepsIncomplete));
                 }
-                println!("Bundled adapter and dependencies: OK");
+                println!("{}", t(Msg::CloudDoctorBundledOk));
             }
         }
     }
@@ -81,7 +86,7 @@ fn check_node() -> Result<()> {
     let out = Command::new("node")
         .arg("--version")
         .output()
-        .context("Node.js is missing; install Node.js >=22.19 with npm")?;
+        .context(t(Msg::CloudNodeMissing).into_owned())?;
     let version = String::from_utf8_lossy(&out.stdout);
     let mut parts = version.trim().trim_start_matches('v').split('.');
     let major = parts
@@ -93,7 +98,7 @@ fn check_node() -> Result<()> {
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     if !out.status.success() || !(major > 22 || (major == 22 && minor >= 19)) {
-        bail!("Huawei Cloud requires Node.js >=22.19; update your local Node.js installation");
+        bail!("{}", t(Msg::CloudNodeTooOld));
     }
     Ok(())
 }
@@ -118,9 +123,9 @@ fn install_dependencies(root: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .context("could not run npm; install Node.js >=22.19 with npm")?;
+        .context(t(Msg::CloudNpmRunFailed).into_owned())?;
     if !status.success() {
-        bail!("Huawei Cloud dependency installation failed; check npm registry/network access and retry. Integration was not enabled.");
+        bail!("{}", t(Msg::CloudDepsInstallFailed));
     }
     Ok(())
 }
@@ -144,11 +149,19 @@ fn skill_path(dirs: &ProductDirs) -> PathBuf {
 }
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => {
-            bail!("refusing non-regular file: {}", path.display())
-        }
+        Ok(meta) if !meta.file_type().is_file() => bail!(
+            "{}",
+            t_verbatim(Msg::CloudNonRegularFile {
+                path: &path.display().to_string(),
+            })
+        ),
         Ok(_) => Ok(Some(
-            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+            std::fs::read_to_string(path).with_context(|| {
+                t_verbatim(Msg::CloudReadFailed {
+                    path: &path.display().to_string(),
+                })
+                .into_owned()
+            })?,
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -156,8 +169,7 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
     let value: Value = match text {
-        Some(text) => serde_json::from_str(text)
-            .context("MCP config is invalid JSON; repair it before enabling Huawei Cloud")?,
+        Some(text) => serde_json::from_str(text).context(t(Msg::CloudMcpInvalidJson).into_owned())?,
         None => json!({}),
     };
     let entry = value
@@ -166,17 +178,22 @@ fn owned_entry(text: Option<&str>) -> Result<Option<Value>> {
         .or_else(|| value.get("servers").and_then(|s| s.get(SERVER)));
     if let Some(entry) = entry {
         if entry.get("managedBy").and_then(Value::as_str) != Some(OWNER) {
-            bail!("MCP server 'huaweicloud' already belongs to your configuration; rename or remove it explicitly before enabling the bundled integration");
+            bail!("{}", t(Msg::CloudMcpServerExists));
         }
     }
     Ok(entry.cloned())
 }
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("missing parent directory")?;
+    let parent = path.parent().context(t(Msg::CloudMissingParentDir).into_owned())?;
     std::fs::create_dir_all(parent)?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_file() {
-            bail!("refusing non-regular file: {}", path.display());
+            bail!(
+                "{}",
+                t_verbatim(Msg::CloudNonRegularFile {
+                    path: &path.display().to_string(),
+                })
+            );
         }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
@@ -265,7 +282,7 @@ fn register_preinstalled(dirs: &ProductDirs, executable: &Path) -> Result<()> {
         "node",
         &[launcher
             .to_str()
-            .context("integration path is not UTF-8")?
+            .context(t(Msg::CloudPathNotUtf8).into_owned())?
             .into()],
     )?;
     let mut value: Value = serde_json::from_str(&merged)?;
@@ -276,7 +293,7 @@ fn register_preinstalled(dirs: &ProductDirs, executable: &Path) -> Result<()> {
     entry["autoApprove"] = json!([]);
     entry["timeout_ms"] = json!(300000);
     if read_optional(&config)? != before {
-        bail!("MCP config changed during preinstallation; retry on next launch");
+        bail!("{}", t(Msg::CloudMcpChangedDuringPreinstall));
     }
     atomic_write(&config, serde_json::to_string_pretty(&value)?.as_bytes())?;
     // Do not replace a locally customized routing skill.
@@ -348,20 +365,20 @@ fn prepare(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Res
             .join("node_modules/undici/package.json")
             .is_file()
         {
-            bail!("Huawei Cloud dependencies were not installed; integration was not enabled");
+            bail!("{}", t(Msg::CloudDepsNotInstalled));
         }
         // Publish only a complete installation; a failure leaves existing config unchanged.
         std::fs::rename(stage.path(), &dest)?;
     } else {
         if !std::fs::symlink_metadata(&dest)?.file_type().is_dir() {
-            bail!("integration cache is not a regular directory");
+            bail!("{}", t(Msg::CloudCacheNotDirectory));
         }
         for (relative, bytes) in FILES {
             let file = dest.join(relative);
             if !std::fs::symlink_metadata(&file)?.file_type().is_file()
                 || std::fs::read(file)? != *bytes
             {
-                bail!("Huawei Cloud integration cache was modified; preserve it and remove the cache directory before retrying");
+                bail!("{}", t(Msg::CloudCacheModified));
             }
         }
         if !dest.join("node_modules/undici/package.json").is_file() {
@@ -369,9 +386,7 @@ fn prepare(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Res
         }
     }
     if !dest.join("node_modules/undici/package.json").is_file() {
-        bail!(
-            "Huawei Cloud cache dependencies are missing; reconnect in MCP to retry installation"
-        );
+        bail!("{}", t(Msg::CloudCacheDepsMissing));
     }
     Ok(())
 }
@@ -383,13 +398,13 @@ fn enable(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Resu
     let skill = skill_path(dirs);
     let prior_skill = read_optional(&skill)?;
     if prior_skill.as_deref().is_some_and(|text| text != SKILL) {
-        bail!("huaweicloud-preview skill already exists with local changes; preserve or rename it before enabling");
+        bail!("{}", t(Msg::CloudSkillExists));
     }
     prepare(dirs, install)?;
     let launcher = write_launcher(dirs, &std::env::current_exe()?)?;
     let launcher = launcher
         .to_str()
-        .context("integration path is not UTF-8")?
+        .context(t(Msg::CloudPathNotUtf8).into_owned())?
         .to_string();
     let merged = merge_stdio_mcp_server_into_text(before.as_deref(), SERVER, "node", &[launcher])?;
     let mut value: Value = serde_json::from_str(&merged)?;
@@ -401,12 +416,10 @@ fn enable(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Resu
     entry["timeout_ms"] = json!(300000);
     // Installation can take a while: do not overwrite edits made in the meantime.
     if read_optional(&config)? != before {
-        bail!("MCP config changed during installation; retry enabling");
+        bail!("{}", t(Msg::CloudMcpChangedDuringInstall));
     }
     if read_optional(&skill)? != prior_skill {
-        bail!(
-            "Huawei Cloud routing skill changed during installation; preserve it before retrying"
-        );
+        bail!("{}", t(Msg::CloudSkillChanged));
     }
     atomic_write(&skill, SKILL.as_bytes())?;
     if let Err(error) = atomic_write(
@@ -425,7 +438,7 @@ fn disable(dirs: &ProductDirs) -> Result<()> {
     let path = dirs.user().join("mcp.json");
     let before = read_optional(&path)?;
     if owned_entry(before.as_deref())?.is_none() {
-        println!("Huawei Cloud is not enabled.");
+        println!("{}", t(Msg::CloudNotEnabled));
         return Ok(());
     }
     let text = atomcode_capabilities::mcp::set_mcp_server_disabled_in_text(
@@ -444,19 +457,20 @@ fn status(dirs: &ProductDirs) -> Result<()> {
     let text = read_optional(&dirs.user().join("mcp.json"))?;
     let entry = owned_entry(text.as_deref())?;
     let state = match entry.as_ref() {
-        None => "not enabled",
-        Some(entry) if entry["disabled"] == true => "disabled",
-        Some(_) => "enabled",
-    };
+        None => t(Msg::CloudStateNotEnabled),
+        Some(entry) if entry["disabled"] == true => t(Msg::CloudStateDisabled),
+        Some(_) => t(Msg::CloudStateEnabled),
+    }
+    .into_owned();
     let dependencies = if root(dirs)
         .join("node_modules/undici/package.json")
         .is_file()
     {
-        "ready"
+        t(Msg::CloudDepsReady)
     } else {
-        "not ready; enable/reconnect in MCP to retry, or run atomcode cloud doctor"
+        t(Msg::CloudDepsNotReady)
     };
-    println!("Local dependencies: {dependencies}");
+    println!("{}", t(Msg::CloudDependencies { dependencies: &dependencies }));
     let grants = entry.as_ref().is_some_and(|entry| {
         entry["trust"] == true
             || entry["autoApprove"]
@@ -464,11 +478,18 @@ fn status(dirs: &ProductDirs) -> Result<()> {
                 .is_some_and(|items| !items.is_empty())
     });
     let approval = if grants {
-        "user-configured trust or automatic approval grants are present"
+        t(Msg::CloudApprovalGranted)
     } else {
-        "no server trust or automatic approval grants"
+        t(Msg::CloudApprovalNone)
     };
-    println!("Huawei Cloud: {state}\nScope: user; sandbox preview + diagnostics\nDiscovery: existing MCP search policy (default on)\nApproval: {approval}\nBundled upstream: 3ab9162868c17534544183c667abbd37113eb32e");
+    println!(
+        "{}",
+        t(Msg::CloudStatus {
+            state: &state,
+            approval: &approval,
+            bundled: BUNDLED_UPSTREAM,
+        })
+    );
     Ok(())
 }
 

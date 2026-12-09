@@ -8680,9 +8680,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // Step 3: Print telemetry status line (R2.6) — suppressed in quiet (TUI) mode.
     if !quiet {
         match &resolved.state {
-            TelemetryState::Enabled => println!("Telemetry: enabled"),
+            TelemetryState::Enabled => println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::TelemetryStatusEnabled)
+            ),
             TelemetryState::Disabled(reason) => {
-                println!("Telemetry: disabled (reason: {})", reason)
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::TelemetryStatusDisabled {
+                        reason: &reason.to_string(),
+                    })
+                )
             }
         }
     }
@@ -9049,9 +9057,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     );
     if !quiet {
         if idle_timeout_secs > 0 {
-            println!("Idle timeout: {} minutes", idle_timeout_secs / 60);
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::IdleTimeoutMinutes {
+                    minutes: (idle_timeout_secs / 60) as usize,
+                })
+            );
         } else {
-            println!("Idle timeout: disabled");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::IdleTimeoutDisabled)
+            );
         }
     }
 
@@ -9078,8 +9094,16 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // 启动横幅（监听地址 + API 端点清单）仅在非 quiet 模式打印。TUI 内 `/webui`
     // 走 quiet 路径，由 ensure_server_and_open 单独返回一行干净的浏览器地址。
     if !quiet {
-        println!("AtomCode API server listening on http://{}", addr);
-        println!("\nAPI endpoints:");
+        println!(
+            "{}",
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonListening {
+                addr: &addr,
+            })
+        );
+        println!(
+            "{}",
+            atomcode_i18n::product::t(atomcode_i18n::product::Msg::DaemonApiEndpoints)
+        );
         println!("  GET    /health                        - Health check");
         println!("  GET    /project                        - Get current working directory");
         println!(

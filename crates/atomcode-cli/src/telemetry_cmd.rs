@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use atomcode_config::config::TelemetryConfig;
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_telemetry::{
     config::{resolve, ProcessEnv},
     queue::Queue,
@@ -22,46 +23,67 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
         atomcode_config::config::offline::is_offline_active(),
     );
     match &resolved.state {
-        TelemetryState::Enabled => println!("Telemetry: enabled"),
-        TelemetryState::Disabled(r) => println!("Telemetry: disabled (reason: {})", r),
+        TelemetryState::Enabled => println!("{}", t(Msg::TelemetryStatusEnabled)),
+        TelemetryState::Disabled(r) => {
+            println!("{}", t(Msg::TelemetryStatusDisabled { reason: &r.to_string() }))
+        }
     }
+    let cfg_enabled = match cfg.enabled {
+        Some(v) => v.to_string(),
+        None => t(Msg::TelemetryStatusDefaultTrue).into_owned(),
+    };
     println!(
-        "Config:    enabled = {} ({}/config.toml)",
-        match cfg.enabled {
-            Some(v) => v.to_string(),
-            None => "default-true".into(),
-        },
-        atomcode_dir.display()
+        "{}",
+        t_verbatim(Msg::TelemetryStatusConfig {
+            enabled: &cfg_enabled,
+            path: &atomcode_dir.display().to_string(),
+        })
     );
     let qdir = atomcode_dir.join("telemetry/queue");
     if qdir.exists() {
         let q = Queue::open(qdir)?;
         let s = q.stats()?;
+        let kb = format!("{:.1}", s.total_bytes as f64 / 1024.0);
         println!(
-            "Queue:     {} events in {} segment(s) ({:.1} KB)",
-            s.total_events,
-            s.segment_count,
-            s.total_bytes as f64 / 1024.0
+            "{}",
+            t(Msg::TelemetryStatusQueue {
+                events: s.total_events,
+                segments: s.segment_count,
+                kb: &kb,
+            })
         );
         if s.stranded_partial_count > 0 {
+            let pkb = format!("{:.1}", s.stranded_partial_bytes as f64 / 1024.0);
             println!(
-                "Partial:   {} segment(s) not ready ({:.1} KB)",
-                s.stranded_partial_count,
-                s.stranded_partial_bytes as f64 / 1024.0
+                "{}",
+                t(Msg::TelemetryStatusPartial {
+                    segments: s.stranded_partial_count,
+                    kb: &pkb,
+                })
             );
         }
     } else {
-        println!("Queue:     (empty)");
+        println!("{}", t(Msg::TelemetryStatusQueueEmpty));
     }
-    println!("Endpoint:  {}", resolved.endpoint);
-    println!("Schema:    v{}", atomcode_telemetry::SCHEMA_VERSION);
+    println!(
+        "{}",
+        t_verbatim(Msg::TelemetryStatusEndpoint {
+            endpoint: &resolved.endpoint,
+        })
+    );
+    println!(
+        "{}",
+        t(Msg::TelemetryStatusSchema {
+            version: atomcode_telemetry::SCHEMA_VERSION,
+        })
+    );
 
     // Enrich with persistent health counters if available.
     let health_path = atomcode_dir.join("telemetry/health.json");
     if let Ok(json) = std::fs::read_to_string(&health_path) {
         if let Ok(h) = serde_json::from_str::<atomcode_telemetry::CountersSnapshot>(&json) {
             let last_post = if h.last_post_unix_ms == 0 {
-                "never".to_string()
+                t(Msg::TelemetryLastNever).into_owned()
             } else {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -69,24 +91,39 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
                     .unwrap_or(0);
                 let secs_ago = ((now_ms - h.last_post_unix_ms) / 1000).max(0);
                 if secs_ago < 60 {
-                    format!("{}s ago", secs_ago)
+                    t(Msg::TelemetryLastSeconds {
+                        secs: secs_ago as u64,
+                    })
+                    .into_owned()
                 } else if secs_ago < 3600 {
-                    format!("{}min ago", secs_ago / 60)
+                    t(Msg::TelemetryLastMinutes {
+                        mins: (secs_ago / 60) as u64,
+                    })
+                    .into_owned()
                 } else {
-                    format!("{}h ago", secs_ago / 3600)
+                    t(Msg::TelemetryLastHours {
+                        hours: (secs_ago / 3600) as u64,
+                    })
+                    .into_owned()
                 }
             };
+            let skb = format!("{:.1}", h.bytes_sent as f64 / 1024.0);
             println!(
-                "Sent:      {} segments / {:.1} KB (last: {})",
-                h.segments_posted,
-                h.bytes_sent as f64 / 1024.0,
-                last_post
+                "{}",
+                t(Msg::TelemetryStatusSent {
+                    segments: h.segments_posted,
+                    kb: &skb,
+                    last: &last_post,
+                })
             );
-            println!("Tracked:   {} events", h.events_tracked);
+            println!("{}", t(Msg::TelemetryTracked { events: h.events_tracked }));
             if h.events_dropped_mpsc + h.events_dropped_disk > 0 {
                 println!(
-                    "Dropped:   {} mpsc, {} disk",
-                    h.events_dropped_mpsc, h.events_dropped_disk
+                    "{}",
+                    t(Msg::TelemetryDropped {
+                        mpsc: h.events_dropped_mpsc,
+                        disk: h.events_dropped_disk,
+                    })
                 );
             }
         }
@@ -97,7 +134,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
 
 pub fn enable(cfg_path: &std::path::Path) -> Result<()> {
     write_flag(cfg_path, true)?;
-    println!("Telemetry enabled.");
+    println!("{}", t(Msg::TelemetryEnabled));
     Ok(())
 }
 
@@ -111,17 +148,14 @@ pub async fn disable(cfg_path: &std::path::Path, tel: &Arc<Telemetry>) -> Result
         tel.shutdown(Duration::from_millis(500)).await;
     }
     write_flag(cfg_path, false)?;
-    println!(
-        "Telemetry disabled. Queued events retained for 7 days \
-         (use `telemetry clear` to remove)."
-    );
+    println!("{}", t(Msg::TelemetryDisabled));
     Ok(())
 }
 
 pub fn dump(atomcode_dir: &std::path::Path, last: usize, pretty: bool) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(no queued events)");
+        println!("{}", t(Msg::TelemetryQueueEmpty));
         return Ok(());
     }
     for line in collect_tail_lines(&qdir, last)? {
@@ -162,18 +196,21 @@ fn collect_tail_lines(qdir: &std::path::Path, last: usize) -> Result<Vec<String>
 pub fn clear(atomcode_dir: &std::path::Path) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(already empty)");
+        println!("{}", t(Msg::TelemetryQueueAlreadyEmpty));
         return Ok(());
     }
     let queue = Queue::open(qdir)?;
     let stats = queue.clear_inactive()?;
     if stats.skipped > 0 {
         println!(
-            "Queue cleared ({} file(s) removed, {} active file(s) skipped).",
-            stats.removed, stats.skipped
+            "{}",
+            t(Msg::TelemetryClearedSkipped {
+                removed: stats.removed,
+                skipped: stats.skipped,
+            })
         );
     } else {
-        println!("Queue cleared ({} file(s) removed).", stats.removed);
+        println!("{}", t(Msg::TelemetryCleared { removed: stats.removed }));
     }
     Ok(())
 }
@@ -181,12 +218,12 @@ pub fn clear(atomcode_dir: &std::path::Path) -> Result<()> {
 pub fn recover(atomcode_dir: &std::path::Path) -> Result<()> {
     let qdir = atomcode_dir.join("telemetry/queue");
     if !qdir.exists() {
-        println!("(no legacy telemetry segments)");
+        println!("{}", t(Msg::TelemetryNoLegacy));
         return Ok(());
     }
     let queue = Queue::open(qdir)?;
     let recovered = queue.recover_legacy_partials()?;
-    println!("Recovered {recovered} legacy telemetry segment(s).");
+    println!("{}", t(Msg::TelemetryRecovered { recovered }));
     Ok(())
 }
 
@@ -199,11 +236,10 @@ fn write_flag(cfg_path: &std::path::Path, enabled: bool) -> Result<()> {
         // …) meant `telemetry enable/disable` would replace the whole file with just
         // `[telemetry] enabled = …` — nuking every other setting without a word.
         s.parse::<toml_edit::DocumentMut>().map_err(|e| {
-            anyhow::anyhow!(
-                "{} is not valid TOML, so I won't rewrite it and risk losing your other \
-                 settings: {e}\nFix the syntax error (or move the file aside) and re-run.",
-                cfg_path.display()
-            )
+            anyhow::anyhow!(t(Msg::TelemetryTomlInvalid {
+                path: &cfg_path.display().to_string(),
+                error: &e.to_string(),
+            }))
         })?
     } else {
         toml_edit::DocumentMut::new()
