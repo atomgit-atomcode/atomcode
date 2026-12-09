@@ -67,7 +67,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
     }
     println!(
         "{}",
-        t(Msg::TelemetryStatusEndpoint {
+        t_verbatim(Msg::TelemetryStatusEndpoint {
             endpoint: &resolved.endpoint,
         })
     );
