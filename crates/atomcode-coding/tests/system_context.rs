@@ -81,7 +81,8 @@ async fn session_context_block_reaches_the_provider() {
     // The persona's static parity sections ride along too.
     assert!(
         sys.contains("## GIT COMMITS:")
-            && sys.contains("When the user asks you to commit with Git"),
-        "persona scopes Git commit guidance to user-requested commits"
+            && sys.contains("Commit only with user authorization")
+            && sys.contains("For every authorized Git commit, stage explicit paths"),
+        "persona separates commit authorization from the rules for executing a commit"
     );
 }
