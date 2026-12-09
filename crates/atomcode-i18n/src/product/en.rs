@@ -168,6 +168,14 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("  ✓ Models step skipped — {}\n", reason).into(),
         Msg::CpModelsFailed { error } =>
             format!("  × Models step failed — {}\n", error).into(),
+        Msg::CpPlanStatusAuthExpired =>
+            "Your login has expired. Sign in again to confirm your CodingPlan tier.".into(),
+        Msg::CpPlanStatusUnavailable =>
+            "Could not check your CodingPlan status. Try syncing again later.".into(),
+        Msg::CpPlanNotActive =>
+            "Your account has no active CodingPlan. If your claim is under review, sync again after approval.".into(),
+        Msg::CpPlanUnknownTier =>
+            "The server returned an unrecognized CodingPlan tier.".into(),
         Msg::CpStatusHeader =>
             "  ✓ CodingPlan status:\n".into(),
         Msg::CpPlanPending { plan } =>

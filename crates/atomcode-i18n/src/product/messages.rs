@@ -194,6 +194,10 @@ pub enum Msg<'a> {
     CpModelsFailed {
         error: &'a str,
     },
+    CpPlanStatusAuthExpired,
+    CpPlanStatusUnavailable,
+    CpPlanNotActive,
+    CpPlanUnknownTier,
     CpStatusHeader,
     CpPlanPending {
         plan: &'a str,

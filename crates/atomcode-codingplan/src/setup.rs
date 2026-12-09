@@ -13,7 +13,9 @@
 //                   Transport/5xx errors → bail (server is in a bad state).
 //   Step 3 Models — empty list or request failure → bail. The whole point
 //                   of the flow is setting up providers; without models
-//                   we have nothing to install.
+//                   we have nothing to install. If a duplicate claim does
+//                   not identify the held tier, status must confirm it before
+//                   fetching models.
 //   Step 4 Status — warn-only. The plan is already set up; a failed
 //                   status fetch just means we can't show the quota
 //                   widget. User can retry with `/codingplan` later.
@@ -31,7 +33,7 @@
 //     preserved by model identity when still available; otherwise use the first
 //     available model in API order.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 
 use super::client::{is_auth_expired, Client};
@@ -166,40 +168,34 @@ impl SetupReport {
             let mut any_success = false;
             for attempt in &self.claim_attempts {
                 let tier = attempt.tier.as_str();
-                // Server's `plan_name` already carries the "CodingPlan "
-                // prefix and reflects the user's real entitlement; prefer
-                // it over the requested cascade tier. Empty (legacy
-                // gateway) → fall back to "CodingPlan {tier}".
-                let plan_label = |plan_name: &str| -> String {
-                    if plan_name.is_empty() {
-                        format!("CodingPlan {}", tier)
-                    } else {
-                        plan_name.to_string()
-                    }
-                };
                 match &attempt.outcome {
                     TierOutcome::Claimed { plan_name, .. } => {
-                        let plan = plan_label(plan_name);
+                        // A fresh claim can use the requested tier when an older
+                        // gateway omits the name.
+                        let plan = if plan_name.is_empty() {
+                            format!("CodingPlan {tier}")
+                        } else {
+                            plan_name.clone()
+                        };
                         out.push_str(&t(Msg::CpClaimTierSucceeded { plan: &plan }));
                         any_success = true;
                     }
                     TierOutcome::AlreadyHeld { plan_name, .. } => {
-                        let plan = match &self.status {
-                            StepResult::Ok(status)
-                                if PlanType::from_plan_name(plan_name).is_none() =>
-                            {
-                                status
-                                    .codingplan_free
-                                    .as_ref()
-                                    .map(|plan| plan.plan_name.as_str())
-                                    .filter(|name| PlanType::from_plan_name(name).is_some())
-                                    .unwrap_or("CodingPlan")
-                            }
-                            _ if plan_name.trim().is_empty() => "CodingPlan",
-                            _ => plan_name.as_str(),
+                        let plan = if PlanType::from_plan_name(plan_name).is_some() {
+                            Some(plan_name.as_str())
+                        } else if let StepResult::Ok(status) = &self.status {
+                            status
+                                .codingplan_free
+                                .as_ref()
+                                .map(|plan| plan.plan_name.as_str())
+                                .filter(|name| PlanType::from_plan_name(name).is_some())
+                        } else {
+                            None
                         };
-                        out.push_str(&t(Msg::CpClaimTierAlreadyHeld { plan }));
-                        any_success = true;
+                        if let Some(plan) = plan {
+                            out.push_str(&t(Msg::CpClaimTierAlreadyHeld { plan }));
+                            any_success = true;
+                        }
                     }
                     TierOutcome::Refused { .. } | TierOutcome::Errored { .. } => {
                         // Silently skipped — failures in the
@@ -688,15 +684,33 @@ pub fn run(
     }
 
     // Step 3: models — critical. Without models there's nothing to set up.
-    let mut fetched_status = None;
-    let (models, models_auth_expired) =
-        match resolve_models_plan(&claim, &claim_attempts, || step_status(user_dir)) {
-            Ok((plan, status)) => {
-                fetched_status = status;
-                step_models_and_register(user_dir, config, plan, default_policy)
+    let (plan, fetched_status) = match resolve_models_plan(&claim, &claim_attempts, || {
+        fetch_status(user_dir)
+    }) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            let (message, error_kind, reason) = error.details();
+            if let Some(t) = tel {
+                t.track(atomcode_telemetry::Event::TakeCodingplan {
+                    type_: atomcode_telemetry::CodingplanResult::Fail,
+                    error_kind: Some(error_kind),
+                    error_data: Some(
+                        serde_json::json!({"step": "resolve_plan", "reason": reason}).to_string(),
+                    ),
+                });
             }
-            Err((error, auth_expired)) => (StepResult::Err(error), auth_expired),
-        };
+            return Ok(SetupReport {
+                login,
+                claim,
+                claim_attempts,
+                models: StepResult::Err(atomcode_config::i18n::t(message).into_owned()),
+                status: StepResult::Skipped(CASCADE_FROM_UPSTREAM_FAIL.into()),
+                auth_expired: error.auth_expired(),
+            });
+        }
+    };
+    let (models, models_auth_expired) =
+        step_models_and_register(user_dir, config, plan, default_policy);
     if models.is_err() {
         if let Some(t) = tel {
             t.track(atomcode_telemetry::Event::TakeCodingplan {
@@ -756,13 +770,63 @@ pub fn run(
     })
 }
 
+#[derive(Debug)]
+enum ModelsPlanError {
+    Status(anyhow::Error),
+    NoActivePlan,
+    UnknownPlan,
+}
+
+impl ModelsPlanError {
+    fn auth_expired(&self) -> bool {
+        matches!(self, Self::Status(error) if is_auth_expired(error))
+    }
+
+    fn details(
+        &self,
+    ) -> (
+        atomcode_config::i18n::Msg<'static>,
+        atomcode_telemetry::CodingplanErrorKind,
+        &'static str,
+    ) {
+        use atomcode_config::i18n::Msg;
+        use atomcode_telemetry::CodingplanErrorKind;
+
+        match self {
+            Self::Status(_) if self.auth_expired() => (
+                Msg::CpPlanStatusAuthExpired,
+                CodingplanErrorKind::AuthExpired,
+                "status_auth_expired",
+            ),
+            Self::Status(error) => {
+                let kind = if error.downcast_ref::<reqwest::Error>().is_some() {
+                    CodingplanErrorKind::NetworkError
+                } else {
+                    CodingplanErrorKind::ExecutionFailed
+                };
+                (Msg::CpPlanStatusUnavailable, kind, "status_unavailable")
+            }
+            Self::NoActivePlan => (
+                Msg::CpPlanNotActive,
+                CodingplanErrorKind::ExecutionFailed,
+                "no_active_plan",
+            ),
+            Self::UnknownPlan => (
+                Msg::CpPlanUnknownTier,
+                CodingplanErrorKind::ExecutionFailed,
+                "unknown_plan_tier",
+            ),
+        }
+    }
+}
+
 /// Resolve the tier for models-v3. A duplicate response can be returned on
 /// the initial Max attempt even when the account holds Lite or Pro.
 fn resolve_models_plan(
     claim: &StepResult<ClaimInfo>,
     attempts: &[TierAttempt],
-    fetch_status: impl FnOnce() -> (StepResult<StatusResponse>, bool),
-) -> std::result::Result<(PlanType, Option<StatusResponse>), (String, bool)> {
+    fetch_status: impl FnOnce() -> Result<StatusResponse>,
+) -> std::result::Result<(PlanType, Option<StatusResponse>), ModelsPlanError> {
     if let StepResult::Ok(info) = claim {
         return Ok((info.plan_type, None));
     }
@@ -774,25 +838,10 @@ fn resolve_models_plan(
         }
     }
 
-    let (status, auth_expired) = fetch_status();
-    let status = match status {
-        StepResult::Ok(status) => status,
-        StepResult::Err(error) => {
-            return Err((
-                format!("Could not confirm the CodingPlan tier: {error}"),
-                auth_expired,
-            ));
-        }
-        StepResult::Skipped(_) => {
-            return Err(("Could not confirm the CodingPlan tier".into(), auth_expired));
-        }
-    };
-    let plan = plan_in_force(&status).map_err(|reason| {
-        let error = match reason {
-            RefreshSkip::NoActivePlan => "No active CodingPlan was reported",
-            _ => "The server reported an unrecognized CodingPlan tier",
-        };
-        (error.into(), false)
+    let status = fetch_status().map_err(ModelsPlanError::Status)?;
+    let plan = plan_in_force(&status).map_err(|reason| match reason {
+        RefreshSkip::NoActivePlan => ModelsPlanError::NoActivePlan,
+        _ => ModelsPlanError::UnknownPlan,
     })?;
     Ok((plan, Some(status)))
 }
@@ -1570,23 +1619,20 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
     }
 }
 
+fn fetch_status(user_dir: &std::path::Path) -> Result<StatusResponse> {
+    Client::from_stored_auth(user_dir)
+        .context("build client")?
+        .status_v2()
+        .context("status-v2")
+}
+
 fn step_status(user_dir: &std::path::Path) -> (StepResult<StatusResponse>, bool) {
-    let client = match Client::from_stored_auth(user_dir) {
-        Ok(c) => c,
-        Err(e) => {
-            let auth_expired = is_auth_expired(&e);
-            return (
-                StepResult::Err(format!("build client: {:#}", e)),
-                auth_expired,
-            );
-        }
-    };
-    match client.status_v2() {
-        Ok(s) => (StepResult::Ok(s), false),
-        Err(e) => {
-            let auth_expired = is_auth_expired(&e);
-            (StepResult::Err(format!("status-v2: {:#}", e)), auth_expired)
-        }
+    match fetch_status(user_dir) {
+        Ok(status) => (StepResult::Ok(status), false),
+        Err(error) => (
+            StepResult::Err(format!("{error:#}")),
+            is_auth_expired(&error),
+        ),
     }
 }
 
@@ -2864,7 +2910,7 @@ mod tests {
         assert!(!out.contains("CodingPlan Max"));
 
         report.status = StepResult::Err("status unavailable".into());
-        assert!(!report.render().contains("CodingPlan Max"));
+        assert!(!report.render().contains("✓ CodingPlan"));
     }
 
     /// Legacy gateway: no `plan_name` → fall back to the requested
@@ -3477,24 +3523,78 @@ mod tests {
                 },
             }];
             let (tier, status) = resolve_models_plan(&claim, &attempts, || {
-                (
-                    StepResult::Ok(status_with_plan(Some("CodingPlan Lite"))),
-                    false,
-                )
+                Ok(status_with_plan(Some("CodingPlan Lite")))
             })
             .unwrap();
             assert_eq!(tier, PlanType::Lite);
             assert!(status.is_some());
 
-            let missing = resolve_models_plan(&claim, &attempts, || {
-                (StepResult::Ok(status_with_plan(None)), false)
+            let missing = resolve_models_plan(&claim, &attempts, || Ok(status_with_plan(None)));
+            assert!(matches!(missing, Err(ModelsPlanError::NoActivePlan)));
+            let unknown = resolve_models_plan(&claim, &attempts, || {
+                Ok(status_with_plan(Some("CodingPlan Free")))
             });
-            assert!(matches!(missing, Err((_, false))));
+            assert!(matches!(unknown, Err(ModelsPlanError::UnknownPlan)));
 
             let expired = resolve_models_plan(&claim, &attempts, || {
-                (StepResult::Err("status-v2: unauthorized".into()), true)
-            });
-            assert!(matches!(expired, Err((_, true))));
+                Err(super::super::client::AuthExpired { status: 401 }.into())
+            })
+            .unwrap_err();
+            assert!(expired.auth_expired());
+            assert!(matches!(
+                expired.details(),
+                (
+                    _,
+                    atomcode_telemetry::CodingplanErrorKind::AuthExpired,
+                    "status_auth_expired"
+                )
+            ));
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_duplicate_reports_a_localized_failure_without_an_active_plan_row() {
+        use atomcode_config::i18n::{t_with, Locale};
+        use atomcode_telemetry::CodingplanErrorKind;
+
+        for (error, expected_reason, expected_zh) in [
+            (
+                ModelsPlanError::NoActivePlan,
+                "no_active_plan",
+                "当前没有生效",
+            ),
+            (
+                ModelsPlanError::UnknownPlan,
+                "unknown_plan_tier",
+                "无法识别",
+            ),
+            (
+                ModelsPlanError::Status(anyhow::anyhow!("bad payload")),
+                "status_unavailable",
+                "暂时无法查询",
+            ),
+        ] {
+            let (message, kind, reason) = error.details();
+            assert!(matches!(kind, CodingplanErrorKind::ExecutionFailed));
+            assert_eq!(reason, expected_reason);
+            let report = SetupReport {
+                login: StepResult::Skipped("already logged in".into()),
+                claim: StepResult::Skipped("already claimed".into()),
+                claim_attempts: vec![TierAttempt {
+                    tier: PlanType::Max,
+                    outcome: TierOutcome::AlreadyHeld {
+                        message: String::new(),
+                        plan_name: String::new(),
+                    },
+                }],
+                models: StepResult::Err(t_with(Locale::ZhCn, message).into_owned()),
+                status: StepResult::Skipped(CASCADE_FROM_UPSTREAM_FAIL.into()),
+                auth_expired: false,
+            };
+            let out = report.render();
+            assert!(out.contains(expected_zh));
+            assert!(!out.contains("✓ CodingPlan"));
+            assert!(!report.should_persist_config());
         }
     }
 

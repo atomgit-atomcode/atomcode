@@ -156,6 +156,14 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("  ✓ 模型步骤已跳过 — {}\n", reason).into(),
         Msg::CpModelsFailed { error } =>
             format!("  × 模型步骤失败 — {}\n", error).into(),
+        Msg::CpPlanStatusAuthExpired =>
+            "登录已过期，请重新登录以确认 CodingPlan 套餐档位。".into(),
+        Msg::CpPlanStatusUnavailable =>
+            "暂时无法查询 CodingPlan 套餐状态，请稍后再试。".into(),
+        Msg::CpPlanNotActive =>
+            "账号当前没有生效的 CodingPlan 套餐。如果仍在审核中，请在审核通过后再次同步。".into(),
+        Msg::CpPlanUnknownTier =>
+            "无法识别服务端返回的 CodingPlan 套餐档位。".into(),
         Msg::CpStatusHeader =>
             "  ✓ CodingPlan 状态：\n".into(),
         Msg::CpPlanPending { plan } =>
