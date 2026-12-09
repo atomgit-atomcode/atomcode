@@ -190,7 +190,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         if !meta.file_type().is_file() {
             bail!(
                 "{}",
-                t(Msg::CloudNonRegularFile {
+                t_verbatim(Msg::CloudNonRegularFile {
                     path: &path.display().to_string(),
                 })
             );

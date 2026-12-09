@@ -1578,8 +1578,12 @@ async fn async_main(
         }
         // The early-dispatch subcommands (git-auth, browser, sessions, skill)
         // exit before the main flow's locale bootstrap runs: resolve here so
-        // their wordings honor the configured language.
+        // their wordings honor the configured language and brand.
         let early_scan = scan_config_pre();
+        atomcode_config::i18n::set_brand(
+            &early_scan.brand_name,
+            &early_scan.oauth_provider_name,
+        );
         atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
             cli.lang.as_deref(),
             early_scan.language,
@@ -5257,7 +5261,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &package,
                 true,
             )?;
-            println!("Allowed session-model calls for the trusted version of `{package}`.");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshModelAllowed {
+                    package: &package,
+                })
+            );
             Ok(())
         }
         PluginCli::DenyDshModel { package } => {

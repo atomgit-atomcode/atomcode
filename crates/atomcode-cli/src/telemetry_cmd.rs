@@ -30,7 +30,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
     }
     let cfg_enabled = match cfg.enabled {
         Some(v) => v.to_string(),
-        None => "default-true".into(),
+        None => t(Msg::TelemetryStatusDefaultTrue).into_owned(),
     };
     println!(
         "{}",

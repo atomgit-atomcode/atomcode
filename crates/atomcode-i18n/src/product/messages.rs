@@ -2835,6 +2835,10 @@ pub enum Msg<'a> {
     PluginDshModelRevoked {
         package: &'a str,
     },
+    PluginDshModelAllowed {
+        package: &'a str,
+    },
+    TelemetryStatusDefaultTrue,
     PluginDshTrusted {
         package: &'a str,
         digest: &'a str,
