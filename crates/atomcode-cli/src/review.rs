@@ -530,11 +530,14 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     if !incomplete_reasons.is_empty() {
         let why = incomplete_reasons.join("; ");
         if findings.is_empty() {
-            bail!("review did not complete ({why}): no findings collected");
+            bail!("{}", t(Msg::ReviewDidNotComplete { why: &why }));
         }
         eprintln!(
-            "warning: review ended early ({why}); {} finding(s) collected before it stopped",
-            findings.len()
+            "{}",
+            t(Msg::ReviewEndedEarly {
+                why: &why,
+                findings: findings.len(),
+            })
         );
     }
     Ok(())

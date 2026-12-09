@@ -1,6 +1,6 @@
 //! Opt-in bundled Huawei Cloud MCP. Installation is local; live ownership stays in coding.
 use anyhow::{bail, Context, Result};
-use atomcode_i18n::product::{t, Msg};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_capabilities::mcp::merge_stdio_mcp_server_into_text;
 use atomcode_capabilities::ProductDirs;
 use clap::Subcommand;
@@ -151,13 +151,13 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => bail!(
             "{}",
-            t(Msg::CloudNonRegularFile {
+            t_verbatim(Msg::CloudNonRegularFile {
                 path: &path.display().to_string(),
             })
         ),
         Ok(_) => Ok(Some(
             std::fs::read_to_string(path).with_context(|| {
-                t(Msg::CloudReadFailed {
+                t_verbatim(Msg::CloudReadFailed {
                     path: &path.display().to_string(),
                 })
                 .into_owned()
@@ -386,9 +386,7 @@ fn prepare(dirs: &ProductDirs, install: impl FnOnce(&Path) -> Result<()>) -> Res
         }
     }
     if !dest.join("node_modules/undici/package.json").is_file() {
-        bail!(
-            "Huawei Cloud cache dependencies are missing; reconnect in MCP to retry installation"
-        );
+        bail!("{}", t(Msg::CloudCacheDepsMissing));
     }
     Ok(())
 }

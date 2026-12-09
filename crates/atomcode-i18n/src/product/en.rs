@@ -2125,6 +2125,11 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CloudSkillChanged => "Huawei Cloud routing skill changed during installation; preserve it before retrying".into(),
         Msg::UninstallWebuiServiceFailed { error } => format!("atomcode uninstall: WebUI resident service uninstall failed, nothing else was cleaned up: {error}\nFix it and retry, or run atomcode webui --uninstall-service first.").into(),
         Msg::ReviewCoverageTrace { calls, profile } => format!("— coverage trace — {calls} tool call(s): {profile}").into(),
+        Msg::CloudCacheDepsMissing => "Huawei Cloud cache dependencies are missing; reconnect in MCP to retry installation".into(),
+        Msg::PluginDshModelRevoked { package } => format!("Revoked session-model access for `{package}`.").into(),
+        Msg::PluginDshTrusted { package, digest } => format!("Trusted DSH package `{package}` for local Node execution [{digest}].").into(),
+        Msg::ReviewDidNotComplete { why } => format!("review did not complete ({why}): no findings collected").into(),
+        Msg::ReviewEndedEarly { why, findings } => format!("warning: review ended early ({why}); {findings} finding(s) collected before it stopped").into(),
 
         Msg::IdleTimeoutMinutes { minutes } => format!("Idle timeout: {minutes} minutes").into(),
         Msg::IdleTimeoutDisabled => "Idle timeout: disabled".into(),

@@ -2034,6 +2034,11 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CloudSkillChanged => "安装期间华为云路由 skill 发生变化；请先保留再重试".into(),
         Msg::UninstallWebuiServiceFailed { error } => format!("atomcode uninstall：WebUI 常驻服务卸载失败，未做其他清理：{error}\n处理后重试，或先运行 atomcode webui --uninstall-service。").into(),
         Msg::ReviewCoverageTrace { calls, profile } => format!("— coverage 轨迹 — {calls} 次工具调用：{profile}").into(),
+        Msg::CloudCacheDepsMissing => "华为云缓存依赖缺失；请在 MCP 中重新连接以重试安装".into(),
+        Msg::PluginDshModelRevoked { package } => format!("已撤销 `{package}` 的会话模型访问。").into(),
+        Msg::PluginDshTrusted { package, digest } => format!("已信任 DSH 包 `{package}` 用于本地 Node 执行 [{digest}]。").into(),
+        Msg::ReviewDidNotComplete { why } => format!("评审未完成（{why}）：未收集到任何发现。").into(),
+        Msg::ReviewEndedEarly { why, findings } => format!("警告：评审提前结束（{why}）；停止前已收集 {findings} 条发现。").into(),
 
         Msg::IdleTimeoutMinutes { minutes } => format!("空闲超时：{minutes} 分钟").into(),
         Msg::IdleTimeoutDisabled => "空闲超时：已停用".into(),

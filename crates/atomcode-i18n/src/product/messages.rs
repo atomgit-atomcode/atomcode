@@ -2831,6 +2831,21 @@ pub enum Msg<'a> {
         calls: usize,
         profile: &'a str,
     },
+    CloudCacheDepsMissing,
+    PluginDshModelRevoked {
+        package: &'a str,
+    },
+    PluginDshTrusted {
+        package: &'a str,
+        digest: &'a str,
+    },
+    ReviewDidNotComplete {
+        why: &'a str,
+    },
+    ReviewEndedEarly {
+        why: &'a str,
+        findings: usize,
+    },
 
     // ── daemon startup / fork ──
     IdleTimeoutMinutes {

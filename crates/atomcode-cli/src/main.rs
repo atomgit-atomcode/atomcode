@@ -1576,6 +1576,14 @@ async fn async_main(
             eprintln!("AtomCode error: --image applies to the main headless coding agent");
             std::process::exit(2);
         }
+        // The early-dispatch subcommands (git-auth, browser, sessions, skill)
+        // exit before the main flow's locale bootstrap runs: resolve here so
+        // their wordings honor the configured language.
+        let early_scan = scan_config_pre();
+        atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
+            cli.lang.as_deref(),
+            early_scan.language,
+        ));
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
@@ -5258,7 +5266,12 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 &package,
                 false,
             )?;
-            println!("Revoked session-model access for `{package}`.");
+            println!(
+                "{}",
+                atomcode_i18n::product::t(
+                    atomcode_i18n::product::Msg::PluginDshModelRevoked { package: &package }
+                )
+            );
             Ok(())
         }
         PluginCli::Trust { name } => {
@@ -5267,7 +5280,13 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     &atomcode_coding::config::product_dirs_from_env(),
                     package,
                 )?;
-                println!("Trusted DSH package `{package}` for local Node execution [{digest}].");
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrusted {
+                        package: &package,
+                        digest: &digest,
+                    })
+                );
                 return Ok(());
             }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
