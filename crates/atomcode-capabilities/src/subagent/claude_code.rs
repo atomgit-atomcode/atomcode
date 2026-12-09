@@ -19,6 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::proc::{
     output_too_large, try_drain_and_wait, ChildSpec, LineOverflow, ManagedChild, WaitOutcome,
@@ -32,6 +33,7 @@ use super::{
 
 /// Default overall wall-clock ceiling for one delegated run.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+const UNKNOWN_QUOTA_BACKOFF: TimeDelta = TimeDelta::minutes(5);
 
 /// A named Claude Code instance driven via `claude -p`.
 pub struct ClaudeCodeBackend {
@@ -41,7 +43,7 @@ pub struct ClaudeCodeBackend {
     permission: PermissionMode,
     allow_dangerous: bool,
     timeout: Duration,
-    quota: Mutex<Option<SubagentError>>,
+    quota: Mutex<Option<(DateTime<Utc>, SubagentError)>>,
 }
 
 impl ClaudeCodeBackend {
@@ -82,26 +84,27 @@ impl ClaudeCodeBackend {
         self
     }
 
-    fn active_quota(&self) -> Option<SubagentError> {
+    fn active_quota(&self, now: DateTime<Utc>) -> Option<SubagentError> {
         let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(&*quota, Some(SubagentError::RateLimited { retry_at: Some(at), .. }) if *at > chrono::Utc::now())
-        {
-            return quota.clone();
+        if let Some((until, error)) = quota.as_ref() {
+            if *until > now {
+                return Some(error.clone());
+            }
         }
         *quota = None;
         None
     }
 
-    fn classify_failure(&self, diagnostic: &str) -> Option<SubagentError> {
-        if let Some(error) = super::failure::claude_quota(diagnostic, chrono::Utc::now()) {
-            if matches!(
-                error,
-                SubagentError::RateLimited {
-                    retry_at: Some(_),
-                    ..
-                }
-            ) {
-                *self.quota.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+    fn classify_failure(&self, diagnostic: &str, now: DateTime<Utc>) -> Option<SubagentError> {
+        if let Some(error @ SubagentError::RateLimited { retry_at, .. }) =
+            super::failure::claude_quota(diagnostic, now)
+        {
+            let until = retry_at
+                .filter(|at| *at > now)
+                .unwrap_or(now + UNKNOWN_QUOTA_BACKOFF);
+            let mut quota = self.quota.lock().unwrap_or_else(|e| e.into_inner());
+            if quota.as_ref().is_none_or(|(current, _)| until >= *current) {
+                *quota = Some((until, error.clone()));
             }
             return Some(error);
         }
@@ -218,7 +221,7 @@ impl SubagentBackend for ClaudeCodeBackend {
         if req.cancel.is_cancelled() {
             return Ok(result(String::new(), SubagentStopReason::Cancelled));
         }
-        if let Some(error) = self.active_quota() {
+        if let Some(error) = self.active_quota(Utc::now()) {
             return Err(error);
         }
         let argv = claude_argv(self.permission, self.model.as_deref());
@@ -262,9 +265,10 @@ impl SubagentBackend for ClaudeCodeBackend {
         match outcome {
             WaitOutcome::Exited(status) => {
                 if !status.success() || parsed.is_error {
+                    let now = Utc::now();
                     if let Some(error) = self
-                        .classify_failure(&parsed.text)
-                        .or_else(|| self.classify_failure(&stderr_tail))
+                        .classify_failure(&parsed.text, now)
+                        .or_else(|| self.classify_failure(&stderr_tail, now))
                     {
                         return Err(error);
                     }
@@ -383,6 +387,23 @@ mod tests {
             ));
         }
         assert_eq!(std::fs::read(dir.path().join("launches")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn unknown_quota_reset_blocks_until_the_local_backoff_expires() {
+        let backend = ClaudeCodeBackend::new("cc-stub", PermissionMode::ReadOnly);
+        let now = "2026-11-18T15:58:00Z".parse().unwrap();
+        let diagnostic = "You've hit your weekly limit · resets later";
+        assert!(matches!(
+            backend.classify_failure(diagnostic, now),
+            Some(SubagentError::RateLimited { retry_at: None, .. })
+        ));
+        assert!(matches!(
+            backend.active_quota(now + TimeDelta::minutes(4)),
+            Some(SubagentError::RateLimited { retry_at: None, .. })
+        ));
+        assert!(backend.active_quota(now + UNKNOWN_QUOTA_BACKOFF).is_none());
+        assert!(backend.active_quota(now).is_none());
     }
 
     // Stub `claude`: prints one JSON result object, exits 0. No real Claude, no
