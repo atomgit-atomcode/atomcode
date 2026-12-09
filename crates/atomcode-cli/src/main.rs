@@ -1584,6 +1584,9 @@ async fn async_main(
             &early_scan.brand_name,
             &early_scan.oauth_provider_name,
         );
+        atomcode_coding::config::settle_dir_names(
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
         atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
             cli.lang.as_deref(),
             early_scan.language,

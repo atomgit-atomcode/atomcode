@@ -2846,6 +2846,13 @@ pub enum Msg<'a> {
         addr: &'a str,
     },
     DaemonApiEndpoints,
+    TelemetryTomlInvalid {
+        path: &'a str,
+        error: &'a str,
+    },
+    ReviewStdinConflict {
+        names: &'a str,
+    },
     PluginDshTrusted {
         package: &'a str,
         digest: &'a str,

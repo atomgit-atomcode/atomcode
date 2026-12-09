@@ -188,7 +188,12 @@ pub async fn handle(command: GitAuthCli) -> anyhow::Result<()> {
                 println!(
                     "{}",
                     t(Msg::GitAuthSshAgent {
-                        agent: &format!("{:?}", report.ssh_agent),
+                        agent: match report.ssh_agent {
+                            AgentStatus::IdentitiesLoaded => "identities_loaded",
+                            AgentStatus::NoIdentities => "no_identities",
+                            AgentStatus::Unavailable => "unavailable",
+                            AgentStatus::ProbeFailed => "probe_failed",
+                        },
                     })
                 );
                 println!(

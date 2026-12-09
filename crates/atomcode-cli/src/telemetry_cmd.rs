@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use atomcode_config::config::TelemetryConfig;
-use atomcode_i18n::product::{t, Msg};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_telemetry::{
     config::{resolve, ProcessEnv},
     queue::Queue,
@@ -34,7 +34,7 @@ pub fn status(atomcode_dir: &std::path::Path, cfg: &TelemetryConfig) -> Result<(
     };
     println!(
         "{}",
-        t(Msg::TelemetryStatusConfig {
+        t_verbatim(Msg::TelemetryStatusConfig {
             enabled: &cfg_enabled,
             path: &atomcode_dir.display().to_string(),
         })
@@ -236,11 +236,10 @@ fn write_flag(cfg_path: &std::path::Path, enabled: bool) -> Result<()> {
         // …) meant `telemetry enable/disable` would replace the whole file with just
         // `[telemetry] enabled = …` — nuking every other setting without a word.
         s.parse::<toml_edit::DocumentMut>().map_err(|e| {
-            anyhow::anyhow!(
-                "{} is not valid TOML, so I won't rewrite it and risk losing your other \
-                 settings: {e}\nFix the syntax error (or move the file aside) and re-run.",
-                cfg_path.display()
-            )
+            anyhow::anyhow!(t(Msg::TelemetryTomlInvalid {
+                path: &cfg_path.display().to_string(),
+                error: &e.to_string(),
+            }))
         })?
     } else {
         toml_edit::DocumentMut::new()

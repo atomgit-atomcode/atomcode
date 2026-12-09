@@ -173,8 +173,10 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
         .collect();
     if on_stdin.len() > 1 {
         bail!(
-            "{} all read stdin; give all but one of them a file path",
-            on_stdin.join(" and ")
+            "{}",
+            t(Msg::ReviewStdinConflict {
+                names: &on_stdin.join(" and "),
+            })
         );
     }
     let repo = args

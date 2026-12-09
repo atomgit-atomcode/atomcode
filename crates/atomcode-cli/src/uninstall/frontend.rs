@@ -9,7 +9,7 @@ use super::{
     scan::scan,
     Decisions, ExecuteContext, Group, Outcome,
 };
-use atomcode_i18n::product::{t, Msg};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_updater::current_exe_path;
 
 pub struct Args {
@@ -147,7 +147,7 @@ fn remove_webui_service(lock: &crate::webui_service::OperationLock) {
         Err(error) => {
             eprintln!(
                 "{}",
-                t(Msg::UninstallWebuiServiceFailed {
+                t_verbatim(Msg::UninstallWebuiServiceFailed {
                     error: &format!("{error:#}"),
                 })
             );
