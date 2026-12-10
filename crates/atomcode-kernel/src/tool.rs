@@ -358,10 +358,15 @@ pub trait Tool: Send + Sync + std::any::Any {
 /// thinking. The schema is the tool's own declaration of what it accepts, so a
 /// value that arrives as a string but is DECLARED `integer`, `number` or
 /// `boolean` and parses as one is converted; anything else passes through
-/// byte-for-byte. A field the schema declares as a string is never touched,
-/// malformed JSON is never touched, and an unparsable value keeps failing the
-/// tool's own validation — the coercion can only narrow the error surface,
-/// never widen what a tool accepts.
+/// untouched. Passing through is byte-for-byte only while NO field is coerced:
+/// once any field is coerced the whole object is re-serialized (`Value`'s
+/// canonical form — key order and numeric/escape normalization follow the
+/// active `serde_json` map implementation), so the string a tool receives may
+/// differ textually from `call.arguments` while meaning the same. A field the
+/// schema declares as a string is never touched, malformed JSON is never
+/// touched, and an unparsable value keeps failing the tool's own validation —
+/// the coercion can only narrow the error surface, never widen what a tool
+/// accepts.
 pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return arguments.to_string();
@@ -403,10 +408,10 @@ pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> Str
             _ => None,
         };
         if let Some(coerced) = coerced {
-            if coerced != *slot {
-                *slot = coerced;
-                changed = true;
-            }
+            // `slot` is a string here and `coerced` never is, so a comparison
+            // would always report a change — assign directly.
+            *slot = coerced;
+            changed = true;
         }
     }
     if changed {
@@ -787,11 +792,14 @@ mod tests {
             }
         });
         assert_eq!(
-            coerce_tool_arguments(
-                r#"{"limit":"100","rate":"1.5","force":"true","pattern":"abc"}"#,
-                &schema
-            ),
-            r#"{"force":true,"limit":100,"pattern":"abc","rate":1.5}"#
+            serde_json::from_str::<serde_json::Value>(
+                &coerce_tool_arguments(
+                    r#"{"limit":"100","rate":"1.5","force":"true","pattern":"abc"}"#,
+                    &schema
+                )
+            )
+            .unwrap(),
+            serde_json::json!({"limit": 100, "rate": 1.5, "force": true, "pattern": "abc"})
         );
     }
 
