@@ -349,6 +349,73 @@ pub trait Tool: Send + Sync + std::any::Any {
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult;
 }
 
+/// Coerce argument strings into the types a tool's schema declares, before the
+/// arguments reach the tool's own `serde_json::from_str` (or equivalent).
+///
+/// Models occasionally quote scalar values the schema declares as a number or
+/// boolean — `"limit": "100"`, `"force": "true"`. The strict parse inside the
+/// tool then rejects the whole call for a typo a reader resolves without
+/// thinking. The schema is the tool's own declaration of what it accepts, so a
+/// value that arrives as a string but is DECLARED `integer`, `number` or
+/// `boolean` and parses as one is converted; anything else passes through
+/// byte-for-byte. A field the schema declares as a string is never touched,
+/// malformed JSON is never touched, and an unparsable value keeps failing the
+/// tool's own validation — the coercion can only narrow the error surface,
+/// never widen what a tool accepts.
+pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return arguments.to_string();
+    };
+    let Some(object) = value.as_object_mut() else {
+        return arguments.to_string();
+    };
+    let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
+        return arguments.to_string();
+    };
+    let mut changed = false;
+    for (key, declared) in properties {
+        let Some(declared_type) = declared.get("type").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let Some(slot) = object.get_mut(key.as_str()) else {
+            continue;
+        };
+        let serde_json::Value::String(raw) = slot else {
+            continue;
+        };
+        let coerced = match declared_type {
+            "integer" => raw
+                .parse::<i64>()
+                .ok()
+                .map(serde_json::Number::from)
+                .or_else(|| raw.parse::<u64>().ok().map(serde_json::Number::from))
+                .map(serde_json::Value::Number),
+            "number" => raw
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(serde_json::Value::Number),
+            "boolean" => match raw.as_str() {
+                "true" => Some(serde_json::Value::Bool(true)),
+                "false" => Some(serde_json::Value::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(coerced) = coerced {
+            if coerced != *slot {
+                *slot = coerced;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        value.to_string()
+    } else {
+        arguments.to_string()
+    }
+}
+
 /// Holds *all* available tools. Clones share the same registry so a runtime-owned
 /// background capability reconciler can register tools before publishing a new
 /// mounted snapshot. BTreeMap preserves deterministic prompt ordering.
@@ -706,6 +773,54 @@ mod tests {
         assert_eq!(
             ctx.request("ask", serde_json::json!({})).await,
             serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn quoted_scalars_coerce_to_the_declared_type() {
+        let schema = serde_json::json!({
+            "properties": {
+                "limit": {"type": "integer"},
+                "rate": {"type": "number"},
+                "force": {"type": "boolean"},
+                "pattern": {"type": "string"}
+            }
+        });
+        assert_eq!(
+            coerce_tool_arguments(
+                r#"{"limit":"100","rate":"1.5","force":"true","pattern":"abc"}"#,
+                &schema
+            ),
+            r#"{"force":true,"limit":100,"pattern":"abc","rate":1.5}"#
+        );
+    }
+
+    #[test]
+    fn declared_strings_and_unparsable_values_pass_through() {
+        let schema =
+            serde_json::json!({"properties": {"id": {"type": "string"}, "n": {"type": "integer"}}});
+        // A string field that looks like a number stays a string.
+        assert_eq!(
+            coerce_tool_arguments(r#"{"id":"123","n":"7"}"#, &schema),
+            r#"{"id":"123","n":7}"#
+        );
+        // Not a number after all: the tool's own validation still rejects it.
+        assert_eq!(
+            coerce_tool_arguments(r#"{"n":"abc"}"#, &schema),
+            r#"{"n":"abc"}"#
+        );
+    }
+
+    #[test]
+    fn malformed_arguments_and_missing_schemas_are_returned_verbatim() {
+        assert_eq!(
+            coerce_tool_arguments("{not json", &serde_json::json!({})),
+            "{not json"
+        );
+        let no_properties = serde_json::json!({"type": "object"});
+        assert_eq!(
+            coerce_tool_arguments(r#"{"limit":"100"}"#, &no_properties),
+            r#"{"limit":"100"}"#
         );
     }
 }

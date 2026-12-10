@@ -380,7 +380,16 @@ async fn execute(
                             },
                         );
                     }
-                    let run = tool.execute(&call.arguments, &tool_ctx);
+                    // The schema is the tool's own declaration of what it
+                    // accepts, so a quoted scalar it declares as a number or
+                    // boolean is repaired here instead of failing the whole
+                    // call inside the tool. The session still logs the
+                    // arguments exactly as the model asked for them.
+                    let arguments = atomcode_kernel::tool::coerce_tool_arguments(
+                        &call.arguments,
+                        &tool.parameters_schema(),
+                    );
+                    let run = tool.execute(&arguments, &tool_ctx);
                     let output_call = (!model_call && !wraps_result && wrapper.is_none())
                         .then(|| (call.id.clone(), ctx.clone()));
                     let mut result = LIVE_OUTPUT_CALL.scope(output_call, run).await;
