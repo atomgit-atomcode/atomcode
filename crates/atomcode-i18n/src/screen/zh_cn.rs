@@ -68,6 +68,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AutomationPermissions => "无人值守权限".into(),
         Msg::AutomationReadOnly => "只读分析".into(),
         Msg::AutomationAllowEdits => "允许编辑；高风险命令仍拒绝执行".into(),
+        Msg::AutomationAuto => "自动（无人值守时仍会降级为允许编辑）".into(),
         Msg::AutomationDeleteConfirm => "确定删除任务？".into(),
         Msg::AutomationConfirm => "确认自动化任务".into(),
         Msg::AutomationModelHint => "按执行主机的本地时间运行，使用当前默认模型。".into(),
@@ -1662,6 +1663,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("没有 {asked} 的更新说明。输入 /changelog 从列表里选。").into()
         }
         Msg::ChangelogEmpty => "这个构建没有附带更新说明。".into(),
+        Msg::TranscriptInitAcknowledgement => "正在读这个仓库,准备写它的说明文件。".into(),
+        Msg::TranscriptWorklogAcknowledgement => "把那天的工作复盘放进对话了。".into(),
+        Msg::TranscriptSkillsStarted { names } => format!("按 {names} 开始").into(),
         Msg::WhatsNewNotice {
             from,
             to,

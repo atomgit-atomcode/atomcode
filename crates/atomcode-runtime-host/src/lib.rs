@@ -1833,12 +1833,11 @@ impl RuntimeControl {
         use atomcode_capabilities::session::SessionManager;
         // Which project's store it is in: sessions are kept per working
         // directory, and the one being deleted is usually not this session's.
-        let scan =
-            SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+        let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
         let entry = unique_stored_entry(&scan.entries, session)?;
         let dirs = atomcode_coding::config::product_dirs_from_env();
         let manager = SessionManager::with_root(
-            SessionManager::sessions_root(dirs.user()).join(&entry.project_bucket),
+            SessionManager::sessions_root(&dirs).join(&entry.project_bucket),
         );
         // The lease is the other runtime's answer to "is anyone using this?":
         // one held elsewhere fails here rather than deleting under it.
@@ -1932,8 +1931,7 @@ impl RuntimeControl {
 
     fn list(working_dir: Option<String>) -> HostReply {
         use atomcode_capabilities::session::SessionManager;
-        let scan =
-            SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+        let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
         // 不按 fork 谱系折叠(`collapse_fork_lineages`,daemon 的目录调了它)。那条
         // 规矩只留谱系里最新的一条,而被藏起来的那条分叉**可能带着独有内容**:两个
         // runtime 同时接着一段对话跑(自动分叉的成因就是这个)时,两条都往前走了,
@@ -1968,7 +1966,7 @@ impl RuntimeControl {
             })
             .collect();
         let sessions_root =
-            SessionManager::sessions_root(atomcode_coding::config::product_dirs_from_env().user());
+            SessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
         let buckets: std::collections::HashMap<String, String> = all
             .iter()
             .map(|(bucket, session)| (session.id.clone(), bucket.clone()))
@@ -2194,12 +2192,11 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
     /// under it.
     const WIDE: usize = 160;
 
-    let scan = SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+    let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
     let entry = unique_stored_entry(&scan.entries, session)?;
     let dirs = atomcode_coding::config::product_dirs_from_env();
-    let manager = SessionManager::with_root(
-        SessionManager::sessions_root(dirs.user()).join(&entry.project_bucket),
-    );
+    let manager =
+        SessionManager::with_root(SessionManager::sessions_root(&dirs).join(&entry.project_bucket));
     let history = manager
         .read_history_text(session)
         .map_err(|error| HostError::Failed {
@@ -2407,7 +2404,7 @@ async fn session_disk<T: Send + 'static>(
 
 pub async fn scan_session_catalog() -> Result<CatalogScan, HostError> {
     let dirs = atomcode_coding::config::product_dirs_from_env();
-    session_disk(move || Ok(SessionManager::scan_all(dirs.user()))).await
+    session_disk(move || Ok(SessionManager::scan_all(&dirs))).await
 }
 
 #[async_trait]

@@ -12,11 +12,12 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
+import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
@@ -27,7 +28,7 @@ import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/
 import { loadAfterSessionSwitch } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery } from '../lib/slashCommands';
 import { useSkills, refreshSkills, invalidateSkills } from '../skills';
-import type { LiveGoalProgress, LiveLoopProgress, SessionActivity } from '../api';
+import type { LiveGoalProgress, LiveLoopProgress, SessionActivity, VoiceCapabilities } from '../api';
 // Task 13 — Chat view with streaming rendering
 // Task 15 — sessionId + cwd lifted to App
 //
@@ -69,6 +70,7 @@ import {
   type SlashHandlers,
 } from '../lib/slashCommands';
 import { resolvePendingAfterDecision } from '../lib/pendingPermission';
+import { fileToImageData, MAX_RAW_BYTES } from '../lib/imageAttach';
 import { isDuplicateTrailingNotice } from '../lib/notices';
 import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
 import { Markdown } from './Markdown';
@@ -86,6 +88,17 @@ import { FilePicker } from './FilePicker';
 import { PermissionCard } from './PermissionCard';
 import { UserInputCard } from './UserInputCard';
 import { PolicyInterventionCard } from './PolicyInterventionCard';
+import {
+  discardVoiceRecording,
+  hasAndroidHost,
+  openWithHost,
+  startVoiceInput,
+  startVoiceRecording,
+  stopVoiceRecording,
+  takeShares,
+  takeVoiceText,
+} from '../lib/androidHost';
+import { VoiceFallbackDialog } from './VoiceFallbackDialog';
 import { useT } from '../settings';
 import type { MsgKey } from '../i18n';
 import {
@@ -146,7 +159,7 @@ import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyb
 import { randomId } from '../lib/randomId';
 import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
-import { artifactsByAssistantIndex, type TurnArtifact } from '../lib/turnArtifacts';
+import { artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
 
 import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
 
@@ -258,28 +271,11 @@ function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
 }
 
-/** Max attached images per message and per-image byte cap (raw file size). */
+/** Max attached images per message. */
 const MAX_IMAGES = 6;
-const MAX_IMAGE_MB = 5;
-const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
-
-/** Read a File into an ImageData (base64, no data-URL prefix). */
-function fileToImageData(file: File): Promise<ImageData | null> {
-  return new Promise((resolve) => {
-    if (!file.type.startsWith('image/') || file.size > MAX_IMAGE_BYTES) {
-      resolve(null);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result || '');
-      const comma = result.indexOf(',');
-      resolve(comma >= 0 ? { media_type: file.type, data: result.slice(comma + 1) } : null);
-    };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(file);
-  });
-}
+/** Raw-size cap before we even try to decode; anything below is downscaled, not
+ *  rejected (a phone photo is 3–8 MB and must still be attachable). */
+const MAX_RAW_MB = Math.round(MAX_RAW_BYTES / (1024 * 1024));
 
 /** Build a displayable data URL from an ImageData. */
 function imageDataUrl(img: ImageData): string {
@@ -358,6 +354,8 @@ interface ChatProps {
   skillInsert?: { name: string; seq: number } | null;
   /** A scoped new-task request. Prefill only; never submits or writes a task. */
   composerInsert?: { text: string; seq: number; sessionId: string } | null;
+  /** 打开插件页：落地区「还差 N 个基础运行时」的唯一入口。 */
+  onOpenPackages?: () => void;
 }
 
 function formatArgs(args: unknown): string {
@@ -532,7 +530,7 @@ function queueMenuChange(session:string, change:(signal:AbortSignal) => Promise<
   return pending;
 }
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -4151,25 +4149,143 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     insertAtCursor((needLead ? ' ' : '') + path + ' ');
   }
 
-  // 追加图片（上传或粘贴）：过滤非图片/超限，去除解析失败的，限制总数。
+  // 其它应用「分享到 AtomCode」进入的内容。
+  //
+  // 宿主先把 `content://` 拷成 cache 里的真实路径（shell / git / read_file 都只认路径），
+  // 这里取走并插进输入框——与上面文件选择器产出的形态完全一致，模型看到的都是路径。
+  // 两处都要取：首次挂载可能是分享直接启动了进程，之后新增的分享靠宿主派发的事件。
+  useEffect(() => {
+    const collect = () => {
+      const shared = takeShares();
+      if (!shared) return;
+      const parts = [...shared.paths, shared.text]
+        .map((part) => part.trim())
+        .filter(Boolean);
+      if (parts.length === 0) return;
+      insertAtCursor(parts.join(' ') + ' ');
+    };
+    collect();
+    window.addEventListener('atomcode:share', collect);
+    return () => window.removeEventListener('atomcode:share', collect);
+    // 只在挂载时装一次：insertAtCursor 读的是 ref 与 setState，事件处理里用同一份即可。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 语音输入：识别结果是宿主异步送回来的。
+  //
+  // 与分享同一套形状——字段可读，读一次就清，所以挂载时和事件到来时都取一遍；识别器
+  // 取消或什么都没听懂时宿主不写字段，这里自然什么也不插。
+  useEffect(() => {
+    const collect = () => {
+      const heard = takeVoiceText().trim();
+      if (!heard) return;
+      insertAtCursor(heard + ' ');
+    };
+    collect();
+    window.addEventListener('atomcode:voice', collect);
+    return () => window.removeEventListener('atomcode:voice', collect);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 语音输入的三条路径：系统识别器 → 本地转写插件 → 模型 API。
+  //
+  // 顺序按代价排：系统识别器最省（不要权限、不要联网、不要装东西），本地插件次之
+  // （私密且免费），模型 API 最后（能用，但花一次请求，音频也离开设备）。宿主说没有
+  // 识别器时才往下走；那两项能力只有 daemon 看得见，所以点下去先问它一次再决定说什么。
+  const [voicePhase, setVoicePhase] = useState<'idle' | 'recording' | 'transcribing'>('idle');
+  const [voiceChoices, setVoiceChoices] = useState<VoiceCapabilities | null>(null);
+
+  async function handleVoiceClick() {
+    // 录第二下是「结束」，不是「重新开始」：一句话有多长没人预先知道。
+    if (voicePhase === 'recording') {
+      void finishVoiceRecording();
+      return;
+    }
+    if (voicePhase !== 'idle') return;
+    // 1) 系统识别器：结果通过 atomcode:voice 事件异步回来，这里不等。
+    if (startVoiceInput()) return;
+    // 2) 没有识别器：问 daemon 能降级到什么，再让用户挑。
+    try {
+      setVoiceChoices(await voiceCapabilities());
+    } catch (error) {
+      pushCommandNotice(
+        t('chat.voiceFailed', { error: error instanceof Error ? error.message : String(error) }),
+      );
+    }
+  }
+
+  function beginVoiceRecording() {
+    setVoiceChoices(null);
+    const started = startVoiceRecording();
+    if (!started.ok) {
+      // permission 不是失败：宿主刚弹了系统对话框，再点一次就好。
+      pushCommandNotice(
+        started.reason === 'permission'
+          ? t('chat.voiceNeedsPermission')
+          : t('chat.voiceFailed', { error: started.reason ?? 'unknown' }),
+      );
+      return;
+    }
+    setVoicePhase('recording');
+  }
+
+  async function finishVoiceRecording() {
+    const path = stopVoiceRecording();
+    if (!path) {
+      setVoicePhase('idle');
+      pushCommandNotice(t('chat.voiceEmpty'));
+      return;
+    }
+    setVoicePhase('transcribing');
+    try {
+      const transcript = await transcribeRecording(path);
+      insertAtCursor(transcript.text + ' ');
+    } catch (error) {
+      pushCommandNotice(
+        t('chat.voiceFailed', { error: error instanceof Error ? error.message : String(error) }),
+      );
+    } finally {
+      // The take has served its purpose either way. Leaving it in the app's
+      // cache would keep raw microphone audio around indefinitely for a
+      // transcript that already exists — so it goes now, not "later".
+      discardVoiceRecording();
+      setVoicePhase('idle');
+    }
+  }
+
+  // 追加图片（上传或粘贴）：压缩到长边 1568px 后入列，限制总数。
+  //
+  // 以前这里按 2MB 直接拒绝——手机上拍照的图通常 3–8MB，等于附件功能在
+  // Android 上永远用不了。现在浏览器先做一次降采样（与 daemon 的
+  // image_normalize 同一长边上限），只有连解码都不该尝试的超大文件才拒绝。
   async function addImageFiles(files: File[] | FileList) {
-    const arr = Array.from(files).filter((f) => f.type.startsWith('image/'));
-    if (arr.length === 0) return;
-    // 提示超限图片，其余正常入列。
-    const oversized = arr.filter((f) => f.size > MAX_IMAGE_BYTES);
+    const offered = Array.from(files);
+    if (offered.length === 0) return;
+    const arr = offered.filter((f) => f.type.startsWith('image/') && f.size > 0);
+    if (arr.length === 0) {
+      // The picker handed us something we cannot read (an empty file from a camera
+      // that failed to write, or a type we do not accept). Saying so is the point:
+      // silently doing nothing looks like the attachment button is broken.
+      setAttachError(t('attach.unreadable'));
+      return;
+    }
+    const oversized = arr.filter((f) => f.size > MAX_RAW_BYTES);
+    const candidates = arr.filter((f) => f.size <= MAX_RAW_BYTES);
+    const generation = sessionGenerationRef.current;
+    const parsed = await Promise.all(candidates.map(fileToImageData));
+    const images = parsed.filter((x): x is ImageData => x !== null);
+    const unreadable = parsed.length - images.length;
     if (oversized.length > 0) {
-      setAttachError(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }));
+      setAttachError(t('attach.tooLarge', { mb: String(MAX_RAW_MB) }));
+    } else if (unreadable > 0) {
+      setAttachError(t('attach.unreadable'));
     } else {
       setAttachError(null);
     }
-    const allowed = arr.filter((f) => f.size <= MAX_IMAGE_BYTES);
-    if (allowed.length === 0) return;
-    const generation = sessionGenerationRef.current;
-    const parsed = (await Promise.all(allowed.map(fileToImageData))).filter(
-      (x): x is ImageData => x !== null,
-    );
-    if (!parsed.length || sessionGenerationRef.current !== generation || renderedSessionIdRef.current !== sessionId) return;
-    const added = draftAttachments(parsed, sessionId);
+    if (images.length === 0) return;
+    // 解析期间切换了会话就丢弃：这些附件属于发起时的会话。
+    if (sessionGenerationRef.current !== generation || renderedSessionIdRef.current !== sessionId) return;
+    const added = draftAttachments(images, sessionId);
     setAttachments(prev => [...prev, ...added].slice(0, MAX_IMAGES));
   }
 
@@ -4628,6 +4744,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   const inputBox = (
     <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {specPicker!==null&&sessionId&&createPortal(<TaskSpecifications key={sessionId} sessionId={sessionId} running={busy} initial={specPicker} onChanged={updateSpecState} onClose={()=>setSpecPicker(null)}/>,document.body)}
+      {/* 宿主没有识别器才走到这里：录音交给本地插件或模型 API，而不是假装在听。 */}
+      {voiceChoices && createPortal(
+        <VoiceFallbackDialog
+          plugin={voiceChoices.plugin}
+          model={voiceChoices.model}
+          onRecord={beginVoiceRecording}
+          onOpenPlugins={() => { setVoiceChoices(null); onOpenPackages?.(); }}
+          onClose={() => setVoiceChoices(null)}
+        />,
+        document.body,
+      )}
       {patchUploading && <div class="input-attach-error" role="status">{t('patch.importing')}</div>}
       {attachError && (
         <div class="input-attach-error" role="alert">
@@ -4781,6 +4908,46 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           )}
         </div>
         <div class="input-footer-actions">
+          {/* 只有在安卓宿主里才有识别器可借；桌面隐藏，而不是放个点了没反应的按钮。 */}
+          {hasAndroidHost() && (
+            <button
+              class={'btn-voice' + (voicePhase === 'recording' ? ' active' : '')}
+              disabled={voicePhase === 'transcribing'}
+              // 1) 有识别器就借它（最省）；没有就展开降级选项；录音中则这一下是「结束」。
+              onClick={() => { void handleVoiceClick(); }}
+              title={
+                voicePhase === 'recording'
+                  ? t('chat.voiceRecording')
+                  : voicePhase === 'transcribing'
+                    ? t('chat.voiceTranscribing')
+                    : t('chat.voice')
+              }
+              aria-label={
+                voicePhase === 'recording'
+                  ? t('chat.voiceRecording')
+                  : voicePhase === 'transcribing'
+                    ? t('chat.voiceTranscribing')
+                    : t('chat.voice')
+              }
+            >
+              {/* lucide `mic` */}
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <path d="M12 19v3" />
+              </svg>
+            </button>
+          )}
           <ModeSelector
             value={modeState.displayMode}
             disabled={Boolean(modeState.pendingMode)}
@@ -5054,7 +5221,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'}
         renderMessages={(raw, viewport, executing) => <BrowseMessagesView messages={sessionMessagesToDisplay(raw, false)}
-          sessionId={browseSession.id} viewport={viewport} executing={executing}
+          sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
           activity={held === 'waiting' ? 'waiting' : held === 'running' ? 'running' : 'syncing'} />} />
       <div class="input-container session-browse-composer">
         <div class="session-browse-notice session-browse-card" role="status">
@@ -5112,6 +5279,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 ))}
               </div>
             )}
+            {!blockingInteraction && <LandingRuntimes onOpen={onOpenPackages} />}
           </div>
         </div>
         {filePickerModal}
@@ -5149,9 +5317,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
             if (!active) setActiveHistoryTurn(null);
           }}
           onReadingTurn={id => setActiveHistoryTurn(previous => previous === id ? previous : id)}
-          renderTurn={(turn, onEdges) => <HistoricalTurnView turn={turn} compact={compactTimeline} sessionId={sessionId} search={search}
+          renderTurn={(turn, onEdges) => <HistoricalTurnView turn={turn} compact={compactTimeline} sessionId={sessionId} cwd={cwd} search={search}
             viewport={() => scrollRef.current} onBeforeRead={releaseNavigationFollow} onEdges={onEdges} />}
-
         />}
 
         <HistoryLoading active={page.loading} />
@@ -5255,6 +5422,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 artifacts={turnArtifacts.get(origIdx) ?? []}
                 webSources={turnWebSources.get(origIdx)}
                 sessionId={sessionId}
+                cwd={cwd}
                 searchRef={setMatchRef}
                 timeLabel={timeLabel}
                 search={search}
@@ -5524,8 +5692,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
 }
 
 /** Display history with the live message components, without projecting runtime state. */
-function BrowseMessagesView({ messages, sessionId, viewport, executing, activity }: {
-  messages: Message[]; sessionId: string; viewport: () => HTMLElement | null;
+function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, activity }: {
+  messages: Message[]; sessionId: string; cwd: string; viewport: () => HTMLElement | null;
   executing: boolean; activity: 'running' | 'waiting' | 'syncing';
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -5585,7 +5753,7 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
             .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
-        }} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} searchRef={ref}
+}} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
@@ -5598,8 +5766,8 @@ function BrowseMessagesView({ messages, sessionId, viewport, executing, activity
 }
 
 /** A single archived user turn may itself contain thousands of tools. */
-function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBeforeRead, onEdges }: {
-  turn: TranscriptTurn; compact: boolean; sessionId: string | null; search: string;
+function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, onBeforeRead, onEdges }: {
+  turn: TranscriptTurn; compact: boolean; sessionId: string | null; cwd: string; search: string;
   viewport: () => HTMLElement | null; onBeforeRead: () => void;
   onEdges: (before: boolean, after: boolean) => void;
 }) {
@@ -5668,14 +5836,14 @@ function HistoricalTurnView({ turn, compact, sessionId, search, viewport, onBefo
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-        artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-            artifacts={[]} webSources={webSources} sessionId={sessionId} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
@@ -5701,6 +5869,7 @@ function AssistantMessageView({
   artifacts,
   webSources,
   sessionId,
+  cwd,
   searchRef,
   timeLabel,
   search,
@@ -5716,6 +5885,8 @@ function AssistantMessageView({
   artifacts: TurnArtifact[];
   webSources?: WebSource[];
   sessionId: string | null;
+  /** The working directory the turn ran in; relative artifacts resolve against it. */
+  cwd: string;
   searchRef?: (el: HTMLElement | null) => void;
   timeLabel?: string;
   search: string;
@@ -5829,7 +6000,7 @@ function AssistantMessageView({
         </section>
       )}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
-        <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} />
+        <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}
       {!busy && msg.retryDiagnostics?.length ? (
         <details class="provider-diagnostics">

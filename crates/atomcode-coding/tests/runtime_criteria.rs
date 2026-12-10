@@ -6742,6 +6742,7 @@ async fn turn_reporting_compactions(
 /// The control for both scenarios below: each asserts that a specific event is
 /// MISSING, and an assertion about an absence is worthless until something
 /// present has been shown.
+#[cfg(unix)]
 async fn sink_is_live(captured: &Arc<tokio::sync::Mutex<Vec<atomcode_telemetry::Record>>>) -> bool {
     for _ in 0..200 {
         if captured
@@ -7808,7 +7809,7 @@ async fn referenced_details_are_queried_by_the_mounted_tool_without_inheriting_g
         id: "source".into(),
     };
     let source = SessionManager::with_root(
-        SessionManager::sessions_root(setup.agent.dirs.user()).join(&reference.bucket),
+        SessionManager::sessions_root(&setup.agent.dirs).join(&reference.bucket),
     );
     let lease = source.acquire_lease(&reference.id).unwrap();
     let mut meta = SessionMeta::new(&reference.id, "/source", 1);
@@ -8723,7 +8724,7 @@ async fn an_explicit_fork_compacts_independently_and_keeps_the_original_resumabl
         original,
         "compaction and new turns must only append to the branch"
     );
-    let scan = SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+    let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
     let mut entries = scan.entries;
     SessionManager::collapse_fork_lineages(&mut entries);
     assert!(entries.iter().any(|entry| entry.id == source));
@@ -8862,7 +8863,7 @@ async fn an_explicit_fork_keeps_an_automatic_fork_as_a_durable_return_point() {
         )
         .unwrap();
     let mut entries =
-        SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user()).entries;
+        SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env()).entries;
     SessionManager::collapse_fork_lineages(&mut entries);
     assert!(entries.iter().any(|entry| entry.id == "automatic"));
     assert!(entries.iter().any(|entry| entry.id == branch));

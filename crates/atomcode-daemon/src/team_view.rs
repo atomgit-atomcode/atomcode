@@ -33,7 +33,7 @@ fn manager(hash: &str, lead: &str) -> Result<SessionManager, StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     let dirs = atomcode_coding::config::product_dirs_from_env();
-    let manager = SessionManager::with_root(SessionManager::sessions_root(dirs.user()).join(hash));
+    let manager = SessionManager::with_root(SessionManager::sessions_root(&dirs).join(hash));
     let header = manager
         .read_event_header(lead)
         .map_err(|_| StatusCode::NOT_FOUND)?;

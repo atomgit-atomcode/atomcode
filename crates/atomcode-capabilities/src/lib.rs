@@ -82,6 +82,7 @@ pub mod compaction;
 pub mod product_dirs;
 pub use product_dirs::ProductDirs;
 
+pub mod process_env;
 /// Shared L1 process utilities (console-window suppression, `shell_command`,
 /// UTF-8 locale, `is_running_as_admin`) — used here and by the CLI/TUI drivers, so
 /// `capabilities` owns them without depending on `core`. `shell_command` +
@@ -122,6 +123,20 @@ pub(crate) mod proxy;
 /// [`pathutil`]. Free of any feature `cfg` because `codeintel` is independent of `tools`.
 pub(crate) mod pathutil;
 
+/// Example skills that ship inside the binary, for a host with no setup wizard.
+///
+/// The same `assets/setup-seeds/skills/` files the desktop wizard installs, embedded
+/// directly (no tarball, so no `zstd`/`tar` in a phone build) and seeded only when the
+/// directory is absent — an edited or deleted example stays that way.
+pub mod example_skills;
+
+/// A worked MCP server that ships inside the binary (stdlib-only Python over stdio),
+/// seeded with its `mcp.json` entry so a fresh install has a callable server instead
+/// of an empty `/mcp/status`. Opt-in `mcp` feature — it writes through the same merge
+/// the CLI's `mcp add` uses.
+#[cfg(feature = "mcp")]
+pub mod example_mcp;
+
 /// Cross-platform atomic file write (tempfile → fsync → persist → parent-dir fsync).
 /// Ported from `atomcode-core`'s `fs_atomic` for the `plugin` feature (trust store).
 /// Opt-in behind `feature = "plugin"` or `feature = "mcp"` (the mcp trust store
@@ -141,6 +156,12 @@ pub mod gitignore_sentinel;
 /// each tool is asked to respect. See [`world`] for what deliberately does not
 /// route through it.
 pub mod world;
+
+/// A [`world::FileSystem`] over Android's Storage Access Framework — the world a
+/// Play-distributable build uses instead of all-files access. The platform half
+/// is a trait ([`saf::SafBackend`]) the host installs, so containment and error
+/// mapping are tested on the build machine and nothing here names Android.
+pub mod saf;
 
 /// What the person's own checkout looks like right now, as git sees it — the
 /// other half of `/diff`. Distinct from [`session::rewind`]'s shadow repository

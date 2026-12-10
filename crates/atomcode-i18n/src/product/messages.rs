@@ -2459,6 +2459,25 @@ pub enum Msg<'a> {
     CmdCatalogRememberUsage,
     CmdCatalogForget,
     CmdCatalogForgetUsage,
+    /// The QR line for WebUI access through the relay: the URL, then whatever
+    /// the launcher already said about the local address.
+    RelayQrHint {
+        url: &'a str,
+        detail: &'a str,
+    },
+    /// The relay did not come up; the local address still works.
+    RelayNotStarted {
+        error: &'a str,
+    },
+    RelayInvalidAddress,
+    RelayHttpsRequired,
+    RelayStartCancelled,
+    RelayConnectTimeout,
+    RelayInitFailed,
+    RelayUnreachable,
+    RelayWebuiNotEnabled,
+    RelayClientStartFailed,
+    RelayClientExited,
     // External-agent asset migration (see
     // docs/plans/2026-11-17-external-agent-asset-migration-design.md).
     MigrationSkillActive,
@@ -2592,6 +2611,101 @@ pub enum Msg<'a> {
         source: &'a str,
     },
 
+    // ── `atomcode webui --install-service` and its siblings ──
+    //
+    // Terminal output for the resident WebUI service. It lives here rather than
+    // as literals in `cli/webui_service.rs` because the same switch behind
+    // `/language` decides what a terminal prints, and the gate that keeps the
+    // screen honest counts the launcher too.
+    WebuiResidentNoRelay,
+    WebuiForegroundHint,
+    WebuiLegacyItemUnreadable {
+        name: &'a str,
+    },
+    WebuiLockBusy,
+    WebuiResidentRunning {
+        url: &'a str,
+    },
+    WebuiResidentOpened {
+        url: &'a str,
+    },
+    WebuiResidentRunningManually {
+        url: &'a str,
+    },
+    WebuiCannotStopProcess {
+        binary: &'a str,
+        pids: &'a str,
+    },
+    WebuiCannotReplace {
+        target: &'a str,
+    },
+    WebuiRolledBack,
+    WebuiRestoredPort {
+        port: u16,
+    },
+    WebuiRestoredNotStarted {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiRollbackFailed {
+        error: &'a str,
+    },
+    WebuiFixedPortRequired,
+    WebuiPortInUse {
+        port: u16,
+    },
+    WebuiReadLoginItemFailed,
+    WebuiReadLegacyItemFailed,
+    WebuiInstallFailed {
+        note: &'a str,
+    },
+    WebuiNotListening {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiInstalled {
+        opened: &'a str,
+    },
+    WebuiStillRunning {
+        dir: &'a str,
+        login_item: &'a str,
+    },
+    WebuiLoginItemUnregistered,
+    WebuiLoginItemNotUnregistered,
+    WebuiCannotRemoveDir {
+        dir: &'a str,
+    },
+    WebuiUnregisterFailed,
+    WebuiUninstalled,
+    WebuiStateRegistered,
+    WebuiStateMissing,
+    WebuiStateUnknown {
+        why: &'a str,
+    },
+    WebuiStatusRunning {
+        version: &'a str,
+        url: &'a str,
+    },
+    WebuiVersionUnknown,
+    WebuiStatusNotRunning,
+    WebuiStatusWithLegacyItem {
+        registered: &'a str,
+    },
+    WebuiStatusLegacyUnreadable {
+        registered: &'a str,
+        error: &'a str,
+    },
+    WebuiStatus {
+        registered: &'a str,
+        port: u16,
+        running: &'a str,
+        binary: &'a str,
+        log: &'a str,
+    },
+    WebuiServiceLoopbackOnly,
+    UninstallAborted {
+        error: &'a str,
+    },
     // ── CLI subcommands: cloud / git-auth / telemetry / review / grape ──
     CloudEnabled,
     CloudDisabled,

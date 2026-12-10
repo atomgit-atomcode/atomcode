@@ -811,7 +811,7 @@ pub fn open_browser(url: &str) -> Result<()> {
 }
 
 // Termux ships `xdg-open` (termux-tools), handing the URL to Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)
@@ -822,13 +822,35 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// An app process cannot launch another app's activity: that needs an Intent
+/// owned by the Kotlin shell.
+///
+/// The `xdg-open` arm above describes **Termux** — a terminal emulator that may
+/// start other apps — not this product, which runs inside an app process where
+/// `xdg-open` does not exist at all. Spawning it there would fail with a
+/// "No such file or directory" that says nothing useful, so the refusal names
+/// the actual situation instead. The caller has already put the URL on screen,
+/// so the person can open it from there.
+#[cfg(target_os = "android")]
+pub fn open_browser(_url: &str) -> Result<()> {
+    anyhow::bail!("Android: open the authorization URL shown on screen in a browser")
+}
+
 #[cfg(target_os = "windows")]
 pub fn open_browser(url: &str) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Only web URLs reach the opener below: ShellExecuteW would otherwise treat
+    // any other string as a file or a command to run, and the login URL arrives
+    // from the platform server's `/auth/login` response (remote-supplied). Same
+    // rule the MCP OAuth opener enforces.
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        anyhow::bail!("refusing to open a non-web authorization URL");
+    }
 
     // NUL-terminated UTF-16 for the Win32 `W` API.
     fn wide(s: &str) -> Vec<u16> {
@@ -860,23 +882,21 @@ pub fn open_browser(url: &str) -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
+    // An instance handle above 32 is success; anything lower is an SE_ERR_* code.
+    // No explorer/cmd fallback: a URL quoted into `cmd /C start` is still shell
+    // text — a `"` ends the quote and the remainder is parsed as arguments, and a
+    // `%` pair expands inside the quotes (the exact breakout the MCP opener
+    // dropped). ShellExecuteW failing is rare, and the URL stays on screen for
+    // the person to open by hand.
     if rc as isize > 32 {
         return Ok(());
     }
-
-    // ShellExecute failed (rare). Fall back to the legacy launchers.
-    if std::process::Command::new("explorer")
-        .arg(url)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
-    }
-    std::process::Command::new("cmd")
-        .raw_arg(format!("/C start \"\" \"{}\"", url))
-        .spawn()
-        .context("Failed to open browser")?;
-    Ok(())
+    // `rc` is an HINSTANCE (`*mut c_void`) in this crate's windows-sys — the
+    // same reason the success check above casts it; pointers carry no Display.
+    anyhow::bail!(
+        "could not open the browser: ShellExecuteW returned {}",
+        rc as isize
+    );
 }
 
 #[cfg(not(any(

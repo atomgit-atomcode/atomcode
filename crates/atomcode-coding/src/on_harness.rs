@@ -420,6 +420,22 @@ struct FsWorldPatch<'a> {
     also_readable: Vec<&'a std::path::Path>,
 }
 
+/// The config shape the `fs-saf` row reads.
+///
+/// It is deliberately **not** [`FsWorldPatch`]: that is the fenced shape, and a
+/// row that reads two fields cannot be handed four. Naming the shape here is
+/// what makes the mismatch visible at the point where it happens — the swap
+/// that hands this row a config written for another one.
+#[derive(serde::Serialize)]
+struct SafWorldPatch<'a> {
+    /// The path the world reports as its root. Synthetic: SAF has no paths.
+    root: Option<&'a str>,
+    /// Refuse every mutation. The granted tree is read-only unless something
+    /// says otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    read_only: bool,
+}
+
 /// For `skip_serializing_if`, which hands the field over by reference.
 fn is_false(value: &bool) -> bool {
     !*value
@@ -461,6 +477,9 @@ struct ProductDirsPatch<'a> {
     user: &'a std::path::Path,
     project_dir_name: &'a str,
     home_dir_name: &'a str,
+    /// The host's override for the sessions root, when it set one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions_root: Option<&'a std::path::Path>,
 }
 
 #[derive(serde::Serialize)]
@@ -947,6 +966,45 @@ fn config_rows_with_effort(
     if names_sessions_with_a_model(cfg) {
         out = out.swap("session-title-first-prompt", "session-title-model");
     }
+    // A build that has a granted folder works in that folder instead of the disk.
+    //
+    // The Android app cannot hold all-files access in a Play-distributable build,
+    // and outside the app's own directory there are then no paths at all — only
+    // `content://` documents. What makes this a swap rather than a second mode is
+    // the world seam: `fs` is the only row that knows where files live, so
+    // everything above it (tools, gates, the walk) follows without knowing.
+    //
+    // Desktop never installs a backend, so this is a no-op there.
+    if atomcode_capabilities::saf::installed_backend().is_some() {
+        tracing::debug!("SAF: swapping the `fs` row to `fs-saf`");
+        out = out.swap("fs", "fs-saf");
+        // `swap` keeps the row's config, and the config the `fs` row was
+        // patched with is in the **fenced** shape (`FsWorldPatch`) — the
+        // `fs-saf` row knows only `root` and `read_only`. Left alone, the fence
+        // fields would be dropped in silence, and in the headless case the
+        // `root` would still be the real working directory: the SAF world's
+        // root would become the app's private directory instead of `/saf`, and
+        // the daemon's `/fs/*` routes (which work on real paths) and the file
+        // tools (which work on the granted tree) would be looking at two
+        // different namespaces.
+        //
+        // So the shape is made explicit here: the SAF world is the granted
+        // tree, and whether it is read-only is the fence's own question, asked
+        // of the row rather than inherited from a shape it cannot read.
+        out = out
+            .patch(
+                "fs",
+                SafWorldPatch {
+                    root: Some(atomcode_capabilities::saf::SAF_ROOT),
+                    read_only: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        tracing::debug!("SAF: no backend installed, keeping the local world");
+    }
+    // With the checkpoint, a front end that draws the question is asked before a
+    // turn is cut off by its budget or ends with its answer cut off.
     out = out
         .patch(
             "llm-stream-recovery",
@@ -2158,6 +2216,11 @@ fn compose_hosted(
                 user: dirs.user(),
                 project_dir_name: dirs.project_dir_name(),
                 home_dir_name: dirs.home_dir_name(),
+                // The host's *choice* about where sessions live, not the
+                // resolved path: without it the rows fall back to
+                // `<user>/sessions` and the catalogue and the session contents
+                // end up in two different trees.
+                sessions_root: dirs.sessions_root_override(),
             },
         )
         .map_err(|e| e.to_string())?

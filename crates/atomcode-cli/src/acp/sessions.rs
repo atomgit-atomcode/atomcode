@@ -887,7 +887,7 @@ mod tests {
         handle_close_session(&sessions, &id).await;
         let native_id = native_id_from_wire(&id).unwrap();
         let manager = SessionManager::for_project(cwd.path(), &dirs);
-        let scan = SessionManager::scan_all(dirs.user());
+        let scan = SessionManager::scan_all(&dirs);
         handle_resume_session(
             &engine,
             Some(provider.clone()),

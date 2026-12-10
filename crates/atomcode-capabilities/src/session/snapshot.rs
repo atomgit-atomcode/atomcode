@@ -274,10 +274,7 @@ impl SnapshotHook {
             match checkpoint {
                 Ok(cp) => {
                     // Each session has its own store; bound them all as one opens.
-                    super::rewind_retention::sweep_in_background(
-                        dirs.user().to_path_buf(),
-                        session_id.clone(),
-                    );
+                    super::rewind_retention::sweep_in_background(dirs.clone(), session_id.clone());
                     (Some(Arc::new(cp)), None)
                 }
                 Err(e) => (

@@ -1656,6 +1656,22 @@ impl LiveViewHub {
             .map(|(id, pending)| (*id, pending.payload.clone()))
     }
 
+    /// How many requests of `kind` are waiting for a person right now.
+    ///
+    /// The boundary this exists for: `pending_requests` holds requests the runtime
+    /// is *blocked on*. A registered decider is not the same thing — that one lives
+    /// for the whole turn. So this is the only honest source for "the agent is
+    /// waiting for your approval", which a phone has to say out loud because the
+    /// approval card is inside a screen nobody is looking at.
+    pub fn pending_count_of_kind(&self, kind: &str) -> usize {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .pending_requests
+            .values()
+            .filter(|pending| pending.kind == kind)
+            .count()
+    }
+
     pub fn cancel(&self) -> Result<(), HubError> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if !state.turn_active {
@@ -1894,7 +1910,12 @@ impl LiveViewHub {
                 );
                 replay = true;
             }
-            CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { snapshot, .. }) => {
+            CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                reason,
+                snapshot,
+                stats,
+                ..
+            }) => {
                 // A policy intervention is a terminal, driver-owned recovery
                 // contract rather than in-flight transcript. Keep only that
                 // structured event across the snapshot commit so a reconnect
@@ -1924,22 +1945,62 @@ impl LiveViewHub {
                 state.replay.extend(terminal_intervention);
                 state.pending_web_steers.clear();
                 state.turn_active = false;
+                // The host's only view of a finished turn is this hook and `/health`;
+                // record what it did while the snapshot is still at hand.
+                crate::turn_outcome::record_completed(
+                    *reason,
+                    &snapshot,
+                    state
+                        .binding
+                        .as_ref()
+                        .map(|bound| bound.identity.session_id.as_str()),
+                    stats.tool_call_count,
+                    stats.duration,
+                );
                 replay = false;
             }
             CodingRuntimeEvent::TurnFinished(TurnCompletion::SnapshotUnavailable {
-                error, ..
+                reason,
+                error,
+                stats,
+                ..
             }) => {
                 state.snapshot_error = Some(error.message.clone());
                 state.pending_requests.clear();
                 state.pending_web_steers.clear();
                 state.turn_active = false;
+                crate::turn_outcome::record_failed(
+                    *reason,
+                    Some(error.message.clone()),
+                    state
+                        .binding
+                        .as_ref()
+                        .map(|bound| bound.identity.session_id.as_str()),
+                    stats.tool_call_count,
+                    stats.duration,
+                );
                 replay = false;
             }
             CodingRuntimeEvent::RuntimeStopped(_) => {
+                // A stop with no turn in flight is not a finished turn — only report
+                // one that was actually running.
+                let was_active = state.turn_active;
                 state.snapshot_error = Some("runtime stopped".into());
                 state.pending_requests.clear();
                 state.pending_web_steers.clear();
                 state.turn_active = false;
+                if was_active {
+                    crate::turn_outcome::record_failed(
+                        atomcode_kernel::event::StopReason::InternalError,
+                        Some("runtime stopped".into()),
+                        state
+                            .binding
+                            .as_ref()
+                            .map(|bound| bound.identity.session_id.as_str()),
+                        0,
+                        std::time::Duration::ZERO,
+                    );
+                }
                 replay = false;
             }
             CodingRuntimeEvent::PolicyInterventionResolved {
@@ -2423,7 +2484,7 @@ mod tests {
     use super::{
         correlate_web_steers_locked, map_session_transition_error, redact_correlated_steer_images,
         session_change_is_noop, HubError, HubState, LiveBinding, LiveRuntimeControl, LiveViewEvent,
-        LiveViewHub, PendingWebSteer,
+        LiveViewHub, PendingRequest, PendingWebSteer,
     };
 
     #[test]
@@ -3239,6 +3300,37 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(error, HubError::Unbound);
+    }
+
+    /// `/health`'s `pending_approvals` is computed from this count. It has to
+    /// count only the kind asked about, and reach zero when the entry clears —
+    /// a stale "waiting" keeps telling the person to act on nothing.
+    #[test]
+    fn pending_requests_are_counted_by_kind_and_drop_to_zero() {
+        let hub = LiveViewHub::new();
+        {
+            let mut state = hub.state.lock().unwrap_or_else(|error| error.into_inner());
+            for (id, kind) in [(1u64, "approval"), (2, "approval"), (3, "other")] {
+                state.pending_requests.insert(
+                    id,
+                    PendingRequest {
+                        approval_id: None,
+                        kind: kind.into(),
+                        payload: serde_json::json!({}),
+                    },
+                );
+            }
+        }
+        assert_eq!(hub.pending_count_of_kind("approval"), 2);
+        assert_eq!(hub.pending_count_of_kind("other"), 1);
+        assert_eq!(hub.pending_count_of_kind("absent"), 0);
+
+        hub.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending_requests
+            .clear();
+        assert_eq!(hub.pending_count_of_kind("approval"), 0);
     }
 
     #[tokio::test]

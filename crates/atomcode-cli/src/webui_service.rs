@@ -15,6 +15,7 @@
 //! Design: docs/plans/2026-11-30-webui-resident-service.md
 
 use atomcode_config::distribution::{HOME_ENV, WEBUI_PORT};
+use atomcode_i18n::product::{t, Msg};
 use atomcode_schedule::login_agent::{self, AgentSpec};
 use atomcode_schedule::os::InstallState;
 use std::path::{Path, PathBuf};
@@ -33,12 +34,14 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 /// Shown when `atomcode webui` opens the resident server instead of starting
 /// one: the resident server is loopback-only and has no relay.
-pub const RESIDENT_NO_RELAY_HINT: &str =
-    "常驻服务只能本机访问，不提供手机扫码；需要扫码时另开一个前台的：atomcode webui --port 13458";
+pub fn resident_no_relay_hint() -> String {
+    t(Msg::WebuiResidentNoRelay).into_owned()
+}
 
 /// Shown under a foreground `atomcode webui`.
-pub const FOREGROUND_HINT: &str =
-    "关闭此窗口 WebUI 就会停止；想让它常驻后台、开机登录后自动运行：atomcode webui --install-service";
+pub fn foreground_hint() -> String {
+    t(Msg::WebuiForegroundHint).into_owned()
+}
 
 /// The product directory, made absolute: a relative `ATOMCODE_HOME` is taken
 /// from the current directory. The service starts somewhere else (the home
@@ -147,9 +150,9 @@ fn legacy_item_in(
         return Ok(None);
     };
     let program = agent.program_of(&saved).ok_or_else(|| {
-        anyhow::anyhow!(
-            "早期版本的登录项（{LEGACY_AGENT_NAME}）读不出它运行的程序，无法判断是否属于本配置"
-        )
+        anyhow::anyhow!(t(Msg::WebuiLegacyItemUnreadable {
+            name: LEGACY_AGENT_NAME,
+        }))
     })?;
     Ok(same_file(&program, binary).then_some(saved))
 }
@@ -196,9 +199,8 @@ fn lock_operation_at(path: &Path, name: String) -> anyhow::Result<OperationLock>
         .truncate(false)
         .write(true)
         .open(path)?;
-    file.try_lock_exclusive().map_err(|_| {
-        anyhow::anyhow!("另一个 WebUI 常驻服务的安装或卸载正在进行，请等它结束后再试。")
-    })?;
+    file.try_lock_exclusive()
+        .map_err(|_| anyhow::anyhow!(t(Msg::WebuiLockBusy)))?;
     Ok(OperationLock { _file: file, name })
 }
 
@@ -298,11 +300,11 @@ impl Resident {
     pub fn open(&self, open: bool) -> String {
         let url = self.url();
         if !open {
-            format!("WebUI 常驻服务运行中：{url}")
+            t(Msg::WebuiResidentRunning { url: &url }).into_owned()
         } else if atomcode_auth::oauth::open_browser(&url).is_ok() {
-            format!("已在浏览器打开常驻运行的 WebUI：{url}")
+            t(Msg::WebuiResidentOpened { url: &url }).into_owned()
         } else {
-            format!("WebUI 常驻服务运行中，请在浏览器打开：{url}")
+            t(Msg::WebuiResidentRunningManually { url: &url }).into_owned()
         }
     }
 }
@@ -489,11 +491,10 @@ fn end_service_processes() -> anyhow::Result<()> {
         }
         if std::time::Instant::now() >= deadline {
             let pids: Vec<String> = left.iter().map(|(pid, _)| pid.to_string()).collect();
-            anyhow::bail!(
-                "无法结束运行 {} 的进程（pid {}）",
-                target.display(),
-                pids.join(", ")
-            );
+            anyhow::bail!(t(Msg::WebuiCannotStopProcess {
+                binary: &target.display().to_string(),
+                pids: &pids.join(", "),
+            }));
         }
         for (_, process) in left {
             process.kill();
@@ -567,7 +568,9 @@ fn place_binary() -> anyhow::Result<PathBuf> {
             Err(error) => {
                 let _ = std::fs::remove_file(&staged);
                 return Err(
-                    anyhow::Error::new(error).context(format!("无法替换 {}", target.display()))
+                    anyhow::Error::new(error).context(t(Msg::WebuiCannotReplace {
+                        target: &target.display().to_string(),
+                    })),
                 );
             }
         }
@@ -670,17 +673,19 @@ async fn roll_back(port: u16, previous: Option<Previous>, name: String) -> Strin
     .map_err(anyhow::Error::new)
     .and_then(|r| r);
     match restored {
-        Ok(None) => "已撤销本次安装，恢复到安装前的状态。".to_string(),
+        Ok(None) => t(Msg::WebuiRolledBack).into_owned(),
         Ok(Some(old)) if ready(old).await.is_some() => {
-            format!("已恢复原来端口 {old} 上的常驻服务。")
+            t(Msg::WebuiRestoredPort { port: old }).into_owned()
         }
-        Ok(Some(old)) => format!(
-            "已重新注册原来端口 {old} 上的常驻服务，但它没有启动。日志：{}",
-            log_path_in(&user_dir()).display()
-        ),
-        Err(error) => {
-            format!("撤销时出错（{error:#}），请运行 atomcode webui --uninstall-service 清理。")
-        }
+        Ok(Some(old)) => t(Msg::WebuiRestoredNotStarted {
+            port: old,
+            log: &log_path_in(&user_dir()).display().to_string(),
+        })
+        .into_owned(),
+        Err(error) => t(Msg::WebuiRollbackFailed {
+            error: &format!("{error:#}"),
+        })
+        .into_owned(),
     }
 }
 
@@ -688,7 +693,7 @@ async fn roll_back(port: u16, previous: Option<Previous>, name: String) -> Strin
 /// answers on `port`; until then anything that goes wrong is undone.
 pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     if port == 0 {
-        anyhow::bail!("常驻服务需要固定端口，不能用 --port 0。");
+        anyhow::bail!(t(Msg::WebuiFixedPortRequired));
     }
     let lock = lock_operation()?;
     let name = lock.name.clone();
@@ -703,14 +708,12 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
     .await
     .map_err(anyhow::Error::new)
     .and_then(|r| r)
-    .map_err(|error| error.context("读取现有的登录项失败，未做任何改动"))?;
+    .map_err(|error| error.context(t(Msg::WebuiReadLoginItemFailed)))?;
     // Check the port before touching the running service: a reinstall that
     // cannot bind would otherwise have stopped the old one for nothing.
     let target_is_resident = discover(port).await.is_some();
     if !target_is_resident && port_in_use(port).await {
-        anyhow::bail!(
-            "端口 {port} 已被占用（可能是正在前台运行的 atomcode webui，或 IDE 的 daemon）。请先关闭它，或用 --port 换一个端口。"
-        );
+        anyhow::bail!(t(Msg::WebuiPortInUse { port }));
     }
 
     // A reinstall replaces the running copy: stop it first so Windows lets go
@@ -761,7 +764,7 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
             } else {
                 String::new()
             };
-            return Err(error.context(format!("WebUI 常驻服务安装失败。{note}")));
+            return Err(error.context(t(Msg::WebuiInstallFailed { note: &note })));
         }
     };
 
@@ -773,25 +776,24 @@ pub async fn install(port: u16, open: bool) -> anyhow::Result<String> {
             .and_then(|r| r);
     let outcome = match registered {
         Ok(()) => ready(port).await.ok_or_else(|| {
-            anyhow::anyhow!(
-                "WebUI 常驻服务没有在 127.0.0.1:{port} 上启动。日志：{}",
-                log_path_in(&user_dir()).display()
-            )
+            anyhow::anyhow!(t(Msg::WebuiNotListening {
+                port,
+                log: &log_path_in(&user_dir()).display().to_string(),
+            }))
         }),
         Err(error) => Err(error),
     };
     match outcome {
         Ok(resident) => {
             let _ = std::fs::remove_file(backup_path());
-            Ok(format!(
-                "WebUI 已设为常驻服务（登录后自动运行，只能本机访问）。\n{}\n\
-                 以后运行 `atomcode webui` 会直接打开它；卸载：atomcode webui --uninstall-service",
-                resident.open(open)
-            ))
+            Ok(t(Msg::WebuiInstalled {
+                opened: &resident.open(open),
+            })
+            .into_owned())
         }
         Err(error) => {
             let note = roll_back(port, previous, name).await;
-            Err(error.context(format!("WebUI 常驻服务安装失败。{note}")))
+            Err(error.context(t(Msg::WebuiInstallFailed { note: &note })))
         }
     }
 }
@@ -812,7 +814,7 @@ async fn uninstall_held(lock: &OperationLock) -> anyhow::Result<String> {
         .await
         .map_err(anyhow::Error::new)
         .and_then(|r| r)
-        .map_err(|error| error.context("读取早期版本的登录项失败，未做任何改动"))?;
+        .map_err(|error| error.context(t(Msg::WebuiReadLegacyItemFailed)))?;
     // Unregister first: a service manager would restart a server killed
     // under it, and on macOS/Linux unregistering also stops it. A failure is
     // reported at the end; the server and its files are removed regardless.
@@ -835,15 +837,15 @@ async fn uninstall_held(lock: &OperationLock) -> anyhow::Result<String> {
         .map_err(anyhow::Error::new)
         .and_then(|r| r)
         .map_err(|error| {
-            error.context(format!(
-                "WebUI 常驻服务仍在运行，没有删除 {}；登录项{}",
-                dir.display(),
-                if unregistered.is_ok() {
-                    "已注销"
-                } else {
-                    "也未能注销"
-                }
-            ))
+            let login_item = if unregistered.is_ok() {
+                t(Msg::WebuiLoginItemUnregistered).into_owned()
+            } else {
+                t(Msg::WebuiLoginItemNotUnregistered).into_owned()
+            };
+            error.context(t(Msg::WebuiStillRunning {
+                dir: &dir.display().to_string(),
+                login_item: &login_item,
+            }))
         })?;
     let mut attempt = 0;
     loop {
@@ -855,13 +857,16 @@ async fn uninstall_held(lock: &OperationLock) -> anyhow::Result<String> {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
             Err(error) => {
-                return Err(anyhow::Error::new(error)
-                    .context(format!("常驻服务已注销，但无法删除 {}", dir.display())))
+                return Err(
+                    anyhow::Error::new(error).context(t(Msg::WebuiCannotRemoveDir {
+                        dir: &dir.display().to_string(),
+                    })),
+                )
             }
         }
     }
-    unregistered.map_err(|error| error.context("已停止并删除 WebUI 常驻服务，但注销登录项失败"))?;
-    Ok("已卸载 WebUI 常驻服务。".to_string())
+    unregistered.map_err(|error| error.context(t(Msg::WebuiUnregisterFailed)))?;
+    Ok(t(Msg::WebuiUninstalled).into_owned())
 }
 
 /// `atomcode webui --service-status` for the server on `port`.
@@ -870,33 +875,51 @@ pub async fn status(port: u16) -> String {
         .await
         .unwrap_or_else(|error| Err(anyhow::Error::new(error)));
     let registered = match state {
-        Ok(InstallState::Installed) => "已注册".to_string(),
-        Ok(InstallState::Missing) => "未注册".to_string(),
-        Ok(InstallState::Unknown(why)) => format!("未知（{why}）"),
-        Err(error) => format!("未知（{error}）"),
+        Ok(InstallState::Installed) => t(Msg::WebuiStateRegistered).into_owned(),
+        Ok(InstallState::Missing) => t(Msg::WebuiStateMissing).into_owned(),
+        Ok(InstallState::Unknown(why)) => t(Msg::WebuiStateUnknown { why: &why }).into_owned(),
+        Err(error) => t(Msg::WebuiStateUnknown {
+            why: &error.to_string(),
+        })
+        .into_owned(),
     };
     let running = match discover(port).await {
-        Some(r) => format!(
-            "运行中，版本 {}，{}",
-            version(port).await.as_deref().unwrap_or("未知"),
-            r.url()
-        ),
-        None => "未运行".to_string(),
+        Some(r) => {
+            let version = version(port)
+                .await
+                .unwrap_or_else(|| t(Msg::WebuiVersionUnknown).into_owned());
+            t(Msg::WebuiStatusRunning {
+                version: &version,
+                url: &r.url(),
+            })
+            .into_owned()
+        }
+        None => t(Msg::WebuiStatusNotRunning).into_owned(),
     };
     let legacy = tokio::task::spawn_blocking(legacy_item)
         .await
         .map_err(anyhow::Error::new)
         .and_then(|r| r);
     let registered = match legacy {
-        Ok(Some(_)) => format!("{registered}（另有早期版本的登录项，重新安装或卸载时一并处理）"),
+        Ok(Some(_)) => t(Msg::WebuiStatusWithLegacyItem {
+            registered: &registered,
+        })
+        .into_owned(),
         Ok(None) => registered,
-        Err(error) => format!("{registered}（早期版本的登录项读取失败：{error}）"),
+        Err(error) => t(Msg::WebuiStatusLegacyUnreadable {
+            registered: &registered,
+            error: &error.to_string(),
+        })
+        .into_owned(),
     };
-    format!(
-        "WebUI 常驻服务：{registered}\n端口 {port}：{running}\n程序：{}\n日志：{}",
-        binary_path().display(),
-        log_path_in(&user_dir()).display()
-    )
+    t(Msg::WebuiStatus {
+        registered: &registered,
+        port,
+        running: &running,
+        binary: &binary_path().display().to_string(),
+        log: &log_path_in(&user_dir()).display().to_string(),
+    })
+    .into_owned()
 }
 
 /// For `atomcode uninstall`: remove the service if there is one. `Ok(None)`

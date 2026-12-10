@@ -544,8 +544,12 @@ fn login_mcp_oauth_with(
     announce(McpOAuthStep::WaitingForBrowser {
         url: authorize_url.as_str(),
     });
-    let _ = open_browser(authorize_url.as_str());
-
+    // The URL is already on screen, so a failed launch is not fatal — but it is
+    // worth a line: on Android the launch is refused by design, and "nothing
+    // happened" is a worse answer than why.
+    if let Err(error) = open_browser(authorize_url.as_str()) {
+        tracing::info!(%error, "could not open a browser for the OAuth URL");
+    }
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {
         bail!("OAuth state mismatch");
@@ -660,7 +664,9 @@ fn login_github_oauth_with(
         .append_pair("state", &state);
 
     announce(McpOAuthStep::WaitingForBrowser { url: url.as_str() });
-    let _ = open_browser(url.as_str());
+    if let Err(error) = open_browser(url.as_str()) {
+        tracing::info!(%error, "could not open a browser for the OAuth URL");
+    }
 
     let (code, returned_state) = await_oauth_callback(listener, stop)?;
     if returned_state != state {
@@ -1196,6 +1202,15 @@ fn base64_url_no_pad(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(target_os = "android")]
+fn open_browser(_url: &str) -> Result<()> {
+    // An app process cannot launch another app's activity: that needs an Intent
+    // owned by the Kotlin shell. The caller has already announced the URL through
+    // `McpOAuthStep::WaitingForBrowser`, so the person can open it from the UI —
+    // saying so is better than a spawn error for a binary that never existed.
+    anyhow::bail!("Android: open the authorization URL shown above in a browser")
+}
+
 #[cfg(target_os = "macos")]
 fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("open")
@@ -1205,8 +1220,11 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-// Termux ships `xdg-open` (termux-tools), handing the URL to Android.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+// Termux ships `xdg-open` (termux-tools), handing the URL to Android. Not on
+// Android itself: this product runs inside an app process, which cannot launch
+// another app's activity — that path is the `target_os = "android"` arm above,
+// and keeping both would define `open_browser` twice on Android (E0428).
+#[cfg(target_os = "linux")]
 fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)
@@ -1219,15 +1237,48 @@ fn open_browser(url: &str) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn open_browser(url: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    std::process::Command::new("cmd")
-        .raw_arg(format!("/C start \"\" \"{}\"", url))
-        // Suppress cmd.exe's own window flash; the browser it launches is unaffected.
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("Failed to open browser")?;
+    // Only web URLs reach the opener below: ShellExecuteW would otherwise treat
+    // any other string as a file or a command to run, and the URL arrives from
+    // the MCP server's OAuth metadata (remote-controlled).
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        anyhow::bail!("refusing to open a non-web authorization URL");
+    }
+    // No cmd.exe, no `start`: a quoted URL there is still shell text — a `"` in
+    // the metadata ends the quote and the remainder is parsed as arguments, and
+    // a `%` pair expands to an environment value inside the quotes.
+    // ShellExecuteW hands the string to the shell association directly, so
+    // nothing is parsed and there is nothing to break out of.
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    // An instance handle above 32 is success; anything lower is an SE_ERR_* code.
+    if result <= 32 {
+        anyhow::bail!("could not open the browser: ShellExecuteW returned {result}");
+    }
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        operation: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_command: i32,
+    ) -> isize;
 }
 
 #[cfg(test)]

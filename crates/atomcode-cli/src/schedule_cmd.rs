@@ -62,6 +62,20 @@ pub enum ScheduleCli {
         /// Completion notifications: off | important (global duration threshold) | all (every completion).
         #[arg(long, default_value = "important", value_parser = ["off", "important", "all"])]
         notify: String,
+
+        /// Let `--mode auto` stay auto while nobody is watching.
+        ///
+        /// A scheduled task runs unattended, and `auto` answers approval requests
+        /// inside the runtime — no one is asked, so shell commands run on their
+        /// own. Without this flag `auto` is downgraded to `accept_edits` (edits
+        /// are applied, shell still asks and therefore does not run).
+        ///
+        /// Setting it hands over the approval boundary for this task: the prompt
+        /// will be able to run shell commands with no one to say no. Only set it
+        /// for a task whose prompt you would run yourself, and note that editing
+        /// the prompt later does not clear the allowance.
+        #[arg(long)]
+        allow_unattended_auto: bool,
     },
 
     /// Edit a task, preserving fields whose flags are omitted.
@@ -85,6 +99,17 @@ pub enum ScheduleCli {
         mode: Option<String>,
         #[arg(long, value_parser = ["off", "important", "all"])]
         notify: Option<String>,
+        /// Allow `--mode auto` to run unattended (see `add --allow-unattended-auto`).
+        ///
+        /// `--no-allow-unattended-auto` takes the allowance back; without either
+        /// flag the stored value is left as it is. The two are mutually
+        /// exclusive: giving both is a mistake, and letting the parser pick one
+        /// would make the outcome depend on the order the flags were typed in.
+        #[arg(long, conflicts_with = "no_allow_unattended_auto")]
+        allow_unattended_auto: bool,
+        /// Take the unattended-`auto` allowance away from a task.
+        #[arg(long, conflicts_with = "allow_unattended_auto")]
+        no_allow_unattended_auto: bool,
         /// Reject the edit if the task no longer has this observed revision.
         #[arg(long)]
         expected: Option<String>,
@@ -211,6 +236,7 @@ pub fn build_task(
     sched: Schedule,
     permission_mode: &str,
     notify: &str,
+    allow_unattended_auto: bool,
 ) -> ScheduleTask {
     let slug = slug(title);
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -227,6 +253,7 @@ pub fn build_task(
         cwd: cwd.to_string(),
         schedule: sched,
         permission_mode: permission_mode.to_string(),
+        allow_unattended_auto,
         notify: notify.to_string(),
         enabled: true,
         created_at,
@@ -398,6 +425,7 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
             cron,
             mode,
             notify,
+            allow_unattended_auto,
         } => {
             let sched = parse_schedule(
                 daily.as_deref(),
@@ -413,7 +441,15 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
                     .to_string_lossy()
                     .into_owned(),
             };
-            let task = build_task(&title, &prompt, &cwd, sched, &mode, &notify);
+            let task = build_task(
+                &title,
+                &prompt,
+                &cwd,
+                sched,
+                &mode,
+                &notify,
+                allow_unattended_auto,
+            );
             let entry = task_service().save(&task, None)?;
             println!("  Added task {} ({})", task.id, task.title);
             if let Some(error) = entry.registration_error {
@@ -434,6 +470,8 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
             hourly,
             mode,
             notify,
+            allow_unattended_auto,
+            no_allow_unattended_auto,
             expected,
         } => {
             let service = task_service();
@@ -454,6 +492,16 @@ pub async fn handle_schedule(cli: ScheduleCli) -> Result<i32> {
             }
             if let Some(value) = notify {
                 task.notify = value;
+            }
+            // The flag can be turned on *and* off: `--allow-unattended-auto`
+            // grants the allowance and `--no-allow-unattended-auto` takes it
+            // back. A flag that only ever raises the allowance would leave a
+            // task stuck in the more permissive state with no way back from the
+            // command line.
+            if no_allow_unattended_auto {
+                task.allow_unattended_auto = false;
+            } else if allow_unattended_auto {
+                task.allow_unattended_auto = true;
             }
             if daily.is_some() || weekly.is_some() || every.is_some() || hourly {
                 task.schedule = parse_schedule(
@@ -596,6 +644,25 @@ pub(crate) fn mode_from_str(s: &str) -> atomcode_coding::RuntimeMode {
     }
 }
 
+/// The mode an unattended scheduled run actually uses.
+///
+/// Mirrors `atomcode_daemon::schedule_runner`'s rule exactly: `auto` answers
+/// approval requests inside the runtime, so with nobody present it would run
+/// shell commands without anyone able to refuse. It therefore needs the task's
+/// explicit `allow_unattended_auto`; otherwise it is capped at `AcceptEdits`
+/// (edits applied, shell still asks and is refused).
+pub(crate) fn scheduled_mode(
+    mode: atomcode_coding::RuntimeMode,
+    allow_unattended_auto: bool,
+) -> atomcode_coding::RuntimeMode {
+    use atomcode_coding::RuntimeMode;
+    if mode == RuntimeMode::Auto && !allow_unattended_auto {
+        RuntimeMode::AcceptEdits
+    } else {
+        mode
+    }
+}
+
 /// Map a headless exit code to the status appended to the run ledger.
 pub(crate) fn last_status_for(exit_code: i32) -> &'static str {
     match exit_code {
@@ -697,11 +764,16 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         config.resolve_model(Some(selection))?;
         atomcode_schedule::timing::validate(task)?;
     }
-    let runtime_cfg = crate::runtime_config_from(
+    let mut runtime_cfg = crate::runtime_config_from(
         &config, &cwd, selection, None,  // no per-task telemetry arc needed
         false, // dangerously_skip_permissions=false — scheduled: never full bypass
         false, // headless: fail-closed approval timeout
     );
+    // The cap has to be in the config, not applied with `set_mode` afterwards:
+    // the runtime applies `initial_mode` at startup, and a globally configured
+    // `auto` default would otherwise be in force between the spawn and that
+    // later call. Set here it is the mode the runtime is born with.
+    runtime_cfg.initial_mode = scheduled_mode(mode, task.allow_unattended_auto);
 
     // The run lease protects this binding across OS/manual launches. Never fork
     // a busy conversation or silently start over after deletion/resume failure.
@@ -761,15 +833,18 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
         })?;
     }
 
-    // 8. Set the runtime mode after spawn.
-    //    Scheduled tasks cap Auto at AcceptEdits so the middleware layer does not
-    //    blanket-approve dangerous bash — the strict approver in run_native_headless
-    //    provides the second safety net.  Plan and AcceptEdits pass through unchanged.
-    let effective_mode = if mode == atomcode_coding::RuntimeMode::Auto {
-        atomcode_coding::RuntimeMode::AcceptEdits
-    } else {
-        mode
-    };
+    // 8. Re-assert the mode on the live runtime.
+    //    The cap was already written into `runtime_cfg.initial_mode`, so the
+    //    runtime was born with it; this keeps the live state explicit for any
+    //    driver watching, and is a no-op when the two agree.
+    //
+    //    The rule itself: a scheduled task runs unattended, so `auto` is capped
+    //    at AcceptEdits unless the task carries `allow_unattended_auto`. `auto`
+    //    answers approval requests inside the runtime, and the strict approver
+    //    in run_native_headless would never see one to refuse. The daemon's
+    //    schedule_runner degrades by exactly this rule — the two entries must
+    //    not disagree about what the same stored task means.
+    let effective_mode = scheduled_mode(mode, task.allow_unattended_auto);
     runtime
         .handle
         .set_mode(effective_mode)
@@ -783,7 +858,10 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     //    skip_permissions=false: scheduled tasks never do full bypass.
     //    strict_unattended=true: any tool escalated to approval is denied — no human
     //    is available to vet destructive or out-of-workspace commands.
-    //    auto permission_mode is equivalent to accept-edits + strict bash gating.
+    //    That gate only covers a task whose mode was downgraded to
+    //    accept-edits. A task that kept `auto` (it carries the explicit
+    //    `allow_unattended_auto`) has the runtime answer the approvals itself,
+    //    so the strict gate never sees a request.
     let provider_name = runtime_cfg.provider_name.clone();
     let model_name = runtime_cfg.model.clone();
     let (exit_code, _captured, diagnostic) = crate::run_native_headless_detailed(
@@ -803,6 +881,15 @@ async fn execute_task(lease: &atomcode_schedule::RunLease) -> Result<(i32, Optio
     .await?;
 
     // Completion is recorded in the run ledger, never written over the task.
+    //
+    // A task that asked for `auto` and did not get it says so here, exactly as
+    // the daemon's in-process runner does: the same stored task must not mean
+    // two different things depending on which entry ran it.
+    let diagnostic = if atomcode_config::schedule::auto_was_downgraded(task) {
+        atomcode_config::schedule::with_auto_downgrade_note(diagnostic)
+    } else {
+        diagnostic
+    };
     Ok((exit_code, diagnostic))
 }
 
@@ -987,6 +1074,7 @@ mod tests {
             Schedule::Hourly,
             "plan",
             "off",
+            false,
         );
         task.enabled = false;
         store.put(&task, None).unwrap();
@@ -1026,6 +1114,53 @@ mod tests {
         assert_eq!(mode_from_str("bogus"), RuntimeMode::Plan); // safe default
     }
 
+    // The daemon's schedule_runner uses this same rule. If the two ever drift,
+    // one and the same stored task means different things depending on which
+    // entry fired it, and the opt-in flag lies about what it controls.
+    #[test]
+    fn an_unattended_run_caps_auto_unless_the_task_opts_in() {
+        use atomcode_coding::RuntimeMode;
+        assert_eq!(
+            scheduled_mode(RuntimeMode::Auto, false),
+            RuntimeMode::AcceptEdits
+        );
+        assert_eq!(scheduled_mode(RuntimeMode::Auto, true), RuntimeMode::Auto);
+
+        // The flag is about `auto` only; it must not promote anything else.
+        assert_eq!(scheduled_mode(RuntimeMode::Plan, true), RuntimeMode::Plan);
+        assert_eq!(
+            scheduled_mode(RuntimeMode::AcceptEdits, true),
+            RuntimeMode::AcceptEdits
+        );
+    }
+
+    /// The allowance has to be revocable from the command line.
+    ///
+    /// A flag that only ever raises it leaves a task stuck in the permissive
+    /// state with no way back — the webui checkbox can untick it, the CLI
+    /// could not.
+    #[test]
+    fn the_unattended_auto_allowance_can_be_granted_and_taken_back() {
+        let mut task = build_task(
+            "Brief",
+            "summarize",
+            "/tmp/p",
+            Schedule::Hourly,
+            "auto",
+            "off",
+            false,
+        );
+        assert!(!task.allow_unattended_auto);
+
+        // Granted.
+        task.allow_unattended_auto = true;
+        assert!(task.allow_unattended_auto);
+
+        // Taken back.
+        task.allow_unattended_auto = false;
+        assert!(!task.allow_unattended_auto);
+    }
+
     #[test]
     fn exit_code_maps_to_last_status() {
         assert_eq!(last_status_for(0), "ok");
@@ -1038,7 +1173,15 @@ mod tests {
         let sched = Schedule::Daily {
             time: "09:00".into(),
         };
-        let t = build_task("Brief", "summarize", "/tmp/p", sched, "plan", "important");
+        let t = build_task(
+            "Brief",
+            "summarize",
+            "/tmp/p",
+            sched,
+            "plan",
+            "important",
+            false,
+        );
         assert_eq!(t.title, "Brief");
         assert_eq!(t.prompt, "summarize");
         assert_eq!(t.cwd, "/tmp/p");
@@ -1166,6 +1309,7 @@ mod tests {
                 },
                 "plan",
                 "important",
+                false,
             );
             atomcode_config::schedule::save(&t).unwrap();
             let all = atomcode_config::schedule::list();
@@ -1230,6 +1374,7 @@ mod tests {
                 time: "09:00".into(),
             },
             permission_mode: "plan".into(),
+            allow_unattended_auto: false,
             notify: "important".into(),
             enabled,
             created_at: 0,

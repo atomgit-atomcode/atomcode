@@ -1591,7 +1591,7 @@ async fn async_main(
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
             Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
                 command,
-                atomcode_coding::config::product_dirs_from_env().user(),
+                &atomcode_coding::config::product_dirs_from_env(),
             )),
             Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
             Some(Commands::Skill(command)) => {
@@ -2242,6 +2242,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 no_auth,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
+                // `$ATOMCODE_SESSIONS_DIR` — same knob the Android host uses to keep
+                // one history with the app. Read where the host resolves its
+                // directories (`product_dirs_from_env`), not pinned here: a
+                // process-global would also move every other runtime's sessions root.
                 eprintln!("Starting AtomCode daemon on port {}...", port);
                 eprintln!("Press Ctrl+C to stop.");
                 // Run the bundled server IN-PROCESS (same `run_server` the webui uses),
@@ -2362,8 +2366,13 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let loopback = atomcode::webui_relay::is_loopback(&host);
                 let resident_port = port.requested().unwrap_or(resident_port);
                 if install_service {
-                    if !resident_host {
-                        eprintln!("常驻服务只能绑定本机（127.0.0.1）；暴露到网络请用前台运行的 atomcode webui --host。");
+                    if !loopback {
+                        eprintln!(
+                            "{}",
+                            atomcode_i18n::product::t(
+                                atomcode_i18n::product::Msg::WebuiServiceLoopbackOnly
+                            )
+                        );
                         return Ok(2);
                     }
                     return Ok(
@@ -2386,7 +2395,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     if let Some(resident) = webui_service::discover(resident_port).await {
                         eprintln!("{}", resident.open(!no_open));
                         if !local && atomcode_config::endpoints::relay_enabled() {
-                            eprintln!("{}", webui_service::RESIDENT_NO_RELAY_HINT);
+                            eprintln!("{}", webui_service::resident_no_relay_hint());
                         }
                         return Ok(0);
                     }
@@ -2402,7 +2411,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let msg = launched.message;
                 eprintln!("{msg}");
                 if loopback && atomcode_daemon::webui_port().is_some() {
-                    eprintln!("{}", webui_service::FOREGROUND_HINT);
+                    eprintln!("{}", webui_service::foreground_hint());
                 }
                 // Nothing is listening: say so and exit non-zero. Waiting on
                 // Ctrl+C anyway is what left a launcher script piling up idle
@@ -2726,7 +2735,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 None => {
                     let scan = atomcode_capabilities::session::SessionManager::scan_catalog(
                         &atomcode_capabilities::session::SessionManager::sessions_root(
-                            atomcode_coding::config::product_dirs_from_env().user(),
+                            &atomcode_coding::config::product_dirs_from_env(),
                         ),
                     );
                     let entries = resume_candidates(scan.entries, sel);

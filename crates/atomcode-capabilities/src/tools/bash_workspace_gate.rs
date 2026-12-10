@@ -749,6 +749,151 @@ pub(crate) fn scan_destructive_bash(command: &str) -> BashScan {
     BashScan::Targets(targets)
 }
 
+/// Commands that only READ the paths they name (content or enumeration).
+///
+/// The same gate judges them for the same reason it judges destructive ones: the
+/// agent runs with the host's ambient authority, and on Android that is
+/// all-files access — `cat /data/data/<other app>/...` is a read the person never
+/// approved. `[coding]` approval modes still decide how the prompt is answered.
+const READ_CMDS: &[&str] = &[
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "strings",
+    "xxd",
+    "hexdump",
+    "od",
+    "file",
+    "stat",
+    "wc",
+    "rg",
+    "grep",
+    "findstr",
+    "select-string",
+    "ls",
+    "tree",
+    "du",
+];
+
+/// Read commands whose FIRST positional operand is a pattern, not a path.
+const PATTERN_FIRST_READS: &[&str] = &["rg", "grep", "findstr", "select-string"];
+
+/// The paths a read command names, or `None` when one cannot be resolved
+/// statically (an unexpanded `$var` / `$(...)`).
+fn read_targets(cmd: &str, args: &[String]) -> Option<Vec<String>> {
+    let mut targets = Vec::new();
+    let mut skip_pattern = PATTERN_FIRST_READS.contains(&cmd);
+    let mut index = 0;
+    while index < args.len() {
+        let raw = &args[index];
+        let mut value = strip_quotes(raw).to_string();
+        // A read redirect (`cat < /etc/passwd`) names a path too.
+        let mut consumed = 1;
+        if value == "<" {
+            let Some(next) = args.get(index + 1) else {
+                break;
+            };
+            value = strip_quotes(next).to_string();
+            consumed = 2;
+        } else if let Some(rest) = value.strip_prefix('<') {
+            value = rest.to_string();
+        } else if value == ">" || value == ">>" || value == "|" || value == "||" || value == "&&" {
+            break;
+        }
+        if value == "-e" || value == "--regexp" {
+            // The value that follows IS the pattern, so there is no positional
+            // pattern left to skip.
+            skip_pattern = false;
+            index += 2;
+            continue;
+        }
+        if value.starts_with("--regexp=") {
+            skip_pattern = false;
+            index += 1;
+            continue;
+        }
+        if value.starts_with('-') && value != "-" {
+            index += consumed;
+            continue;
+        }
+        if skip_pattern {
+            skip_pattern = false;
+            index += consumed;
+            continue;
+        }
+        if value == "-" {
+            index += consumed;
+            continue;
+        }
+        if has_dynamic_token(&value) {
+            return None;
+        }
+        if !value.is_empty() {
+            targets.push(value.clone());
+        }
+        index += consumed;
+    }
+    Some(targets)
+}
+
+/// Targets of the READ commands in `command`; [`BashScan::NotDestructive`] when
+/// nothing here is a path this gate has to judge.
+pub(crate) fn scan_read_bash(command: &str) -> BashScan {
+    let joined = command.replace("\\\r\n", "").replace("\\\n", "");
+    let cmd = joined.trim();
+    if cmd.is_empty() {
+        return BashScan::NotDestructive;
+    }
+
+    let mut targets = Vec::new();
+    let mut any_read = false;
+    let mut unresolvable = false;
+    let mut saw_cd = false;
+
+    for seg in split_segments(cmd) {
+        let toks = tokenize(seg.trim());
+        if toks.is_empty() {
+            continue;
+        }
+        let Some(ci) = effective_command_index(&toks) else {
+            continue;
+        };
+        let effcmd = command_word(&toks[ci]);
+        if effcmd == "cd" {
+            saw_cd = true;
+            continue;
+        }
+        if !READ_CMDS.contains(&effcmd) {
+            continue;
+        }
+        match read_targets(effcmd, &toks[ci + 1..]) {
+            // Recognized but reads stdin (or only names flags).
+            Some(ts) if ts.is_empty() => {}
+            Some(mut ts) => {
+                any_read = true;
+                targets.append(&mut ts);
+            }
+            None => {
+                any_read = true;
+                unresolvable = true;
+            }
+        }
+    }
+
+    if saw_cd && targets.iter().any(|t| !target_is_cwd_independent(t)) {
+        unresolvable = true;
+    }
+    if !any_read {
+        return BashScan::NotDestructive;
+    }
+    if unresolvable {
+        return BashScan::Unresolvable;
+    }
+    BashScan::Targets(targets)
+}
+
 /// Workspace-aware approval gate for destructive bash commands. Clone-cheap (Arc-backed store +
 /// cwd handle).
 pub struct BashWorkspaceGate {
@@ -828,7 +973,7 @@ impl BashWorkspaceGate {
             call,
             tool,
             rt,
-            Some("此命令会写到工作区外 — 需要单独确认。".into()),
+            Some("此命令会读写工作区外 — 需要单独确认。".into()),
         )
         .await
     }
@@ -996,7 +1141,14 @@ pub async fn bash_workspace_verdict(
     let Some(command) = bash_command(arguments) else {
         return BashWorkspaceVerdict::Defer; // unparseable — the bash tool / risk flow handles it
     };
+    // Destructive first: a redirect write in an otherwise harmless command is
+    // already a mutation. Only when nothing is mutated do the read commands
+    // matter — reading outside the workspace is the same scope question.
     let targets = match scan_destructive_bash(&command) {
+        BashScan::NotDestructive => scan_read_bash(&command),
+        other => other,
+    };
+    let targets = match targets {
         BashScan::NotDestructive => return BashWorkspaceVerdict::Defer,
         BashScan::Unresolvable => {
             return if sensitive.references(arguments) {
@@ -1094,7 +1246,15 @@ impl ToolMiddleware for BashWorkspaceGate {
             return BeforeOutcome::Proceed; // unparseable args — bash tool / risk flow handles it
         };
 
+        // Destructive first (a redirect write in an otherwise harmless command is
+        // already a mutation), then the read commands: reading outside the
+        // workspace is the same scope question, and the agent runs with the
+        // host's ambient authority.
         let targets = match scan_destructive_bash(&command) {
+            BashScan::NotDestructive => scan_read_bash(&command),
+            other => other,
+        };
+        let targets = match targets {
             BashScan::NotDestructive => return BeforeOutcome::Proceed,
             BashScan::Unresolvable => return self.prompt_unresolvable(call, tool, rt).await,
             BashScan::Targets(t) => t,
@@ -1216,9 +1376,9 @@ impl ToolMiddleware for BashWorkspaceGate {
                     reason: Some("approved always (this folder)".into()),
                 }
             }
-            PermissionDecision::Deny => {
-                BeforeOutcome::deny("destructive bash denied by approval policy".to_string())
-            }
+            PermissionDecision::Deny => BeforeOutcome::deny(
+                "bash access outside the workspace denied by approval policy".to_string(),
+            ),
         }
     }
 }
@@ -2162,6 +2322,114 @@ mod tests {
         assert!(
             out.is_deny(),
             "sensitive unresolvable bash must still prompt even with allow-all grant, got {out:?}"
+        );
+    }
+
+    fn read_scan(command: &str) -> BashScan {
+        scan_read_bash(command)
+    }
+
+    /// Read commands name paths too, and their targets are judged like any other.
+    #[test]
+    fn read_targets_are_extracted_without_mistaking_patterns() {
+        assert_eq!(
+            read_scan("cat file.txt"),
+            BashScan::Targets(vec!["file.txt".to_string()])
+        );
+        assert_eq!(
+            read_scan("cat /etc/hosts"),
+            BashScan::Targets(vec!["/etc/hosts".to_string()])
+        );
+        // grep's first positional operand is the pattern, not a path.
+        assert_eq!(
+            read_scan("grep foo /etc/passwd"),
+            BashScan::Targets(vec!["/etc/passwd".to_string()])
+        );
+        assert_eq!(
+            read_scan("grep -e foo bar.txt"),
+            BashScan::Targets(vec!["bar.txt".to_string()])
+        );
+        assert_eq!(
+            read_scan("ls -la /etc"),
+            BashScan::Targets(vec!["/etc".to_string()])
+        );
+        // A read redirect names a path as well.
+        assert_eq!(
+            read_scan("cat < /etc/passwd"),
+            BashScan::Targets(vec!["/etc/passwd".to_string()])
+        );
+        // Nothing for this gate: stdin, flags only, or not a read command.
+        assert_eq!(read_scan("cat"), BashScan::NotDestructive);
+        assert_eq!(read_scan("grep foo"), BashScan::NotDestructive);
+        assert_eq!(read_scan("echo hi"), BashScan::NotDestructive);
+        // An unexpanded variable cannot be resolved statically.
+        assert_eq!(read_scan("cat $HOME/notes.txt"), BashScan::Unresolvable);
+        // A write redirect stays the destructive scan's business.
+        assert_eq!(
+            scan("cat a > /outside/out"),
+            BashScan::Targets(vec!["/outside/out".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_workspace_read_prompts() {
+        let ws = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let outside = std::path::PathBuf::from("/atomcode-test-read-outside/secret.txt");
+        #[cfg(windows)]
+        let outside = std::path::PathBuf::from("C:/atomcode-test-read-outside/secret.txt");
+        let gate = BashWorkspaceGate::pinned(
+            ws.path().to_path_buf(),
+            crate::tools::sensitive_path::test_guard(),
+        );
+        let tool = bash_tool();
+        let mut call = bash_call(&format!("cat {}", crate::pathnorm::to_display(&outside)));
+        let out = gate.before(&mut call, &tool, &silent_rt()).await;
+        assert!(
+            out.is_deny(),
+            "a read outside the workspace must prompt, got {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_workspace_read_proceeds() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("notes.txt"), "hi").unwrap();
+        let gate = BashWorkspaceGate::pinned(
+            ws.path().to_path_buf(),
+            crate::tools::sensitive_path::test_guard(),
+        );
+        let tool = bash_tool();
+
+        let mut call = bash_call("cat notes.txt");
+        let out = gate.before(&mut call, &tool, &silent_rt()).await;
+        assert!(
+            !out.is_deny(),
+            "an in-workspace read must proceed, got {out:?}"
+        );
+
+        // A temp file is scratch, not the person's data.
+        let scratch = std::env::temp_dir().join("atomcode-read-gate-scratch.log");
+        let mut call = bash_call(&format!("cat {}", crate::pathnorm::to_display(&scratch)));
+        let out = gate.before(&mut call, &tool, &silent_rt()).await;
+        assert!(!out.is_deny(), "a temp read must proceed, got {out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_grep_pattern_is_not_a_target() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("notes.txt"), "hi").unwrap();
+        let gate = BashWorkspaceGate::pinned(
+            ws.path().to_path_buf(),
+            crate::tools::sensitive_path::test_guard(),
+        );
+        let tool = bash_tool();
+        // The pattern looks like an absolute path, but it is the pattern.
+        let mut call = bash_call("grep /etc/passwd-pattern notes.txt");
+        let out = gate.before(&mut call, &tool, &silent_rt()).await;
+        assert!(
+            !out.is_deny(),
+            "a read whose paths are all in-workspace must proceed, got {out:?}"
         );
     }
 }

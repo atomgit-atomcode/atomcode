@@ -514,13 +514,13 @@ pub fn is_running_as_admin() -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) struct EnvVarGuard {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl EnvVarGuard {
     pub(crate) fn new(keys: &[&'static str]) -> Self {
         use std::sync::{Mutex, OnceLock};
@@ -535,7 +535,7 @@ impl EnvVarGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for EnvVarGuard {
     fn drop(&mut self) {
         for (key, value) in &self.saved {
@@ -652,7 +652,6 @@ pub(crate) fn apply_utf8_locale_env_sync(cmd: &mut std::process::Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     // STRUCTURAL ONLY: `creation_flags` is set-only (std can't read it back), so the
     // actual CREATE_NO_WINDOW behavior is unverifiable off Windows and must be checked
@@ -685,6 +684,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn normalize_utf8_locale_env_replaces_c_locale() {
+        // `BTreeMap` is not imported at module scope: this test only compiles
+        // on unix, so a Windows-only `cargo check` never sees it.
+        use std::collections::BTreeMap;
         let mut env = BTreeMap::from([
             ("LC_ALL".to_string(), "C".to_string()),
             ("LANG".to_string(), "C".to_string()),
@@ -700,6 +702,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn normalize_utf8_locale_env_preserves_existing_utf8_locale() {
+        // `BTreeMap` is not imported at module scope: this test only compiles
+        // on unix, so a Windows-only `cargo check` never sees it.
+        use std::collections::BTreeMap;
         let mut env = BTreeMap::from([
             ("LC_ALL".to_string(), "zh_CN.UTF-8".to_string()),
             ("LANG".to_string(), "zh_CN.UTF-8".to_string()),

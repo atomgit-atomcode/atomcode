@@ -2,7 +2,8 @@ import { createContext, type ComponentChildren } from 'preact';
 import { useContext, useEffect, useState } from 'preact/hooks';
 import { workbenchRequest } from '../api';
 import { FileViewerContext } from '../lib/fileViewer';
-import { artifactDisplayPath, workspaceRelativePath, type TurnArtifact } from '../lib/turnArtifacts';
+import { artifactDisplayPath, resolveArtifactPath, workspaceRelativePath, type TurnArtifact } from '../lib/turnArtifacts';
+import { openWithHost } from '../lib/androidHost';
 import { useT } from '../settings';
 
 interface WorkspaceValue {
@@ -43,9 +44,11 @@ export function ArtifactWorkspaceProvider({ value, version, children }: {
   return <ArtifactWorkspace.Provider value={{...value, repository: current?.repository, stats: current?.stats, changed: current?.changed}}>{children}</ArtifactWorkspace.Provider>;
 }
 
-export function TurnArtifactsCard({ artifacts, sessionId }: {
+export function TurnArtifactsCard({ artifacts, sessionId, cwd }: {
   artifacts: TurnArtifact[];
   sessionId: string | null;
+  /** The workspace root, for the phone's own viewer. */
+  cwd?: string;
 }) {
   const t = useT();
   const workspace = useContext(ArtifactWorkspace);
@@ -58,6 +61,13 @@ export function TurnArtifactsCard({ artifacts, sessionId }: {
   const route = viewer && sessionId
     ? (path: string, view: 'content' | 'diff') => viewer.open({ sessionId, path, view })
     : null;
+  // On the phone the viewer is the app shell's job: a sandboxed daemon process
+  // cannot launch one, so `/fs/open` answers with "open the path from the app
+  // UI" and nothing happens. Everywhere else there is no bridge, so the
+  // workbench pane takes it and the daemon opens the file itself if nothing
+  // else does.
+  const hostOpen = (path: string): boolean =>
+    openWithHost(resolveArtifactPath(path, cwd ?? scope?.cwd ?? ''));
   return <section class="turn-artifacts" aria-label={t('chat.modifiedFiles', { count: artifacts.length })}>
     <div class="turn-artifacts-header">
       <svg class="turn-artifacts-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
@@ -78,7 +88,9 @@ export function TurnArtifactsCard({ artifacts, sessionId }: {
         const diff = route && scope?.repository && workspacePath && scope.changed?.has(workspacePath)
           ? () => route(workspacePath, 'diff') : null;
         return <li key={artifact.path}>
-        <button type="button" class="turn-artifact-chip" title={artifact.path} onClick={open} disabled={!open}>
+        <button type="button" class="turn-artifact-chip" title={artifact.path}
+          onClick={() => { if (hostOpen(artifact.path)) return; open?.(); }}
+          disabled={!open && !cwd}>
           <span class="turn-artifact-path">{path}</span>
           {stats && <span class="turn-artifact-stats"><span class="turn-artifact-added">+{stats.additions}</span><span class="turn-artifact-removed">-{stats.deletions}</span></span>}
         </button>

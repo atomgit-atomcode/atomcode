@@ -1275,15 +1275,38 @@ impl fmt::Debug for SessionLease {
     }
 }
 
+/// How an acquired lease keeps other runtimes out.
+///
+/// `flock` is the natural choice: the kernel drops it when the process dies, so
+/// a crash leaves nothing to clean up. Android's shared storage (FUSE) does not
+/// implement it and answers `ENOSYS` — and because the Android host pins the
+/// session root to the shared workspace, that made *every* session creation
+/// fail outright the moment all-files access was granted.
+///
+/// The directory fallback keeps the same guarantee using a primitive every
+/// filesystem has: `mkdir` is atomic, and the owner pid written inside lets a
+/// later runtime take over a lock whose owner is gone.
+enum LeaseLock {
+    Flock(File),
+    Dir(PathBuf),
+}
+
 struct SessionLeaseInner {
     id: String,
     path: PathBuf,
-    file: File,
+    lock: LeaseLock,
 }
 
 impl Drop for SessionLeaseInner {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        match &self.lock {
+            LeaseLock::Flock(file) => {
+                let _ = fs2::FileExt::unlock(file);
+            }
+            LeaseLock::Dir(dir) => {
+                release_lock_dir(dir);
+            }
+        }
     }
 }
 
@@ -1345,14 +1368,19 @@ impl SessionManager {
                 || (record.contains_key("event") && record.contains_key("seq")))
     }
 
-    /// `<user tree>/sessions` — every project's buckets.
-    pub fn sessions_root(user_dir: &Path) -> PathBuf {
-        user_dir.join("sessions")
+    /// Where session history lives: `<user tree>/sessions`, or the root the host
+    /// pinned on its [`ProductDirs`].
+    ///
+    /// This used to read a process-global pinned by whichever host started first,
+    /// so one Android host could move the sessions root of every runtime in the
+    /// process. It is host-supplied data now, like the rest of the tree.
+    pub fn sessions_root(dirs: &ProductDirs) -> PathBuf {
+        dirs.sessions_root()
     }
 
     /// Copy the pre-v4.16 macOS session tree into the canonical sessions root.
     /// An initialized canonical root is never modified.
-    pub fn migrate_from_legacy(user_dir: &Path) -> SessionResult<usize> {
+    pub fn migrate_from_legacy(dirs: &ProductDirs) -> SessionResult<usize> {
         #[cfg(target_os = "macos")]
         {
             let Some(legacy_root) =
@@ -1360,11 +1388,11 @@ impl SessionManager {
             else {
                 return Ok(0);
             };
-            migrate_sessions_from(&legacy_root, &Self::sessions_root(user_dir))
+            migrate_sessions_from(&legacy_root, &Self::sessions_root(dirs))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = user_dir;
+            let _ = dirs;
             Ok(0)
         }
     }
@@ -1373,7 +1401,7 @@ impl SessionManager {
     /// the SAME bucket production uses (so old `<id>.json` and new `<id>.snapshot`
     /// sessions of the same project land together).
     pub fn for_project(working_dir: &Path, dirs: &ProductDirs) -> Self {
-        let root = Self::sessions_root(dirs.user()).join(Self::project_hash(working_dir, dirs));
+        let root = Self::sessions_root(dirs).join(Self::project_hash(working_dir, dirs));
         Self {
             root,
             meta_cache: Mutex::new(HashMap::new()),
@@ -2580,18 +2608,15 @@ impl SessionManager {
         let path = self.lease_path(id)?;
         reject_existing_non_regular(&path)?;
         let file = open_session_lock_file(id, &path)?;
+        // Both halves matter here. The probe loop is upstream's: a lease held
+        // for an instant (a reader probing it) must not read as "in use".
+        // The directory fallback is this branch's: Android's shared storage
+        // (FUSE) refuses advisory locks altogether and answers ENOSYS, which
+        // used to fail every session creation outright.
         let mut probes_waited_out = 0;
-        loop {
+        let lock = loop {
             match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => {
-                    return Ok(SessionLease {
-                        inner: Arc::new(SessionLeaseInner {
-                            id: id.to_string(),
-                            path,
-                            file,
-                        }),
-                    })
-                }
+                Ok(()) => break LeaseLock::Flock(file),
                 Err(error)
                     if is_file_lock_contention(&error)
                         && probes_waited_out < LEASE_PROBE_RETRIES =>
@@ -2605,9 +2630,22 @@ impl SessionManager {
                         path,
                     })
                 }
+                // A filesystem that refuses advisory locks altogether (Android
+                // FUSE answers ENOSYS): use the atomic directory instead of
+                // failing the session outright.
+                Err(error) if lock_unsupported(&error) => {
+                    break LeaseLock::Dir(take_lock_dir(id, &path)?)
+                }
                 Err(error) => return Err(io_at(&path, error)),
             }
-        }
+        };
+        Ok(SessionLease {
+            inner: Arc::new(SessionLeaseInner {
+                id: id.to_string(),
+                path,
+                lock,
+            }),
+        })
     }
 
     /// Whether some runtime — in this process or another — holds `id`'s lease
@@ -2779,16 +2817,17 @@ impl SessionManager {
         let lock_path = self.meta_lock_path(id)?;
         reject_existing_non_regular(&lock_path)?;
         let lock = open_session_lock_file(id, &lock_path)?;
-        acquire_file_lock_until(&lock, META_LOCK_WAIT_TIMEOUT).map_err(|error| {
-            if is_file_lock_contention(&error) {
-                SessionStoreError::SessionInUse {
-                    id: id.to_string(),
-                    path: lock_path.clone(),
+        let _held =
+            lock_session_file(&lock, &lock_path, META_LOCK_WAIT_TIMEOUT).map_err(|error| {
+                if is_file_lock_contention(&error) {
+                    SessionStoreError::SessionInUse {
+                        id: id.to_string(),
+                        path: lock_path.clone(),
+                    }
+                } else {
+                    io_at(&lock_path, error)
                 }
-            } else {
-                io_at(&lock_path, error)
-            }
-        })?;
+            })?;
         operation()
     }
 
@@ -4348,8 +4387,8 @@ impl SessionManager {
         });
     }
 
-    pub fn scan_all(user_dir: &Path) -> CatalogScan {
-        Self::scan_catalog(&Self::sessions_root(user_dir))
+    pub fn scan_all(dirs: &ProductDirs) -> CatalogScan {
+        Self::scan_catalog(&Self::sessions_root(dirs))
     }
 
     /// List all sessions in this project bucket, NEWEST FIRST. Reads ONLY `*.meta`
@@ -6028,22 +6067,36 @@ fn open_read_file_with_metadata(path: &Path) -> SessionResult<(File, fs::Metadat
 
 pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
     let mut options = OpenOptions::new();
-    // Windows: `append(true)` alone grants only FILE_APPEND_DATA, which is not
-    // enough for LockFileEx (requires GENERIC_READ or GENERIC_WRITE) — the
-    // transcript append below would fail with ERROR_ACCESS_DENIED (os error 5).
-    // Note: `write(true)` is IGNORED when `append(true)` is set (Rust std), so
-    // GENERIC_READ via `read(true)` is what satisfies LockFileEx here.
-    options.create(true).append(true).read(true);
+    #[cfg(not(windows))]
+    {
+        // Unix: `append(true)` is `O_APPEND`, which appends **atomically** — every
+        // write lands at the end even if another writer moved the file. The
+        // kernel does the positioning, so it cannot be got wrong.
+        options.create(true).append(true).read(true);
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        // `append(true)` alone grants only FILE_APPEND_DATA, which can write at
-        // the end of the file but cannot truncate it; cutting off a torn tail
-        // (`set_len`) needs write access as well.
-        options.access_mode(0x8000_0000 | 0x4000_0000); // GENERIC_READ | GENERIC_WRITE
+        // Windows cannot do both at once. `append(true)` grants only
+        // FILE_APPEND_DATA, which cannot truncate (so a torn tail could not be
+        // cut off) and is not enough for LockFileEx (so the lock failed with
+        // ERROR_ACCESS_DENIED); overriding `access_mode` to add GENERIC_READ and
+        // GENERIC_WRITE — as this used to — silently dropped FILE_APPEND_DATA
+        // again, and every write landed at the **start** of the file instead of
+        // the end. Measured on Windows: with the override the log became
+        // "BBBB\n" where it should have been "AAAA\nBBBB".
+        //
+        // So on Windows the handle is opened for plain read+write and the
+        // position is the handle's business: it is **parked at the end**, which
+        // is where FILE_APPEND_DATA would have put every write anyway. The
+        // caller can still seek elsewhere — the callers that cut a tail off do
+        // exactly that — and the handle keeps the two rights it needs:
+        // truncating (`set_len`) and locking.
+        options.create(true).write(true).read(true);
     }
     set_private_create_mode(&mut options);
     no_follow(&mut options);
+    // Only the Windows branch below needs `mut` (it seeks); on unix the handle
+    // is used immutably, so a `mut` here would be an unused_mut warning there.
     let file = options.open(path).map_err(|e| io_at(path, e))?;
     ensure_opened_regular(path, &file)?;
     ensure_private_file_permissions(path, &file)?;
@@ -6065,7 +6118,7 @@ pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
 }
 
 const TRANSIENT_FILE_ACCESS_RETRY_DELAYS_MS: [u64; 3] = [10, 30, 60];
-const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const META_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn is_file_lock_contention(error: &io::Error) -> bool {
@@ -6076,15 +6129,342 @@ fn is_file_lock_contention(error: &io::Error) -> bool {
         || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-fn acquire_file_lock_until(file: &File, timeout: std::time::Duration) -> io::Result<()> {
+/// Whether the filesystem refused advisory locks outright, as opposed to
+/// another process holding one.
+///
+/// Android's shared storage is FUSE and answers `ENOSYS` (38) to `flock`;
+/// some network filesystems answer `EOPNOTSUPP` (95). Both mean "this
+/// filesystem has no advisory locks", not "someone else owns the session".
+fn lock_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(38) | Some(95))
+}
+
+/// Take over a lock directory whose owner is gone, without two takers racing.
+///
+/// Deleting the stale directory directly is the obvious implementation and it is
+/// wrong: two runtimes can both decide the owner is dead, and the second
+/// `remove_dir_all` then deletes the directory the first has just re-created — so
+/// both walk away believing they hold the session. (Measured by a reviewer:
+/// "first owner still alive, second acquire succeeded".)
+///
+/// Takeover is therefore serialized by a marker file created with `create_new`, and
+/// the owner is re-checked *after* winning it. By then the directory can only be
+/// the stale one or a live owner's, so a re-check is enough to decide.
+///
+/// Returns `true` when the directory was stale and has been removed, meaning the
+/// caller may retry `create_dir`.
+fn take_over_stale_lock_dir(dir: &Path) -> bool {
+    let Some(marker) = StaleClaim::take(dir) else {
+        // Another runtime is taking over right now; let the caller retry.
+        return false;
+    };
+    let stale = !lock_dir_owner_alive(dir);
+    if stale {
+        let _ = fs::remove_dir_all(dir);
+    }
+    drop(marker);
+    stale
+}
+
+/// The marker that serializes takeovers, and removes itself on every exit path —
+/// including a panic, so a failed takeover cannot wedge the session forever.
+struct StaleClaim(PathBuf);
+
+impl StaleClaim {
+    /// `None` means someone else holds the claim (or holds a claim whose owner is
+    /// gone and could not be cleared).
+    fn take(dir: &Path) -> Option<Self> {
+        let mut marker = dir.as_os_str().to_os_string();
+        marker.push(".takeover");
+        let path = PathBuf::from(marker);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let _ = std::io::Write::write_all(&mut file, owner_record().as_bytes());
+                Some(Self(path))
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // A taker that crashed leaves the marker behind. Clear it only when
+                // its owner is gone; otherwise it is a live takeover to wait on.
+                // Same identity as the lock itself: a recycled pid must not keep a
+                // dead taker's marker alive forever.
+                let recorded = fs::read_to_string(&path).unwrap_or_default();
+                if !recorded.trim().is_empty() && !owner_record_alive(&recorded) {
+                    let _ = fs::remove_file(&path);
+                    return Self::take(dir);
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for StaleClaim {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Take the directory-shaped lease lock, taking over one whose owner is gone.
+fn take_lock_dir(id: &str, lease: &Path) -> SessionResult<PathBuf> {
+    let dir = lease.with_extension("lease.d");
+    match create_lock_dir(&dir) {
+        Ok(()) => Ok(dir),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if lock_dir_owner_alive(&dir) {
+                return Err(SessionStoreError::SessionInUse {
+                    id: id.to_string(),
+                    path: lease.to_path_buf(),
+                });
+            }
+            // The owner died without releasing (hard kill, or a crash that
+            // skipped `Drop`). Take over through the serialized path so a second
+            // taker cannot delete the lock this one is about to create.
+            if !take_over_stale_lock_dir(&dir) {
+                return Err(SessionStoreError::SessionInUse {
+                    id: id.to_string(),
+                    path: lease.to_path_buf(),
+                });
+            }
+            match create_lock_dir(&dir) {
+                Ok(()) => Ok(dir),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // Another runtime won the re-create race: it owns the lease.
+                    Err(SessionStoreError::SessionInUse {
+                        id: id.to_string(),
+                        path: lease.to_path_buf(),
+                    })
+                }
+                Err(error) => Err(io_at(&dir, error)),
+            }
+        }
+        Err(error) => Err(io_at(&dir, error)),
+    }
+}
+
+fn create_lock_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    // Written after the directory exists: an owner file that lags the lock is
+    // read as "owner unknown", which is treated as held, never as free.
+    let _ = fs::write(dir.join("owner"), owner_record());
+    Ok(())
+}
+
+/// What this process writes into a lock directory's `owner` file.
+///
+/// The pid **plus the instant that pid started**. A bare pid is not an identity:
+/// Android reuses numbers quickly, so a lock left by a killed instance reads as
+/// "alive" the moment the number comes back — and since the directory lock is
+/// the *only* lock on Android, that session can never be opened again. The start
+/// time turns the pair into an identity that a recycled pid cannot fake.
+fn owner_record() -> String {
+    match pid_start_time(std::process::id()) {
+        Some(started) => format!("{} {}", std::process::id(), started),
+        // No way to read it here (macOS, Windows): the record degrades to what
+        // it used to be, and `owner_record_alive` treats that as "cannot tell".
+        None => std::process::id().to_string(),
+    }
+}
+
+/// Whether the owner recorded in `text` is still that same live process.
+///
+/// "Cannot tell" always answers **alive**: stealing a lock from a running
+/// runtime corrupts a session, while refusing to take over a leftover only
+/// costs the person a retry.
+fn owner_record_alive(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let Some(pid) = parts.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+        return true;
+    };
+    if !pid_alive(pid) {
+        return false;
+    }
+    match parts.next().and_then(|started| started.parse::<u64>().ok()) {
+        Some(recorded) if recorded != 0 => match pid_start_time(pid) {
+            Some(actual) => actual == recorded,
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+/// Remove a lock directory this process owns — and only one it owns.
+///
+/// `Drop` used to remove the directory unconditionally. After a takeover that
+/// directory belongs to whoever took over, so the old owner would delete the new
+/// owner's lock and two runtimes would hold the same artifact. An unreadable
+/// owner file is treated as "not ours": a leftover lock is recovered by the
+/// takeover path, a wrongly deleted one is not.
+fn release_lock_dir(dir: &Path) {
+    let Ok(recorded) = fs::read_to_string(dir.join("owner")) else {
+        return;
+    };
+    if recorded.trim() != owner_record() {
+        return;
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// When `pid` started, in clock ticks since boot — `/proc/<pid>/stat` field 22.
+///
+/// Used only as an identity for pid-reuse detection, so any stable, comparable
+/// value will do; the parsing stops at the last `)` because the command name in
+/// field 2 may itself contain spaces and parentheses.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pid_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // Field 3 is the first one after the command name, so field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn pid_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether the owner recorded in the lock directory is still running.
+///
+/// Unknown owner (missing or unparsable) counts as held: "I cannot tell" must
+/// never be turned into "steal it".
+fn lock_dir_owner_alive(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("owner")) else {
+        return true;
+    };
+    owner_record_alive(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// macOS has no `/proc`. `kill(pid, 0)` only probes for the process: `0` means it
+/// exists, `EPERM` means it exists but belongs to someone else — both alive.
+/// Anything else (`ESRCH`) means gone. Reading `/proc` here (the previous
+/// behaviour) answered "gone" for every pid, which turned a *live* owner's lock
+/// into a stealable one.
+#[cfg(target_os = "macos")]
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it is a pure existence probe.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Android has a `/proc`, but an app may only read the processes of its own
+/// uid — a *live* owner from another uid answers "gone" there, and reading it
+/// would turn that owner's lock into a stealable one. The signal probe does
+/// not have that blind spot: `0` means it exists, `EPERM` means it exists but
+/// belongs to someone else (still alive), and only `ESRCH` means gone.
+///
+/// This matters on Android because the directory lock is the **only** lock
+/// path there: shared storage is FUSE and answers `ENOSYS` to `flock`. With
+/// the probe answering "alive" for everything, a session killed by the system
+/// could never be taken over again — the lease directory would outlive every
+/// restart.
+#[cfg(target_os = "android")]
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it is a pure existence probe.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "android"))
+))]
+fn pid_alive(_pid: u32) -> bool {
+    // No `/proc` and no cheap probe: treat the owner as alive. Stealing a lock from
+    // a running runtime corrupts a session; refusing to take over one leftovers
+    // only makes the user retry.
+    true
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    // Only reached on a filesystem without advisory locks; other platforms take
+    // the `flock` path, which the kernel releases on its own.
+    true
+}
+
+/// A held exclusive lock over one session artifact.
+///
+/// The `Flock` case is released by the caller's `File` going out of scope, so
+/// the guard itself has nothing to do. `Dir` exists for filesystems that have no
+/// advisory locks at all — Android's shared storage is FUSE and answers ENOSYS
+/// to `flock`, which used to make every session write fail on the device.
+pub(crate) enum SessionLock {
+    Flock,
+    Dir(PathBuf),
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if let SessionLock::Dir(dir) = self {
+            release_lock_dir(dir);
+        }
+    }
+}
+
+/// Take the artifact lock, waiting up to `timeout` for a holder to finish.
+///
+/// Falls back to an atomic directory when the filesystem refuses advisory locks
+/// outright. A directory whose owner is gone is taken over, so a killed process
+/// cannot wedge a session forever.
+pub(crate) fn lock_session_file(
+    file: &File,
+    path: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<SessionLock> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match fs2::FileExt::try_lock_exclusive(file) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(SessionLock::Flock),
+            Err(error) if lock_unsupported(&error) => return lock_session_dir(path, deadline),
             Err(error) if is_file_lock_contention(&error) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     return Err(error);
+                }
+                std::thread::sleep(
+                    META_LOCK_RETRY_DELAY.min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn lock_session_dir(path: &Path, deadline: std::time::Instant) -> io::Result<SessionLock> {
+    let mut dir = path.as_os_str().to_os_string();
+    dir.push(".d");
+    let dir = PathBuf::from(dir);
+    loop {
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                let _ = fs::write(dir.join("owner"), owner_record());
+                return Ok(SessionLock::Dir(dir));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if take_over_stale_lock_dir(&dir) {
+                    // Owner died without releasing: the artifact is free now.
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "session lock is held by another runtime",
+                    ));
                 }
                 std::thread::sleep(
                     META_LOCK_RETRY_DELAY.min(deadline.saturating_duration_since(now)),
@@ -6477,12 +6857,38 @@ fn atomic_write_tracked(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteFail
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sessions_root_follows_the_dirs_the_host_handed_out() {
+        // 桌面默认是 <user tree>/sessions；宿主钉了别处就完全照它来（Android 把会话
+        // 放进共享工作目录，好让外部 daemon 与 App 读同一份历史）。这是**这一份**
+        // 产品目录的性质，不是进程级全局：同进程里另一个 runtime 的目录不受影响。
+        let user = Path::new("/data/user/0/com.atomcode.app/files/atomcode");
+        let desktop = ProductDirs::new(user, ".atomcode");
+        assert_eq!(
+            SessionManager::sessions_root(&desktop),
+            PathBuf::from("/data/user/0/com.atomcode.app/files/atomcode/sessions")
+        );
+
+        let android = ProductDirs::new(user, ".atomcode").with_sessions_root(Some(PathBuf::from(
+            "/storage/emulated/0/AtomCode/.sessions",
+        )));
+        assert_eq!(
+            SessionManager::sessions_root(&android),
+            PathBuf::from("/storage/emulated/0/AtomCode/.sessions")
+        );
+        // The desktop dirs are untouched by the Android host's choice.
+        assert_eq!(
+            SessionManager::sessions_root(&desktop),
+            PathBuf::from("/data/user/0/com.atomcode.app/files/atomcode/sessions")
+        );
+    }
+
     use super::super::presentation::{
         DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole,
         MAX_PRESENTATION_BYTES, PRESENTATION_VERSION,
     };
-    use super::*;
-
     use crate::product_dirs::test_dirs;
     use atomcode_kernel::message::Message;
     use std::collections::BTreeSet;
@@ -9802,7 +10208,8 @@ mod tests {
         let contender = super::open_lock_file(&path).unwrap();
 
         let started = Instant::now();
-        let error = super::acquire_file_lock_until(&contender, Duration::from_millis(40))
+        let error = super::lock_session_file(&contender, &path, Duration::from_millis(40))
+            .map(|_| ())
             .expect_err("contended lock must stop at its deadline");
         assert!(super::is_file_lock_contention(&error));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -10197,6 +10604,73 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_lock_rejects_a_live_owner_and_takes_over_a_dead_one() {
+        // The path filesystems without advisory locks take (Android FUSE):
+        // exclusive create for mutual exclusion, the owner pid to tell a
+        // crashed runtime's leftover from a running one.
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("s1.lease");
+        let lock = take_lock_dir("s1", &lease).expect("the first owner takes the lock");
+        assert!(lock.is_dir(), "the fallback lock is a directory");
+        assert!(matches!(
+            take_lock_dir("s1", &lease),
+            Err(SessionStoreError::SessionInUse { ref id, .. }) if id == "s1"
+        ));
+
+        // A live owner keeps it.
+        fs::write(lock.join("owner"), std::process::id().to_string()).unwrap();
+        assert!(matches!(
+            take_lock_dir("s1", &lease),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+
+        // A pid that is gone does not: the session is free again. Only a
+        // platform that can ask (unix: `/proc`) can tell a dead owner from a
+        // live one; elsewhere `pid_alive` answers "alive" on purpose, because
+        // the filesystems those platforms run on support `flock` and never take
+        // this path at all. Asserting it there would test a road the platform
+        // does not drive on.
+        #[cfg(unix)]
+        {
+            fs::write(lock.join("owner"), u32::MAX.to_string()).unwrap();
+            let taken = take_lock_dir("s1", &lease).expect("a dead owner's lock is taken over");
+            assert!(taken.is_dir());
+            let _ = fs::remove_dir_all(&taken);
+        }
+    }
+
+    #[test]
+    fn a_takeover_in_flight_stops_the_second_taker_from_deleting_the_new_lock() {
+        // The bug being pinned: both takers see a dead owner, and the slower one's
+        // `remove_dir_all` deletes the directory the faster one has just created —
+        // so both believe they hold the session.
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("s1.lease");
+        let lock = take_lock_dir("s1", &lease).expect("the first owner takes the lock");
+
+        let mut marker = lock.as_os_str().to_os_string();
+        marker.push(".takeover");
+        let marker = PathBuf::from(marker);
+
+        // A takeover is in flight (its claim belongs to this live process), so a
+        // second taker must decline rather than delete the directory under it.
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(!take_over_stale_lock_dir(&lock));
+        assert!(lock.is_dir(), "the in-flight recipient's lock is untouched");
+        fs::remove_file(&marker).unwrap();
+
+        // The claim's owner died: the marker is reclaimed and the takeover proceeds.
+        #[cfg(unix)]
+        {
+            fs::write(&marker, u32::MAX.to_string()).unwrap();
+            fs::write(lock.join("owner"), u32::MAX.to_string()).unwrap();
+            assert!(take_over_stale_lock_dir(&lock));
+            assert!(!lock.exists(), "the stale lock is gone");
+            assert!(!marker.exists(), "the reclaimed marker is cleaned up");
+        }
+    }
+
+    #[test]
     fn delete_requires_the_active_session_lease() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = SessionManager::with_root(dir.path());
@@ -10268,7 +10742,8 @@ mod tests {
         use atomcode_kernel::session::SessionHeader;
 
         let user = tempfile::tempdir().unwrap();
-        let sessions = SessionManager::sessions_root(user.path());
+        let sessions =
+            SessionManager::sessions_root(&crate::ProductDirs::new(user.path(), ".atomcode"));
         let first = SessionManager::with_root(sessions.join("0123456789abcdef"));
         let second = SessionManager::with_root(sessions.join("fedcba9876543210"));
         let create = |manager: &SessionManager| {
@@ -10353,7 +10828,8 @@ mod tests {
     #[test]
     fn delete_removes_the_sessions_rewind_store_in_any_bucket() {
         let user = tempfile::tempdir().unwrap();
-        let mgr = SessionManager::with_root(SessionManager::sessions_root(user.path()).join("cwd"));
+        let dirs = ProductDirs::new(user.path().to_path_buf(), ".atomcode");
+        let mgr = SessionManager::with_root(SessionManager::sessions_root(&dirs).join("cwd"));
         mgr.save_snapshot("s1", &snap(&["keep"])).unwrap();
         // A session started in a subdirectory keeps its store under the
         // worktree root's bucket, not its own.

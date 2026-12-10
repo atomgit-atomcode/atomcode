@@ -336,8 +336,7 @@ pub mod tui_front {
         ];
         let hint_root = working_dir.clone();
         let hint_dirs = dirs.clone();
-        let sessions_root =
-            atomcode_capabilities::session::SessionManager::sessions_root(dirs.user());
+        let sessions_root = atomcode_capabilities::session::SessionManager::sessions_root(&dirs);
         let notice_root = sessions_root.clone();
         let (capabilities, low_space) = tokio::task::spawn_blocking(move || {
             (

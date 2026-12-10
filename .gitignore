@@ -113,6 +113,10 @@ extensions/vscode/resources/bin/
 # AtomCode local-scope configs (machine-specific)
 .atomcode/local/
 crates/atomcode-codingplan-crypto/
+# 专有请求签名 crate 的本地 checkout。里面是网关签名算法与主密钥,
+# 绝不能进版本库——`crates/atomcode-codingplan-crypto/` 那条规则只覆盖
+# workspace 里被覆盖后的目录,覆盖不到仓库根下这份 clone。
+overlay/
 # build-official* 是本地发布机用的脚本与说明，只留在本地磁盘、不入库。
 # 无斜杠的前缀通配在任意层级都生效，因此同时覆盖根目录与 scripts/ 下的同名文件。
 build-official*
@@ -134,6 +138,53 @@ extensions/jetbrains/.spec_docs
 
 # Codex 子代理在项目目录生成的运行时目录(external subagent driver)
 .codex/
+
+# Android 构建产物。`jniLibs/` 里的 .so 由 scripts/build-android.sh 生成,
+# 和 webui/dist 不同:它来自本机 NDK 的一次构建,按 ABI 数十 MB,不入库。
+# 主应用与每个 provider 工程（android-tools、android-zig）都适用:
+# Gradle 缓存、build/ 产出与 jniLibs 下的 .so 都是本机构建产物。
+android*/.gradle/
+android*/build/
+android*/app/build/
+android*/local.properties
+android*/app/src/main/jniLibs/*/*.so
+
+# release 签名私钥。丢了就没法再发同一个包的更新，泄露了别人就能冒充本应用；
+# 两件事都不可逆，所以它只能待在本机（local.properties 指过去或环境变量给路径）。
+# 正规仓库里连「临时试签」的 keystore 也不该留。
+*.jks
+*.keystore
+android*/*.jks
+android*/*.keystore
+android*/app/*.jks
+android*/app/*.keystore
+
+# 本地 Android SDK/NDK 安装(scripts/build-android.sh 的查找目标之一)。
+# 只为让本机构建可复现,体积以 GB 计,不入库。
+.android-sdk/
+
+# 插件构建输入：第三方源码包与合并源码由脚本按需下载，体积数 MB 且可重现，不入库。
+# 取法见 docs/plugin-ecosystem.md 的「构建输入从哪来」。
+quickjs.tar.xz
+lua.tgz
+sqlite.zip
+freetype-*.tar.gz
+lsqlite3-master.tar.gz
+sqlite-amalgamation.zip
+sqlite3.c
+sqlite3.h
+
+# helper APK 里的 zig 二进制由工具链复制而来，135 MB，不入库（同主 APK 的 jniLibs 规则）。
+android-tools/app/src/main/jniLibs/*/*.so
+
+# adb 调试用的端口/令牌暂存（有值时含设备 token），只留在本机。
+.addr
+
+# 编辑器个人工作目录
+.trae/
+
+# Termux 包缓存（scripts/termux/fetch.sh 的 workdir，可重现）
+.termux-cache/
 
 # Playwright MCP 在项目目录留下的浏览器控制台日志
 .playwright-mcp/

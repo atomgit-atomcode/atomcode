@@ -134,13 +134,31 @@ impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
-    fn path(&self, id: &str) -> Result<PathBuf> {
-        if !valid_id(id) {
-            bail!("invalid task id");
-        }
-        Ok(self.root.join(format!("{id}.json")))
+
+    /// Whether the filesystem refused an advisory lock because it has none.
+    ///
+    /// Android's shared storage is FUSE and answers `ENOSYS` (38) to `flock`;
+    /// some network filesystems answer `EOPNOTSUPP` (95). Both mean "this
+    /// filesystem has no advisory locks", not "someone else owns the task".
+    ///
+    /// Without this the whole store fails on such a filesystem — `lock()`
+    /// returns the error, `running()` returns it too, and a sweep that only
+    /// wanted to *read* the catalog cannot. The session store already has this
+    /// fallback (`capabilities::session::manager`); this is the same shape for
+    /// the same reason.
+    fn lock_unsupported(error: &std::io::Error) -> bool {
+        error.kind() == std::io::ErrorKind::Unsupported
+            || matches!(error.raw_os_error(), Some(38) | Some(95))
     }
-    fn lock(&self) -> Result<File> {
+
+    /// Take the catalog lock, or proceed without one where the filesystem has
+    /// no advisory locks.
+    ///
+    /// Losing the lock means two writers could interleave on such a
+    /// filesystem. The alternative is refusing to run at all, which is worse:
+    /// the schedule store's root is the product's own directory, and a build
+    /// that put it on shared storage would simply have no scheduled tasks.
+    fn lock(&self) -> Result<Option<File>> {
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -148,10 +166,19 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(self.root.join(".catalog.lock"))?;
-        file.lock_exclusive()?;
-        Ok(file)
+        match file.lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if Self::lock_unsupported(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
-    fn operation_lock(&self) -> Result<File> {
+    fn path(&self, id: &str) -> Result<PathBuf> {
+        if !valid_id(id) {
+            bail!("invalid task id");
+        }
+        Ok(self.root.join(format!("{id}.json")))
+    }
+    fn operation_lock(&self) -> Result<Option<File>> {
         fs::create_dir_all(&self.root)?;
         let file = OpenOptions::new()
             .create(true)
@@ -159,8 +186,11 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(self.root.join(".operations.lock"))?;
-        file.lock_exclusive()?;
-        Ok(file)
+        match file.lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(error) if Self::lock_unsupported(&error) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
     fn registration_error(&self, id: &str) -> Result<Option<String>> {
         let path = self.run_dir(id)?.join("registration.json");
@@ -190,6 +220,10 @@ impl Store {
         match file.try_lock_exclusive() {
             Ok(()) => Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+            // A filesystem with no advisory locks cannot say whether a run is
+            // in flight. Saying "not running" keeps the sweep going; the run
+            // lease itself is the thing that stops a second run from starting.
+            Err(e) if Self::lock_unsupported(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -429,6 +463,10 @@ impl Store {
                 self.recover_locked(id)
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            // A filesystem with no advisory locks cannot tell a live run from a
+            // dead one. Recovery is best-effort there; refusing to sweep at all
+            // would leave every task stuck.
+            Err(e) if Self::lock_unsupported(&e) => Ok(()),
             Err(e) => Err(e.into()),
         }
     }
@@ -529,8 +567,16 @@ impl Store {
             .write(true)
             .truncate(false)
             .open(dir.join("lease"))?;
-        file.try_lock_exclusive()
-            .context("task is already running")?;
+        match file.try_lock_exclusive() {
+            Ok(()) => {}
+            // A filesystem with no advisory locks cannot say whether the task is
+            // already running. Proceeding is the lesser evil: the request id
+            // below still stops a second run of the same occurrence, and
+            // refusing would mean no scheduled task ever runs on such a
+            // filesystem.
+            Err(error) if Self::lock_unsupported(&error) => {}
+            Err(error) => return Err(error).context("task is already running"),
+        }
         let _catalog = self.lock()?;
         let definition = self.get(id)?;
         if expected.is_some_and(|expected| expected != definition.revision) {
@@ -793,7 +839,12 @@ mod tests {
                 .unwrap();
         }
         let mut changed = task.clone();
-        changed.cwd = "/different-project".into();
+        // An absolute path on EVERY platform: a bare `/different-project` is
+        // root-relative on Windows, and the store (rightly) refuses it.
+        changed.cwd = std::env::temp_dir()
+            .join("different-project")
+            .display()
+            .to_string();
         store.put(&changed, Some(&definition.revision)).unwrap();
         let run = store.begin(&task.id).unwrap();
         assert_eq!(

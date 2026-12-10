@@ -80,6 +80,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::AutomationPermissions => "Unattended permissions".into(),
         Msg::AutomationReadOnly => "Read-only analysis".into(),
         Msg::AutomationAllowEdits => "Allow edits; risky commands remain denied".into(),
+        Msg::AutomationAuto => "Auto (still downgraded to allow-edits when unattended)".into(),
         Msg::AutomationDeleteConfirm => "Delete task?".into(),
         Msg::AutomationConfirm => "Confirm automation".into(),
         Msg::AutomationModelHint => "Uses the host's local time and current default model.".into(),
@@ -1764,6 +1765,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("No notes for {asked}. Type /changelog to pick from the list.").into()
         }
         Msg::ChangelogEmpty => "This build ships no release notes.".into(),
+        Msg::TranscriptInitAcknowledgement => {
+            "Reading the repository to write its instruction file.".into()
+        }
+        Msg::TranscriptWorklogAcknowledgement => {
+            "Put the recap of that day in the conversation.".into()
+        }
+        Msg::TranscriptSkillsStarted { names } => format!("Starting with {names}").into(),
         Msg::WhatsNewNotice {
             from,
             to,

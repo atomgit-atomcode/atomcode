@@ -1559,6 +1559,27 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CmdCatalogRememberUsage => "[--topic <topic>] [--source <source>] [--pin] [--ttl-days N] <what to remember>".into(),
         Msg::CmdCatalogForget => "Delete one of the lines you remembered".into(),
         Msg::CmdCatalogForgetUsage => "<keyword> | --id <ID>".into(),
+        Msg::RelayQrHint { url, detail } => {
+            format!("Scan with a phone browser (relay): {url}\n{detail}").into()
+        }
+        Msg::RelayNotStarted { error } => {
+            format!("\nRelay access did not start: {error}. The local address still works.").into()
+        }
+        Msg::RelayInvalidAddress => "The relay address is invalid".into(),
+        Msg::RelayHttpsRequired => "The relay requires HTTPS (HTTP is fine for local testing)".into(),
+        Msg::RelayStartCancelled => "Relay start cancelled".into(),
+        Msg::RelayConnectTimeout => {
+            "Relay connection timed out — check the network or the access phrase".into()
+        }
+        Msg::RelayInitFailed => "Could not initialize the relay connection".into(),
+        Msg::RelayUnreachable => "Could not reach the relay service".into(),
+        Msg::RelayWebuiNotEnabled => {
+            "The relay has no WebUI yet — upgrade the relay service and configure the WebUI static assets".into()
+        }
+        Msg::RelayClientStartFailed => "The relay client failed to start".into(),
+        Msg::RelayClientExited => {
+            "The relay client exited — check the access phrase and the client version".into()
+        }
         Msg::MigrationSkillActive => "Already in effect: read directly, nothing to move.".into(),
         Msg::MigrationSkillRejected { reason } => {
             format!("The skill loader rejected it: {reason}").into()
@@ -1999,6 +2020,132 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             .into()
         }
 
+        // ── `atomcode webui --install-service` and its siblings ──
+        Msg::WebuiResidentNoRelay => {
+            "The resident service is reachable from this machine only and has no phone QR code; \
+             for one you can scan, start a foreground WebUI: atomcode webui --port 13458"
+                .into()
+        }
+        Msg::WebuiForegroundHint => {
+            "Closing this window stops the WebUI; to keep it running in the background, starting \
+             at login: atomcode webui --install-service"
+                .into()
+        }
+        Msg::WebuiLegacyItemUnreadable { name } => format!(
+            "The login item from an earlier version ({name}) does not say which program it runs, \
+             so it cannot be told apart from this configuration"
+        )
+        .into(),
+        Msg::WebuiLockBusy => {
+            "Another install or uninstall of the resident WebUI service is in progress; \
+             try again once it finishes."
+                .into()
+        }
+        Msg::WebuiResidentRunning { url } => {
+            format!("The resident WebUI service is running: {url}").into()
+        }
+        Msg::WebuiResidentOpened { url } => {
+            format!("Opened the resident WebUI in the browser: {url}").into()
+        }
+        Msg::WebuiResidentRunningManually { url } => {
+            format!("The resident WebUI service is running; open it in a browser: {url}").into()
+        }
+        Msg::WebuiCannotStopProcess { binary, pids } => {
+            format!("cannot stop the processes running {binary} (pid {pids})").into()
+        }
+        Msg::WebuiCannotReplace { target } => format!("cannot replace {target}").into(),
+        Msg::WebuiRolledBack => "Rolled this install back to the state it was in before.".into(),
+        Msg::WebuiRestoredPort { port } => {
+            format!("Restored the resident service on its previous port {port}.").into()
+        }
+        Msg::WebuiRestoredNotStarted { port, log } => format!(
+            "Registered the resident service on its previous port {port} again, but it did not \
+             start. Log: {log}"
+        )
+        .into(),
+        Msg::WebuiRollbackFailed { error } => format!(
+            "Rolling back failed ({error}); run atomcode webui --uninstall-service to clean up."
+        )
+        .into(),
+        Msg::WebuiFixedPortRequired => {
+            "The resident service needs a fixed port; --port 0 cannot be used.".into()
+        }
+        Msg::WebuiPortInUse { port } => format!(
+            "Port {port} is already in use (a foreground atomcode webui, or an IDE daemon). Stop \
+             it first, or pick another port with --port."
+        )
+        .into(),
+        Msg::WebuiReadLoginItemFailed => {
+            "Could not read the existing login item; nothing was changed".into()
+        }
+        Msg::WebuiReadLegacyItemFailed => {
+            "Could not read the login item from the earlier version; nothing was changed".into()
+        }
+        Msg::WebuiInstallFailed { note } => {
+            format!("Installing the resident WebUI service failed. {note}").into()
+        }
+        Msg::WebuiNotListening { port, log } => format!(
+            "The resident WebUI service did not start on 127.0.0.1:{port}. Log: {log}"
+        )
+        .into(),
+        Msg::WebuiInstalled { opened } => format!(
+            "The WebUI is now a resident service (starts at login, reachable from this machine \
+             only).\n{opened}\nFrom now on `atomcode webui` opens it directly; \
+             uninstall: atomcode webui --uninstall-service"
+        )
+        .into(),
+        Msg::WebuiStillRunning { dir, login_item } => format!(
+            "The resident WebUI service is still running, so {dir} was not removed; \
+             login item {login_item}"
+        )
+        .into(),
+        Msg::WebuiLoginItemUnregistered => "unregistered".into(),
+        Msg::WebuiLoginItemNotUnregistered => "could not be unregistered either".into(),
+        Msg::WebuiCannotRemoveDir { dir } => {
+            format!("The resident service was unregistered, but {dir} cannot be removed").into()
+        }
+        Msg::WebuiUnregisterFailed => {
+            "Stopped and removed the resident WebUI service, but unregistering the login item \
+             failed"
+                .into()
+        }
+        Msg::WebuiUninstalled => "Uninstalled the resident WebUI service.".into(),
+        Msg::WebuiStateRegistered => "registered".into(),
+        Msg::WebuiStateMissing => "not registered".into(),
+        Msg::WebuiStateUnknown { why } => format!("unknown ({why})").into(),
+        Msg::WebuiStatusRunning { version, url } => {
+            format!("running, version {version}, {url}").into()
+        }
+        Msg::WebuiVersionUnknown => "unknown".into(),
+        Msg::WebuiStatusNotRunning => "not running".into(),
+        Msg::WebuiStatusWithLegacyItem { registered } => format!(
+            "{registered} (a login item from an earlier version is present; reinstalling or \
+             uninstalling handles it)"
+        )
+        .into(),
+        Msg::WebuiStatusLegacyUnreadable { registered, error } => format!(
+            "{registered} (the login item from an earlier version could not be read: {error})"
+        )
+        .into(),
+        Msg::WebuiStatus {
+            registered,
+            port,
+            running,
+            binary,
+            log,
+        } => format!(
+            "WebUI resident service: {registered}\nPort {port}: {running}\nProgram: {binary}\n\
+             Log: {log}"
+        )
+        .into(),
+        Msg::WebuiServiceLoopbackOnly => {
+            "The resident service binds to this machine only (127.0.0.1); to expose it on the \
+             network, run atomcode webui --host in the foreground."
+                .into()
+        }
+        Msg::UninstallAborted { error } => {
+            format!("atomcode uninstall: {error} — nothing was cleaned up.").into()
+        },
         Msg::CloudEnabled => "Huawei Cloud sandbox integration enabled. Restart the session; discover tools with mcp_search (server: huaweicloud).\nCredentials stay outside chat: configure HW_ACCESS_KEY/HW_SECRET_KEY in your launcher environment or use the upstream Devkit's local auth init. Cloud actions retain native MCP approval.".into(),
         Msg::CloudDisabled => "Huawei Cloud disabled for new sessions. Restart or disable the live server in /mcp. No cloud resources were removed.".into(),
         Msg::CloudDoctorChecksOk => "Node >=22.19: OK\nnpm: OK\nCredentials: not inspected (configure locally, never in chat)".into(),

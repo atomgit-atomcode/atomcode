@@ -23,6 +23,10 @@ fail=0
 #                   证明渲染器能处理 CJK 宽度、能在长中文命令上正确截断。翻译它们
 #                   等于删掉这些 fixture 要检查的性质。
 #   launch.rs       `--audit` / `--demo` 那一帧的样例输入，同上。
+#
+# 行上的 `// i18n-exempt: <理由>` 是同一件事的更细粒度形式，只给**不是给人看**的
+# 字面量用：用户能输入的别名（切到 en 之后旧输入仍要解析），以及从别处发来、被本模块
+# 用来分类的协议文本。展示文案不在此列——它在词表里，这一条就是为什么。
 EXEMPT_FILES='conformance\.rs|launch\.rs'
 
 report=$(python3 - "$SRC" "$EXEMPT_FILES" <<'PY'
@@ -32,14 +36,22 @@ roots = sys.argv[1].split()
 exempt = re.compile(sys.argv[2])
 LIT = re.compile(r'"((?:[^"\\]|\\.)*)"')
 CJK = re.compile(r'[一-鿿]')
+# What opens a test-only item — see `production` below.
+TEST_ITEM = re.compile(r'\s*#\[(?:cfg\(test\)|test|tokio::test)')
 
 def production(path):
-    """Lines with `#[cfg(test)]` items removed by brace matching."""
+    """Lines with test-only items removed by brace matching.
+
+    Two spellings, because both are test code and the gate is about what the
+    screen says at run time: `#[cfg(test)]` items, and items carrying a `#[test]`
+    attribute directly (`#[cfg(unix)] #[test] fn …` puts the attribute and the
+    cfg on separate lines, so matching only `#[cfg(test)]` counted that fixture's
+    literals as production debt)."""
     lines = path.read_text().split('\n')
     skip = [False] * len(lines)
     i = 0
     while i < len(lines):
-        if re.match(r'\s*#\[cfg\(test\)\]', lines[i]):
+        if TEST_ITEM.match(lines[i]):
             depth, j, opened = 0, i, False
             while j < len(lines):
                 depth += lines[j].count('{') - lines[j].count('}')
@@ -59,9 +71,23 @@ for root in roots:
     for p in sorted(pathlib.Path(root).rglob('*.rs')):
         if exempt.search(p.name):
             continue
+        raw = p.read_text().split('\n')
+
+        def exempt_near(number):
+            """The marker on the line, or on the line that starts or ends the
+            statement it explains. rustfmt moves a trailing comment onto its own
+            line (often the line after), so a same-line-only rule silently
+            stopped exempting what it was asked to exempt."""
+            for candidate in (number - 1, number, number + 1):
+                if 0 <= candidate < len(raw) and 'i18n-exempt:' in raw[candidate]:
+                    return True
+            return False
+
         for n, line in production(p):
             s = line.strip()
             if s.startswith('//'):
+                continue
+            if exempt_near(n - 1):
                 continue
             for m in LIT.finditer(line):
                 if CJK.search(m.group(1)):
@@ -77,6 +103,14 @@ where=$(printf '%s\n' "$report" | tail -n +2)
 
 ratchet() {                      # ratchet <name> <count> <what>
   local name="$1" count="$2" what="$3" base
+  # A counter that crashed prints nothing, and `[ "" -gt N ]` is an error whose
+  # exit status reads as "not greater" — so an empty count used to sail through
+  # as "持平基线". A gate that cannot fail is worse than no gate: refuse.
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "  ✗ $name: 计数失败（拿到的是 \`${count:-<空>}\`，不是数字）—— $what"
+    [ -n "$where" ] && printf '%s\n' "$where"
+    return 1
+  fi
   [ -f "$BASE" ] && base=$(grep "^$name=" "$BASE" 2>/dev/null | cut -d= -f2)
   if [ -z "${base:-}" ]; then
     printf '%s=%s\n' "$name" "$count" >> "$BASE"

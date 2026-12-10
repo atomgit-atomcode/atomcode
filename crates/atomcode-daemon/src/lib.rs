@@ -35,10 +35,13 @@ mod api_provider;
 mod api_provider_accounts;
 mod api_recap;
 mod api_schedule;
+mod api_voice;
 pub mod approval_mode;
 mod commands;
 mod display_history;
 mod git_branch;
+mod git_credentials;
+mod git_ops;
 pub(crate) mod hub_registry;
 pub(crate) mod kernel_runtime;
 pub mod legacy_convert;
@@ -46,12 +49,33 @@ pub mod live_hub;
 mod login_state;
 #[cfg(test)]
 mod login_state_tests;
+mod market;
 mod mention_search;
 pub mod native_live;
+mod package_discovery;
+mod packages;
+
+/// Reserve command names that an installed package may not take over.
+///
+/// The host owns these: `<product>/bin` is on `PATH`, so a package claiming
+/// `git` would receive the agent's own git calls, and one claiming `bash`
+/// would receive every shell the bash tool starts.
+///
+/// The list comes from the host rather than from this crate because only the
+/// host knows which of its commands are infrastructure and which are runtimes
+/// a package exists to replace (`python3`, `node`, …). A list written here
+/// would drift from the host's own shim list the first time a tool is added,
+/// and the drift would be silent: the new tool would simply be takeable.
+pub fn reserve_package_commands(names: impl IntoIterator<Item = impl Into<String>>) {
+    packages::reserve_commands(names);
+}
 mod project_preferences;
 mod runtime_host;
+#[cfg(target_os = "android")]
+mod schedule_runner;
 mod team_view;
 mod transcript_view;
+pub mod turn_outcome;
 mod workbench;
 /// File-sink diagnostic trace (`ctrace!` macro), enabled via `ATOMCODE_TUIX_LOG`.
 /// Daemon owns this sink; the historical environment name is retained for
@@ -79,6 +103,9 @@ pub use live_api::live_switch_session;
 pub mod auth_token;
 mod daemon_token_file;
 pub use daemon_token_file::{read as read_daemon_token_file, DaemonTokenFile};
+// First-run seeding of `[market] base` for builds that ship a known market (the
+// Android app). Only writes when the key is absent — see [`market::seed_base_if_absent`].
+pub use market::seed_base_if_absent;
 pub mod permission_bridge;
 mod telemetry_scope;
 pub mod webui;
@@ -571,6 +598,18 @@ struct ActiveChatIndex {
 #[derive(Clone, Default)]
 struct ActiveChatRegistry {
     inner: Arc<RwLock<ActiveChatIndex>>,
+    /// The last state published to [`fire_turn`], and the lock that keeps the
+    /// two edges in order.
+    ///
+    /// `admit`/`complete` both release the index lock before notifying, so with
+    /// a bare `fire_turn(true)`/`fire_turn(false)` a turn that ends between
+    /// another one's admission and its hook call reaches the host as
+    /// `true, false` in either order — the phone would then be told "idle" while
+    /// a turn is running (the wakelock drops, the notification lies) or stay
+    /// awake after the last turn ended. Deciding **inside** this lock, from a
+    /// fresh read of the index, makes the last hook call always describe the
+    /// state that is true afterwards.
+    turn_published: Arc<tokio::sync::Mutex<bool>>,
 }
 
 struct ActiveChatAdmission {
@@ -649,10 +688,15 @@ impl ActiveChatRegistry {
             },
         );
 
-        Ok(ActiveChatAdmission {
+        let admission = ActiveChatAdmission {
             operation_id,
             cancellation,
-        })
+        };
+        // After releasing the index: the hook is host code and must never run
+        // with this lock held.
+        drop(index);
+        self.publish_turn_state().await;
+        Ok(admission)
     }
 
     /// Bind the runtime's canonical session id after a first-turn session has
@@ -779,6 +823,13 @@ impl ActiveChatRegistry {
                 index.aliases.remove(&alias);
             }
         }
+        // This is the only place an operation leaves the index, so it is the one
+        // place the published turn state can fall back to "idle". No snapshot of
+        // `operations.is_empty()` is taken here: `publish_turn_state` reads the
+        // truth under its own lock, so a decision can never be made from a
+        // snapshot another admission already invalidated.
+        drop(index);
+        self.publish_turn_state().await;
         true
     }
 
@@ -799,6 +850,35 @@ impl ActiveChatRegistry {
 
     async fn has_active_operations(&self) -> bool {
         !self.inner.read().await.operations.is_empty()
+    }
+
+    /// Publish "a turn is running" / "the last turn ended" to the host hook.
+    ///
+    /// The registry state is re-read under [`Self::turn_published`] so the
+    /// decision cannot be based on a snapshot another admission already
+    /// invalidated, and the hook is called while that lock is held: the last
+    /// call then always matches the state afterwards. It is deliberately **not**
+    /// the index lock — host code must never run with that one held — and the
+    /// hook must not re-enter this registry, or it would wait on the lock it is
+    /// being called under.
+    async fn publish_turn_state(&self) {
+        let mut published = self.turn_published.lock().await;
+        let active = !self.inner.read().await.operations.is_empty();
+        if *published == active {
+            return;
+        }
+        *published = active;
+        fire_turn(active);
+    }
+
+    /// How many `/chat` turns are running right now.
+    ///
+    /// Reported by `/health` so the Android foreground notification can say
+    /// whether the agent is working or idle instead of showing one static line
+    /// forever. It is deliberately a count, not a list: the service needs a
+    /// number, and operation details stay inside the daemon.
+    async fn operations_count(&self) -> usize {
+        self.inner.read().await.operations.len()
     }
 
     #[cfg(test)]
@@ -1491,6 +1571,29 @@ fn cors_layer() -> CorsLayer {
         .allow_headers([header::CONTENT_TYPE])
 }
 
+/// Tell the browser not to send this URL to anyone else.
+///
+/// The webui is reached through a `?token=` query string, and the page's own
+/// sub-resource requests would otherwise carry the full URL — token included —
+/// in their `Referer` header. The token is the full control of `/config`
+/// (provider API keys), `/fs/*`, `/chat` and `/packages/install`, so it must
+/// not travel to a third origin.
+///
+/// The handoff itself already strips the query string (see
+/// [`serve_webui_index`]) and hands the token over in a `HttpOnly; SameSite=Strict`
+/// cookie; this is the belt to its braces, for the paths that do not go through
+/// the handoff.
+async fn no_referrer(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert("Referrer-Policy", "no-referrer".parse().unwrap());
+    response
+}
+
 /// Middleware that updates `last_activity` timestamp on every request except
 /// GET /health and POST /shutdown (these should not prevent idle timeout).
 async fn activity_tracker_middleware(
@@ -1532,19 +1635,139 @@ fn resolve_client_mode(header: &str) -> SessionMode {
     }
 }
 
-fn is_loopback_origin(origin: &HeaderValue, _request_parts: &RequestParts) -> bool {
+/// CORS: reflect this server's **own** origin, not merely "some loopback port".
+///
+/// `SameSite=Strict` treats another port on `127.0.0.1` as the same site, so a
+/// page served by any other local app is same-site with the daemon and its
+/// requests carry our cookie. CORS alone only decides what such a page may
+/// *read* — the request still happens, which is why [`same_origin_guard`]
+/// refuses it outright. This predicate is the read half: answer with CORS
+/// headers only when the origin is the origin that served the request.
+fn is_loopback_origin(origin: &HeaderValue, request_parts: &RequestParts) -> bool {
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-
-    let Some(authority) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
+    let Some((scheme, authority)) = origin.split_once("://") else {
         return false;
     };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
 
-    is_loopback_authority(authority)
+    match request_authority(request_parts) {
+        // A loopback request must come from its own origin: another port on
+        // 127.0.0.1 is a different local page.
+        Some(host) if is_loopback_authority(host) => same_authority(authority, host, scheme),
+        // Off device (tunnel / LAN): a same-origin page needs no CORS at all, so
+        // keep only the loopback allowance the webui relay relied on.
+        _ => is_loopback_authority(authority),
+    }
+}
+
+/// The authority this request was addressed to: `:authority` for HTTP/2, the
+/// `Host` header for HTTP/1.1.
+fn request_authority(parts: &RequestParts) -> Option<&str> {
+    if let Some(authority) = parts.uri.authority() {
+        return Some(authority.as_str());
+    }
+    parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+}
+
+/// Whether `origin` names the same host and port as `host`.
+fn same_authority(origin: &str, host: &str, scheme: &str) -> bool {
+    match (
+        normalize_authority(origin, scheme),
+        normalize_authority(host, scheme),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn normalize_authority(authority: &str, scheme: &str) -> Option<(String, u16)> {
+    let (host, port) = split_authority(authority.trim());
+    if host.is_empty() {
+        return None;
+    }
+    let default = if scheme == "https" { 443 } else { 80 };
+    let port = match port {
+        Some(port) => port.parse().ok()?,
+        None => default,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+/// `host[:port]`, with `[v6]:port` handled before the plain split.
+fn split_authority(authority: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let after = &rest[end + 1..];
+            return (&rest[..end], after.strip_prefix(':'));
+        }
+    }
+    match authority.rsplit_once(':') {
+        // Only a numeric tail is a port; bare `::1` has none.
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    }
+}
+
+/// Whether `origin` is the origin that addressed this request.
+fn origin_matches_authority(origin: &str, host: &str) -> bool {
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    (scheme == "http" || scheme == "https") && same_authority(authority, host, scheme)
+}
+
+/// Refuse a request that a **different** origin sent — GET included.
+///
+/// The CORS layer only decides what the browser may read: after the preflight it
+/// still sends the request, and a page on another loopback port is same-site, so
+/// the HttpOnly cookie rides along. This is the check that stops the effect —
+/// and some GETs have effects of their own (the helper APK download, the
+/// recording sweep, the package probe, the market fetch), so reads are not
+/// exempt either. A same-origin page's plain GETs carry no `Origin` header at
+/// all, and non-browser clients send none, so nothing legitimate is answered
+/// here. Enforced for loopback hosts only: a tunnel may rewrite `Host`, and
+/// remote access is already token-gated.
+///
+/// The residual this does not cover: a no-cors subresource (`<img src=…>`)
+/// carries no `Origin` either. `SameSite=Strict` confines that to same-site
+/// (loopback) pages, and what those GETs can do is bounded — digest-verified
+/// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
+/// tokens on reads, which the token+cookie handoff does not justify.
+async fn same_origin_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    // OPTIONS is the preflight's business (CORS answers it); every other
+    // method — GET included — is checked when it carries an `Origin`.
+    if req.method() != Method::OPTIONS {
+        let origin = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        if let (Some(origin), Some(host)) = (origin, host) {
+            if is_loopback_authority(host) && !origin_matches_authority(origin, host) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    "cross-origin request refused: this origin is not the server's own",
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 fn is_loopback_authority(authority: &str) -> bool {
@@ -1680,9 +1903,8 @@ fn response_project_hash(path: &std::path::Path) -> String {
 
 /// List all projects (scans sessions directory)
 fn list_projects() -> std::io::Result<Vec<ProjectInfo>> {
-    let root = NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
-    );
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let scan = catalog_scan_in_root(&root)?;
     let active = active_catalog_location(&scan.entries);
     Ok(projects_from_catalog(&root, scan.entries, active.as_ref()))
@@ -1979,13 +2201,11 @@ where
 /// List sessions for a project
 fn list_sessions(project_hash: &str) -> std::io::Result<Vec<SessionSummary>> {
     let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
+        &atomcode_coding::config::product_dirs_from_env(),
     ))?;
     let active = active_catalog_location(&scan.entries);
     list_sessions_in_root(
-        &NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        ),
+        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
         project_hash,
         active.as_ref(),
     )
@@ -2028,13 +2248,11 @@ fn session_activity(
 /// List all sessions across all projects
 fn list_all_sessions() -> std::io::Result<Vec<SessionMetaWithProject>> {
     let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
+        &atomcode_coding::config::product_dirs_from_env(),
     ))?;
     let active = active_catalog_location(&scan.entries);
     list_all_sessions_in_root(
-        &NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        ),
+        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
         active.as_ref(),
     )
 }
@@ -2084,9 +2302,7 @@ pub(crate) fn resolve_session_by_id(
     id_prefix: &str,
 ) -> atomcode_capabilities::session::SessionResult<Option<SessionMetaWithProject>> {
     resolve_session_in_root(
-        &NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        ),
+        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
         id_prefix,
     )
 }
@@ -2103,6 +2319,26 @@ pub struct HealthResponse {
     pub instance_id: String,
     /// Feature flags let newer clients fail gracefully against older daemons.
     pub capabilities: &'static [&'static str],
+    /// `/chat` turns running right now, so a foreground notification can show
+    /// work in progress rather than a single static line.
+    pub active_chats: usize,
+    /// Turns owned by the shared native live runtime. Waiting for approval or
+    /// reconfiguration still counts as active and must keep a mobile host awake.
+    pub active_live: usize,
+    /// How the last finished turn ended, one entry per conversation, newest first
+    /// (at most [`crate::turn_outcome::RECENT_LIMIT`]). A host says so in a
+    /// notification instead of dropping straight back to "idle"; with more than one
+    /// conversation it can name each of them. Empty until a turn finishes, and
+    /// for any caller that has not proven the token — `/health` is public, but
+    /// this field is conversation content (see [`turn_details_visible`]).
+    pub last_turns: Vec<crate::turn_outcome::LastTurn>,
+    /// Turns blocked on an approval answer right now.
+    ///
+    /// Distinct from `active_chats`/`active_live`, which say work is in progress.
+    /// This says the work **cannot** progress until a person answers — the one
+    /// state a phone has to announce, because the approval card lives in a screen
+    /// nobody is looking at while the app is in the background.
+    pub pending_approvals: usize,
 }
 
 fn executable_sha256() -> &'static str {
@@ -2118,7 +2354,15 @@ fn executable_sha256() -> &'static str {
 }
 
 /// GET /health - Health check endpoint
-async fn health(State(state): State<AppState>) -> impl IntoResponse {
+///
+/// Public by contract (liveness probes and the Android discovery fingerprint
+/// read it without credentials). The per-turn content summary is the one field
+/// that is conversation content, so it rides only for a caller that proves it
+/// holds the token — see [`turn_details_visible`].
+async fn health(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
@@ -2126,7 +2370,51 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         binary_hash: executable_sha256(),
         instance_id: state.daemon_instance_id.to_string(),
         capabilities: &["goal", "session_scoped_live"],
+        active_chats: state.active_chats.operations_count().await,
+        active_live: crate::native_live::active_count(),
+        last_turns: if turn_details_visible(&state, &headers) {
+            crate::turn_outcome::recent_turns()
+        } else {
+            Vec::new()
+        },
+        // Two transports, two sources, both meaning the same thing: the runtime
+        // has a request it cannot finish without a person. The live hub keeps the
+        // requests the native runtime is blocked on; `/chat` keeps the sessions it
+        // handed an approval to. Neither is "a decider exists".
+        pending_approvals: crate::native_live::pending_count_of_kind(
+            atomcode_capabilities::tools::APPROVAL_KIND,
+        ) + state.pending_permissions.outstanding_count(),
     })
+}
+
+/// Whether this `/health` caller may see the per-turn content summary.
+///
+/// `/health` stays public — probes and the Android discovery fingerprint read
+/// it without credentials — but `last_turns` carries excerpts of the
+/// conversation, and a public endpoint must not hand those to whatever local
+/// app (or LAN client, on an explicitly non-loopback bind) can reach the port.
+/// The summary rides only for a caller that proves it holds the token: the same
+/// proof the protected routes demand (Bearer header first, the port-scoped
+/// handoff cookie after). A wrong or missing token is silently ignored — the
+/// endpoint stays 200 for probes and broken clients, and it never consumes the
+/// failure budget the protected routes track.
+///
+/// A daemon started with no token store (`--no-auth`) protects nothing else
+/// either — the startup guardrail confines that mode to loopback — so its
+/// summaries stay visible.
+fn turn_details_visible(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    if !state.enforce_token {
+        return true;
+    }
+    let token = auth_token::token_from_request_headers(headers).or_else(|| {
+        auth_token::token_from_cookie(
+            headers
+                .get(axum::http::header::COOKIE)
+                .and_then(|value| value.to_str().ok()),
+            &state.webui_cookie_name,
+        )
+    });
+    token.is_some_and(|tok| state.webui_tokens.is_valid(&tok))
 }
 
 /// Webui index route with one-time-token → HttpOnly-cookie handoff.
@@ -2664,7 +2952,7 @@ pub(crate) fn context_summary_count(working_dir: &std::path::Path, id: &str) -> 
     // A live cwd is not a storage identity: /cd can leave the log in its
     // original bucket. Check global ambiguity even when the new cwd happens
     // to contain a different session with the same ID.
-    let root = NativeSessionManager::sessions_root(dirs.user());
+    let root = NativeSessionManager::sessions_root(&dirs);
     let scan = NativeSessionManager::scan_catalog(&root);
     let matches: Vec<_> = scan.entries.iter().filter(|entry| entry.id == id).collect();
     if matches.len() > 1 {
@@ -2706,9 +2994,8 @@ fn todo_sources_view(
     {
         return Err(invalid("invalid session identity"));
     }
-    let root = NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
-    );
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let manager = NativeSessionManager::with_root(root.join(hash));
     let header = manager
         .read_event_header(id)
@@ -2797,9 +3084,8 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
     if !valid_project_bucket(&hash) {
         return (StatusCode::BAD_REQUEST, Json("invalid project")).into_response();
     }
-    let root = NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
-    );
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
         bucket.activity(&id).map_err(std::io::Error::other)
@@ -2831,7 +3117,7 @@ async fn get_session_detail(
             let turn_timestamps = load_turn_timestamps(&hash, &id).await;
             let storage = NativeSessionManager::with_root(
                 NativeSessionManager::sessions_root(
-                    atomcode_coding::config::product_dirs_from_env().user(),
+                    &atomcode_coding::config::product_dirs_from_env(),
                 )
                 .join(&hash),
             );
@@ -3029,10 +3315,8 @@ async fn get_session_transcript(
     let task_id = id.clone();
     let loaded = tokio::task::spawn_blocking(move || {
         let manager = NativeSessionManager::with_root(
-            NativeSessionManager::sessions_root(
-                atomcode_coding::config::product_dirs_from_env().user(),
-            )
-            .join(&task_hash),
+            NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+                .join(&task_hash),
         );
         let mut turns = transcript_view::load(
             &manager,
@@ -3214,10 +3498,8 @@ pub(crate) type TurnTimestamps = std::collections::BTreeMap<u64, TurnTimestamp>;
 
 fn load_turn_timestamps_blocking(project_hash: &str, session_id: &str) -> TurnTimestamps {
     let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        )
-        .join(project_hash),
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+            .join(project_hash),
     );
     match manager.load_transcript_timestamps(session_id) {
         Ok(timestamps) => timestamps
@@ -3366,9 +3648,8 @@ pub(crate) fn snapshot_spec_sources(
     id: &str,
 ) -> Vec<(Option<u64>, bool)> {
     let unknown = vec![(None, false); snapshot.messages.len()];
-    let root = NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
-    );
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let scan = NativeSessionManager::scan_catalog(&root);
     let entries: Vec<_> = scan.entries.iter().filter(|entry| entry.id == id).collect();
     if entries.len() > 1 {
@@ -3767,9 +4048,7 @@ fn search_sessions_by_name(
     include_unavailable: bool,
 ) -> std::io::Result<Vec<SessionMetaWithProject>> {
     search_sessions_by_name_in_root(
-        &NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        ),
+        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
         keyword,
         include_unavailable,
     )
@@ -3819,9 +4098,8 @@ struct SessionReferenceQuery {
 async fn session_reference_candidates(
     Query(query): Query<SessionReferenceQuery>,
 ) -> impl IntoResponse {
-    let root = NativeSessionManager::sessions_root(
-        atomcode_coding::config::product_dirs_from_env().user(),
-    );
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     let result = tokio::task::spawn_blocking(move || {
         let keyword = query.q.to_lowercase();
         let mut entries: Vec<_> = catalog_scan_in_root(&root)?
@@ -3978,10 +4256,8 @@ fn repair_session_file(
     apply: bool,
 ) -> Result<RepairSessionResponse, RepairSessionFailure> {
     let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        )
-        .join(project_hash),
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+            .join(project_hash),
     );
     repair_session_with_manager(&manager, session_id, apply).map_err(|error| RepairSessionFailure {
         transcript: transcript_state(&manager, session_id),
@@ -4206,7 +4482,7 @@ async fn delete_session(
         {
             Some(binding) => {
                 let sessions_root = NativeSessionManager::sessions_root(
-                    atomcode_coding::config::product_dirs_from_env().user(),
+                    &atomcode_coding::config::product_dirs_from_env(),
                 );
                 match run_session_catalog_io(move || catalog_scan_in_root(&sessions_root)).await {
                     Ok(scan)
@@ -4761,6 +5037,31 @@ pub(crate) fn stop_reason_wire(reason: atomcode_kernel::event::StopReason) -> &'
 
 #[cfg(test)]
 mod chat_event_type_tests {
+    /// The Android notification reads this by name. A rename here would quietly
+    /// turn "waiting for your approval" back into "idle" on every phone, with no
+    /// compile error anywhere — the field is only ever consumed as JSON.
+    #[test]
+    fn health_wire_shape_carries_pending_approvals() {
+        let json = serde_json::to_value(super::HealthResponse {
+            status: "ok",
+            version: "1",
+            service: "atomcode-daemon",
+            binary_hash: "x",
+            instance_id: "id".into(),
+            capabilities: &[],
+            active_chats: 1,
+            active_live: 0,
+            last_turns: Vec::new(),
+            pending_approvals: 2,
+        })
+        .unwrap();
+        assert_eq!(
+            json.get("pending_approvals")
+                .and_then(|value| value.as_u64()),
+            Some(2)
+        );
+    }
+
     #[test]
     fn internal_agent_failure_has_a_distinct_wire_reason() {
         assert_eq!(
@@ -5611,6 +5912,7 @@ impl ChatRuntimeProjector {
             CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
                 turn_id,
                 reason,
+                snapshot,
                 stats,
                 ..
             }) => {
@@ -5619,6 +5921,15 @@ impl ChatRuntimeProjector {
                 }
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
+                // A mobile host reports the last finished turn from `/health`; this
+                // is the one place that knows the reason and has the snapshot.
+                crate::turn_outcome::record_completed(
+                    reason,
+                    &snapshot,
+                    Some(permission_session_id),
+                    stats.tool_call_count,
+                    stats.duration,
+                );
                 if let Some(usage) = stats.last_usage.as_ref() {
                     self.total_tokens = (usage.tokens.prompt + usage.tokens.completion) as usize;
                 }
@@ -5650,6 +5961,7 @@ impl ChatRuntimeProjector {
             CodingRuntimeEvent::TurnFinished(TurnCompletion::SnapshotUnavailable {
                 reason,
                 error,
+                stats,
                 ..
             }) => {
                 if self.terminal_seen {
@@ -5658,6 +5970,13 @@ impl ChatRuntimeProjector {
                 self.terminal_seen = true;
                 self.terminal_reason = Some(reason);
                 self.last_error = Some(error.message.clone());
+                crate::turn_outcome::record_failed(
+                    reason,
+                    Some(error.message.clone()),
+                    Some(permission_session_id),
+                    stats.tool_call_count,
+                    stats.duration,
+                );
                 let mut events = Vec::new();
                 if let Some(event) = self.finish() {
                     events.push(event);
@@ -6479,6 +6798,12 @@ async fn process_chat_request(
             }
         };
         for chat_event in projector.project_runtime(event, &perm_session_key) {
+            // Handing the request to the client is the moment the turn stops
+            // progressing until somebody answers — that is what `/health` reports
+            // as `pending_approvals`, and what a phone announces.
+            if matches!(chat_event, ChatEvent::PermissionRequest { .. }) {
+                pending_permissions.mark_requested(&perm_session_key);
+            }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -7219,6 +7544,32 @@ pub fn set_webui_relay_starter(target: &WebuiRelayTarget, starter: WebuiRelaySta
 }
 
 /// Host-owned tunnel presentation; never used as an authentication bypass.
+/// Fired when a chat turn starts, and again when the last one ends.
+///
+/// The phone needs exactly this: keeping the CPU awake has to follow the
+/// runtime's turn lifecycle, because a poller cannot wake an already sleeping
+/// device to discover that a turn began. Injected by the host rather than called
+/// directly, so this crate stays free of Android/JNI knowledge.
+static TURN_HOOK: std::sync::OnceLock<Box<dyn Fn(bool) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Install the turn-lifecycle hook. Only the first call has an effect.
+pub fn set_turn_hook(hook: Box<dyn Fn(bool) + Send + Sync>) {
+    let _ = TURN_HOOK.set(hook);
+}
+
+/// Install the scheduled-task alarm hook (`Option<i64>`: the next due instant in
+/// unix seconds, or `None` when nothing is scheduled). Same shape and reason as
+/// [`set_turn_hook`]: the platform needs a fact only the runtime knows, and this
+/// crate stays free of Android/JNI knowledge.
+#[cfg(target_os = "android")]
+pub use schedule_runner::set_wake_hook;
+
+pub(crate) fn fire_turn(active: bool) {
+    if let Some(hook) = TURN_HOOK.get() {
+        hook(active);
+    }
+}
+
 pub fn set_webui_relay_access(
     target: &WebuiRelayTarget,
     url: Option<String>,
@@ -8258,6 +8609,83 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
+/// System trees the file browser must not enumerate or create under.
+///
+/// `/fs/list` and `/fs/mkdir` take an absolute path from the page. The picker
+/// needs the person's own files, not `/proc` or `/data/data`: those are only
+/// useful to something that is not a folder picker, and enumerating them widens
+/// what a compromised page can learn. This is an enumeration bound, not a
+/// sandbox — the agent's own tools keep their full authority.
+fn fs_browse_refused(path: &std::path::Path) -> Option<&'static str> {
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let text = text.trim_end_matches('/');
+    let denied: &[(&str, &str)] = if cfg!(windows) {
+        &[
+            ("c:/windows", "the Windows directory"),
+            ("c:/program files", "Program Files"),
+            ("c:/program files (x86)", "Program Files"),
+        ]
+    } else {
+        &[
+            ("/proc", "/proc"),
+            ("/sys", "/sys"),
+            ("/dev", "/dev"),
+            ("/system", "/system"),
+            ("/apex", "/apex"),
+            ("/data/data", "/data/data"),
+            ("/data/system", "/data/system"),
+        ]
+    };
+    denied
+        .iter()
+        .find(|(prefix, _)| text == *prefix || text.starts_with(&format!("{prefix}/")))
+        .map(|(_, label)| *label)
+}
+
+#[cfg(test)]
+mod fs_browse_tests {
+    use super::fs_browse_refused;
+    use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_browser_refuses_system_trees() {
+        for denied in [
+            "/proc",
+            "/proc/self/environ",
+            "/sys/kernel",
+            "/dev",
+            "/system/bin",
+            "/apex/com.android.runtime",
+            "/data/data/com.example",
+            "/data/system/users",
+        ] {
+            assert!(fs_browse_refused(Path::new(denied)).is_some(), "{denied}");
+        }
+        for allowed in ["/home/me/projects", "/storage/emulated/0/AtomCode", "/tmp"] {
+            assert!(fs_browse_refused(Path::new(allowed)).is_none(), "{allowed}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_browser_refuses_system_trees() {
+        for denied in [
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"C:\Program Files\App",
+        ] {
+            assert!(fs_browse_refused(Path::new(denied)).is_some(), "{denied}");
+        }
+        for allowed in [r"C:\Users\me\projects", r"D:\work"] {
+            assert!(fs_browse_refused(Path::new(allowed)).is_none(), "{allowed}");
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 pub struct FsListQuery {
     pub path: String,
@@ -8273,6 +8701,13 @@ async fn fs_list(
     let expanded = normalize_dir_arg(&q.path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = atomcode_capabilities::pathnorm::strip_verbatim_path(&dir);
+    if let Some(what) = fs_browse_refused(&dir) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!("refusing to browse {what}: the folder picker works on your files"),
+        )
+        .into_response();
+    }
     match list_subdirs(&dir) {
         Ok(dirs) => Json(serde_json::json!({
             "path": dir.to_string_lossy(),
@@ -8334,6 +8769,25 @@ async fn fs_search(
     let expanded = normalize_dir_arg(&q.path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = atomcode_capabilities::pathnorm::strip_verbatim_path(&dir);
+    // A SAF session's working directory is a synthetic root with nothing behind
+    // it on disk, so the real-path walk below would find no matches at all — the
+    // `@` picker was simply empty in that build. Search the granted tree over the
+    // `FileSystem` seam instead. A real directory still takes the real path.
+    if !dir.is_dir() {
+        if let Some((matches, refusal)) = saf_search(&dir, &q.q).await {
+            let mut body = serde_json::json!({
+                "path": dir.to_string_lossy(),
+                "matches": matches,
+            });
+            if let Some(message) = refusal {
+                // The scope left the granted tree. Saying so is the point: an
+                // empty list would read as "nothing matched" and send the
+                // person looking in the wrong place.
+                body["error"] = serde_json::Value::String(message);
+            }
+            return Json(body).into_response();
+        }
+    }
     let search_dir = dir.clone();
     let token = q.q.clone();
     let matches = tokio::task::spawn_blocking(move || search_at_mention(&search_dir, &token))
@@ -8344,6 +8798,41 @@ async fn fs_search(
         "matches": matches,
     }))
     .into_response()
+}
+
+/// The `@`-mention search for a granted SAF tree, or `None` when this build has
+/// no such world (or `dir` is outside it).
+///
+/// Same token grammar and same result shape as [`search_at_mention`], so the
+/// webui picker does not learn a second protocol: `scope` narrows the start
+/// directory, `filter` matches names.
+///
+/// The second element of the pair is a message when the search was **refused**
+/// rather than empty: a scope that leaves the granted tree is an error, and the
+/// caller should say so instead of showing an empty picker.
+async fn saf_search(
+    dir: &std::path::Path,
+    token: &str,
+) -> Option<(Vec<serde_json::Value>, Option<String>)> {
+    let root = atomcode_capabilities::saf::installed_root()?;
+    let backend = atomcode_capabilities::saf::installed_backend()?;
+    // A path outside the granted tree is not ours to search.
+    let relative = dir.strip_prefix(&root).ok()?;
+    let (scope, filter) = atomcode_capabilities::file_index::split_token(token);
+    let scope = relative.join(&scope);
+    let scope = scope.to_string_lossy().replace('\\', "/");
+    let world = atomcode_capabilities::saf::SafFs::read_only(root, backend);
+    let matches = match atomcode_capabilities::saf::search_names(&world, &scope, &filter).await {
+        Ok(matches) => matches,
+        Err(error) => return Some((Vec::new(), Some(error.message))),
+    };
+    Some((
+        matches
+            .into_iter()
+            .map(|(path, is_dir)| serde_json::json!({ "path": path, "is_dir": is_dir }))
+            .collect(),
+        None,
+    ))
 }
 
 #[derive(serde::Deserialize)]
@@ -8437,9 +8926,7 @@ async fn fs_open(
     let active_binding = crate::native_live::binding().ok();
     let resolved = tokio::task::spawn_blocking(move || {
         resolve_session_workspace_file(
-            &NativeSessionManager::sessions_root(
-                atomcode_coding::config::product_dirs_from_env().user(),
-            ),
+            &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
             &current_root,
             &requested,
             session_id.as_deref(),
@@ -8480,7 +8967,30 @@ async fn fs_mkdir(
     Json(req): Json<FsMkdirRequest>,
 ) -> impl IntoResponse {
     let dir = normalize_dir_arg(&req.path);
-    match std::fs::create_dir_all(&dir) {
+    if let Some(what) = fs_browse_refused(&dir) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            format!("refusing to create a folder under {what}"),
+        )
+        .into_response();
+    }
+    // New folders belong wherever the person is already browsing, so the parent
+    // must exist: this endpoint is the picker's "new folder", not a way to
+    // invent a tree anywhere the process can write.
+    match dir.parent() {
+        Some(parent) if parent.is_dir() => {}
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "cannot create {}: its parent folder does not exist",
+                    dir.display()
+                ),
+            )
+            .into_response()
+        }
+    }
+    match std::fs::create_dir(&dir) {
         Ok(()) => {
             let canon = dir.canonicalize().unwrap_or(dir);
             // Strip the Windows `\\?\` prefix (parity with fs_list): the returned
@@ -8489,6 +8999,11 @@ async fn fs_mkdir(
             let canon = atomcode_capabilities::pathnorm::strip_verbatim_path(&canon);
             Json(serde_json::json!({ "path": canon.to_string_lossy() })).into_response()
         }
+        // An existing folder is the answer the picker wants ("it is there").
+        Err(_) if dir.is_dir() => Json(serde_json::json!({
+            "path": dir.canonicalize().unwrap_or(dir).to_string_lossy()
+        }))
+        .into_response(),
         Err(e) => json_error(StatusCode::BAD_REQUEST, format!("{e}")).into_response(),
     }
 }
@@ -8621,6 +9136,12 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         daemon_token_file: token_file_token,
         ..
     } = opts;
+
+    // Packages that ship native libraries (numpy's `libopenblas.so`) are only
+    // importable if their `.libs` directory is on the loader path. Do it before
+    // anything can spawn a tool, so a restart is enough to pick up an install
+    // that happened in a previous session.
+    packages::refresh_native_library_path();
 
     // Step 0: Security guardrail — refuse to start an UNAUTHENTICATED daemon on a
     // remotely-reachable bind. `--no-auth` + `0.0.0.0` exposes the full
@@ -8887,6 +9408,13 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
             get(live_api::live_mcp_session_get).post(live_api::live_mcp_session_post),
         )
         .route("/command", post(commands::run_command))
+        // Speech input for phones with no recogniser: what is available, and the
+        // transcription itself. The audio is capped at a few minutes of speech.
+        .route("/voice/capabilities", get(api_voice::capabilities))
+        .route(
+            "/voice/transcribe",
+            post(api_voice::transcribe).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/live/followup",
             post(live_api::live_follow_up).layer(DefaultBodyLimit::max(128 * 1024)),
@@ -8967,6 +9495,57 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route("/fs/search", get(fs_search))
         .route("/fs/mkdir", post(fs_mkdir))
         .route("/fs/open", post(fs_open))
+        // Git credentials: a phone has no prompt to type a token into, so the
+        // caller hands one over here and git's `store` helper reads it.
+        .route(
+            "/git/credentials",
+            get(git_credentials::list_credentials).post(git_credentials::store_credential),
+        )
+        .route(
+            "/git/credentials/:host",
+            delete(git_credentials::remove_credential),
+        )
+        // Git panel: the repository on disk is the only authority, so every
+        // request asks git again. See `git_ops`.
+        .route("/git/status", get(git_ops::status))
+        .route("/git/diff", get(git_ops::diff))
+        .route("/git/init", post(git_ops::init))
+        .route("/git/stage", post(git_ops::stage))
+        .route("/git/unstage", post(git_ops::unstage))
+        .route("/git/commit", post(git_ops::commit))
+        .route("/git/pull", post(git_ops::pull))
+        .route("/git/push", post(git_ops::push))
+        .route("/git/clone", post(git_ops::clone))
+        // Runtime packages: installable toolchains that are NOT in the APK.
+        // Android forbids execve from the data dir, so a package is a `.so` the
+        // bundled `pluginhost` dlopens — see `packages`.
+        .route("/packages", get(packages::list_packages))
+        // 插件市场：清单来自独立仓库，包体位置由条目里的 artifact 决定。
+        .route("/packages/market", get(market::market_index))
+        // helper APK 的包体：插件页把它下载到本机，再交给系统安装器。
+        .route(
+            "/packages/market/helper",
+            get(market::market_helper_download),
+        )
+        // 市场源可改：写进 config.toml 的 [market] base，重启后仍生效。
+        .route("/packages/market/config", post(market::set_market_base))
+        .route("/packages/helper", get(packages::helper_status))
+        .route(
+            "/packages/leftovers",
+            get(packages::list_leftovers).delete(packages::clean_leftovers),
+        )
+        .route("/packages/health", get(packages::packages_health))
+        .route(
+            "/packages/discover/stream",
+            get(package_discovery::discover_packages_stream),
+        )
+        .route("/packages/install", post(packages::install_package))
+        .route(
+            "/packages/install/stream",
+            post(packages::install_package_stream),
+        )
+        .route("/packages/:name", delete(packages::remove_package))
+        .route("/packages/:name/rollback", post(packages::rollback_package))
         .merge(workbench::routes())
         // MCP API
         .route("/mcp/status", get(mcp_status))
@@ -9055,15 +9634,25 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth_token::require_app_user_id,
-        ));
+        ))
+        // 跨源保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
+        // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
+        // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
+        .route_layer(axum::middleware::from_fn(same_origin_guard));
 
     let active_chats = state.active_chats.clone();
+    // Android has no system scheduler this app can register with, so a task that
+    // comes due is fired from this process. Elsewhere the OS scheduler owns it and
+    // this loop does not exist.
+    #[cfg(target_os = "android")]
+    schedule_runner::spawn(state.clone());
     let app = public
         .merge(protected)
         .with_state(state)
         .layer(axum::middleware::from_fn(activity_tracker_middleware))
         .layer(axum::Extension(last_activity.clone()))
-        .layer(cors_layer());
+        .layer(cors_layer())
+        .layer(axum::middleware::from_fn(no_referrer));
 
     // Spawn idle timeout watchdog task
     spawn_idle_timeout_task(
@@ -11108,9 +11697,8 @@ mod tests {
         let home = ScopedChatHome::new();
         let working_dir = home._dir.path().join("project");
         std::fs::create_dir_all(&working_dir).unwrap();
-        let sessions_root = NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        );
+        let sessions_root =
+            NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
         std::fs::write(&sessions_root, b"block session directory creation").unwrap();
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
 
@@ -13277,19 +13865,136 @@ done
         assert_eq!(strip_query_key("session=Y", "token"), "session=Y");
     }
 
-    fn origin_is_allowed(origin: &str) -> bool {
+    /// Whether CORS reflects `origin` for a request addressed to `host`.
+    fn origin_is_allowed(origin: &str, host: Option<&str>) -> bool {
         let origin = HeaderValue::from_str(origin).unwrap();
-        let request = axum::http::Request::builder().body(()).unwrap();
-        let (parts, _) = request.into_parts();
+        let mut builder = axum::http::Request::builder();
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        let (parts, _) = builder.body(()).unwrap().into_parts();
         is_loopback_origin(&origin, &parts)
     }
 
     #[test]
-    fn cors_allows_loopback_origins() {
-        assert!(origin_is_allowed("http://localhost:3000"));
-        assert!(origin_is_allowed("http://127.0.0.1:3000"));
-        assert!(origin_is_allowed("http://[::1]:3000"));
-        assert!(origin_is_allowed("https://localhost"));
+    fn cors_reflects_only_the_servers_own_origin() {
+        // The page the daemon served itself (port included).
+        assert!(origin_is_allowed(
+            "http://127.0.0.1:8787",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(origin_is_allowed(
+            "http://localhost:8787",
+            Some("localhost:8787")
+        ));
+        assert!(origin_is_allowed("http://[::1]:8787", Some("[::1]:8787")));
+        assert!(origin_is_allowed("http://localhost", Some("localhost:80")));
+        // Another local app on another port is a different origin — and
+        // SameSite=Strict still sends the cookie there, so it must not be
+        // reflected either.
+        assert!(!origin_is_allowed(
+            "http://127.0.0.1:9999",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(!origin_is_allowed(
+            "http://localhost:9999",
+            Some("127.0.0.1:8787")
+        ));
+        assert!(!origin_is_allowed(
+            "https://localhost:8443",
+            Some("localhost")
+        ));
+        // Off-device hosts keep the old allowance: a same-origin page reached
+        // through a tunnel needs no CORS, and the relay keeps working.
+        assert!(origin_is_allowed(
+            "http://127.0.0.1:3000",
+            Some("abc.trycloudflare.com")
+        ));
+        assert!(!origin_is_allowed(
+            "https://evil.test",
+            Some("abc.trycloudflare.com")
+        ));
+        // No Host: not a browser request; classify by the origin alone.
+        assert!(origin_is_allowed("http://127.0.0.1:3000", None));
+        // Opaque / malformed origins are never reflected.
+        assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
+    }
+
+    #[tokio::test]
+    async fn same_origin_guard_refuses_a_foreign_origin() {
+        use tower::ServiceExt as _;
+
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        let app = Router::new()
+            .route("/write", axum::routing::get(ok).post(ok))
+            .layer(axum::middleware::from_fn(same_origin_guard));
+        let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri("/write")
+                .header(header::HOST, host);
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+
+        // Its own origin: allowed.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                Some("http://127.0.0.1:8787"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Another loopback port: the preflight would pass, so the effect has to
+        // be refused here.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                Some("http://127.0.0.1:9999"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // A GET that names a foreign Origin is refused too: some GETs have side
+        // effects of their own, and CORS only decides what may be read.
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                Some("http://127.0.0.1:9999"),
+                "127.0.0.1:8787",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // The GETs browsers send same-origin carry no `Origin` at all, and
+        // programmatic clients send none — those still pass.
+        let response = app
+            .clone()
+            .oneshot(request("GET", None, "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Non-browser clients send no Origin and are unaffected.
+        let response = app
+            .clone()
+            .oneshot(request("POST", None, "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
@@ -13667,10 +14372,19 @@ done
 
     #[test]
     fn cors_rejects_remote_and_opaque_origins() {
-        assert!(!origin_is_allowed("http://192.168.1.10:3000"));
-        assert!(!origin_is_allowed("http://localhost.evil.example"));
-        assert!(!origin_is_allowed("null"));
-        assert!(!origin_is_allowed("file://local/index.html"));
+        assert!(!origin_is_allowed(
+            "http://192.168.1.10:3000",
+            Some("192.168.1.10:3000")
+        ));
+        assert!(!origin_is_allowed(
+            "http://localhost.evil.example",
+            Some("localhost.evil.example")
+        ));
+        assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
+        assert!(!origin_is_allowed(
+            "file://local/index.html",
+            Some("127.0.0.1:8787")
+        ));
     }
 
     // ---- 蒲公英(Oray PGY)远程访问探测 ----

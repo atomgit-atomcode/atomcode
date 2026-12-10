@@ -1518,6 +1518,23 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CmdCatalogRememberUsage => "[--topic <主题>] [--source <来源>] [--pin] [--ttl-days N] <要记住的话>".into(),
         Msg::CmdCatalogForget => "把记住的某句话删掉".into(),
         Msg::CmdCatalogForgetUsage => "<关键词> | --id <ID>".into(),
+        Msg::RelayQrHint { url, detail } => {
+            format!("手机浏览器扫码访问（中继）：{url}\n{detail}").into()
+        }
+        Msg::RelayNotStarted { error } => {
+            format!("\n中继访问未启动：{error}。本机地址仍可使用。").into()
+        }
+        Msg::RelayInvalidAddress => "中继地址无效".into(),
+        Msg::RelayHttpsRequired => "中继须使用 HTTPS（本机测试可用 HTTP）".into(),
+        Msg::RelayStartCancelled => "中继启动已取消".into(),
+        Msg::RelayConnectTimeout => "中继连接超时，请检查网络或接入口令".into(),
+        Msg::RelayInitFailed => "无法初始化中继连接".into(),
+        Msg::RelayUnreachable => "无法连接中继服务".into(),
+        Msg::RelayWebuiNotEnabled => {
+            "中继尚未启用 WebUI，请先升级中继服务并配置 WebUI 静态资源".into()
+        }
+        Msg::RelayClientStartFailed => "中继客户端启动失败".into(),
+        Msg::RelayClientExited => "中继客户端已退出，请检查接入口令和客户端版本".into(),
         Msg::MigrationSkillActive => "已经生效：直接读取，无需迁移。".into(),
         Msg::MigrationSkillRejected { reason } => format!("技能加载器拒绝了它：{reason}").into(),
         Msg::MigrationSkillOverridden { name } => {
@@ -1908,6 +1925,105 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             .into()
         }
 
+        // ── `atomcode webui --install-service` 及其同类 ──
+        Msg::WebuiResidentNoRelay => {
+            "常驻服务只能本机访问，不提供手机扫码；需要扫码时另开一个前台的：atomcode webui --port 13458"
+                .into()
+        }
+        Msg::WebuiForegroundHint => {
+            "关闭此窗口 WebUI 就会停止；想让它常驻后台、开机登录后自动运行：atomcode webui --install-service"
+                .into()
+        }
+        Msg::WebuiLegacyItemUnreadable { name } => {
+            format!("早期版本的登录项（{name}）读不出它运行的程序，无法判断是否属于本配置").into()
+        }
+        Msg::WebuiLockBusy => {
+            "另一个 WebUI 常驻服务的安装或卸载正在进行，请等它结束后再试。".into()
+        }
+        Msg::WebuiResidentRunning { url } => format!("WebUI 常驻服务运行中：{url}").into(),
+        Msg::WebuiResidentOpened { url } => {
+            format!("已在浏览器打开常驻运行的 WebUI：{url}").into()
+        }
+        Msg::WebuiResidentRunningManually { url } => {
+            format!("WebUI 常驻服务运行中，请在浏览器打开：{url}").into()
+        }
+        Msg::WebuiCannotStopProcess { binary, pids } => {
+            format!("无法结束运行 {binary} 的进程（pid {pids}）").into()
+        }
+        Msg::WebuiCannotReplace { target } => format!("无法替换 {target}").into(),
+        Msg::WebuiRolledBack => "已撤销本次安装，恢复到安装前的状态。".into(),
+        Msg::WebuiRestoredPort { port } => {
+            format!("已恢复原来端口 {port} 上的常驻服务。").into()
+        }
+        Msg::WebuiRestoredNotStarted { port, log } => format!(
+            "已重新注册原来端口 {port} 上的常驻服务，但它没有启动。日志：{log}"
+        )
+        .into(),
+        Msg::WebuiRollbackFailed { error } => format!(
+            "撤销时出错（{error}），请运行 atomcode webui --uninstall-service 清理。"
+        )
+        .into(),
+        Msg::WebuiFixedPortRequired => "常驻服务需要固定端口，不能用 --port 0。".into(),
+        Msg::WebuiPortInUse { port } => format!(
+            "端口 {port} 已被占用（可能是正在前台运行的 atomcode webui，或 IDE 的 daemon）。请先关闭它，或用 --port 换一个端口。"
+        )
+        .into(),
+        Msg::WebuiReadLoginItemFailed => "读取现有的登录项失败，未做任何改动".into(),
+        Msg::WebuiReadLegacyItemFailed => "读取早期版本的登录项失败，未做任何改动".into(),
+        Msg::WebuiInstallFailed { note } => format!("WebUI 常驻服务安装失败。{note}").into(),
+        Msg::WebuiNotListening { port, log } => format!(
+            "WebUI 常驻服务没有在 127.0.0.1:{port} 上启动。日志：{log}"
+        )
+        .into(),
+        Msg::WebuiInstalled { opened } => format!(
+            "WebUI 已设为常驻服务（登录后自动运行，只能本机访问）。\n{opened}\n\
+             以后运行 `atomcode webui` 会直接打开它；卸载：atomcode webui --uninstall-service"
+        )
+        .into(),
+        Msg::WebuiStillRunning { dir, login_item } => {
+            format!("WebUI 常驻服务仍在运行，没有删除 {dir}；登录项{login_item}").into()
+        }
+        Msg::WebuiLoginItemUnregistered => "已注销".into(),
+        Msg::WebuiLoginItemNotUnregistered => "也未能注销".into(),
+        Msg::WebuiCannotRemoveDir { dir } => {
+            format!("常驻服务已注销，但无法删除 {dir}").into()
+        }
+        Msg::WebuiUnregisterFailed => {
+            "已停止并删除 WebUI 常驻服务，但注销登录项失败".into()
+        }
+        Msg::WebuiUninstalled => "已卸载 WebUI 常驻服务。".into(),
+        Msg::WebuiStateRegistered => "已注册".into(),
+        Msg::WebuiStateMissing => "未注册".into(),
+        Msg::WebuiStateUnknown { why } => format!("未知（{why}）").into(),
+        Msg::WebuiStatusRunning { version, url } => {
+            format!("运行中，版本 {version}，{url}").into()
+        }
+        Msg::WebuiVersionUnknown => "版本未知".into(),
+        Msg::WebuiStatusNotRunning => "未运行".into(),
+        Msg::WebuiStatusWithLegacyItem { registered } => format!(
+            "{registered}（另有早期版本的登录项，重新安装或卸载时一并处理）"
+        )
+        .into(),
+        Msg::WebuiStatusLegacyUnreadable { registered, error } => {
+            format!("{registered}（早期版本的登录项读取失败：{error}）").into()
+        }
+        Msg::WebuiStatus {
+            registered,
+            port,
+            running,
+            binary,
+            log,
+        } => format!(
+            "WebUI 常驻服务：{registered}\n端口 {port}：{running}\n程序：{binary}\n日志：{log}"
+        )
+        .into(),
+        Msg::WebuiServiceLoopbackOnly => {
+            "常驻服务只能绑定本机（127.0.0.1）；暴露到网络请用前台运行的 atomcode webui --host。"
+                .into()
+        }
+        Msg::UninstallAborted { error } => {
+            format!("atomcode uninstall: {error} 未做任何清理。").into()
+        },
         Msg::CloudEnabled => "已启用华为云沙箱集成。请重启会话，并通过 mcp_search 发现工具（server: huaweicloud）。\n凭据不要进入聊天：在启动器环境中配置 HW_ACCESS_KEY/HW_SECRET_KEY，或使用上游 Devkit 的本地授权初始化。云端操作保留原生 MCP 审批。".into(),
         Msg::CloudDisabled => "已为新会话停用华为云。请重启会话或在 /mcp 中停用运行中的服务器。未删除任何云端资源。".into(),
         Msg::CloudDoctorChecksOk => "Node >=22.19：正常\nnpm：正常\n凭据：未检查（请在本地配置，切勿进入聊天）".into(),

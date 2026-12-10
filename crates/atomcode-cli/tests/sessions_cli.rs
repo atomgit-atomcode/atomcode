@@ -1,11 +1,18 @@
 use std::path::Path;
 
 use atomcode_capabilities::session::{ForkInfo, SessionManager, SessionMeta, StorageOwner};
+use atomcode_capabilities::ProductDirs;
 use atomcode_kernel::{
     message::{Message, SessionSnapshot},
     session::SessionHeader,
 };
 use serde_json::{json, Value};
+
+/// The dirs the binary resolves from `ATOMCODE_HOME`: only the user tree matters
+/// to the sessions root, so the project dir name is irrelevant here.
+fn dirs(home: &Path) -> ProductDirs {
+    ProductDirs::new(home, ".sessions-cli-test")
+}
 
 fn list(home: &Path, cwd: &Path, args: &[&str]) -> Value {
     let output = assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"))
@@ -73,8 +80,9 @@ fn json_uses_native_ids_and_filters_before_limiting() {
     std::fs::create_dir(&workspace).unwrap();
     // Both working directories live in one storage bucket. The directory
     // filter must use the recorded workspace, independent of bucket layout.
-    let manager =
-        SessionManager::with_root(SessionManager::sessions_root(&home).join("0000000000000001"));
+    let manager = SessionManager::with_root(
+        SessionManager::sessions_root(&dirs(&home)).join("0000000000000001"),
+    );
     save_session(&manager, "original", &workspace, 100, None, true);
     save_session(&manager, "fork", &workspace, 200, Some("original"), true);
     save_session(&manager, "interrupted", &workspace, 300, None, true);
@@ -118,7 +126,7 @@ fn json_lists_legacy_history_without_importing_it() {
     let home = temp.path().join("product");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
-    let bucket = SessionManager::sessions_root(&home).join("0000000000000001");
+    let bucket = SessionManager::sessions_root(&dirs(&home)).join("0000000000000001");
     std::fs::create_dir_all(&bucket).unwrap();
     let source = bucket.join("old.json");
     let contents = serde_json::to_vec(&json!({
@@ -160,7 +168,7 @@ fn json_lists_legacy_history_without_importing_it() {
 fn json_lists_pre_event_sessions_with_metadata_and_a_transcript() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("product");
-    let bucket = SessionManager::sessions_root(&home).join("0000000000000001");
+    let bucket = SessionManager::sessions_root(&dirs(&home)).join("0000000000000001");
     let manager = SessionManager::with_root(bucket);
     let mut meta = SessionMeta::new("previous", temp.path().to_string_lossy(), 1_000);
     meta.owner = StorageOwner::Native;

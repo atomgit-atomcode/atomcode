@@ -379,19 +379,10 @@ impl Producer for Transcript {
                     out.emit(at, Arc::new(UserSaid(text.clone())));
                 }
                 let command = text.split_whitespace().next().unwrap_or("");
-                let english = crate::i18n::current_locale() == crate::i18n::Locale::En;
                 let acknowledgement = if command.eq_ignore_ascii_case("/init") {
-                    Some(if english {
-                        "Reading the repository to write its instruction file."
-                    } else {
-                        "正在读这个仓库,准备写它的说明文件。"
-                    })
+                    Some(t(Msg::TranscriptInitAcknowledgement))
                 } else if command.eq_ignore_ascii_case("/worklog") {
-                    Some(if english {
-                        "Put the recap of that day in the conversation."
-                    } else {
-                        "把那天的工作复盘放进对话了。"
-                    })
+                    Some(t(Msg::TranscriptWorklogAcknowledgement))
                 } else {
                     None
                 };
@@ -399,7 +390,7 @@ impl Producer for Transcript {
                     out.emit(
                         at,
                         Arc::new(CommandSaid {
-                            text: text.into(),
+                            text: text.into_owned(),
                             refused: false,
                         }),
                     );
@@ -415,12 +406,20 @@ impl Producer for Transcript {
                         at,
                         Arc::new(CommandSaid {
                             text: {
+                                // Upstream's notices (a skill that was reloaded
+                                // from an earlier turn) ride along with the
+                                // opening line. The line itself stays in the
+                                // word table: this branch's i18n gate counts
+                                // hard-coded CJK in the renderer, and upstream's
+                                // version spends three of them here.
+                                let base =
+                                    t(Msg::TranscriptSkillsStarted { names: &names }).into_owned();
                                 let notice =
                                     open.skill_notices.drain(..).collect::<Vec<_>>().join("\n");
                                 if notice.is_empty() {
-                                    format!("按 {names} 开始")
+                                    base
                                 } else {
-                                    format!("按 {names} 开始\n{notice}")
+                                    format!("{base}\n{notice}")
                                 }
                             },
                             refused: false,

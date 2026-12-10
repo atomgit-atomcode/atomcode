@@ -1,9 +1,10 @@
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use atomcode_capabilities::pathnorm;
 use atomcode_capabilities::session::{CatalogEntry, CatalogPresence, SessionManager};
+use atomcode_capabilities::ProductDirs;
 use clap::Subcommand;
 use serde::Serialize;
 
@@ -59,14 +60,14 @@ impl From<CatalogEntry> for SessionRow {
     }
 }
 
-pub(crate) fn handle(command: SessionsCli, user_dir: &Path) -> Result<()> {
+pub(crate) fn handle(command: SessionsCli, dirs: &ProductDirs) -> Result<()> {
     let SessionsCli::List { cwd, json, limit } = command;
     let cwd = cwd
         .map(std::path::absolute)
         .transpose()
         .context("Resolve the session working directory filter")?
         .map(|path| pathnorm::canonicalize(&path).unwrap_or(path));
-    let root = SessionManager::sessions_root(user_dir);
+    let root = SessionManager::sessions_root(dirs);
     let scan = SessionManager::scan_catalog(&root);
     if let Some(error) = scan.diagnostics.iter().find(|d| d.path == root) {
         bail!(

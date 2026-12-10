@@ -322,6 +322,11 @@ pub fn replace_embedded_live_view(
     hubs().attach_replacing(&expected.session_id, &next.session_id, hub);
     *embedded = Some(next.clone());
     crate::live_set_working_dir(next.working_dir.clone());
+    // The replaced runtime answers for a different conversation now, so the
+    // recorded results of the old one are not news for anyone: forget them and
+    // let the host re-accumulate from the next turn (the semantics
+    // [`crate::turn_outcome::reset`] documents — until now nothing called it).
+    crate::turn_outcome::reset();
     Ok(next)
 }
 
@@ -433,6 +438,13 @@ pub fn binding() -> Result<LiveBinding, HubError> {
     hub().binding()
 }
 
+/// Number of live turns currently executing or parked for an interaction.
+/// This is a read-only projection for host resource management; joining the
+/// live stream would create a runtime when none exists and is not equivalent.
+pub fn active_count() -> usize {
+    usize::from(hub().turn_in_progress())
+}
+
 /// The working directory of the session `session`, when it has one.
 ///
 /// A request that names a session is about **that** session, so it is served
@@ -530,6 +542,11 @@ pub fn pending_of_kind(
     kind: &str,
 ) -> Option<(atomcode_kernel::event::RequestId, serde_json::Value)> {
     hub().pending_of_kind(kind)
+}
+
+/// How many live-runtime requests of `kind` are blocked waiting for a person.
+pub fn pending_count_of_kind(kind: &str) -> usize {
+    hub().pending_count_of_kind(kind)
 }
 
 pub fn cancel() -> Result<(), HubError> {

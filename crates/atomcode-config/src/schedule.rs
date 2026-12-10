@@ -44,6 +44,16 @@ pub struct ScheduleTask {
     pub follow_up: Option<FollowUpTask>,
     #[serde(default = "default_mode")]
     pub permission_mode: String, // "plan" | "accept_edits" | "auto"
+    /// Whether `permission_mode: "auto"` is allowed to mean what it says here.
+    ///
+    /// A scheduled task runs with nobody watching, and `auto` answers approval
+    /// requests inside the runtime — no driver ever sees them, so there is
+    /// nothing left to refuse. Silently granting that to a task somebody typed
+    /// `"auto"` into is how a phone in a pocket runs shell commands overnight.
+    /// Without this flag `auto` degrades to `accept_edits` (edits yes, shell
+    /// still asks); setting it is the deliberate "I know, run anyway".
+    #[serde(default)]
+    pub allow_unattended_auto: bool,
     #[serde(default = "default_notify")]
     pub notify: String, // "off" | "important" | "all"
     #[serde(default = "default_true")]
@@ -101,7 +111,45 @@ fn save_in(root: &std::path::Path, task: &ScheduleTask) -> std::io::Result<()> {
     std::fs::create_dir_all(root)?;
     let bytes = serde_json::to_vec_pretty(task)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(path, bytes)
+    // A scheduled task outlives the process that wrote it, and `load` treats an
+    // unparsable file as "this task is not here". A power cut in the middle of a
+    // plain `write` would therefore delete the task in the only way the person
+    // can see: it disappears from the list. Stage and rename instead.
+    let staging = root.join(format!(".{}.json.tmp", task.id));
+    // `create_new`, not a plain write: the staging name is predictable, and a
+    // plain create follows a pre-planted symlink — the task bytes would land
+    // wherever that link points. A leftover from an interrupted write is ours
+    // to remove, so one retry is enough (the shape `git_credentials.rs` uses
+    // for the token file).
+    write_staging_new(&staging, &bytes)?;
+    match std::fs::rename(&staging, &path) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(error)
+        }
+    }
+}
+
+/// Write the staged bytes to a path that must not exist yet, retrying once
+/// past our own leftover from an interrupted write.
+fn write_staging_new(staging: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match options.open(staging) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(staging)?;
+            options.open(staging)?
+        }
+        Err(error) => return Err(error),
+    };
+    std::io::Write::write_all(&mut file, bytes)?;
+    // The rename is only as durable as the bytes behind it: a power cut between
+    // the write and the rename must not publish a truncated task file.
+    // `sync_all` is the File's own method — not a `Write` trait member.
+    file.sync_all()?;
+    Ok(())
 }
 
 fn load_in(root: &std::path::Path, id: &str) -> std::io::Result<ScheduleTask> {
@@ -138,6 +186,14 @@ fn remove_in(root: &std::path::Path, id: &str) -> std::io::Result<()> {
     }
 }
 
+/// Legacy direct file access.
+///
+/// **Test-only.** Production code goes through `atomcode_schedule::Store`,
+/// which validates every task (`timing::validate`) and takes the revision
+/// lock. These functions write the same files without either, so a
+/// non-test caller would bypass both the validation and the concurrency
+/// control — they are kept only because the store's own tests and the CLI's
+/// tests use them to set up fixtures.
 pub fn save(task: &ScheduleTask) -> std::io::Result<()> {
     save_in(&schedules_root(), task)
 }
@@ -149,6 +205,32 @@ pub fn list() -> Vec<ScheduleTask> {
 }
 pub fn remove(id: &str) -> std::io::Result<()> {
     remove_in(&schedules_root(), id)
+}
+
+/// Whether an unattended run of this task has to give up `auto`.
+///
+/// A scheduled run has nobody watching, and `auto` answers approval requests
+/// inside the runtime — no driver sees them, so there is nothing left to
+/// refuse. It therefore needs the task's explicit `allow_unattended_auto`.
+pub fn auto_was_downgraded(task: &ScheduleTask) -> bool {
+    task.permission_mode == "auto" && !task.allow_unattended_auto
+}
+
+/// The note a run leaves behind when it had to give up `auto`.
+///
+/// Shared so the two entries that run scheduled tasks — the daemon's in-process
+/// runner and the CLI's — say the same thing. A task that asked for `auto` and
+/// did not get it is otherwise indistinguishable from one that ran as asked,
+/// and the difference is exactly "shell commands will be refused".
+pub const AUTO_DOWNGRADED_NOTE: &str = "permission mode `auto` was downgraded to `accept_edits` \
+     for this unattended run (set allow_unattended_auto to keep `auto`)";
+
+/// Put [`AUTO_DOWNGRADED_NOTE`] in front of whatever the run already reported.
+pub fn with_auto_downgrade_note(existing: Option<String>) -> Option<String> {
+    Some(match existing {
+        Some(text) => format!("{AUTO_DOWNGRADED_NOTE}; {text}"),
+        None => AUTO_DOWNGRADED_NOTE.to_string(),
+    })
 }
 
 /// Next fire time (epoch secs) for simple frequencies. `Cron` returns None in
@@ -208,6 +290,7 @@ mod tests {
                 time: "09:00".into(),
             },
             permission_mode: "plan".into(),
+            allow_unattended_auto: false,
             notify: "important".into(),
             enabled: true,
             created_at: 0,
@@ -225,6 +308,24 @@ mod tests {
         assert_eq!(back.id, "t1");
         assert!(matches!(back.schedule, Schedule::Daily { .. }));
         assert_eq!(back.permission_mode, "plan");
+    }
+
+    #[test]
+    fn a_task_written_before_the_flag_existed_does_not_get_auto() {
+        // The field is new. A stored task that says `auto` but predates it must
+        // come back with the flag off — otherwise every task somebody already
+        // created would silently keep unattended `auto`.
+        let json = r#"{
+            "id": "old",
+            "title": "Old task",
+            "prompt": "do it",
+            "cwd": "/tmp",
+            "schedule": { "kind": "hourly" },
+            "permission_mode": "auto"
+        }"#;
+        let task: ScheduleTask = serde_json::from_str(json).unwrap();
+        assert_eq!(task.permission_mode, "auto");
+        assert!(!task.allow_unattended_auto, "must default to off");
     }
 
     #[test]
