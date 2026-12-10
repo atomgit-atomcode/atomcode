@@ -15,6 +15,7 @@
 //! 也允许没有(有些网关不需要)。
 
 use anyhow::{bail, Context, Result};
+use atomcode_i18n::product::{t, t_verbatim, Msg};
 use atomcode_kernel::agent::Agent;
 use atomcode_kernel::event::{AgentCommand, AgentEvent, StopReason};
 use atomcode_review::{
@@ -172,8 +173,10 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
         .collect();
     if on_stdin.len() > 1 {
         bail!(
-            "{} all read stdin; give all but one of them a file path",
-            on_stdin.join(" and ")
+            "{}",
+            t(Msg::ReviewStdinConflict {
+                names: &on_stdin.join(" and "),
+            })
         );
     }
     let repo = args
@@ -205,7 +208,7 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                 if args.json {
                     println!("{}", render_json(&[], "No changes to review.", None)?);
                 } else {
-                    println!("No changes to review.");
+                    println!("{}", t(Msg::ReviewNoChanges));
                 }
                 return Ok(());
             }
@@ -381,7 +384,13 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
 
     // Live trace on stderr (stdout stays clean for findings / --json). The run is one LLM
     // turn loop — without this the terminal looks frozen while the model thinks + calls tools.
-    eprintln!("Running {trace_label} with {model_label} …");
+    eprintln!(
+        "{}",
+        t(Msg::ReviewTrace {
+            label: &trace_label,
+            model: &model_label
+        })
+    );
     let run = run_review_streaming(agent, task).await;
 
     // Trace summary: tool-usage profile + token spend — exactly what you need to optimize.
@@ -392,15 +401,21 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
             .map(|(n, c)| format!("{n}×{c}"))
             .collect();
         eprintln!(
-            "— trace — {} tool call(s): {}",
-            run.tool_calls,
-            profile.join(", ")
+            "{}",
+            t(Msg::ReviewTraceSummary {
+                calls: run.tool_calls,
+                profile: &profile.join(", "),
+            })
         );
     }
     if let Some(u) = run.usage {
         eprintln!(
-            "— tokens — prompt {} / completion {} / cached {}",
-            u.prompt, u.completion, u.cached
+            "{}",
+            t(Msg::ReviewTokens {
+                prompt: u.prompt,
+                completion: u.completion,
+                cached: u.cached,
+            })
         );
     }
 
@@ -459,9 +474,11 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
                     .map(|(n, c)| format!("{n}×{c}"))
                     .collect();
                 eprintln!(
-                    "— coverage trace — {} tool call(s): {}",
-                    run2.tool_calls,
-                    profile.join(", ")
+                    "{}",
+                    t(Msg::ReviewCoverageTrace {
+                        calls: run2.tool_calls,
+                        profile: &profile.join(", "),
+                    })
                 );
             }
             if let Some(reason) = review_incomplete_reason("coverage pass", &run2) {
@@ -497,12 +514,19 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     } else if !incomplete_reasons.is_empty() {
         // Don't claim "clean" — at least one pass did not finish, so zero collected
         // findings is not evidence that the whole diff is clean.
-        println!("Review did not complete — no findings were collected.");
+        println!("{}", t(Msg::ReviewIncomplete));
     } else {
-        println!("No findings — the diff looks clean.");
+        println!("{}", t(Msg::ReviewClean));
     }
     if !args.json && !run.text.trim().is_empty() {
-        println!("\n— reviewer summary —\n{}", run.text.trim());
+        // run.text is model output: render through the verbatim path so its
+        // own `{…}` sequences (paths, brand tokens) survive untouched.
+        println!(
+            "{}",
+            t_verbatim(Msg::ReviewerSummary {
+                text: run.text.trim()
+            })
+        );
     }
 
     // Exit policy: a clean run exits 0. On error, exit non-zero ONLY when nothing was
@@ -514,11 +538,14 @@ pub async fn review(args: ReviewArgs) -> Result<()> {
     if !incomplete_reasons.is_empty() {
         let why = incomplete_reasons.join("; ");
         if findings.is_empty() {
-            bail!("review did not complete ({why}): no findings collected");
+            bail!("{}", t(Msg::ReviewDidNotComplete { why: &why }));
         }
         eprintln!(
-            "warning: review ended early ({why}); {} finding(s) collected before it stopped",
-            findings.len()
+            "{}",
+            t(Msg::ReviewEndedEarly {
+                why: &why,
+                findings: findings.len(),
+            })
         );
     }
     Ok(())

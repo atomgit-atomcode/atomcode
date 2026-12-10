@@ -131,6 +131,16 @@ async fn app_with_driver(
     resume: bool,
     driver: Option<Arc<CheckpointDriver>>,
 ) -> App {
+    app_with_patch(root, provider, resume, driver, "").await
+}
+
+async fn app_with_patch(
+    root: &std::path::Path,
+    provider: Arc<Provider>,
+    resume: bool,
+    driver: Option<Arc<CheckpointDriver>>,
+    extra_patch: &str,
+) -> App {
     let path = bundle::toml_string(&root.to_string_lossy());
     let mut patch = format!(
         r#"
@@ -149,6 +159,7 @@ config = {{ root = {path}, project_root = {path} }}
     if driver.is_some() {
         patch.push_str("\n[[insert]]\nname = \"checkpoint-fixture\"\n[[patch]]\nid = \"truncation-recovery\"\nconfig = { checkpoint = true }\n[[patch]]\nid = \"reasoning-effort\"\nconfig = { level = \"high\" }\n");
     }
+    patch.push_str(extra_patch);
     let mut catalog = plugins::catalog();
     catalog.register(Arc::new(ProviderRow(provider)));
     if let Some(driver) = driver {
@@ -580,7 +591,7 @@ async fn reasoning_only_stops_end_without_an_output_limit_checkpoint() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let provider = Arc::new(Provider {
-        streams: Mutex::new((0..2).map(|_| reasoning_stop()).collect()),
+        streams: Mutex::new((0..3).map(|_| reasoning_stop()).collect()),
         requests: Mutex::new(Vec::new()),
         options: Mutex::new(Vec::new()),
         refuse_output_above: None,
@@ -594,7 +605,7 @@ async fn reasoning_only_stops_end_without_an_output_limit_checkpoint() {
     let outcome = run_turn(&app, "start").await.unwrap();
     assert_eq!(outcome.stop, atomcode_harness::seams::StopReason::Stopped);
     assert!(outcome.error.is_none());
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    assert_eq!(provider.requests.lock().unwrap().len(), 3);
     assert!(driver.asked.lock().unwrap().is_empty());
     let events = app.context().only_session().unwrap().events();
     assert!(events.iter().any(|fact| matches!(&fact.event,
@@ -658,11 +669,10 @@ async fn a_suppressed_reasoning_reply_to_an_internal_note_keeps_its_usage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A gateway that closes a long request at its own time limit reports a plain
-/// stop with reasoning and nothing else. Replaying that request reasons the
-/// same way again; the model is asked to act on what it already worked out.
+/// The recovery requests add only continuation instructions. The following
+/// tool round still reuses that prefix, and the next turn reads the full log.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_reasoning_only_stop_is_nudged_to_act_instead_of_replayed() {
+async fn recovered_reasoning_only_stops_stay_out_of_later_requests_in_the_same_turn() {
     let root = std::env::temp_dir().join(format!(
         "atomcode-reasoning-stop-nudge-{}",
         std::process::id()
@@ -671,8 +681,21 @@ async fn a_reasoning_only_stop_is_nudged_to_act_instead_of_replayed() {
     let provider = Arc::new(Provider {
         streams: Mutex::new(VecDeque::from([
             reasoning_stop(),
+            reasoning_stop(),
+            vec![
+                StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
+                    id: "recovered-call".into(),
+                    name: "unavailable-fixture-tool".into(),
+                    arguments: "{}".into(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ],
             vec![
                 StreamEvent::TextDelta("acted".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![
+                StreamEvent::TextDelta("next turn".into()),
                 StreamEvent::Done { truncated: false },
             ],
         ])),
@@ -684,12 +707,41 @@ async fn a_reasoning_only_stop_is_nudged_to_act_instead_of_replayed() {
     let outcome = run_turn(&app, "start").await.unwrap();
     assert_eq!(outcome.text, "acted", "{outcome:?}");
     assert!(outcome.error.is_none(), "{outcome:?}");
+    assert_eq!(run_turn(&app, "next").await.unwrap().text, "next turn");
     let requests = provider.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[1].iter().any(|m| m
+    assert_eq!(requests.len(), 5);
+    let first_prompt = &requests[0];
+    assert_eq!(&requests[1][..first_prompt.len()], first_prompt);
+    assert_eq!(requests[1].len(), first_prompt.len() + 1);
+    assert!(requests[1]
+        .last()
+        .unwrap()
         .text
-        .contains("ended after reasoning, with no answer and no tool call")));
+        .contains("ended after reasoning"));
+    assert_eq!(&requests[2][..requests[1].len()], &requests[1]);
+    assert_eq!(requests[2].len(), requests[1].len() + 1);
+    assert!(requests[2]
+        .last()
+        .unwrap()
+        .text
+        .contains("one-sentence conclusion"));
+    assert_eq!(&requests[3][..requests[2].len()], &requests[2]);
+    assert_eq!(requests[3].len(), requests[2].len() + 2);
+    assert!(requests[3][requests[2].len()..]
+        .iter()
+        .any(|message| message.tool_call_id.as_deref() == Some("recovered-call")));
+    assert!(requests[4]
+        .iter()
+        .any(|message| message.reasoning.as_deref() == Some("long unfinished analysis")));
     drop(requests);
+    let events = app.context().only_session().unwrap().events();
+    assert_eq!(
+        events.iter().filter(|fact| matches!(&fact.event,
+            atomcode_harness::session::SessionEvent::AssistantMessage { text, reasoning, tool_calls, .. }
+                if text.is_empty() && reasoning == "long unfinished analysis" && tool_calls.is_empty()
+        )).count(),
+        2,
+    );
     app.stop();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -702,7 +754,7 @@ async fn repeated_reasoning_only_stops_end_the_turn_without_a_provider_error() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let provider = Arc::new(Provider {
-        streams: Mutex::new((0..2).map(|_| reasoning_stop()).collect()),
+        streams: Mutex::new((0..3).map(|_| reasoning_stop()).collect()),
         requests: Mutex::new(Vec::new()),
         options: Mutex::new(Vec::new()),
         refuse_output_above: None,
@@ -711,8 +763,8 @@ async fn repeated_reasoning_only_stops_end_the_turn_without_a_provider_error() {
     let outcome = run_turn(&app, "start").await.unwrap();
     assert_eq!(
         provider.requests.lock().unwrap().len(),
-        2,
-        "one nudge, never a blind replay of the same request"
+        3,
+        "two nudges before ending"
     );
     assert_eq!(
         outcome.stop,
@@ -725,6 +777,121 @@ async fn repeated_reasoning_only_stops_end_the_turn_without_a_provider_error() {
         atomcode_harness::session::SessionEvent::Notice { detail, .. } if detail.contains("只输出了思考"))));
     app.stop();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn reasoning_only_stop_recovery_is_configurable_up_to_three_retries() {
+    for (field, configured, expected_retries) in [
+        ("max_reasoning_continuations", 0, 0),
+        ("max_no_progress_continuations", 3, 3),
+        ("max_no_progress_continuations", 10, 3),
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "atomcode-reasoning-stop-config-{}-{configured}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let provider = Arc::new(Provider {
+            streams: Mutex::new((0..=expected_retries).map(|_| reasoning_stop()).collect()),
+            requests: Mutex::new(Vec::new()),
+            options: Mutex::new(Vec::new()),
+            refuse_output_above: None,
+        });
+        let patch = format!(
+            "\n[[patch]]\nid = \"truncation-recovery\"\nconfig = {{ {field} = {configured}, max_continuations = 12 }}\n"
+        );
+        let mut app = app_with_patch(&root, provider.clone(), false, None, &patch).await;
+        let outcome = run_turn(&app, "start").await.unwrap();
+        assert_eq!(outcome.stop, atomcode_harness::seams::StopReason::Stopped);
+        assert_eq!(
+            provider.requests.lock().unwrap().len(),
+            1 + expected_retries
+        );
+        app.stop();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn reasoning_stops_and_output_limit_cuts_spend_separate_retry_budgets() {
+    use atomcode_harness::session::{NoticeKind, SessionEvent};
+
+    for stop_first in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "atomcode-mixed-reasoning-recovery-{}-{stop_first}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut streams = [reasoning_cut(), reasoning_stop()];
+        let mut expected = [(1, 1), (1, 2)];
+        if stop_first {
+            streams.swap(0, 1);
+            expected.swap(0, 1);
+        }
+        let provider = Arc::new(Provider {
+            streams: Mutex::new(
+                streams
+                    .into_iter()
+                    .chain([vec![
+                        StreamEvent::TextDelta("finished".into()),
+                        StreamEvent::Done { truncated: false },
+                    ]])
+                    .collect(),
+            ),
+            requests: Mutex::new(Vec::new()),
+            options: Mutex::new(Vec::new()),
+            refuse_output_above: None,
+        });
+        let mut app = app(&root, provider, false).await;
+        assert_eq!(run_turn(&app, "start").await.unwrap().text, "finished");
+        let retries: Vec<_> = app
+            .context()
+            .only_session()
+            .unwrap()
+            .events()
+            .iter()
+            .filter_map(|fact| match &fact.event {
+                SessionEvent::Notice {
+                    notice: NoticeKind::OutputTruncated,
+                    retry: Some(retry),
+                    ..
+                } => Some((retry.attempt, retry.max_attempts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retries, expected);
+        app.stop();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn disabling_reasoning_stop_retries_keeps_output_limit_recovery() {
+    for truncated in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "atomcode-reasoning-stop-only-config-{}-{truncated}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let response = vec![
+            StreamEvent::Reasoning("long unfinished analysis".into()),
+            StreamEvent::Done { truncated },
+        ];
+        let requests = if truncated { 2 } else { 1 };
+        let provider = Arc::new(Provider {
+            streams: Mutex::new((0..requests).map(|_| response.clone()).collect()),
+            requests: Mutex::new(Vec::new()),
+            options: Mutex::new(Vec::new()),
+            refuse_output_above: None,
+        });
+        let patch = "\n[[patch]]\nid = \"truncation-recovery\"\nconfig = { max_reasoning_stop_continuations = 0 }\n";
+        let mut app = app_with_patch(&root, provider.clone(), false, None, patch).await;
+        let outcome = run_turn(&app, "start").await.unwrap();
+        assert_eq!(outcome.stop, atomcode_harness::seams::StopReason::Stopped);
+        assert_eq!(provider.requests.lock().unwrap().len(), requests);
+        app.stop();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

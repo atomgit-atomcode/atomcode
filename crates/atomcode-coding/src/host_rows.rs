@@ -4921,6 +4921,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                omitted_reasoning_rounds: Vec::new(),
                 empty_bad_requests: 0,
                 images: Default::default(),
             };
@@ -4969,6 +4970,7 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                omitted_reasoning_rounds: Vec::new(),
                 empty_bad_requests: 0,
                 images: Default::default(),
             };

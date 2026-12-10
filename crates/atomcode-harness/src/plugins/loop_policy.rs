@@ -1138,7 +1138,19 @@ pub(crate) fn reproject(req: &mut ModelRequest, session: &crate::session::Sessio
         .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
         .cloned()
         .collect();
-    messages.extend(session.derive_messages());
+    if req.omitted_reasoning_rounds.is_empty() {
+        messages.extend(session.derive_messages());
+    } else {
+        session.read_events(|events| {
+            let omitted = super::truncation::omitted_reasoning_sources(req, events);
+            messages.extend(
+                crate::session::derive_traced(events)
+                    .into_iter()
+                    .filter(|message| !omitted.contains(&message.source))
+                    .map(|message| message.message),
+            );
+        });
+    }
     req.messages = messages;
 }
 

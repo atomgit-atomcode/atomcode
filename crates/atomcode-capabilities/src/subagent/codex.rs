@@ -14,13 +14,16 @@
 //!
 //! Phase 1 / T1.3 of the external-agent subagent-driver spec.
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::proc::{drain_and_wait, ChildSpec, ManagedChild, WaitOutcome};
+use super::proc::{
+    output_too_large, try_drain_and_wait, ChildSpec, LineOverflow, ManagedChild, WaitOutcome,
+};
+use super::MAX_OUTPUT_BYTES;
 use super::{
     PermissionMode, SubagentBackend, SubagentCapabilities, SubagentError, SubagentEvent,
     SubagentKind, SubagentResult, SubagentRun, SubagentStopReason,
@@ -128,29 +131,41 @@ fn codex_argv(
     argv
 }
 
-/// A temp file path for `-o`; removed on drop. The file is created by codex, not
-/// us — we only own the (unique) path and clean it up.
+/// Codex opens the result by path. Own its private directory for the whole
+/// run so opening or replacing the file stays within that directory.
 struct TempOutput {
+    _dir: tempfile::TempDir,
     path: PathBuf,
 }
 
 impl TempOutput {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = std::env::temp_dir().join(format!("atomcode-codex-out-{pid}-{n}.txt"));
-        Self { path }
+    fn new() -> io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("atomcode-codex-out-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        let path = dir.path().join("result.txt");
+        std::fs::File::create_new(&path)?;
+        Ok(Self { _dir: dir, path })
     }
 
-    fn read(&self) -> String {
-        std::fs::read_to_string(&self.path).unwrap_or_default()
-    }
-}
-
-impl Drop for TempOutput {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    fn read(&self) -> io::Result<String> {
+        let file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take((MAX_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_OUTPUT_BYTES {
+            return Err(output_too_large());
+        }
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
 
@@ -265,7 +280,9 @@ impl SubagentBackend for CodexBackend {
         if req.cancel.is_cancelled() {
             return Ok(result(String::new(), SubagentStopReason::Cancelled));
         }
-        let out = TempOutput::new();
+        let out = TempOutput::new().map_err(|error| {
+            SubagentError::ProtocolError(format!("creating Codex result file: {error}"))
+        })?;
         let argv = codex_argv(self.permission, self.model.as_deref(), &req.cwd, &out.path);
         let mut spec = ChildSpec::new(&self.program, &req.cwd).args(argv);
         spec.stdin = super::proc::StdinMode::Piped;
@@ -280,30 +297,45 @@ impl SubagentBackend for CodexBackend {
         // Unparseable lines are skipped.
         let mut final_msg = String::new();
         let mut turn_failure = None;
-        let (outcome, stderr_tail) =
-            drain_and_wait(&mut child, self.timeout, &req.cancel, |line| {
+        // A command event can carry a large output payload. Skip oversized
+        // JSONL records and keep reading for the final message or failure.
+        let (outcome, stderr_tail) = try_drain_and_wait(
+            &mut child,
+            self.timeout,
+            &req.cancel,
+            LineOverflow::Skip,
+            |line| {
                 if let Some(activity) = codex_activity_from_json_line(&line) {
                     req.emit(SubagentEvent::Activity(activity));
                 }
                 if let Some(msg) = codex_final_message_from_json_line(&line) {
+                    if msg.len() > MAX_OUTPUT_BYTES {
+                        return Err(output_too_large());
+                    }
                     final_msg = msg;
                 }
                 if let Some(error) = codex_turn_failure(&line) {
                     turn_failure = Some(error);
                 }
-            })
-            .await
-            .map_err(|e| SubagentError::SpawnFailed(e.to_string()))?;
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| SubagentError::ProtocolError(e.to_string()))?;
 
         // `-o` file first (schema-stable); fall back to the streamed agent_message
         // so a missing/empty `-o` never yields a silently empty answer.
-        let output = |captured: &str| {
-            let o = out.read();
-            if o.trim().is_empty() {
-                captured.to_string()
+        let output = |captured: String| {
+            let answer = out.read()?;
+            Ok(if answer.trim().is_empty() {
+                captured
             } else {
-                o
-            }
+                answer
+            })
+        };
+        let partial_output = |captured| match out.read() {
+            Ok(answer) if !answer.trim().is_empty() => answer,
+            _ => captured,
         };
 
         match outcome {
@@ -314,15 +346,24 @@ impl SubagentBackend for CodexBackend {
                     .unwrap_or(SubagentError::AgentError(failure)))
             }
             WaitOutcome::Exited(status) if status.success() => {
-                Ok(result(output(&final_msg), SubagentStopReason::Completed))
+                let output = output(final_msg).map_err(|error: io::Error| {
+                    SubagentError::ProtocolError(format!("reading Codex result file: {error}"))
+                })?;
+                Ok(result(output, SubagentStopReason::Completed))
             }
             WaitOutcome::Exited(status) => Err(super::failure::permission_denied(&stderr_tail)
                 .unwrap_or(SubagentError::NonZeroExit {
                     code: status.code(),
                     stderr_tail,
                 })),
-            WaitOutcome::TimedOut => Ok(result(output(&final_msg), SubagentStopReason::Timeout)),
-            WaitOutcome::Cancelled => Ok(result(output(&final_msg), SubagentStopReason::Cancelled)),
+            WaitOutcome::TimedOut => Ok(result(
+                partial_output(final_msg),
+                SubagentStopReason::Timeout,
+            )),
+            WaitOutcome::Cancelled => Ok(result(
+                partial_output(final_msg),
+                SubagentStopReason::Cancelled,
+            )),
         }
     }
 }
@@ -480,6 +521,31 @@ mod tests {
         assert_eq!(codex_final_message_from_json_line("not json"), None);
     }
 
+    #[test]
+    fn result_file_is_precreated_bounded_and_cleaned_up() {
+        let out = TempOutput::new().unwrap();
+        let path = out.path.clone();
+        assert!(out.read().unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+        std::fs::write(&path, vec![b'x'; MAX_OUTPUT_BYTES]).unwrap();
+        assert_eq!(out.read().unwrap().len(), MAX_OUTPUT_BYTES);
+        std::fs::write(&path, vec![b'x'; MAX_OUTPUT_BYTES + 1]).unwrap();
+        assert!(out.read().unwrap_err().to_string().contains("size limit"));
+        drop(out);
+        assert!(!path.parent().unwrap().exists());
+    }
+
     // Stub `codex`: emits `--json` JSONL events + writes the `-o` final message,
     // exits 0 — no real Codex, no network. Verifies spawn → JSONL parse → capture.
     #[cfg(unix)]
@@ -536,16 +602,26 @@ exit 0
     }
 
     // Stub that emits an agent_message via JSONL but writes NO `-o` file → the
-    // streamed message is the fallback answer (no silent-empty result).
+    // streamed message is the fallback answer even after oversized JSONL and
+    // non-UTF-8 diagnostics.
     #[cfg(unix)]
     #[tokio::test]
-    async fn run_falls_back_to_stream_when_output_file_is_empty() {
+    async fn run_falls_back_to_stream_after_oversized_record() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("codex-noout.sh");
         std::fs::write(
             &stub,
-            "#!/bin/sh\nprintf '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"FALLBACK ANSWER\"}}\\n'\nexit 0\n",
+            r#"#!/bin/sh
+printf '\326\320\316\304: diagnostic\n' >&2
+head -c 1048577 /dev/zero | tr '\000' 'p' >&2
+printf '\rprogress finished\n' >&2
+printf '%s' '{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"'
+head -c 1048577 /dev/zero | tr '\000' 'x'
+printf '%s\n' '"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"FALLBACK ANSWER"}}'
+exit 0
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();

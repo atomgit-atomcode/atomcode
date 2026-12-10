@@ -1013,6 +1013,7 @@ impl PluginAgentLoop {
                     turn,
                     round: step,
                     answering_a_nudge,
+                    omitted_reasoning_rounds: Vec::new(),
                     empty_bad_requests: 0,
                     images: Default::default(),
                 },

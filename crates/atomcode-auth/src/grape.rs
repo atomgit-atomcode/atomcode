@@ -217,15 +217,17 @@ impl Pending {
             )
             .send()
             .context("Grape authorization polling failed; the previous connection is unchanged")?;
-        if response.status().as_u16() == 429 {
+        let status = response.status();
+        if status.as_u16() == 429 {
             return Ok(Poll::SlowDown);
         }
-        if !response.status().is_success() {
+        if !status.is_success() {
             #[derive(Deserialize)]
             struct Failure {
                 error: String,
             }
-            let failure: Failure = read(response)?;
+            let failure: Failure = read(response)
+                .with_context(|| format!("Grape authorization failed (HTTP {status})"))?;
             return match failure.error.as_str() {
                 "authorization_pending" => Ok(Poll::Pending),
                 "slow_down" => Ok(Poll::SlowDown),
@@ -233,7 +235,7 @@ impl Pending {
                 "expired_token" => {
                     anyhow::bail!("Grape authorization expired or was already consumed")
                 }
-                _ => anyhow::bail!("Grape authorization failed"),
+                _ => anyhow::bail!("Grape authorization failed (HTTP {status})"),
             };
         }
         #[derive(Deserialize)]
@@ -407,7 +409,10 @@ mod protocol_tests {
                     serde_json::from_slice(&body).unwrap()
                 };
                 let (status, json) = respond(index, &path, request, &url);
-                let body = json.to_string();
+                let body = match json {
+                    serde_json::Value::String(raw) => raw,
+                    json => json.to_string(),
+                };
                 write!(stream,"HTTP/1.1 {status} Result\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
         });
@@ -517,6 +522,19 @@ mod protocol_tests {
         );
         thread.join().unwrap();
     }
+    #[test]
+    fn non_json_gateway_failure_keeps_the_http_status_without_the_body() {
+        let (url, thread) = server(2, |i, _, _, base| match i {
+            0 => (200, grant(base)),
+            _ => (502, serde_json::json!("<html>proxy detail</html>")),
+        });
+        let pending = start(&url).unwrap();
+        let message = format!("{:#}", pending.poll().err().expect("gateway failure"));
+        assert!(message.contains("HTTP 502"));
+        assert!(!message.contains("proxy detail"));
+        thread.join().unwrap();
+    }
+
     #[test]
     fn simultaneous_connection_operations_do_not_race() {
         let dir = tempfile::tempdir().unwrap();

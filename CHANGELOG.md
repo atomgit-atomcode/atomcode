@@ -22,6 +22,52 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
+## v5.3.0 (2026-12-11)
+
+### 概览
+
+这一版的主题是长会话稳定性、插件生态与多开体验。DSH 插件正式接入 CodingRuntime 与 WebUI，可信插件的工具、视图、命令和工作台面板可以直接运行；后台任务有了自己的门面：`/work` 查看与丢弃任务、状态栏右侧提示运行状态、daemon 的 live 视图按会话分片，多个会话可以同时活着。终端与网页端同步跟进：TUI 回复里显示 web sources、点击吸顶提问栏定位原始消息、点击推理状态切换实时推理；WebUI 支持实时会话的 goal 命令、常驻服务与 `[webui] port / host` 持久化。性能侧做了成体系的一轮：会话元数据按文件身份缓存、读会话事实改为借用、大文件显式窗口改为流式读取、多开时按实例分核。推理与压缩路径修掉一批顺序与遗漏问题，模型 token 估算溢出、推理占位符拆分、压缩压力误判等缺陷均已修复。
+
+### 更新内容
+
+- **DSH 插件接入运行时**：独立 DSH 工具经 CodingRuntime 运行，可信插件桥接到原生驱动，WebUI 承载插件的视图、命令与工作台面板，安装与配置有引导。
+- **后台任务管理**：新增 `/work` 查看与丢弃后台任务，状态栏右侧提示后台任务运行状态；daemon 的 live 视图按会话分片，多个会话可以同时活着。
+- **Jujutsu 识别**：会话上下文与状态栏识别 jj（Jujutsu）仓库，减少重复探测，模型不再把 jj 仓库当成非 git 仓库。
+- **会话与性能**：会话元数据按 (path, mtime, len) 缓存，清理元数据缓存时借用路径；读会话事实改为借用，不再每次深拷贝整个对话；大文件显式窗口改为流式读取，新增 `read_at` 有界窗口读取；多开时按实例分核，worker 数按实例数共享。
+- **TUI 交互**：回复里显示 web sources；点击吸顶提问栏定位原始消息；点击推理状态切换实时推理；页脚在 Git 分支旁显示项目名。
+- **WebUI 增强**：实时会话支持 goal 命令；`[webui] port / host` 可持久化到配置；WebUI 可设为常驻服务，`npx webui` 遇到常驻服务直接打开；EditFile 行显示本次改动的行数 (+N -M)；补上 CSP 与安全响应头。
+- **CLI 与 ACP**：`status` 与已保存会话列表支持 JSON 输出；headless 提示可附加本地图片；ACP 支持编辑器内嵌的文件上下文（embeddedContext）；daemon `/chat` 新增 `isolated_workspace` 参数。
+- **新增 `atomcode skill check`**：启动前校验 skill 并报告文件与行号诊断。
+- **推理与压缩修复**：推理-only 模型停止可恢复、推理占位符拆分与重复处理、推理与工具批次顺序保持、压缩压力与中断处理修正、请求 token 估算溢出防护；压缩摘要中的用户要求带适用范围。
+- **Git 与门禁审查**：门禁审查改为只预览暂存差异条目、按暂存 diff 限定提交审查、审查过的提交支持 tail/head 裁剪输出；取消卡住的 Git 工作区检查点。
+- **子代理与外部代理**：识别 Claude Code 额度变体并退避；外部代理输出限制与读取错误保留；只读委派单轮并行执行；stderr 诊断整理与超长事件记录。
+- **平台与构建**：支持编译 aarch64-linux-android（Termux），安装、升级与发布清单识别 android-arm64；机器本地状态迁入 `local/` 并前置通配 gitignore 哨兵；剩余硬编码英文用户提示接入中英双语表。
+- **官网与文档**：整站对齐新主视觉，首屏换为设计交付包的 3D 机械控制台并适配深色/浅色；新增 WebUI 的 npx 启动入口；§05 改为「出错时间线」直观对比两种验证节奏。
+
+### Issues
+
+本节收录 [v5.3.0 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/53)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
+
+- [#1800 [共创大赛][Bug] atomcode提示一直无法连接到服务器](https://atomgit.com/atomgit_atomcode/atomcode/issues/1800)
+- [#1814 提案：status 与会话列表的 JSON 接口（面向桌面客户端 / IDE 集成场景）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1814)
+- [#1848 perf(read_file): 大文件显式窗口改为流式读取](https://atomgit.com/atomgit_atomcode/atomcode/issues/1848)
+- [#1851 [Bug] WebUI 回合中断后该会话被判「没有消息」，此后无法再切回（RuntimeRejected: That session has no messages yet）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1851)
+- [#1852 atomcode v5.2.10版本在正常使用中突然无法输入任何字符到输入框里。只能重启程序才可以。](https://atomgit.com/atomgit_atomcode/atomcode/issues/1852)
+- [#1853 [Feature] 增加 atomcode skill check：启动前校验 skill 并报告文件与行号](https://atomgit.com/atomgit_atomcode/atomcode/issues/1853)
+- [#1854 [Feature] config.toml 支持 [webui] port / host 持久化，免去每次命令行传参](https://atomgit.com/atomgit_atomcode/atomcode/issues/1854)
+- [#1855 门禁审查应改为只预览「暂存差异条目」（git diff --cached --name-status，本例只有 1 行）而不是全量 index；或把上限随 index 大小自适应。](https://atomgit.com/atomgit_atomcode/atomcode/issues/1855)
+- [#1857 [Security] WebUI 缺少 CSP 和安全响应头](https://atomgit.com/atomgit_atomcode/atomcode/issues/1857)
+- [#1858 web_fetch：HTML 转文本与实体解码存在多趟全量扫描](https://atomgit.com/atomgit_atomcode/atomcode/issues/1858)
+- [#1860 关于新模型 Qwen4-35B-A3B识别图片的bug。](https://atomgit.com/atomgit_atomcode/atomcode/issues/1860)
+- [#1862 [性能] 会话列表按 (path, mtime, len) 缓存 meta](https://atomgit.com/atomgit_atomcode/atomcode/issues/1862)
+- [#1863 Code Review: AtomCode Harness](https://atomgit.com/atomgit_atomcode/atomcode/issues/1863)
+- [#1864 Code Review: atomcode-kernel (provided modules)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1864)
+- [#1865 Code Review: `atomcode_kernel::agent` (mod.rs / catalog.rs / description.rs / engine.rs)](https://atomgit.com/atomgit_atomcode/atomcode/issues/1865)
+- [#1867 [Bug] resume 子命令不支持帮助文档宣称的 -p 无头参数（v5.2.10）](https://atomgit.com/atomgit_atomcode/atomcode/issues/1867)
+- [#1868 AtomCode 无法识别 jj（Jujutsu）版本控制，导致模型对仓库状态认知混乱](https://atomgit.com/atomgit_atomcode/atomcode/issues/1868)
+- [#1875 Code Review: External-Agent Subagent Drivers](https://atomgit.com/atomgit_atomcode/atomcode/issues/1875)
+- [#1877 Code Review: `atomcode` CodingPlan Module](https://atomgit.com/atomgit_atomcode/atomcode/issues/1877)
+
 ## v5.2.10 (2026-11-30)
 
 ### 概览

@@ -529,7 +529,7 @@ pub(crate) fn is_terminal_rate_limit(e: &crate::stream::ProviderError) -> bool {
 /// case. `ctx_window == 0` (window unknown) can never claim an over-size cause.
 fn empty_exhaustion_message(
     saw_malformed: bool,
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     max_retries: u32,
     already_advised: bool,
@@ -539,9 +539,8 @@ fn empty_exhaustion_message(
             "模型连续 {max_retries} 次返回无法解析的响应（上游偶发）。可直接重试，或稍后再试。"
         );
     }
-    // u64 to avoid overflow on the *10 / *9 scaling for very large windows.
-    let near_or_over_window =
-        ctx_window > 0 && (est_prompt_tokens as u64) * 10 >= (ctx_window as u64) * 9;
+    let near_window_threshold = (u64::from(ctx_window) * 9).div_ceil(10);
+    let near_or_over_window = ctx_window > 0 && est_prompt_tokens >= near_window_threshold;
     if near_or_over_window && already_advised {
         // The pre-send over-window advisory already explained the size cause and
         // the remedy this turn — don't repeat the full size-blame. Keep a SHORT
@@ -609,11 +608,11 @@ pub fn measured_input_limit(window: u32, max_tokens: Option<u32>, unmeasured: u6
 /// warns BEFORE the real request crosses the model's usable limit. The user-facing
 /// text still references the full `ctx_window` — the reserve is internal.
 fn over_window_advisory(
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     trigger_limit: u32,
 ) -> Option<String> {
-    if ctx_window == 0 || (est_prompt_tokens as u64) < (trigger_limit as u64) {
+    if ctx_window == 0 || est_prompt_tokens < u64::from(trigger_limit) {
         return None;
     }
     Some(format!(
@@ -621,6 +620,13 @@ fn over_window_advisory(
         est_prompt_tokens / 1000,
         ctx_window / 1000,
     ))
+}
+
+fn total_estimate_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|message| u64::from(message.estimate_tokens()))
+        .sum()
 }
 
 /// Auto-compaction pressure verdict: `used_tokens / ctx_window >= threshold`.
@@ -2452,9 +2458,6 @@ impl RunningAgent {
                 let (recorded_window, _, _) = convo.last_pressure();
                 let window = effective_compact_window(live, recorded_window);
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
-                let est = |msgs: &[Message]| -> u64 {
-                    msgs.iter().map(|m| m.estimate_tokens() as u64).sum()
-                };
                 // Only worth compacting if a COMPLETED exchange exists to drain. On the
                 // very first request an over-window prompt is a single oversized input that
                 // compaction can't shrink (it IS the active turn) — skip to the advisory.
@@ -2465,7 +2468,7 @@ impl RunningAgent {
                 let mut attempts: u8 = 0;
                 while has_drainable
                     && window > 0
-                    && est(&messages) >= limit as u64
+                    && total_estimate_tokens(&messages) >= u64::from(limit)
                     && attempts < MAX_OVERFLOW_ATTEMPTS
                 {
                     self.run_compaction(convo, CompactTrigger::Overflow { attempt: attempts })
@@ -2493,7 +2496,7 @@ impl RunningAgent {
             // request under the window (single input too large), so the user gets the
             // actionable advice instead of a silent doomed request.
             if !over_window_warned {
-                let est: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est = total_estimate_tokens(&messages);
                 let window = self.provider.context_window();
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
                 if let Some(advisory) = over_window_advisory(est, window, limit) {
@@ -3485,7 +3488,7 @@ impl RunningAgent {
                 // compare to the model window. An empty 200 at/over the window is
                 // very likely a too-large request, so don't assert it's
                 // context-independent — point at /compact instead.
-                let est_prompt: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est_prompt = total_estimate_tokens(&messages);
                 let msg = empty_exhaustion_message(
                     saw_malformed,
                     est_prompt,
@@ -3521,13 +3524,13 @@ impl RunningAgent {
             // task-boundary auto-compaction trigger NEVER fires and context grows unbounded
             // until a hard overflow or a manual /compact. (`tokens` below keeps the raw
             // provider report as-is; only the DERIVED pressure is estimated.)
-            let used_tokens = if usage.prompt > 0 {
-                usage.prompt
+            let estimated_or_reported_tokens = if usage.prompt > 0 {
+                u64::from(usage.prompt)
             } else {
-                messages.iter().map(|m| m.estimate_tokens()).sum()
+                total_estimate_tokens(&messages)
             };
             let utilization = if ctx_window > 0 {
-                used_tokens as f32 / ctx_window as f32
+                estimated_or_reported_tokens as f32 / ctx_window as f32
             } else {
                 0.0
             };
@@ -3553,7 +3556,7 @@ impl RunningAgent {
                 elapsed_ms: self.clock.now_millis().saturating_sub(start),
                 reasoning_elapsed_ms,
                 ctx_window,
-                used_tokens,
+                used_tokens: u32::try_from(estimated_or_reported_tokens).unwrap_or(u32::MAX),
                 utilization,
                 round,
                 turn_id,
@@ -5203,6 +5206,15 @@ mod over_window_advisory_tests {
             over_window_advisory(339_000, 200_000, 200_000).is_some(),
             "over window must warn"
         );
+    }
+
+    #[test]
+    fn estimate_above_u32_range_still_warns() {
+        let estimate = u64::from(u32::MAX) + 1_001;
+        let advisory = over_window_advisory(estimate, 200_000, 180_000).unwrap();
+        let exhausted = super::empty_exhaustion_message(false, estimate, 200_000, 5, false);
+        assert!(advisory.contains("4294968K tokens"));
+        assert!(exhausted.contains("4294968K tokens"));
     }
 
     #[test]

@@ -194,6 +194,10 @@ pub enum Msg<'a> {
     CpModelsFailed {
         error: &'a str,
     },
+    CpPlanStatusAuthExpired,
+    CpPlanStatusUnavailable,
+    CpPlanNotActive,
+    CpPlanUnknownTier,
     CpStatusHeader,
     CpPlanPending {
         plan: &'a str,
@@ -2702,4 +2706,292 @@ pub enum Msg<'a> {
     UninstallAborted {
         error: &'a str,
     },
+    // ── CLI subcommands: cloud / git-auth / telemetry / review / grape ──
+    CloudEnabled,
+    CloudDisabled,
+    CloudDoctorChecksOk,
+    CloudDoctorBundledOk,
+    CloudNpmMissing,
+    CloudNodeMissing,
+    CloudNpmUnavailable,
+    CloudNodeTooOld,
+    CloudDepsIncomplete,
+    CloudNpmRunFailed,
+    CloudDepsInstallFailed,
+    CloudNotEnabled,
+    /// The dependencies fragment of the `cloud status` output, already localized.
+    CloudDependencies {
+        dependencies: &'a str,
+    },
+    CloudStatus {
+        state: &'a str,
+        approval: &'a str,
+        bundled: &'a str,
+    },
+    CloudStateNotEnabled,
+    CloudStateDisabled,
+    CloudStateEnabled,
+    CloudDepsReady,
+    CloudDepsNotReady,
+    CloudApprovalGranted,
+    CloudApprovalNone,
+
+    GitAuthRemembered,
+    GitAuthLoaded {
+        count: usize,
+    },
+    GitAuthForgotten,
+    GitAuthPassphrasePrompt,
+    /// Shown when `git-auth remember` is driven through a pipe instead of a
+    /// real terminal — the passphrase is never accepted that way.
+    GitAuthRememberTerminalOnly,
+    GitAuthSshAgent {
+        agent: &'a str,
+    },
+    GitAuthRegistered {
+        registered: usize,
+        pending_cleanup: usize,
+    },
+    GitAuthSockInherited {
+        inherited: &'a str,
+    },
+    GitAuthCredHelper {
+        helper: &'a str,
+    },
+    GitAuthLocalOnly,
+    GitAuthHelperCaveat,
+    GitAuthUnattendedSsh,
+    GitAuthHttpsAdvice,
+
+    TelemetryTracked {
+        events: u64,
+    },
+    TelemetryDropped {
+        mpsc: u64,
+        disk: u64,
+    },
+    TelemetryStatusEnabled,
+    TelemetryStatusDisabled {
+        reason: &'a str,
+    },
+    TelemetryStatusConfig {
+        enabled: &'a str,
+        path: &'a str,
+    },
+    TelemetryStatusQueue {
+        events: u64,
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusPartial {
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusQueueEmpty,
+    TelemetryStatusEndpoint {
+        endpoint: &'a str,
+    },
+    TelemetryStatusSchema {
+        version: u32,
+    },
+    TelemetryStatusSent {
+        segments: u64,
+        kb: &'a str,
+        last: &'a str,
+    },
+    TelemetryEnabled,
+    TelemetryDisabled,
+    TelemetryQueueEmpty,
+    TelemetryQueueAlreadyEmpty,
+    TelemetryClearedSkipped {
+        removed: usize,
+        skipped: usize,
+    },
+    TelemetryCleared {
+        removed: usize,
+    },
+    TelemetryNoLegacy,
+    TelemetryRecovered {
+        recovered: usize,
+    },
+
+    ReviewNoChanges,
+    ReviewTrace {
+        label: &'a str,
+        model: &'a str,
+    },
+    ReviewTraceSummary {
+        calls: usize,
+        profile: &'a str,
+    },
+    ReviewIncomplete,
+    ReviewClean,
+    ReviewerSummary {
+        text: &'a str,
+    },
+
+    GrapeDisconnected,
+
+    // ── atomcode uninstall (interactive flow) ──
+    UninstallFound {
+        count: usize,
+    },
+    UninstallKillPrompt,
+    UninstallKillFailed {
+        pid: u32,
+        error: &'a str,
+    },
+    UninstallKillFailedContinuing {
+        pid: u32,
+        error: &'a str,
+    },
+    UninstallDryRun,
+    UninstallGroupBinaryLabel,
+    UninstallGroupCredentialsLabel,
+    UninstallGroupStateLabel,
+    UninstallGroupBinaryQ,
+    UninstallGroupCredentialsQ,
+    UninstallGroupStateQ,
+    UninstallWillRemove,
+    UninstallKeep,
+    UninstallGroupDeclined,
+    UninstallBanner,
+    UninstallNoTty,
+    UninstallBinaryRequired,
+    UninstallAbortedProcesses,
+    UninstallLockFailed {
+        error: &'a str,
+    },
+    ReviewTokens {
+        prompt: u32,
+        completion: u32,
+        cached: u32,
+    },
+    TelemetryLastNever,
+    TelemetryLastSeconds {
+        secs: u64,
+    },
+    TelemetryLastMinutes {
+        mins: u64,
+    },
+    TelemetryLastHours {
+        hours: u64,
+    },
+    CloudNonRegularFile {
+        path: &'a str,
+    },
+    CloudReadFailed {
+        path: &'a str,
+    },
+    CloudMcpInvalidJson,
+    CloudMcpServerExists,
+    CloudMissingParentDir,
+    CloudPathNotUtf8,
+    CloudMcpChangedDuringPreinstall,
+    CloudDepsNotInstalled,
+    CloudCacheNotDirectory,
+    UninstallProceed {
+        suffix: &'a str,
+    },
+    UninstallSummaryHeader,
+    UninstallContinuePrompt,
+    UninstallSummaryLine {
+        action: &'a str,
+        count: usize,
+        label: &'a str,
+    },
+    UninstallActionRemove,
+    UninstallActionKeep,
+    UninstallLabelBinary,
+    UninstallLabelCredentials,
+    UninstallLabelState,
+    UninstallRemoved,
+    UninstallKeptPurge,
+    UninstallFailed,
+    UninstallBackups,
+
+    // ── plugin hook trust (CLI) ──
+    UntrustedHooksHeader,
+    UntrustedHooksInvalid {
+        plugin: &'a str,
+        hash: &'a str,
+    },
+    UntrustedHooksLine {
+        plugin: &'a str,
+        count: usize,
+        events: &'a str,
+    },
+    UntrustedHooksUntrusted {
+        name: &'a str,
+    },
+    UninstallPurgeConflict,
+    ForkSessionIdentityMissing,
+    PluginHooksTrusted {
+        hooks: usize,
+        name: &'a str,
+        events: &'a str,
+    },
+    PluginDshTrustRevoked {
+        package: &'a str,
+    },
+    CloudCacheModified,
+    CloudSkillExists,
+    CloudMcpChangedDuringInstall,
+    CloudSkillChanged,
+    UninstallWebuiServiceFailed {
+        error: &'a str,
+    },
+    ReviewCoverageTrace {
+        calls: usize,
+        profile: &'a str,
+    },
+    CloudCacheDepsMissing,
+    PluginDshModelRevoked {
+        package: &'a str,
+    },
+    PluginDshModelAllowed {
+        package: &'a str,
+    },
+    TelemetryStatusDefaultTrue,
+    DaemonSessionNotFound {
+        id: &'a str,
+    },
+    DaemonListening {
+        addr: &'a str,
+    },
+    DaemonApiEndpoints,
+    TelemetryTomlInvalid {
+        path: &'a str,
+        error: &'a str,
+    },
+    ReviewStdinConflict {
+        names: &'a str,
+    },
+    PluginDshTrusted {
+        package: &'a str,
+        digest: &'a str,
+    },
+    ReviewDidNotComplete {
+        why: &'a str,
+    },
+    ReviewEndedEarly {
+        why: &'a str,
+        findings: usize,
+    },
+
+    // ── daemon startup / fork ──
+    IdleTimeoutMinutes {
+        minutes: usize,
+    },
+    IdleTimeoutDisabled,
+    ForkProjectionWarning,
+    ForkUsage,
+    ForkSessionIdRequired,
+    ForkBusy,
+    ForkStaleBinding,
+    ForkRejected {
+        reason: &'a str,
+    },
+    ForkUnavailable,
+    ForkSessionNotFound,
 }

@@ -21,6 +21,7 @@ atomcode-schedule = { path = "../atomcode-schedule", features = ["model-tools"] 
 atomcode-codingplan = { path = "../atomcode-codingplan" }
 # Config system used directly by the daemon.
 atomcode-config = { path = "../atomcode-config" }
+atomcode-i18n = { path = "../atomcode-i18n" }
 atomcode-auth = { path = "../atomcode-auth" }
 # `tools` is required directly by the `/fs/search` handler (the `file_index`
 # module is gated on it). It also arrives transitively via `atomgit`, but declare
