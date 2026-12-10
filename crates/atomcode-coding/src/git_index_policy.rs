@@ -10,6 +10,16 @@ use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
 use atomcode_plexus::{BeforeWaterfall, Context, Plugin};
 use serde_json::Value;
 
+/// Echo the refused invocation back with the reason. A model whose chained
+/// `git add … && git commit …` is refused otherwise re-issues a near-identical
+/// chain; seeing exactly which invocation was refused, next to the instruction
+/// to split it, converges the retry in one step.
+fn refusal_with_invocation(reason: &str, command: &str) -> String {
+    format!(
+        "{reason} The refused invocation was `{command}` — run each git command as its own bash call, nothing chained before or after."
+    )
+}
+
 struct ReviewTool {
     inner: Arc<dyn Tool>,
     name: String,
@@ -76,7 +86,7 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let plan = match git_index::classify_in(command, dialect) {
             Ok(None) => return None,
             Ok(Some(plan)) => plan,
-            Err(reason) => return refuse(&reason),
+            Err(reason) => return refuse(&refusal_with_invocation(&reason, command)),
         };
         let Some(mut shell) = world else {
             return refuse("Git index inspection is unavailable; no command was executed.");
@@ -90,7 +100,7 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let review = match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
             Ok(None) => return None,
             Ok(Some(review)) => review,
-            Err(reason) => return refuse(&reason),
+            Err(reason) => return refuse(&refusal_with_invocation(&reason, command)),
         };
         let (Some(policy), Some(tools)) = (
             self.ctx.service::<ApprovalSvc>(),
@@ -413,5 +423,21 @@ mod tests {
         )
         .await;
         assert_eq!(result.content, "executed");
+    }
+    #[tokio::test]
+    async fn a_refusal_echoes_the_refused_invocation() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("user.txt"), "original").unwrap();
+        // `--patch` cannot be reviewed, so the gate refuses before any shell runs.
+        let command = "git add --patch user.txt";
+        let result = run(root.path(), command, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains(command),
+            "refusal must echo the invocation so the retry converges: {}",
+            result.content
+        );
+        assert!(result.content.contains("nothing chained before or after"));
     }
 }
