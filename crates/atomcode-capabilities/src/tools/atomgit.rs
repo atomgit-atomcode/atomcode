@@ -3,8 +3,8 @@
 //! arg-aware: read actions are `Safe`, writes are `Risky`. The client (and its token
 //! provider) is injected at construction — see [`register_atomgit_tools`].
 
-use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -16,6 +16,10 @@ use super::{err, ok};
 use crate::atomgit::models::{Comment, CreatedComment, Issue, PullRequest, Repo, Tag};
 use crate::atomgit::pr::{PrUpdate, UserPullsQuery};
 use crate::atomgit::AtomgitClient;
+use crate::world::{Process, Shell, SpawnOptions};
+
+const CLONE_TIMEOUT: Duration = Duration::from_secs(300);
+const CLONE_OUTPUT_LIMIT: usize = 64 * 1024;
 
 /// Pull `action` out of the raw args without failing the whole parse — used by
 /// `risk()`, which must classify before `execute` parses strictly.
@@ -359,28 +363,64 @@ async fn clone_repo(
             }
         }
     }
-    let url = format!("https://atomgit.com/{owner}/{repo}.git");
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("clone");
+    if ctx.cancel.is_cancelled() {
+        return err("git clone cancelled before starting");
+    }
+
+    let mut args = vec!["clone".to_string()];
     if let Some(b) = branch {
-        cmd.arg("--branch").arg(b);
+        args.extend(["--branch".to_string(), b.to_string()]);
     }
-    cmd.arg("--").arg(&url);
+    args.extend([
+        "--".to_string(),
+        format!("https://atomgit.com/{owner}/{repo}.git"),
+    ]);
     if let Some(d) = dir {
-        cmd.arg(d);
+        args.push(d.to_string());
     }
-    cmd.current_dir(&ctx.working_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // No console-window flash for git when spawned from a console-less daemon (Windows-only).
-    crate::process_utils::suppress_console_window(&mut cmd);
-    match cmd.output().await {
-        Ok(out) if out.status.success() => ok(format!("Cloned {owner}/{repo}")),
-        Ok(out) => err(format!(
-            "git clone failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+
+    let shell = super::bash::LocalShell;
+    let options = SpawnOptions {
+        cwd: Some(ctx.working_dir.clone()),
+        ..Default::default()
+    };
+    let process = match shell.spawn_program("git", &args, &options).await {
+        Ok(process) => process,
+        Err(error) => return err(format!("failed to run git: {error}")),
+    };
+    match finish_clone(process.as_ref(), &ctx.cancel, CLONE_TIMEOUT).await {
+        Ok(()) => ok(format!("Cloned {owner}/{repo}")),
+        Err(error) => err(error),
+    }
+}
+
+async fn finish_clone(
+    process: &dyn Process,
+    cancel: &tokio_util::sync::CancellationToken,
+    timeout: Duration,
+) -> Result<(), String> {
+    let reason = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => "git clone cancelled".to_string(),
+        outcome = process.collect_within_capped(Some(timeout), Some(CLONE_OUTPUT_LIMIT)) => {
+            match outcome {
+                Ok(Some(out)) if out.exit.success() => return Ok(()),
+                Ok(Some(out)) => {
+                    let stderr = super::bash::LocalShell.decode_capture(out.stderr);
+                    return Err(format!("git clone failed: {}", stderr.trim()));
+                }
+                Ok(None) => format!("git clone timed out after {} seconds", timeout.as_secs()),
+                Err(error) => format!("failed to run git: {error}"),
+            }
+        }
+    };
+    // Collection has stopped. Reuse the bounded process-tree cleanup, which
+    // also avoids signalling a Unix process group after its leader was reaped.
+    match process.cancel_batch().await {
+        Ok(_) => Err(reason),
+        Err(error) => Err(format!(
+            "{reason}; could not confirm Git process cleanup: {error}"
         )),
-        Err(e) => err(format!("failed to run git: {e}")),
     }
 }
 
@@ -1842,6 +1882,60 @@ mod tests {
             "{}",
             r.content
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stalled_clone_cleans_up_on_cancel_and_timeout() {
+        use crate::world::{Chunk, Exit};
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct StalledGit {
+            collecting: Notify,
+            stopped: Notify,
+        }
+
+        #[async_trait]
+        impl Process for StalledGit {
+            async fn next_chunk(&self) -> Option<Chunk> {
+                self.collecting.notify_one();
+                std::future::pending().await
+            }
+
+            async fn wait(&self) -> Result<Exit, String> {
+                std::future::pending().await
+            }
+
+            async fn kill(&self) {
+                self.stopped.notify_one();
+            }
+
+            async fn cancel_batch(&self) -> Result<Exit, String> {
+                self.kill().await;
+                Ok(Exit {
+                    code: None,
+                    signal: None,
+                })
+            }
+        }
+
+        let git = StalledGit::default();
+        let cancel = CancellationToken::new();
+        let (result, ()) = tokio::join!(finish_clone(&git, &cancel, CLONE_TIMEOUT), async {
+            git.collecting.notified().await;
+            cancel.cancel();
+        },);
+        assert_eq!(result.unwrap_err(), "git clone cancelled");
+        tokio::time::timeout(Duration::ZERO, git.stopped.notified())
+            .await
+            .unwrap();
+
+        let git = StalledGit::default();
+        let result = finish_clone(&git, &CancellationToken::new(), Duration::from_secs(1)).await;
+        assert_eq!(result.unwrap_err(), "git clone timed out after 1 seconds");
+        tokio::time::timeout(Duration::ZERO, git.stopped.notified())
+            .await
+            .unwrap();
     }
 }
 
