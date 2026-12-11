@@ -1408,6 +1408,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CompactSummaryRateLimited => "AI 摘要请求被限流，请等待后重试".into(),
         Msg::CompactSummaryRequestFailed => "AI 摘要请求失败，有限重试后仍未恢复".into(),
         Msg::CompactNotSmaller => "压缩方案未能缩小上下文".into(),
+        Msg::CompactNotSmallerRetained => "暂无可压缩的旧内容（摘要不会比它替换的历史更小），历史保持不变。".into(),
         Msg::CompactDiagnosticRetained { reason, before, after } => format!("{reason}；历史保持不变（文本 {before} → {after} bytes）。请按上述原因处理后重试 /compact；具体诊断可查日志。").into(),
         Msg::CompactDiagnosticReduced { reason, before, after } => format!("{reason}；仅折叠工具输出（文本 {before} → {after} bytes），对话历史已保留。").into(),
         Msg::CompactNothingShort => "（无需压缩 — 当前对话较短）\n".into(),

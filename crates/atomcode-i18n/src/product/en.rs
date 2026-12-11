@@ -1442,6 +1442,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CompactSummaryRateLimited => "AI summary rate limited; wait before retrying".into(),
         Msg::CompactSummaryRequestFailed => "AI summary request failed after bounded retries".into(),
         Msg::CompactNotSmaller => "The proposed compaction did not reduce context".into(),
+        Msg::CompactNotSmallerRetained => "Nothing to compact yet (a summary would not be smaller than the history it replaces); history unchanged.".into(),
         Msg::CompactDiagnosticRetained { reason, before, after } => format!("{reason}; history retained unchanged ({before} → {after} text bytes). Address the cause above before retrying /compact; check logs for diagnostics.").into(),
         Msg::CompactDiagnosticReduced { reason, before, after } => format!("{reason}; only tool output was folded ({before} → {after} text bytes). Conversation history retained.").into(),
         Msg::CompactNothingShort => "(nothing to compact — conversation is short)\n".into(),

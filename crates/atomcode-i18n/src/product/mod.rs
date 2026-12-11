@@ -149,6 +149,11 @@ pub fn format_compaction_diagnostic(
     after: usize,
     committed: bool,
 ) -> String {
+    // Retrying cannot change this verdict and there is nothing for the user to
+    // fix, and with nothing committed the byte counts are equal by construction.
+    if code == "not_smaller" && !committed {
+        return t(Msg::CompactNotSmallerRetained).into_owned();
+    }
     let reason = t(match code {
         "summary_timed_out" => Msg::CompactSummaryTimedOut,
         "summary_context_exceeded" => Msg::CompactSummaryContextExceeded,
@@ -220,6 +225,8 @@ mod tests {
             assert_ne!(failed, reduced);
             assert_ne!(failed, format_compaction_noop(25, 25, false));
             assert!(failed.contains("100 → 100"));
+            assert!(!refused.contains("100 → 100"), "{refused}");
+            assert!(!refused.contains("/compact"), "{refused}");
             assert!(reduced.contains("100 → 50"));
         }
     }

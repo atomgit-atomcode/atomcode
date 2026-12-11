@@ -1861,6 +1861,9 @@ pub enum Msg<'a> {
     CompactSummaryRequestRejected,
     CompactSummaryRateLimited,
     CompactNotSmaller,
+    /// `not_smaller` with nothing committed: says why nothing changed without
+    /// asking the user to fix a cause they cannot act on.
+    CompactNotSmallerRetained,
     CompactDiagnosticRetained {
         reason: &'a str,
         before: usize,
