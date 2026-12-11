@@ -11,7 +11,7 @@ export type { SearchMatch, SearchMatchRange };
  * otherwise the `{current}/{total}` counter and the dim/focus feedback count
  * "phantom" matches that render no visible `<mark>` — landing the user on a
  * message with nothing highlighted (the mislabel the search feature is meant
- * to avoid). Only `text` and `artifact` blocks flow through
+ * to avoid). Only `text`, `reasoning` and `artifact` blocks flow through
  * `Markdown.tsx → highlightHtml`; `tool` (args/output) and `status` blocks have
  * NO highlight path, so they are deliberately EXCLUDED here. (If tool/status
  * search coverage is ever wanted back, it must come WITH a highlight path in
@@ -29,6 +29,8 @@ export function getMessageSearchableText(message: ChatMessage): string {
   const parts: string[] = [];
   for (const block of blocks) {
     if (block.type === 'text') {
+      parts.push(block.content);
+    } else if (block.type === 'reasoning') {
       parts.push(block.content);
     } else if (block.type === 'artifact') {
       parts.push(block.artifact.content);

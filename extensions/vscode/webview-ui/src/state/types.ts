@@ -125,6 +125,26 @@ export interface PermissionRequestData {
   error?: string;
 }
 
+export interface UserInputOptionData {
+  label: string;
+  description?: string;
+}
+
+export interface UserInputQuestionData {
+  sessionId: string;
+  requestId: number;
+  header?: string;
+  question?: string;
+  mode?: 'single' | 'multiple' | 'text';
+  options?: UserInputOptionData[];
+  /** Multi-question batch form: one entry per sub-question, answered with a `responses` array. */
+  questions?: Array<{ header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[] }>;
+  /** Free-form text box allowed; the daemon normalizes this to true (only `false` suppresses it). */
+  custom?: boolean;
+  status: 'pending' | 'submitting' | 'answered' | 'declined' | 'expired';
+  error?: string;
+}
+
 export interface StatusData {
   kind: 'warning' | 'rate_limited' | 'idle';
   message: string;
@@ -135,9 +155,11 @@ export interface StatusData {
 
 export type MessageBlock =
   | { id: string; type: 'text'; content: string }
+  | { id: string; type: 'reasoning'; content: string }
   | { id: string; type: 'tool'; tool: ToolCallData }
   | { id: string; type: 'artifact'; artifact: ArtifactData }
   | { id: string; type: 'permission'; request: PermissionRequestData }
+  | { id: string; type: 'question'; request: UserInputQuestionData }
   | { id: string; type: 'status'; status: StatusData };
 
 /** A single chat message (user or assistant) */
@@ -230,6 +252,7 @@ export type ChatAction =
   | { type: 'ADD_ASSISTANT_MESSAGE'; text: string }
   | { type: 'START_GENERATION' }
   | { type: 'APPEND_TEXT'; content: string }
+  | { type: 'APPEND_REASONING'; content: string }
   | { type: 'TOOL_BATCH_START'; calls: Array<{ id: string; name: string; args: string }> }
   | { type: 'TOOL_START'; id: string; name: string; args: string }
   | { type: 'TOOL_PROGRESS'; id: string; progress: string }
@@ -243,7 +266,7 @@ export type ChatAction =
   | { type: 'ARTIFACT_END'; id: string }
   | { type: 'SET_TOKENS'; prompt: number; completion: number; total: number }
   | { type: 'GENERATION_DONE'; tokens?: number }
-  | { type: 'LOAD_SESSION_MESSAGES'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }> }
+  | { type: 'LOAD_SESSION_MESSAGES'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'GENERATION_STOPPED' }
   | { type: 'GENERATION_ERROR'; message: string }
   | { type: 'RECOVERY_REQUIRED' }
@@ -272,6 +295,9 @@ export type ChatAction =
   | { type: 'PERMISSION_REQUEST'; id: string; approvalId?: string; sessionId: string; toolName: string; reason: string; args: string; isDestructive: boolean }
   | { type: 'PERMISSION_RESPOND'; id: string; approvalId?: string; decision: PermissionDecision }
   | { type: 'PERMISSION_RESPONSE_RESULT'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
+  | { type: 'USER_INPUT_REQUEST'; request: UserInputQuestionData }
+  | { type: 'USER_INPUT_RESOLVED'; requestId: number; status: 'answered' | 'declined' | 'submitting' }
+  | { type: 'USER_INPUT_RESULT'; requestId: number; success: boolean; expired?: boolean; message?: string }
   | { type: 'SET_SEARCH_QUERY'; query: string }
   | { type: 'TOGGLE_SEARCH' }
   | { type: 'SEARCH_NEXT' }
@@ -289,6 +315,7 @@ export type ExtensionMessage =
   | { type: 'assistantMessage'; text: string }
   | { type: 'generationStarted' }
   | { type: 'text'; content: string }
+  | { type: 'reasoning'; content: string }
   | { type: 'toolBatchStart'; calls: Array<{ id: string; name: string; args: string }> }
   | { type: 'toolStart'; id?: string; name: string; args: string }
   | { type: 'toolProgress'; id: string; progress: string }
@@ -301,7 +328,7 @@ export type ExtensionMessage =
   | { type: 'artifactEnd'; id: string }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'done'; tokens?: number; toolCalls?: number; sessionId?: string; stopReason?: string; message?: string }
-  | { type: 'sessionMessages'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }> }
+  | { type: 'sessionMessages'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'stopped' }
   | { type: 'error'; message: string }
   | { type: 'recoveryRequired' }
@@ -328,6 +355,9 @@ export type ExtensionMessage =
   | { type: 'skills'; skills: SkillInfo[] }
   | { type: 'permissionRequest'; sessionId: string; id: string; approvalId?: string; toolName: string; reason: string; args: string; isDestructive: boolean }
   | { type: 'permissionResponseResult'; id: string; approvalId?: string; success: boolean; expired?: boolean; message?: string }
+  | { type: 'userInputRequest'; sessionId: string; requestId: number; payload: { header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[]; questions?: Array<{ header?: string; question?: string; mode?: 'single' | 'multiple' | 'text'; options?: UserInputOptionData[] }>; custom?: boolean } }
+  | { type: 'userInputResolved'; requestId: number }
+  | { type: 'userInputResponseResult'; requestId: number; success: boolean; expired?: boolean; message?: string }
   | { type: 'resumeStreaming' }
   | { type: 'setDraft'; text: string }
   | { type: 'chromeFont'; value: string | null }

@@ -474,19 +474,30 @@ impl ChatRuntimeEvents {
         }
     }
 }
+/// Wait for a structured user-input answer. An interactive question waits for
+/// a human, so a configured `request_timeout` is honored as-is. `/chat` runs
+/// with `request_timeout = None`, though: waiting unbounded there would let an
+/// older extension (which still reports `X-AtomCode-Client: vscode` but does
+/// not implement `/chat/user-input`) or a destroyed webview pin the whole turn,
+/// so a bounded fallback degrades to `Null` instead — same contract as the
+/// permission flow's degrade path.
+const CHAT_USER_INPUT_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 async fn await_chat_user_input_response(
     rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
     request_timeout: Option<std::time::Duration>,
 ) -> serde_json::Value {
-    match request_timeout {
-        Some(timeout) => tokio::time::timeout(timeout, rx)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(serde_json::Value::Null),
-        None => rx.await.unwrap_or(serde_json::Value::Null),
-    }
+    // A configured `request_timeout` is honored as-is. `/chat` runs with
+    // `request_timeout = None`, though: waiting unbounded there would let an
+    // older extension (which does not implement `/chat/user-input`) or a
+    // destroyed webview pin the whole turn, so those waits are bounded by the
+    // fallback timeout instead.
+    let wait = request_timeout.unwrap_or(CHAT_USER_INPUT_FALLBACK_TIMEOUT);
+    tokio::time::timeout(wait, rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(serde_json::Value::Null)
 }
 
 /// Startup advisories consumed by a `/chat` response.
@@ -4370,6 +4381,23 @@ mod tests {
         let value =
             await_chat_user_input_response(rx, Some(std::time::Duration::from_secs(1))).await;
         assert_eq!(value["selected"][0], "Blue");
+    }
+
+    #[tokio::test]
+    async fn chat_user_input_wait_degrades_to_null_when_the_answer_sender_is_dropped() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+        drop(tx);
+        let value = await_chat_user_input_response(rx, None).await;
+        assert!(value.is_null());
+    }
+
+    // The sender stays alive: only the bounded fallback timeout can resolve
+    // the wait, exercised against tokio's auto-advancing paused clock.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn chat_user_input_wait_degrades_to_null_after_fallback_timeout() {
+        let (_tx, rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
+        let value = await_chat_user_input_response(rx, None).await;
+        assert!(value.is_null());
     }
 
     #[test]

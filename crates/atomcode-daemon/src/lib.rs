@@ -1876,6 +1876,35 @@ fn client_interactive_permission(
         ) && is_loopback_authority(bind_host))
 }
 
+/// Whether this client can receive structured user-input questions.
+/// Same trust conditions as `client_interactive_permission`, but only the
+/// WebUI and VS Code clients implement the typed `/chat/user-input` answer
+/// endpoint, so other modes degrade to a `Value::Null` answer instead.
+fn client_interactive_user_input(
+    client_mode: SessionMode,
+    enforce_token: bool,
+    bind_host: &str,
+) -> bool {
+    matches!(client_mode, SessionMode::Webui | SessionMode::Vscode)
+        && client_interactive_permission(client_mode, enforce_token, bind_host)
+}
+
+/// Whether a `/chat` request gets a structured user-input responder.
+///
+/// The WebUI always implements the answer endpoint. A VS Code client must
+/// additionally declare the capability on the request — older extensions omit
+/// it, and they must degrade to the immediate `Value::Null` answer instead of
+/// idling out the fallback timeout on every question.
+fn chat_user_input_interactive(
+    client_mode: SessionMode,
+    enforce_token: bool,
+    bind_host: &str,
+    declared: Option<bool>,
+) -> bool {
+    client_interactive_user_input(client_mode, enforce_token, bind_host)
+        && (matches!(client_mode, SessionMode::Webui) || declared == Some(true))
+}
+
 fn effective_chat_approval_mode(
     request_mode: Option<crate::approval_mode::ApprovalMode>,
 ) -> crate::approval_mode::ApprovalMode {
@@ -4797,6 +4826,14 @@ pub struct ChatRequest {
     /// project dir. Only honored when `session_id` is absent.
     #[serde(default)]
     pub isolated_workspace: Option<bool>,
+    /// Capability declaration: the client implements the typed
+    /// `/chat/user-input` answer endpoint. VS Code clients must set this to
+    /// receive structured questions — older extensions that omit it degrade
+    /// to the immediate `Value::Null` answer instead of idling out the full
+    /// fallback timeout per question. WebUI clients always implement the
+    /// endpoint, so they do not need to declare it.
+    #[serde(default)]
+    pub interactive_user_input: Option<bool>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -6309,8 +6346,19 @@ async fn chat_stream(
     let pending_user_inputs = state.pending_user_inputs.clone();
     let interactive_permission =
         client_interactive_permission(client_mode, state.enforce_token, &state.bind_host);
-    // Only the WebUI currently implements the typed `/chat/user-input` response endpoint.
-    let interactive_user_input = matches!(client_mode, SessionMode::Webui);
+    // The WebUI and VS Code clients implement the typed `/chat/user-input`
+    // answer endpoint (same trust conditions as interactive permission).
+    // Only clients that implement the typed `/chat/user-input` answer endpoint
+    // get a responder. The WebUI always does; VS Code clients must declare it
+    // per request so an older extension (which never answers) degrades to a
+    // `Value::Null` answer immediately instead of idling out the fallback
+    // timeout on every question.
+    let interactive_user_input = chat_user_input_interactive(
+        client_mode,
+        state.enforce_token,
+        &state.bind_host,
+        req.interactive_user_input,
+    );
 
     // Build CurrentContext for the spawned task (task_local doesn't auto-propagate across spawn)
     // Use the request's working_dir to detect repo_origin dynamically (not the
@@ -11783,6 +11831,7 @@ mod tests {
             request_id: Some(request_id.into()),
             images: Vec::new(),
             approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+            interactive_user_input: None,
         };
 
         let first = chat_stream(
@@ -11832,6 +11881,7 @@ mod tests {
                 request_id: Some("request-only-alias".into()),
                 images: Vec::new(),
                 approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                interactive_user_input: None,
             }),
         )
         .await
@@ -12090,6 +12140,7 @@ mod tests {
                 request_id: None,
                 images: Vec::new(),
                 approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                interactive_user_input: None,
             },
             event_tx,
             admission.cancellation,
@@ -13209,6 +13260,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
                     request_id: Some(request_id.into()),
                     images: Vec::new(),
                     approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                    interactive_user_input: None,
                 },
                 event_tx,
                 admission.cancellation,
@@ -13395,6 +13447,7 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
                     data: "aW1hZ2U=".into(),
                 }],
                 approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                interactive_user_input: None,
             },
             event_tx,
             admission.cancellation,
@@ -13515,6 +13568,7 @@ done
                 request_id: Some("chat-mcp-first-turn".into()),
                 images: Vec::new(),
                 approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
+                interactive_user_input: None,
             },
             event_tx,
             admission.cancellation,
@@ -14840,6 +14894,86 @@ mod channel_mode_tests {
             SessionMode::Ide,
             false,
             "127.0.0.1"
+        ));
+    }
+
+    #[test]
+    fn user_input_is_limited_to_clients_that_answer_the_endpoint() {
+        // Only WebUI and VS Code implement `/chat/user-input`, so other
+        // client modes degrade to a Null answer even under the same trust
+        // conditions as interactive permission.
+        assert!(client_interactive_user_input(
+            SessionMode::Webui,
+            false,
+            "127.0.0.1"
+        ));
+        assert!(client_interactive_user_input(
+            SessionMode::Vscode,
+            false,
+            "127.0.0.1"
+        ));
+        // Token-protected webui is interactive regardless of bind host.
+        assert!(client_interactive_user_input(
+            SessionMode::Webui,
+            true,
+            "0.0.0.0"
+        ));
+        // Interactive-permission clients without the typed answer endpoint.
+        assert!(!client_interactive_user_input(
+            SessionMode::Channel,
+            false,
+            "127.0.0.1"
+        ));
+        assert!(!client_interactive_user_input(
+            SessionMode::Jetbrains,
+            false,
+            "localhost:17321"
+        ));
+        // VS Code but untrusted: non-loopback and no token.
+        assert!(!client_interactive_user_input(
+            SessionMode::Vscode,
+            false,
+            "0.0.0.0"
+        ));
+    }
+
+    #[test]
+    fn vscode_needs_the_request_level_capability_declaration() {
+        // The WebUI always implements the answer endpoint; a VS Code client
+        // must declare it on the request. An older extension that omits the
+        // declaration degrades immediately instead of idling out the fallback
+        // timeout on every question.
+        assert!(chat_user_input_interactive(
+            SessionMode::Webui,
+            false,
+            "127.0.0.1",
+            None
+        ));
+        assert!(chat_user_input_interactive(
+            SessionMode::Vscode,
+            false,
+            "127.0.0.1",
+            Some(true)
+        ));
+        assert!(!chat_user_input_interactive(
+            SessionMode::Vscode,
+            false,
+            "127.0.0.1",
+            None
+        ));
+        assert!(!chat_user_input_interactive(
+            SessionMode::Vscode,
+            false,
+            "127.0.0.1",
+            Some(false)
+        ));
+        // Token-protected vscode still needs the declaration: trust does not
+        // imply the client speaks the answer endpoint.
+        assert!(!chat_user_input_interactive(
+            SessionMode::Vscode,
+            true,
+            "0.0.0.0",
+            None
         ));
     }
 
