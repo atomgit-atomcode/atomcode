@@ -494,10 +494,17 @@ pub(crate) fn windows_bash_active() -> bool {
 /// ships only `sh` (mksh), so the tool takes `sh` — until a bash is installed
 /// (HarmonyBrew) and reaches PATH, when it takes that. Same single-source rule as
 /// [`windows_bash_active`]: the model is told the shell it actually gets.
+///
+/// The PATH probe runs on HarmonyOS only: it sits on the per-command path, and
+/// everywhere else its answer is discarded.
 pub(crate) fn unix_shell() -> &'static str {
     #[cfg(not(windows))]
     {
-        unix_shell_for(cfg!(target_env = "ohos"), bash_on_path())
+        if cfg!(target_env = "ohos") {
+            unix_shell_for(true, bash_on_path())
+        } else {
+            "bash"
+        }
     }
     #[cfg(windows)]
     {
@@ -526,13 +533,14 @@ fn bash_on_path() -> bool {
 }
 
 /// [`bash_on_path`] over an explicit list of directories, in order.
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 fn bash_in_paths(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
     dirs.into_iter().any(|dir| dir_has_bash(&dir))
 }
 
-/// `dir/bash` as a file this user may execute.
-#[cfg(any(unix, test))]
+/// `dir/bash` as a file this user may execute. Uses `std::os::unix`, so it is
+/// compiled wherever its caller [`bash_in_paths`] is, and nowhere else.
+#[cfg(not(windows))]
 fn dir_has_bash(dir: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(dir.join("bash"))
