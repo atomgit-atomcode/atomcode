@@ -489,6 +489,57 @@ pub(crate) fn windows_bash_active() -> bool {
     }
 }
 
+/// The shell `build_command` runs off Windows, and what the tool says it runs. The
+/// tool uses `bash` unconditionally everywhere but HarmonyOS: the system there
+/// ships only `sh` (mksh), so the tool takes `sh` — until a bash is installed
+/// (HarmonyBrew) and reaches PATH, when it takes that. Same single-source rule as
+/// [`windows_bash_active`]: the model is told the shell it actually gets.
+pub(crate) fn unix_shell() -> &'static str {
+    #[cfg(not(windows))]
+    {
+        unix_shell_for(cfg!(target_env = "ohos"), bash_on_path())
+    }
+    #[cfg(windows)]
+    {
+        "bash"
+    }
+}
+
+/// Pure core of [`unix_shell`]: off HarmonyOS the answer is always `bash`; there it
+/// follows whether one was found.
+#[cfg(any(not(windows), test))]
+fn unix_shell_for(ohos: bool, bash_present: bool) -> &'static str {
+    if !ohos || bash_present {
+        "bash"
+    } else {
+        "sh"
+    }
+}
+
+/// Whether an executable `bash` sits in a directory of `PATH`. Not cached: it is a
+/// few `stat`s per command, and a bash installed after launch should be picked up.
+#[cfg(not(windows))]
+fn bash_on_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|path| bash_in_paths(std::env::split_paths(&path)))
+        .unwrap_or(false)
+}
+
+/// [`bash_on_path`] over an explicit list of directories, in order.
+#[cfg(any(not(windows), test))]
+fn bash_in_paths(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
+    dirs.into_iter().any(|dir| dir_has_bash(&dir))
+}
+
+/// `dir/bash` as a file this user may execute.
+#[cfg(any(unix, test))]
+fn dir_has_bash(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir.join("bash"))
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
 /// Short label for the system-prompt `Shell:` line on Windows: the POSIX bash when one
 /// is active, else cmd.exe. Pure (takes the flag) so it is unit-testable off Windows.
 pub(crate) fn windows_shell_label(bash_present: bool) -> &'static str {
@@ -767,11 +818,9 @@ fn sudo_opts_have_askpass_or_noninteractive(rest: &str) -> bool {
 fn build_command(command: &str) -> Result<tokio::process::Command, String> {
     // Prefer bash for the bash-isms models emit; the OS PATH resolves it. If bash is
     // absent the spawn fails and the model sees a clear error (it can retry with sh).
-    // HarmonyOS / OpenHarmony does NOT ship bash — fall back to sh (mksh).
-    #[cfg(target_env = "ohos")]
-    let shell = "sh";
-    #[cfg(not(target_env = "ohos"))]
-    let shell = "bash";
+    // HarmonyOS / OpenHarmony does NOT ship bash — fall back to sh (mksh), unless one
+    // was installed afterwards (`unix_shell`).
+    let shell = unix_shell();
     let mut cmd = tokio::process::Command::new(shell);
     cmd.arg("-c").arg(command);
     Ok(cmd)
@@ -3348,7 +3397,7 @@ impl crate::world::Shell for LocalShell {
                 windows_shell_label(windows_bash_active())
             )
         } else {
-            "bash on this machine".to_string()
+            format!("{} on this machine", unix_shell())
         }
     }
 
@@ -5292,6 +5341,47 @@ mod tests {
             windows_shell_label(false),
             "cmd.exe",
             "no bash → report cmd.exe"
+        );
+    }
+
+    // The same rule off Windows: only HarmonyOS follows what is installed.
+    #[test]
+    fn unix_shell_follows_an_installed_bash_only_on_harmonyos() {
+        assert_eq!(
+            unix_shell_for(true, false),
+            "sh",
+            "bare HarmonyOS: system sh"
+        );
+        assert_eq!(unix_shell_for(true, true), "bash", "HarmonyOS with a bash");
+        assert_eq!(
+            unix_shell_for(false, false),
+            "bash",
+            "elsewhere always bash"
+        );
+        assert_eq!(unix_shell_for(false, true), "bash", "elsewhere always bash");
+    }
+
+    // A directory offers bash only through a file this user may execute.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_offers_bash_only_through_an_executable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!dir_has_bash(dir.path()), "empty directory");
+        let bash = dir.path().join("bash");
+        std::fs::write(&bash, "#!/bin/sh\n").unwrap();
+        assert!(!dir_has_bash(dir.path()), "a file nobody may execute");
+        let mut mode = std::fs::metadata(&bash).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        std::fs::set_permissions(&bash, mode).unwrap();
+        assert!(dir_has_bash(dir.path()), "an executable file");
+        assert!(!dir_has_bash(&bash), "a file is not a directory to search");
+
+        // Along a PATH: a directory without it is skipped, an absent one too.
+        let missing = dir.path().join("missing");
+        assert!(!bash_in_paths([missing.clone()]), "only absent directories");
+        assert!(
+            bash_in_paths([missing, dir.path().to_path_buf()]),
+            "found in the second directory"
         );
     }
 
