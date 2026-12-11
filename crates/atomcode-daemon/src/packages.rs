@@ -29,6 +29,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use axum::extract::Path as UrlPath;
+use axum::extract::Query;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
@@ -36,6 +37,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{json_error, AppState};
+
+/// 运行级健康检查的声明：怎么把包真正跑一次。
+///
+/// 能 `dlopen` 不等于能跑——解释器缺一个模块、插件读不到数据目录，加载都不会报错。
+/// 声明了这个结构，`/packages/health` 才会真的执行一次主命令并核对输出；没有声明
+/// 的包停在「只能验证到加载」，报告里说清楚是哪一种。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HealthProbe {
+    /// 传给主命令的参数。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 输出里必须包含的子串；空表示只要求退出码为 0。
+    #[serde(default)]
+    pub expect: String,
+}
 
 /// The manifest every bundle must carry at its root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +118,11 @@ pub struct Manifest {
     /// to bring its own engine, and a local one keeps the audio on the device.
     #[serde(default)]
     pub transcribe: bool,
+    /// 可选运行时探针：怎么真正跑一次这个包。
+    ///
+    /// 缺省表示「只能验证到加载」——没有声明就没有可跑的调用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthProbe>,
     /// Libraries loaded **globally** before the entry point, relative to the
     /// package root.
     ///
@@ -162,6 +183,12 @@ pub struct PackageRecord {
     /// The version kept beside this one for `rollback`, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
+    /// Every version kept for `rollback`, newest first.
+    ///
+    /// `previous_version` stays for older clients; this is the whole ladder, so
+    /// a panel can offer "back two upgrades" without asking for old bundles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_versions: Vec<String>,
     /// Size of the installed tree, so a person can see what a package costs.
     pub size_bytes: u64,
     /// Packages this one declares a dependency on.
@@ -729,6 +756,7 @@ pub(crate) async fn packages_health() -> impl IntoResponse {
             report.push(HealthEntry {
                 name: record.name,
                 ok: true,
+                mode: "data",
                 detail: "data-only package".to_string(),
             });
             continue;
@@ -750,6 +778,11 @@ pub(crate) async fn packages_health() -> impl IntoResponse {
         report.push(HealthEntry {
             name: record.name,
             ok,
+            mode: if detail.contains(" ran `") {
+                "run"
+            } else {
+                "load"
+            },
             detail,
         });
     }
@@ -760,6 +793,8 @@ pub(crate) async fn packages_health() -> impl IntoResponse {
 struct HealthEntry {
     name: String,
     ok: bool,
+    /// 这次检查走到了哪一步：`data`（无入口）、`load`（只验证加载）、`run`（真跑了一次）。
+    mode: &'static str,
     /// What the launcher said: the version when healthy, the loader's complaint
     /// when not.
     detail: String,
@@ -789,16 +824,93 @@ fn probe_package(name: &str) -> Result<String, String> {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {
         // `ok <name> <version> <entry>` — the version is the interesting part.
-        Ok(stdout
+        let version = stdout
             .split_whitespace()
             .nth(2)
             .map(str::to_string)
-            .unwrap_or(stdout))
+            .unwrap_or(stdout);
+        // 声明了运行时探针就真的跑一次：能 dlopen 不等于能跑。
+        return match probe_runtime(name) {
+            Ok(Some(ran)) => Ok(format!("{version}  {ran}")),
+            Ok(None) => Ok(version),
+            Err(error) => Err(error),
+        };
     } else if stderr.is_empty() {
         Err(format!("pluginhost exited with {}", output.status))
     } else {
         Err(stderr)
     }
+}
+
+/// 真跑一次：按包清单声明的参数执行主命令，核对退出码与输出。
+///
+/// `None` 表示这个包没有声明探针，本次检查停在加载；`Err` 表示声明了但跑不通。
+/// 加载不报错的故障（解释器缺模块、插件读不到数据目录）只有执行一次才看得见。
+fn probe_runtime(name: &str) -> Result<Option<String>, String> {
+    let root = packages_root();
+    let manifest = read_manifest(&root.join(name))?;
+    let Some(health) = manifest
+        .health
+        .as_ref()
+        .filter(|_| !manifest.entry.is_empty())
+    else {
+        return Ok(None);
+    };
+    let command = command_names(&manifest)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| manifest.name.clone());
+    let program = bin_dir().join(&command);
+    if !program.exists() {
+        return Err(format!("the `{command}` command was not linked"));
+    }
+    let mut probe = std::process::Command::new(&program);
+    atomcode_capabilities::process_env::apply_sync(&mut probe);
+    probe
+        .args(&health.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = probe
+        .spawn()
+        .map_err(|error| format!("cannot run `{command}`: {error}"))?;
+    // 插件可以挂住；等十秒就杀，别让一次健康检查拖死整页。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`{command}` did not finish within 10 s"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => return Err(format!("cannot wait for `{command}`: {error}")),
+        }
+    };
+    let mut stdout = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut stdout);
+    }
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut stderr);
+    }
+    if !status.success() {
+        let complaint = String::from_utf8_lossy(&stderr).trim().to_string();
+        return Err(if complaint.is_empty() {
+            format!("`{command}` exited with {status}")
+        } else {
+            complaint
+        });
+    }
+    if !health.expect.is_empty() && !String::from_utf8_lossy(&stdout).contains(&health.expect) {
+        return Err(format!(
+            "`{command}` ran but its output did not contain `{}`",
+            health.expect
+        ));
+    }
+    Ok(Some(format!("ran `{command}`")))
 }
 
 /// Swap the installed version with the one kept beside it.
@@ -809,25 +921,50 @@ fn probe_package(name: &str) -> Result<String, String> {
 ///
 /// The swap itself keeps the *current* version as the new previous, so a
 /// rollback is itself undoable by rolling back again.
-pub fn rollback(name: &str) -> Result<PackageRecord, String> {
+pub fn rollback(name: &str, version: Option<&str>) -> Result<PackageRecord, String> {
     if !is_package_name(name) {
         return Err(format!("invalid package name: {name:?}"));
     }
-    // Same lock as install and remove: a rollback moves `current` and `previous`
-    // through a third name, which an install running at the same time would see
-    // as half-swapped trees.
+    // Same lock as install and remove: a rollback moves `current` and a kept
+    // generation through a third name, which an install running at the same
+    // time would see as half-swapped trees.
     let _serialized = install_guard();
     let root = packages_root();
     let current = root.join(name);
-    let previous = root.join(format!(".previous-{name}"));
     if !current.is_dir() {
         return Err(format!("`{name}` is not installed"));
     }
-    if !previous.is_dir() {
-        return Err(format!("`{name}` has no previous version to roll back to"));
+    // Which kept generation: the requested version, or the newest one.
+    let mut kept = Vec::new();
+    let mut previous = None;
+    for index in 0..KEEP_GENERATIONS {
+        let slot = generation_slot(name, index);
+        let Ok(manifest) = read_manifest(&slot) else {
+            continue;
+        };
+        if previous.is_none() && version.is_none() {
+            previous = Some((slot.clone(), manifest.clone()));
+        }
+        if version.is_some_and(|want| want == manifest.version) {
+            previous = Some((slot, manifest));
+            break;
+        }
+        kept.push(manifest.version);
     }
+    let Some((previous, previous_manifest)) = previous else {
+        if let Some(want) = version {
+            return Err(format!(
+                "`{name}` keeps no version `{want}` (kept: {})",
+                if kept.is_empty() {
+                    "none".to_string()
+                } else {
+                    kept.join(", ")
+                }
+            ));
+        }
+        return Err(format!("`{name}` has no previous version to roll back to"));
+    };
     let current_manifest = read_manifest(&current)?;
-    let previous_manifest = read_manifest(&previous)?;
 
     // Swap through a third name so a failure at any step can be undone.
     let swap = root.join(format!(".swapping-{}", uuid::Uuid::new_v4()));
@@ -860,11 +997,22 @@ pub fn rollback(name: &str) -> Result<PackageRecord, String> {
     record_for(&current, &previous_manifest)
 }
 
-/// POST /packages/:name/rollback
-pub(crate) async fn rollback_package(UrlPath(name): UrlPath<String>) -> impl IntoResponse {
+#[derive(Debug, Deserialize)]
+pub(crate) struct RollbackQuery {
+    /// 指定要回到的保留版本；缺省回到最新保留的那一代。
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// POST /packages/:name/rollback[?version=…]
+pub(crate) async fn rollback_package(
+    UrlPath(name): UrlPath<String>,
+    Query(query): Query<RollbackQuery>,
+) -> impl IntoResponse {
     // Swapping directories and rewriting links is quick but blocking; keep it
     // off the async runtime.
-    match tokio::task::spawn_blocking(move || rollback(&name)).await {
+    let version = query.version.clone();
+    match tokio::task::spawn_blocking(move || rollback(&name, version.as_deref())).await {
         Ok(Ok(record)) => {
             Json(serde_json::json!({ "success": true, "package": record })).into_response()
         }
@@ -1149,10 +1297,10 @@ pub fn install_bytes_with(
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
-    // Replace-in-place, but keep ONE generation: see `rollback`. An upgrade
-    // that turns out to be broken must be undoable without finding the old
-    // bundle again.
-    let previous = root.join(format!(".previous-{}", manifest.name));
+    // Replace-in-place, keeping a short ladder: see `rollback`. An upgrade that
+    // turns out to be broken must be undoable, and two upgrades in a row must
+    // not cost the version that worked.
+    let previous = generation_slot(&manifest.name, 0);
     let had_previous = destination.exists();
     let outgoing = if had_previous {
         read_manifest(&destination).ok()
@@ -1160,8 +1308,15 @@ pub fn install_bytes_with(
         None
     };
     if had_previous {
-        // One step deep is the contract, so an older previous is dropped now.
-        let _ = std::fs::remove_dir_all(&previous);
+        // Oldest falls off, the rest shift one slot deeper, then the installed
+        // tree takes slot 0.
+        let _ = std::fs::remove_dir_all(generation_slot(&manifest.name, KEEP_GENERATIONS - 1));
+        for index in (1..KEEP_GENERATIONS).rev() {
+            let from = generation_slot(&manifest.name, index - 1);
+            if from.exists() {
+                let _ = std::fs::rename(&from, generation_slot(&manifest.name, index));
+            }
+        }
         if let Err(error) = std::fs::rename(&destination, &previous) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(format!("cannot replace {}: {error}", destination.display()));
@@ -2885,6 +3040,29 @@ fn remove_alias_link(name: &str, owner: &str) {
     forget_override(name);
 }
 
+/// 保留几代版本：`.previous-<name>` 是最新一代，`.previous-<name>.2`/`.3` 更旧。
+///
+/// 一代只够撤销一次错误升级；三代让人能从「升级→再升级」走回最初那个能用的版本，
+/// 而不必翻出旧包再装一遍。
+const KEEP_GENERATIONS: usize = 3;
+
+fn generation_slot(name: &str, index: usize) -> PathBuf {
+    let root = packages_root();
+    if index == 0 {
+        root.join(format!(".previous-{name}"))
+    } else {
+        root.join(format!(".previous-{name}.{}", index + 1))
+    }
+}
+
+/// 保留的版本，最新在前。
+fn kept_versions(name: &str) -> Vec<String> {
+    (0..KEEP_GENERATIONS)
+        .filter_map(|index| read_manifest(&generation_slot(name, index)).ok())
+        .map(|manifest| manifest.version)
+        .collect()
+}
+
 fn record_for(dir: &Path, manifest: &Manifest) -> Result<PackageRecord, String> {
     // The kept generation lives beside the installed one, named after it.
     let previous_version = dir
@@ -2900,6 +3078,7 @@ fn record_for(dir: &Path, manifest: &Manifest) -> Result<PackageRecord, String> 
         symbol: manifest.symbol.clone(),
         commands: command_names(manifest),
         previous_version,
+        previous_versions: kept_versions(&manifest.name),
         size_bytes: tree_size(dir),
         requires: manifest.requires.clone(),
         missing_requires: missing_requirements(manifest),
@@ -3651,6 +3830,13 @@ mod tests {
         )
     }
 
+    fn bundle_v3() -> Vec<u8> {
+        bundle_with(
+            r#"{"name":"demo","version":"3.0","entry":"lib/demo.so"}"#,
+            &[("lib/demo.so", b"three")],
+        )
+    }
+
     // An upgrade must stay undoable: the whole point of keeping one generation
     // is that a version which installs fine can still turn out to be wrong.
     fn manifest_with_requires(requires: Vec<String>) -> Manifest {
@@ -3666,6 +3852,7 @@ mod tests {
             links: std::collections::BTreeMap::new(),
             requires,
             transcribe: false,
+            health: None,
             preload: Vec::new(),
             digests: std::collections::BTreeMap::new(),
         }
@@ -3788,7 +3975,7 @@ mod tests {
                 b"two"
             );
 
-            let rolled = rollback("demo").unwrap();
+            let rolled = rollback("demo", None).unwrap();
             assert_eq!(rolled.version, "1.0");
             assert_eq!(
                 rolled.previous_version.as_deref(),
@@ -3806,11 +3993,53 @@ mod tests {
         });
     }
 
+    // Two upgrades in a row must not cost the version that worked: the kept
+    // ladder is what "back two upgrades" means.
+    #[test]
+    fn three_upgrades_keep_a_ladder_and_a_named_version_can_be_restored() {
+        with_temp_root(|| {
+            install_bytes(&bundle_v1()).unwrap();
+            install_bytes(&bundle_v2()).unwrap();
+            install_bytes(&bundle_v3()).unwrap();
+
+            let installed = scan().unwrap();
+            assert_eq!(installed[0].version, "3.0");
+            assert_eq!(
+                installed[0].previous_versions,
+                vec!["2.0", "1.0"],
+                "both replaced versions are kept, most recent first"
+            );
+
+            // Ask for the oldest explicitly instead of walking one step at a time.
+            let rolled = rollback("demo", Some("1.0")).unwrap();
+            assert_eq!(rolled.version, "1.0");
+            assert_eq!(
+                std::fs::read(packages_root().join("demo/lib/demo.so")).unwrap(),
+                b"one",
+                "the requested generation really is back on disk"
+            );
+            // The version installed before the rollback takes the restored slot,
+            // so the other kept version survives.
+            assert_eq!(rolled.previous_versions, vec!["2.0", "3.0"]);
+        });
+    }
+
+    #[test]
+    fn rollback_to_a_version_that_is_not_kept_is_refused_and_names_the_kept_ones() {
+        with_temp_root(|| {
+            install_bytes(&bundle_v1()).unwrap();
+            install_bytes(&bundle_v2()).unwrap();
+            let error = rollback("demo", Some("0.9")).unwrap_err();
+            assert!(error.contains("keeps no version"), "{error}");
+            assert!(error.contains("1.0"), "kept versions are named: {error}");
+        });
+    }
+
     #[test]
     fn rollback_without_a_previous_version_is_refused() {
         with_temp_root(|| {
             install_bytes(&bundle_v1()).unwrap();
-            let error = rollback("demo").unwrap_err();
+            let error = rollback("demo", None).unwrap_err();
             assert!(error.contains("no previous version"), "{error}");
         });
     }
@@ -3818,7 +4047,7 @@ mod tests {
     #[test]
     fn rollback_of_something_not_installed_is_refused() {
         with_temp_root(|| {
-            let error = rollback("demo").unwrap_err();
+            let error = rollback("demo", None).unwrap_err();
             assert!(error.contains("not installed"), "{error}");
         });
     }

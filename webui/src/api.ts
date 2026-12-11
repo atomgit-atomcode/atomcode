@@ -1919,6 +1919,8 @@ export interface PackageRecord {
   commands: string[];
   /** The version kept beside this one; present means a rollback is possible. */
   previous_version?: string;
+  /** Every kept version, most recently replaced first. */
+  previous_versions?: string[];
   size_bytes: number;
   /** Packages this one cannot work without (the data bundle beside a provider). */
   requires?: string[];
@@ -2062,9 +2064,16 @@ export async function downloadHelperApk(
  * version is kept for exactly this. The swap also makes the *current* version
  * the new previous one, so a rollback can be undone by rolling back again.
  */
-export async function rollbackPackage(name: string): Promise<PackageRecord> {
+/**
+ * Swap back to a version kept beside the installed one.
+ *
+ * Without `version` the newest kept generation is restored; naming one walks
+ * further back through the ladder instead of requiring a reinstall.
+ */
+export async function rollbackPackage(name: string, version?: string): Promise<PackageRecord> {
+  const query = version ? `?version=${encodeURIComponent(version)}` : '';
   const body = await postJson<{ package: PackageRecord }>(
-    `/packages/${encodeURIComponent(name)}/rollback`,
+    `/packages/${encodeURIComponent(name)}/rollback${query}`,
   );
   return body.package;
 }

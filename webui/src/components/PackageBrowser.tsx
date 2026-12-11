@@ -559,13 +559,15 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
     }
   }
 
-  async function handleRollback(name: string) {
+  async function handleRollback(name: string, version?: string) {
     if (busy) return;
-    setBusy(`rollback:${name}`);
+    // Per-version busy key: two chips of the same package must not look like
+    // the same button mid-flight.
+    setBusy(version ? `rollback:${name}:${version}` : `rollback:${name}`);
     setError(null);
     setNotice(null);
     try {
-      const record = await rollbackPackage(name);
+      const record = await rollbackPackage(name, version);
       setNotice(t('pkg.rolledBack', { name: record.name, version: record.version }));
       await reload();
       await reloadHealth();
@@ -947,18 +949,32 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
                   </div>
                 )}
                 <div class="pkg-card-actions">
-                  {entry.previous_version && (
-                    <button
-                      class="btn"
-                      disabled={disabled}
-                      title={t('pkg.rollbackHint', { version: entry.previous_version })}
-                      onClick={() => void handleRollback(entry.name)}
-                    >
-                      {busy === `rollback:${entry.name}`
-                        ? t('pkg.rollingBack')
-                        : t('pkg.rollback', { version: entry.previous_version })}
-                    </button>
-                  )}
+                  {(entry.previous_versions ?? []).length > 1
+                    ? (entry.previous_versions ?? []).map((version) => (
+                        <button
+                          key={version}
+                          class="btn"
+                          disabled={disabled}
+                          title={t('pkg.rollbackHint', { version })}
+                          onClick={() => void handleRollback(entry.name, version)}
+                        >
+                          {busy === `rollback:${entry.name}:${version}`
+                            ? t('pkg.rollingBack')
+                            : t('pkg.rollback', { version })}
+                        </button>
+                      ))
+                    : entry.previous_version && (
+                        <button
+                          class="btn"
+                          disabled={disabled}
+                          title={t('pkg.rollbackHint', { version: entry.previous_version })}
+                          onClick={() => void handleRollback(entry.name)}
+                        >
+                          {busy === `rollback:${entry.name}`
+                            ? t('pkg.rollingBack')
+                            : t('pkg.rollback', { version: entry.previous_version })}
+                        </button>
+                      )}
                   <button
                     class="btn pkg-danger"
                     disabled={disabled}

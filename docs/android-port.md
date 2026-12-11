@@ -1009,8 +1009,11 @@ rollback     → version 1.0, previous_version 2.0   （磁盘内容 payload-1�
 uninstall    → packages 下只剩 cpython，无 demopkg 链接
 ```
 
-**已知未做**：只保留一代版本（退回两步需要重装）；健康检查只验证「能否加载」，不验证
-插件跑起来是否真的正确。（`_ctypes` 一度未编入，现在已可用——真机上
+**已补（2026-12-11）**：保留三代版本（`.previous-<name>`、`.2`、`.3`），
+`POST /packages/:name/rollback?version=…` 可以点名回到其中任一代，面板对多代直接给出每个
+版本的回滚按钮；健康检查在包的 `package.json` 声明 `health`（参数 + 期望输出）后会**真跑
+一次主命令**，没声明的包仍只验证加载——报告里的 `mode` 字段说明这次检查走到哪一步
+（`data` / `load` / `run`）。（`_ctypes` 一度未编入，现在已可用——真机上
 `python3 -c "import ctypes; print(ctypes.sizeof(ctypes.c_int))"` → `4`。）
 
 
