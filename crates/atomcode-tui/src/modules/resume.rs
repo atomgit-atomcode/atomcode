@@ -248,14 +248,9 @@ fn draw(
             ),
             theme::fg(Role::Muted),
         ),
-        Row::Diagnostic => Line::styled(
-            t(Msg::ResumeScanIssue {
-                path: view.hints.scan_issue_path.as_deref().unwrap_or_default(),
-            })
-            .into_owned(),
-            theme::fg(Role::Error),
-        )
-        .truncate(w),
+        Row::Diagnostic => {
+            Line::styled(t(Msg::ResumeScanIssue).into_owned(), theme::fg(Role::Muted)).truncate(w)
+        }
         Row::Scroll { above, below } => Line::styled(
             width::take_width(&format!("  ↑{above} ↓{below}"), w),
             theme::fg(Role::Muted),
@@ -618,6 +613,19 @@ mod tests {
         let joined = text(&view, &panel, 80).join("\n");
         assert!(joined.contains("死代码扫描"), "命中的留下: {joined:?}");
         assert!(!joined.contains("fix login"), "没命中的走了: {joined:?}");
+    }
+
+    #[test]
+    fn incomplete_catalog_note_omits_the_diagnostic_path() {
+        let mut view = view();
+        let path = "/sessions/unreadable.snapshot";
+        view.hints.scan_issue_path = Some(path.into());
+        let mut panel = Panel::new();
+        panel.query = "no matching title".into();
+        let rendered = text(&view, &panel, 120).join("\n");
+        assert!(rendered.contains(&*t(Msg::OverlayNoMatch)));
+        assert!(rendered.contains(&*t(Msg::ResumeScanIssue)));
+        assert!(!rendered.contains(path));
     }
 
     #[test]

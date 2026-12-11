@@ -651,7 +651,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ResumeLoadingAll => "Loading all projects…".into(),
         Msg::ResumeNoneAll => "No other sessions found across projects.".into(),
         Msg::ResumeHistoryElsewhere => "No other session here. Other projects have history.".into(),
-        Msg::ResumeScanIssue { path } => format!("The session scan reported a problem at {path}. The list may be incomplete.").into(),
+        Msg::ResumeScanIssue => "Some conversations could not be listed.".into(),
         Msg::ResumePickerHint => "back to which session · enter opens it · ctrl+d throws it away (press twice)".into(),
 
         // ── background sessions ──

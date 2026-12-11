@@ -858,9 +858,7 @@ pub enum Msg<'a> {
     ResumeNoneAll,
     ResumeNoOthers,
     ResumeHistoryElsewhere,
-    ResumeScanIssue {
-        path: &'a str,
-    },
+    ResumeScanIssue,
     ResumePickerHint,
 
     // ── background sessions (`bg.rs`, `modules/bg.rs`, the host's `background`) ──

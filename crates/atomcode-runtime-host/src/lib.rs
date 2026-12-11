@@ -1989,7 +1989,11 @@ impl RuntimeControl {
                         || issue.project_bucket.is_none()
                         || issue.project_bucket == here_bucket
                 })
-                .map(|issue| issue.path.to_string_lossy().replace(char::is_control, "�")),
+                .map(|issue| {
+                    let path = issue.path.to_string_lossy().replace(char::is_control, "�");
+                    tracing::debug!(%path, kind = ?issue.kind, reason = %issue.message, "Resume session catalog scan issue");
+                    path
+                }),
         };
         let mut sessions = scope_sessions(all, working_dir.as_deref(), here_bucket.as_deref());
         // Only the rows the picker shows are probed: a lease and a log tail each.

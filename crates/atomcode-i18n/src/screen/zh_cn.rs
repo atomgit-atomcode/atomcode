@@ -613,7 +613,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ResumeLoadingAll => "正在加载所有项目…".into(),
         Msg::ResumeNoneAll => "所有项目中都没有列出其他会话。".into(),
         Msg::ResumeHistoryElsewhere => "当前项目没有其他会话，其他项目有历史会话。".into(),
-        Msg::ResumeScanIssue { path } => format!("扫描会话目录时发现异常，列表可能不完整。请检查 {path}").into(),
+        Msg::ResumeScanIssue => "部分会话无法列出。".into(),
         Msg::ResumePickerHint => "回到哪个会话 · enter 打开 · ctrl+d 删掉(按两次)".into(),
 
         // ── background sessions ──
