@@ -4,12 +4,16 @@
 // 「分类计数是过滤前的还是过滤后的」只能靠人点一遍看。这里全是纯函数：进去的是当前状态
 // （哪些卡片展开、哪些分类折叠、选了哪个版本、清单里有哪些插件），出来的是下一步该显示什么。
 
+import { categoriesOf } from './marketGroups.ts';
+
 export interface VersionLike {
   version: string;
 }
 
 export interface CategoryPluginLike {
   category: string;
+  /** 额外分类：与 `category` 一起计入侧栏分类。 */
+  categories?: string[];
 }
 
 /** 卡片展开状态：点一下展开，再点一下收起。 */
@@ -44,7 +48,7 @@ export function isGroupCollapsed(collapsed: Record<string, boolean>, id: string)
  *  「这个分类一共几个」与「搜出来几个」会混成同一个数。 */
 export function categoryCount(plugins: CategoryPluginLike[], id: string): number {
   if (id === 'all') return plugins.length;
-  return plugins.filter((plugin) => plugin.category === id).length;
+  return plugins.filter((plugin) => categoriesOf(plugin).includes(id)).length;
 }
 
 /** 装哪一个产物：选了历史版本就装那个，没选就装清单顶层（最新的那个），

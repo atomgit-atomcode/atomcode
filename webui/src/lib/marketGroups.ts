@@ -11,8 +11,17 @@ export interface PluginLike {
   title: string;
   summary: string;
   category: string;
+  /** 额外分类：一个插件同时属于多个分区时用；缺省时只看 `category`。 */
+  categories?: string[];
   tags: string[];
   version: string;
+}
+
+/** 插件所属的全部分类。`category` 永远在其中，`categories` 是额外出现在的分区。 */
+export function categoriesOf(plugin: { category: string; categories?: string[] }): string[] {
+  const extra = plugin.categories ?? [];
+  if (extra.length === 0) return [plugin.category];
+  return Array.from(new Set([plugin.category, ...extra]));
 }
 
 export interface InstalledLike {
@@ -28,7 +37,7 @@ export function filterPlugins<T extends PluginLike>(
 ): T[] {
   const needle = query.trim().toLowerCase();
   return plugins.filter((plugin) => {
-    if (category !== 'all' && plugin.category !== category) return false;
+    if (category !== 'all' && !categoriesOf(plugin).includes(category)) return false;
     if (!needle) return true;
     return (
       plugin.name.toLowerCase().includes(needle) ||
@@ -46,9 +55,12 @@ export function groupByCategory<T extends PluginLike>(
 ): Array<{ id: string; title: string; plugins: T[] }> {
   const buckets = new Map<string, T[]>();
   for (const plugin of plugins) {
-    const list = buckets.get(plugin.category) ?? [];
-    list.push(plugin);
-    buckets.set(plugin.category, list);
+    // 一个插件可以属于多个分类：每个分区都得到它，侧栏计数与分组才不会对不上。
+    for (const id of categoriesOf(plugin)) {
+      const list = buckets.get(id) ?? [];
+      list.push(plugin);
+      buckets.set(id, list);
+    }
   }
   const order = new Map(categories.map((entry, index) => [entry.id, index]));
   const titles = new Map(categories.map((entry) => [entry.id, entry.title ?? entry.id]));

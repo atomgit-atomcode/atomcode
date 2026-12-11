@@ -50,6 +50,30 @@ test('groups follow the repository category order, unknown categories last', () 
   assert.equal(groups[2].title, 'unknown');
 });
 
+test('a plugin in several categories appears in each of them, once per category', () => {
+  // zig-lib 既属于 toolchain，也属于它自己的 zig 分区。
+  const plugins = [
+    plugin('zig-lib', 'toolchain', { categories: ['toolchain', 'zig'] }),
+    plugin('numpy', 'python'),
+  ];
+  assert.deepEqual(filterPlugins(plugins, 'zig', '').map((item) => item.name), ['zig-lib']);
+  assert.deepEqual(filterPlugins(plugins, 'toolchain', '').map((item) => item.name), ['zig-lib']);
+  const groups = groupByCategory(plugins, [
+    { id: 'python', title: 'Python' },
+    { id: 'toolchain', title: '工具链' },
+    { id: 'zig', title: 'Zig' },
+  ]);
+  assert.deepEqual(
+    groups.find((group) => group.id === 'zig')?.plugins.map((item) => item.name),
+    ['zig-lib'],
+  );
+  // 同一个分类里不重复：`category` 与 `categories` 都写了 toolchain 也只出现一次。
+  assert.deepEqual(
+    groups.find((group) => group.id === 'toolchain')?.plugins.map((item) => item.name),
+    ['zig-lib'],
+  );
+});
+
 test('a missing category title falls back to the id', () => {
   const groups = groupByCategory([plugin('lua', 'lua')], [{ id: 'lua' }]);
   assert.equal(groups[0].title, 'lua');

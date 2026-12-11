@@ -2289,6 +2289,8 @@ export interface MarketPlugin {
   title: string;
   summary: string;
   category: string;
+  /** 额外分类：一个插件同时属于多个分区时用；缺省时只看 `category`。 */
+  categories?: string[];
   tags: string[];
   version: string;
   size_bytes: number;

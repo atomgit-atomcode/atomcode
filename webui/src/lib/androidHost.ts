@@ -15,6 +15,8 @@ interface HostBridge {
   installHelper?(path: string): void;
   /** JSON array of the provider package ids that are installed right now. */
   installedProviders?(): string;
+  /** Open the system uninstall dialog for a provider APK; false without a host. */
+  uninstallProvider?(packageId: string): boolean;
   startExternalDaemon?(): void;
   stopExternalDaemon?(): void;
   sessionsPrivate?(): boolean;
@@ -301,6 +303,26 @@ export function installedProviders(): string[] | null {
   } catch {
     // A bridge whose answer does not parse failed the same way.
     return null;
+  }
+}
+
+/**
+ * Ask the app to open the system uninstall dialog for one provider APK.
+ *
+ * The app cannot remove another package itself — that is a system action — so
+ * the platform dialog does it. Returns whether the dialog was launched; the
+ * verdict arrives in the installer's own UI, so the caller re-reads
+ * [installedProviders] afterwards instead of waiting for a result.
+ *
+ * `false` means "no host at all" (a desktop browser).
+ */
+export function uninstallProvider(packageId: string): boolean {
+  const bridge = host();
+  if (!bridge?.uninstallProvider) return false;
+  try {
+    return bridge.uninstallProvider(packageId) === true;
+  } catch {
+    return false;
   }
 }
 

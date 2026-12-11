@@ -31,6 +31,11 @@
       fires, and says so in the log.
     -->
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <!--
+      Re-arm the schedule alarm after a reboot: the platform clears alarms then,
+      and a scheduled task exists for the case where nobody opens the app.
+    -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!--
@@ -180,6 +185,21 @@
         <receiver
             android:name=".ScheduleWakeReceiver"
             android:exported="false" />
+
+        <!--
+          Re-arms that alarm after a reboot or an app update, the two cases where
+          the platform clears it and nothing else would run until someone opened
+          the app. Boot starts the agent service; the daemon then sweeps and arms
+          the next alarm, so no decision lives here.
+        -->
+        <receiver
+            android:name=".BootCompletedReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <!--
           The helper APK is downloaded into the app's own storage; the system

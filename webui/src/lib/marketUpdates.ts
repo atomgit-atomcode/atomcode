@@ -34,3 +34,22 @@ export function upgradeFrom(installed: string | null | undefined, market: string
   if (!market) return null;
   return compareVersions(market, installed) > 0 ? market : null;
 }
+
+/** 市场清单里可升级的那些：装了旧版且清单有新版的，按名字排序。
+ *
+ *  顶部角标与卡片上的「升级」都用这一份判断，避免两处规则分叉：一个说「2 个可升级」、
+ *  另一个只画出 1 张卡片的界面，比不显示角标更糟。 */
+export function availableUpgrades<T extends { name: string; version: string }>(
+  plugins: T[],
+  installed: Array<{ name: string; version: string }>,
+): Array<{ name: string; from: string; to: string }> {
+  const have = new Map(installed.map((entry) => [entry.name, entry.version]));
+  const upgrades: Array<{ name: string; from: string; to: string }> = [];
+  for (const plugin of plugins) {
+    const from = have.get(plugin.name);
+    if (!from) continue;
+    const to = upgradeFrom(from, plugin.version);
+    if (to) upgrades.push({ name: plugin.name, from, to });
+  }
+  return upgrades.sort((left, right) => left.name.localeCompare(right.name));
+}

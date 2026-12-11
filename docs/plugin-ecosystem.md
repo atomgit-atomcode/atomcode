@@ -14,7 +14,7 @@
 命令型插件的关键是**不能 exec**：Android 10+ 禁止从应用数据目录执行文件，所以一切都走
 `dlopen` + 函数调用。这也决定了「解释器」必须能作为库被嵌入，而不是装个二进制。
 
-## 当前目录（10 个）
+## 当前目录（13 个）
 
 | 插件 | 分类 | 体积 | 提供什么 |
 |---|---|---|---|
@@ -26,15 +26,18 @@
 | `lua` | lua | 756 KB | Lua 5.4.7 + lua-cjson + lsqlite3，可 `require` 设备上编译的 C 模块 |
 | `sqlite3` | data | 960 KB | SQLite 3.50.4 命令行：FTS5、RTree、数学函数、扩展加载 |
 | `cheaders` | toolchain | 2.7 MB | 给 tcc 用的 bionic/Python/Lua 头文件 + CRT 与 libc 存根 |
+| `zig-lib` | toolchain | 21 MB | Zig 标准库：配合 provider APK 里的 zig 二进制（`links: {"zig": "lib"}`） |
 | `svg` | render | 52 KB | `svg2png`：把 SVG 光栅化成 PNG |
 | `text` | render | 384 KB | `text2png`：把文字（含中文）渲染成 PNG，补 SVG 不支持 `<text>` 的缺口 |
+| `mcp-example` | mcp | 5.2 KB | 纯 C 的 MCP stdio 服务器（工具：now / repeat） |
+| `mcp-filesystem` | mcp | 6.8 KB | 只读文件访问 MCP 服务器（list_dir / read_file / stat） |
 
 另外 `zig` 不在插件里（它是静态 `ET_EXEC`，只能放在 `nativeLibraryDir` 执行），由
 `com.atomcode.tools` helper APK 承载。
 
 ### mcp-filesystem（MCP，已发布）
 
-第 11 个：与 `mcp-example` 一起发布到 `qiaoen_python/atomcode-plugins` 的 `mcp` 分类
+两个 MCP 包之一：与 `mcp-example` 一起发布到 `qiaoen_python/atomcode-plugins` 的 `mcp` 分类
 （2026-12-11）。形态与 `mcp-example` 相同（命令型，`libmcp_filesystem.so` 导出
 `plugin_main`），区别是它**有用**：只读的 `list_dir` / `read_file` / `stat`，根由
 `ATOMCODE_MCP_FS_ROOT` 指定，参数解析成 realpath 后必须落在根内。手机上没有 shell 时，

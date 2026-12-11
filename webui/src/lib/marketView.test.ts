@@ -23,6 +23,8 @@ interface PluginLike {
   title: string;
   summary: string;
   category: string;
+  /** 额外分类：与 `category` 一起计入侧栏。 */
+  categories?: string[];
   tags: string[];
   version: string;
   size_bytes: number;
@@ -106,6 +108,18 @@ test('the "all" count is the whole list and a category count is its own plugins'
 test('an empty market counts zero in every category', () => {
   assert.equal(categoryCount([], 'all'), 0);
   assert.equal(categoryCount([], 'python'), 0);
+});
+
+test('a plugin in several categories is counted in each of them', () => {
+  const plugins = [
+    plugin('zig-lib', 'toolchain', { categories: ['toolchain', 'zig'] }),
+    plugin('numpy', 'python'),
+  ];
+  assert.equal(categoryCount(plugins, 'toolchain'), 1);
+  assert.equal(categoryCount(plugins, 'zig'), 1);
+  assert.equal(categoryCount(plugins, 'python'), 1);
+  // `all` 还是条目数，不是分类命中数。
+  assert.equal(categoryCount(plugins, 'all'), 2);
 });
 
 test('the chosen version is the one that gets installed', () => {

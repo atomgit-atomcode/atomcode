@@ -34,6 +34,7 @@ import {
   hasAndroidHost,
   installHelperApk,
   installedProviders,
+  uninstallProvider,
   sessionsPrivate,
   setSessionsPrivate,
   startExternalDaemon,
@@ -334,6 +335,50 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
         }
       }
       setProviderError(t('pkg.helperInstallUnavailable'));
+    } catch (failure) {
+      setProviderError(errText(failure));
+    } finally {
+      setProviderBusy(null);
+    }
+  }
+
+  /**
+   * Ask the system to uninstall one provider APK.
+   *
+   * The same shape as the install, in reverse: the app opens the platform
+   * uninstall dialog and the panel polls until the package is gone. Removing a
+   * provider takes its commands away with it; the host drops the dangling
+   * `<data>/bin` links itself.
+   */
+  async function handleUninstallProvider(provider: MarketHelper) {
+    if (providerBusy) return;
+    setProviderBusy(provider.name);
+    setProviderError(null);
+    try {
+      const packageId = provider.package ?? provider.name;
+      if (!uninstallProvider(packageId)) {
+        setProviderError(t('pkg.providerUninstallUnavailable'));
+        return;
+      }
+      // The dialog's verdict is not delivered back either, so ask again.
+      for (let attempt = 0; attempt < 45; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const now = installedProviders();
+        if (now) {
+          setInstalledPackages(now);
+          if (!now.includes(packageId)) {
+            void reloadHelper();
+            return;
+          }
+        } else {
+          const status = await listHelperStatus().catch(() => null);
+          if (status) {
+            setHelper(status);
+            if (!status.installed) return;
+          }
+        }
+      }
+      setProviderError(t('pkg.providerUninstallUnavailable'));
     } catch (failure) {
       setProviderError(errText(failure));
     } finally {
@@ -716,6 +761,17 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
                       {busy
                         ? t('pkg.providerInstalling', { title: provider.title || provider.name })
                         : t('pkg.providerInstall', { title: provider.title || provider.name })}
+                    </button>
+                  )}
+                  {state === 'installed' && (
+                    <button
+                      class="btn pkg-danger"
+                      disabled={disabled || busy || providerBusy !== null}
+                      onClick={() => void handleUninstallProvider(provider)}
+                    >
+                      {busy
+                        ? t('pkg.providerUninstalling', { title: provider.title || provider.name })
+                        : t('pkg.providerUninstall', { title: provider.title || provider.name })}
                     </button>
                   )}
                 </div>

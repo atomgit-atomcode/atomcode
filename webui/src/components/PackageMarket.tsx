@@ -27,7 +27,7 @@ import { useT } from '../settings';
 import { clampPage, pageCount, pageSlice } from '../lib/marketPaging';
 import { marketInstallSource } from '../lib/marketSource';
 import { filterPlugins, groupByCategory, installedVersionOf } from '../lib/marketGroups';
-import { upgradeFrom } from '../lib/marketUpdates';
+import { availableUpgrades, upgradeFrom } from '../lib/marketUpdates';
 import {
   categoryCount,
   isCardOpen,
@@ -137,6 +137,12 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
     [pageItems, market],
   );
 
+  /** 顶部角标：装着的插件里，市场给出了更新版本的那些。 */
+  const upgrades = useMemo(
+    () => (market?.success ? availableUpgrades(market.plugins ?? [], installed) : []),
+    [market, installed],
+  );
+
   function counts(id: string): number {
     // 侧栏计数用过滤前的全量清单：搜索词不该改变「这个分类一共几个」。
     return categoryCount(market?.plugins ?? [], id);
@@ -230,6 +236,11 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
         <h2 class="pkg-section-title">
           {t('market.title')}
           {market?.success && <span class="pkg-count">{counts('all')}</span>}
+          {upgrades.length > 0 && (
+            <span class="pkg-badge pkg-badge-upgrade">
+              {t('market.upgradesAvailable', { count: upgrades.length })}
+            </span>
+          )}
         </h2>
         <button
           class="btn pkg-section-action"

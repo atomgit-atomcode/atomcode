@@ -285,6 +285,9 @@ struct MarketPlugin {
     summary: String,
     #[serde(default)]
     category: String,
+    /// 额外分类：一个插件同时属于多个分区时用（老仓库只有单值 `category`）。
+    #[serde(default)]
+    categories: Vec<String>,
     #[serde(default)]
     tags: Vec<String>,
     #[serde(default)]
@@ -608,6 +611,7 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
                 "title": plugin.title,
                 "summary": plugin.summary,
                 "category": plugin.category,
+                "categories": plugin.categories,
                 "tags": plugin.tags,
                 "version": plugin.version,
                 "size_bytes": plugin.size_bytes,

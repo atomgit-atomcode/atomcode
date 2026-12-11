@@ -687,6 +687,31 @@ class MainActivity : ComponentActivity() {
         }
 
         /**
+         * Ask the platform to uninstall one provider APK.
+         *
+         * The app cannot remove another package by itself — that is a system
+         * action — so this opens the system uninstall dialog for that package id.
+         * Only the `package:` URI is handed over; the id is never used as a
+         * command.
+         *
+         * Returns whether the dialog was launched. The verdict arrives in the
+         * installer's own UI, so the panel reads [installedProviders] again
+         * instead of waiting for it.
+         */
+        @android.webkit.JavascriptInterface
+        fun uninstallProvider(packageId: String): Boolean {
+            val id = packageId.trim()
+            if (id.isEmpty()) return false
+            return try {
+                startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$id")))
+                true
+            } catch (failure: Exception) {
+                Log.w(TAG, "no package uninstaller available", failure)
+                false
+            }
+        }
+
+        /**
          * Start the bundled CLI as an external daemon and switch to it.
          *
          * Returns nothing: the daemon needs seconds to answer `/health`, and this

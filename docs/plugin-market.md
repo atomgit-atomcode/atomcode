@@ -298,4 +298,6 @@ node --test /tmp/out
     这个 `storage` 选项在 AtomGit 上事实不可用，二进制必须走普通 git blob（`repo-plain`）。
     单文件 74 MB、总量 394 MB 时普通 push 正常。
   - 示例见 `qiaoen_python/atomcode-android-plugins`（provider 市场，已发布 14 个 APK）。
-- 分类以 `categories.json` 为准，插件只声明 `category` 单值；要「一个插件进多个分区」时再扩。
+- 分类以 `categories.json` 为准。插件的主分类写在 `category`；需要进多个分区时再加
+  `categories: ["toolchain", "zig"]`——客户端会把两个都算上（侧栏计数与分组都会列出它，
+  同一分区里只出现一次）。
