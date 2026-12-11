@@ -1327,13 +1327,6 @@ impl LifecycleHooks for SnapshotHook {
             }
             None => None,
         };
-        let mut snap = SessionSnapshot::from_conversation(convo);
-        // `from_conversation` DERIVES the id high-water marks from stored metas; a
-        // turn that died before any assistant message was stored is invisible to
-        // that derivation. We hold the authoritative live ids — stamp them so a
-        // resume seeds past THIS turn even when it stored nothing.
-        snap.turn_counter = snap.turn_counter.max(ctx.turn_id);
-        snap.request_counter = snap.request_counter.max(ctx.request_id);
         let now = now_ms();
         let (
             duration_ms,
@@ -1398,26 +1391,35 @@ impl LifecycleHooks for SnapshotHook {
                 model_usage,
             });
         };
-        let result = if let Some(lease) = &self.lease {
-            self.mgr.commit_native_runtime_mutation(
-                lease,
-                &snap,
-                |_current_snapshot, meta, _presentation| {
-                    update_meta(meta);
-                    Ok(())
-                },
-            )
-        } else {
-            if let Err(error) = self.mgr.save_snapshot(&self.session_id, &snap) {
-                // Same recoverable-loss guarantee as the leased path below: warn
-                // instead of dropping the unsaved turn silently. `save_snapshot`
-                // is a single atomic write, so it never yields an uncertain commit.
-                self.warn_turn_not_persisted(&error);
-                return;
+        let result = match &self.lease {
+            Some(lease) if self.mgr.is_event_session(lease.id()) => {
+                self.mgr.commit_event_turn_metadata(lease, update_meta)
             }
-            let fresh = SessionMeta::new(&self.session_id, &self.working_dir, now);
-            self.mgr
-                .update_meta_or_insert(&self.session_id, fresh, update_meta)
+            lease => {
+                let mut snap = SessionSnapshot::from_conversation(convo);
+                // A turn with no stored assistant message still advances the
+                // counters used when restoring a snapshot-format session.
+                snap.turn_counter = snap.turn_counter.max(ctx.turn_id);
+                snap.request_counter = snap.request_counter.max(ctx.request_id);
+                if let Some(lease) = lease {
+                    self.mgr.commit_native_runtime_mutation(
+                        lease,
+                        &snap,
+                        |_current_snapshot, meta, _presentation| {
+                            update_meta(meta);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    if let Err(error) = self.mgr.save_snapshot(&self.session_id, &snap) {
+                        self.warn_turn_not_persisted(&error);
+                        return;
+                    }
+                    let fresh = SessionMeta::new(&self.session_id, &self.working_dir, now);
+                    self.mgr
+                        .update_meta_or_insert(&self.session_id, fresh, update_meta)
+                }
+            }
         };
         if let Err(error) = result {
             self.record_persistence_error(&error);
@@ -2909,6 +2911,15 @@ mod tests {
 
     #[tokio::test]
     async fn leased_turn_complete_preserves_prior_rename_and_presentation_append() {
+        turn_complete_preserves_prior_rename_and_presentation_append(false).await;
+    }
+
+    #[tokio::test]
+    async fn event_turn_complete_updates_only_the_index() {
+        turn_complete_preserves_prior_rename_and_presentation_append(true).await;
+    }
+
+    async fn turn_complete_preserves_prior_rename_and_presentation_append(event_log: bool) {
         use crate::session::{DisplayAnchor, PresentationEntry, PresentationRole};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2924,6 +2935,12 @@ mod tests {
             &meta,
         )
         .unwrap();
+        let events = event_log.then(|| {
+            mgr.open_as_events(&lease).unwrap();
+            let path = mgr.events_path(id).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            (path, before)
+        });
         let hook = SnapshotHook::new(mgr.clone(), id, "/proj", &test_dirs()).with_lease(lease);
 
         mgr.rename(id, "User title").unwrap();
@@ -2946,6 +2963,10 @@ mod tests {
         let presentation = mgr.read_presentation(id).unwrap();
         assert_eq!(presentation.entries.len(), 1);
         assert_eq!(presentation.entries[0].text, "prior append");
+        if let Some((path, before)) = events {
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert!(!mgr.snapshot_path(id).unwrap().exists());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -4069,6 +4069,70 @@ impl SessionManager {
         })
     }
 
+    /// Update the index after a live event session settles a turn. The runtime
+    /// has already committed the turn's facts under this lease. Replay validates
+    /// the body when opening a session; a stats update only needs its header and
+    /// the latest index, and does not replace any other artifact.
+    pub(super) fn commit_event_turn_metadata(
+        &self,
+        lease: &SessionLease,
+        update: impl FnOnce(&mut SessionMeta),
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let id = lease.id();
+        self.with_meta_lock(id, || {
+            let (mut meta, before) = self.read_meta_artifact(id)?;
+            if meta.owner != StorageOwner::Native {
+                return Err(SessionStoreError::OwnershipConflict {
+                    id: id.to_owned(),
+                    owner: meta.owner,
+                    operation: "commit event turn metadata",
+                });
+            }
+            if meta.needs_newer_version() {
+                return Err(SessionStoreError::FutureSchema {
+                    kind: "session events",
+                    found: meta.format_version,
+                    supported: atomcode_kernel::session::SESSION_FORMAT_VERSION,
+                });
+            }
+            let path = self.events_path(id)?;
+            ensure_size("session events", regular_file_len(&path)?, MAX_JSONL_BYTES)?;
+            let header = self.read_event_header(id)?;
+            if super::events::storage_id(&header.id) != id {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}: header belongs to a different session", path.display()),
+                });
+            }
+            let version = meta
+                .format_version
+                .max(header.version)
+                .max(super::events::INLINE_TOOL_IMAGE_VERSION);
+            update(&mut meta);
+            meta.format_version = meta.format_version.max(version);
+            ensure_meta_id(id, &meta)?;
+            if meta.owner != StorageOwner::Native {
+                return Err(SessionStoreError::OwnershipConflict {
+                    id: id.to_owned(),
+                    owner: meta.owner,
+                    operation: "commit event turn metadata",
+                });
+            }
+            validate_meta(&meta)?;
+            let after = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
+            self.commit_replacements_with_rollback(
+                id,
+                &[CommitReplacement {
+                    artifact: CommitArtifact::Meta,
+                    path: self.meta_path(id)?,
+                    before: Some(before),
+                    after,
+                }],
+            )
+        })
+    }
+
     /// Commit an owner-native runtime mutation under the active session lease.
     /// The snapshot is prepared before locking; metadata and presentation are then
     /// loaded and mutated under their shared cross-process lock so a stale caller
