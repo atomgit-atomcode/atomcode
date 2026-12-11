@@ -1412,6 +1412,8 @@ impl LifecycleHooks for SnapshotHook {
                     )
                 } else {
                     if let Err(error) = self.mgr.save_snapshot(&self.session_id, &snap) {
+                        // Saving the snapshot is a single atomic write and cannot
+                        // produce an UncertainCommit from an aggregate rollback.
                         self.warn_turn_not_persisted(&error);
                         return;
                     }
