@@ -3658,6 +3658,40 @@ impl PolicyCommand {
     }
 }
 
+/// What a typed policy word does without touching the pending intervention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PolicyStep {
+    /// Show the fixed safe path; the intervention stays pending.
+    Instructions,
+    /// No word was typed: list the intervention's ways out.
+    Choices(String),
+    /// Resolve the intervention with this action.
+    Resolve(atomcode_kernel::event::PolicyRecoveryAction),
+}
+
+fn policy_step(
+    pending: &atomcode_kernel::event::PolicyIntervention,
+    word: &str,
+) -> Result<PolicyStep, String> {
+    let choices = pending
+        .actions
+        .iter()
+        .map(PolicyCommand::word)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if word.is_empty() {
+        return Ok(PolicyStep::Choices(format!("可以怎么走:{choices}")));
+    }
+    let action = PolicyCommand::action(word)
+        .filter(|action| pending.actions.contains(action))
+        .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
+    if action == atomcode_kernel::event::PolicyRecoveryAction::ViewSafeInstructions {
+        Ok(PolicyStep::Instructions)
+    } else {
+        Ok(PolicyStep::Resolve(action))
+    }
+}
+
 #[async_trait]
 impl atomcode_harness::commands::CatalogCommand for PolicyCommand {
     fn describe(&self) -> CommandDescription {
@@ -3684,21 +3718,15 @@ impl atomcode_harness::commands::CatalogCommand for PolicyCommand {
             .pending_policy()
             .await
             .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
-        let choices = pending
-            .actions
-            .iter()
-            .map(Self::word)
-            .collect::<Vec<_>>()
-            .join(" | ");
         let word = args.trim();
-        if word.is_empty() {
-            return Ok(format!("可以怎么走:{choices}"));
+        match policy_step(&pending, word)? {
+            PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
+            PolicyStep::Choices(text) => Ok(text),
+            PolicyStep::Resolve(action) => {
+                self.0.resolve_policy(pending.id, action).await?;
+                Ok(format!("按 `{word}` 往下走。"))
+            }
         }
-        let action = Self::action(word)
-            .filter(|action| pending.actions.contains(action))
-            .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
-        self.0.resolve_policy(pending.id, action).await?;
-        Ok(format!("按 `{word}` 往下走。"))
     }
 }
 
@@ -5038,5 +5066,51 @@ impl atomcode_harness::commands::CatalogCommand for QualityCommand {
         self.0
             .quality_for_session(agent.session_id().into(), args.into())
             .await
+    }
+}
+
+#[cfg(test)]
+mod policy_step_tests {
+    use super::{policy_step, PolicyCommand, PolicyStep};
+    use atomcode_kernel::event::{PolicyIntervention, PolicyRecoveryAction as A};
+
+    #[test]
+    fn how_shows_the_safe_path_without_resolving() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(policy_step(&pending, "how"), Ok(PolicyStep::Instructions));
+    }
+
+    #[test]
+    fn other_words_resolve_with_their_action() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(
+            policy_step(&pending, "done"),
+            Ok(PolicyStep::Resolve(A::CompleteExternally))
+        );
+        assert_eq!(
+            policy_step(&pending, "skip"),
+            Ok(PolicyStep::Resolve(A::SkipStep))
+        );
+        assert_eq!(
+            policy_step(&pending, "end"),
+            Ok(PolicyStep::Resolve(A::EndTask))
+        );
+    }
+
+    #[test]
+    fn a_word_outside_the_intervention_is_refused() {
+        let mut pending = PolicyIntervention::credential_shell_blocked();
+        pending.actions.retain(|action| *action != A::EndTask);
+        assert!(policy_step(&pending, "end").is_err());
+    }
+
+    #[test]
+    fn empty_word_lists_the_choices() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        match policy_step(&pending, "") {
+            Ok(PolicyStep::Choices(text)) => assert!(text.contains("done")),
+            other => panic!("expected choices, got {other:?}"),
+        }
+        assert_eq!(PolicyCommand::action("how"), Some(A::ViewSafeInstructions));
     }
 }
