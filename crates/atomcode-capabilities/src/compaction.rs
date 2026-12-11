@@ -503,10 +503,17 @@ impl OverflowCompaction {
         // long turn), drain its older prefix rather than falling back to the gentle stub
         // (which noops on one turn → the misleading "conversation is short").
         let drain_to = recent_keep_boundary_splitting(msgs, self.recent_budget(view), floor);
-        if drain_to <= floor || !span_has_non_anchor(&msgs[floor..drain_to]) {
-            // Nothing older than the active turn, OR the only drainable content is a prior
-            // anchor (re-summarizing it alone is wasteful and only degrades it) — fall back
-            // to the gentle stub policy.
+        let span = &msgs[floor..drain_to.max(floor)];
+        let worth = if matches!(view.trigger, CompactTrigger::Manual { .. }) {
+            span_worth_summarizing(span, view.ctx_window)
+        } else {
+            span_has_non_anchor(span)
+        };
+        if drain_to <= floor || !worth {
+            // Nothing older than the active turn, the only drainable content is a prior
+            // anchor (re-summarizing it alone is wasteful and only degrades it), or — asked
+            // for by hand — too little to outweigh a summary: fall back to the gentle stub
+            // policy.
             return self.inner.plan(view).await;
         }
         // A configured summarizer failing never authorizes draining dialogue.
@@ -1606,6 +1613,24 @@ fn span_has_non_anchor(span: &[Message]) -> bool {
     span.iter().any(|m| !is_anchor_message(m))
 }
 
+/// Below this many bytes (as the net-loss guard measures them) an old span is not
+/// worth a summary: a templated summary is a few KiB, so folding a short exchange —
+/// typically the first turn's answer, all that lies outside the kept window while a
+/// large window is far from full — comes out larger and is refused, every time it is
+/// asked. A small window lowers the bar (to about 3% of it), where the net-loss guard
+/// is the judge.
+const MIN_SUMMARIZED_SPAN_BYTES: usize = 8 * 1024;
+
+/// True iff a user-requested drain of `span` is worth an LLM summary: it has real
+/// content ([`span_has_non_anchor`]) and enough of it to outweigh the summary. Auto
+/// drains are already gated on pressure and on `auto_drain_would_help`, so they keep
+/// to [`span_has_non_anchor`].
+fn span_worth_summarizing(span: &[Message], ctx_window: u32) -> bool {
+    let min_bytes = MIN_SUMMARIZED_SPAN_BYTES.min(ctx_window as usize * 4 / 32);
+    span_has_non_anchor(span)
+        && span.iter().map(Message::compaction_size).sum::<usize>() >= min_bytes
+}
+
 /// Fixed Markdown structure for the anchored summary. English section headers; bullet
 /// CONTENT follows the conversation's language (instructed in the system prompt).
 const SUMMARY_TEMPLATE: &str = "\
@@ -1763,17 +1788,18 @@ impl CompactionStrategy for OverflowCompaction {
         let drains = |drain_to: usize| {
             drain_to > floor && span_has_non_anchor(&view.messages[floor..drain_to])
         };
-        let proactive_drains = || {
-            drains(recent_keep_boundary_splitting(
-                view.messages,
-                self.recent_budget(view),
-                floor,
-            ))
+        let drain_to =
+            || recent_keep_boundary_splitting(view.messages, self.recent_budget(view), floor);
+        // `manual_plan` also skips a span too small to outweigh its summary.
+        let manual_drains = || {
+            let drain_to = drain_to();
+            drain_to > floor
+                && span_worth_summarizing(&view.messages[floor..drain_to], view.ctx_window)
         };
         match &view.trigger {
-            CompactTrigger::Manual { .. } => proactive_drains(),
-            CompactTrigger::Overflow { attempt } => *attempt >= 2 && proactive_drains(),
-            CompactTrigger::Auto { .. } => self.auto_due(view) && proactive_drains(),
+            CompactTrigger::Manual { .. } => manual_drains(),
+            CompactTrigger::Overflow { attempt } => *attempt >= 2 && drains(drain_to()),
+            CompactTrigger::Auto { .. } => self.auto_due(view) && drains(drain_to()),
         }
     }
 }
@@ -1946,6 +1972,11 @@ mod tests {
     fn big(s: &str) -> String {
         // Force output over MIN_COLLAPSE_SIZE so it is eligible to stub.
         format!("{s}\n{}", "x".repeat(MIN_COLLAPSE_SIZE))
+    }
+
+    /// Old content large enough to be worth a summary on any window.
+    fn older(s: &str) -> String {
+        format!("{s}\n{}", "x".repeat(MIN_SUMMARIZED_SPAN_BYTES))
     }
 
     fn asst_call(id: &str, name: &str) -> Message {
@@ -2814,7 +2845,7 @@ mod tests {
             Message::system("persona"),
             Message::user("first"),
             asst_call("b1", "bash"),
-            Message::tool_result("b1", &big("bash out"), false),
+            Message::tool_result("b1", &older("bash out"), false),
             Message::user("second"),
             asst_call("g1", "grep"),
             Message::tool_result("g1", &big("grep out"), false),
@@ -3082,7 +3113,7 @@ mod tests {
         let msgs = vec![
             Message::system("p"),
             Message::user("u1"),
-            Message::assistant(big("a1"), vec![]),
+            Message::assistant(older("a1"), vec![]),
             Message::user(big("u2")),
             Message::assistant(big("a2"), vec![]),
             Message::user("u3-active"),
@@ -3122,6 +3153,45 @@ mod tests {
             .any(|m| is_anchor_message(m) && m.text.contains("PRIOR CONTEXT SUMMARY")));
     }
 
+    /// A large window far from full keeps everything after the first request, so the
+    /// only old span is the first answer. A summary of a short answer is longer than the
+    /// answer: asking the model for one is a wasted call the net-loss guard then refuses,
+    /// every time. So `/compact` does not ask — it is the "nothing to compact" case.
+    #[tokio::test]
+    async fn manual_compact_does_not_summarize_a_span_shorter_than_a_summary() {
+        let msgs = vec![
+            Message::system("p"),
+            Message::user("hi"),
+            Message::assistant("hello, what can I do for you?", vec![]),
+            Message::user(older("u2")),
+            Message::assistant(older("a2"), vec![]),
+            Message::user("u3-active"),
+        ];
+        let mut conv = Conversation::new();
+        conv.messages = msgs;
+        let floor = conv.sacred_floor();
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(HangingSummaryProvider)),
+        );
+        let view = CompactionView {
+            ctx_window: 1_000_000,
+            ..manual_view(&conv.messages, floor, None)
+        };
+        assert!(!strat.will_summarize(&view), "no 正在压缩 for a noop");
+        let plan = strat.plan(&view).await;
+        assert!(plan.is_noop(), "{plan:?}");
+        assert!(plan.diagnostic.is_none());
+
+        // The same first answer, long enough to outweigh a summary, still folds.
+        conv.messages[2] = Message::assistant(older("a1"), vec![]);
+        let view = CompactionView {
+            ctx_window: 1_000_000,
+            ..manual_view(&conv.messages, floor, None)
+        };
+        assert!(strat.will_summarize(&view));
+    }
+
     #[tokio::test]
     async fn manual_plain_and_blank_focus_drain_and_summarize() {
         // v1 parity: plain `/compact` (None) and a blank focus ("   ") now drain old turns
@@ -3130,7 +3200,7 @@ mod tests {
         let msgs = vec![
             Message::system("p"),
             Message::user("u1"),
-            Message::assistant(big("a1"), vec![]),
+            Message::assistant(older("a1"), vec![]),
             Message::user(big("u2")),
             Message::assistant(big("a2"), vec![]),
             Message::user("u3-active"),
@@ -3473,7 +3543,7 @@ mod tests {
         let multi = vec![
             Message::system("p"),
             Message::user("u1"),
-            Message::assistant(big("a1"), vec![]),
+            Message::assistant(older("a1"), vec![]),
             Message::user(big("u2")),
             Message::assistant(big("a2"), vec![]),
             Message::user("u3-active"),
