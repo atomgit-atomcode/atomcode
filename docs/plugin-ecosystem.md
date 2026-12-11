@@ -14,7 +14,7 @@
 命令型插件的关键是**不能 exec**：Android 10+ 禁止从应用数据目录执行文件，所以一切都走
 `dlopen` + 函数调用。这也决定了「解释器」必须能作为库被嵌入，而不是装个二进制。
 
-## 当前目录（13 个）
+## 当前目录（14 个）
 
 | 插件 | 分类 | 体积 | 提供什么 |
 |---|---|---|---|
@@ -31,6 +31,7 @@
 | `text` | render | 384 KB | `text2png`：把文字（含中文）渲染成 PNG，补 SVG 不支持 `<text>` 的缺口 |
 | `mcp-example` | mcp | 5.2 KB | 纯 C 的 MCP stdio 服务器（工具：now / repeat） |
 | `mcp-filesystem` | mcp | 6.8 KB | 只读文件访问 MCP 服务器（list_dir / read_file / stat） |
+| `whisper` | voice | 72 MB | whisper.cpp tiny 转写：录音 → 文字（`transcribe: true`，stdout 即结果） |
 
 另外 `zig` 不在插件里（它是静态 `ET_EXEC`，只能放在 `nativeLibraryDir` 执行），由
 `com.atomcode.tools` helper APK 承载。

@@ -3089,10 +3089,13 @@ found`，唯一带语音的只有百度输入法（`com.baidu.input_oppo`），�
   `a_package_that_declares_transcription_is_the_local_engine`、`api_voice.rs` 的
   `only_a_real_wav_recording_is_accepted` 等 7 项。
 
-- **诚实缺口**：第 2 层只有**契约和实现**，市场里**还没有** whisper 类包。真机上它现在
-  是 `plugin: null`，能用的降级只有第 3 层。要让第 2 层真正可用还差三件事：交叉编译
-  whisper.cpp（NDK）、随包携带模型权重（几十 MB）、发布到市场。这三件都不在本轮范围内，
-  所以文档不写「已支持本地转写」，只写契约已经就位、缺的是那个包。
+- **第 2 层已补上包**（2026-12-11）：`qiaoen_python/atomcode-plugins` 现在有 `whisper`
+  （voice 分类）：whisper.cpp 1.7.4 用 NDK 26.1 交叉编译成 `libwhisper.so`，
+  `ggml-tiny.bin`（77 MB）随包，`package.json` 声明 `transcribe: true`。安装后
+  `GET /voice/capabilities` 的 `plugin` 不再是 null，`transcribe_audio` 直接用它的 stdout。
+  构建：`bash scripts/build-android-whisper-plugin.sh`（`WHISPER_SRC` 指向 whisper.cpp
+  源码树，模型缺省从官方 Hub 下载一次）。剩下的只是**真机上的转写质量与延迟抽样**
+  （tiny 模型对中文的准确率、录音时长上限），不再是缺件。
 
 **2026-11-24 安全复核与修复（评审提出 5 条，复核后确认 5 条成立）**
 
