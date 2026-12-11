@@ -7,6 +7,7 @@ import type {
   ArtifactData,
   MessageBlock,
   PermissionRequestData,
+  UserInputQuestionData,
   StatusData,
   SearchState,
   AuthStatus,
@@ -163,6 +164,36 @@ function appendTextBlock(message: ChatMessage, content: string): ChatMessage {
   return { ...message, text: message.text + content, blocks: nextBlocks };
 }
 
+function appendReasoningBlock(message: ChatMessage, content: string): ChatMessage {
+  if (!content) return message;
+  const blocks = currentBlocks(message);
+  const last = blocks[blocks.length - 1];
+  let nextBlocks: MessageBlock[];
+  if (last?.type === 'reasoning') {
+    nextBlocks = [
+      ...blocks.slice(0, -1),
+      { ...last, content: last.content + content },
+    ];
+  } else if (!message.streaming && blocks.some((b) => b.type !== 'reasoning')) {
+    // A reasoning event replayed into a settled message belongs BEFORE the
+    // answer content it produced, not at the tail of the finished message.
+    // Multiple restored segments keep their order: each inserts at the first
+    // non-reasoning block, i.e. after previously restored segments.
+    const idx = blocks.findIndex((b) => b.type !== 'reasoning');
+    nextBlocks = [
+      ...blocks.slice(0, idx),
+      { id: `${message.id}-reasoning-${blocks.length}`, type: 'reasoning' as const, content },
+      ...blocks.slice(idx),
+    ];
+  } else {
+    nextBlocks = [
+      ...blocks,
+      { id: `${message.id}-reasoning-${blocks.length}`, type: 'reasoning' as const, content },
+    ];
+  }
+  return { ...message, blocks: nextBlocks };
+}
+
 function upsertToolBlock(message: ChatMessage, tool: ToolCallData): ChatMessage {
   const blocks = currentBlocks(message);
   const existing = blocks.findIndex((block) => block.type === 'tool' && block.tool.id === tool.id);
@@ -244,6 +275,56 @@ function completeArtifactBlock(message: ChatMessage, id: string): ChatMessage {
   return { ...message, blocks };
 }
 
+function upsertQuestionBlock(message: ChatMessage, request: UserInputQuestionData): ChatMessage {
+  const blocks = currentBlocks(message);
+  const existing = blocks.findIndex((block) => block.type === 'question' && block.request.requestId === request.requestId);
+  if (existing >= 0) {
+    const block = blocks[existing];
+    // A replayed request must not reset a card the user has already
+    // answered or declined, or one whose answer is in flight (a reset here
+    // would invite a duplicate submit that the daemon necessarily rejects).
+    if (block.type !== 'question' || block.request.status !== 'pending') {
+      return message;
+    }
+  }
+  const nextBlocks = existing >= 0
+    ? blocks.map((block, index) => index === existing && block.type === 'question' ? { ...block, request } : block)
+    : [...blocks, { id: `${message.id}-question-${request.requestId}`, type: 'question' as const, request }];
+  return { ...message, blocks: nextBlocks };
+}
+
+function updateQuestionBlock(
+  message: ChatMessage,
+  requestId: number,
+  update: (request: UserInputQuestionData) => UserInputQuestionData,
+): ChatMessage {
+  const blocks = currentBlocks(message);
+  let updated = false;
+  const nextBlocks = blocks.map((block) => {
+    if (block.type !== 'question') return block;
+    // A negative request id (extension-host fallback receipt for a malformed
+    // answer) matches ANY still-open question card so it can recover.
+    const matches = requestId < 0
+      ? block.request.status === 'pending' || block.request.status === 'submitting'
+      : block.request.requestId === requestId;
+    if (!matches) return block;
+    // Skip historical blocks (already answered/declined): request ids restart
+    // at 1 every turn, so an old block can carry the same id.
+    if (block.request.status !== 'pending' && block.request.status !== 'submitting') return block;
+    updated = true;
+    return { ...block, request: update(block.request) };
+  });
+  return updated ? { ...message, blocks: nextBlocks } : message;
+}
+
+/** A finished or stopped turn can no longer be answered by the daemon, so any
+ * still-open question card (in any message) is settled as declined. */
+function settleOpenQuestionBlocks(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((message) =>
+    updateQuestionBlock(message, -1, (request) => ({ ...request, status: 'declined', error: undefined })),
+  );
+}
+
 function upsertPermissionBlock(message: ChatMessage, request: PermissionRequestData): ChatMessage {
   const blocks = currentBlocks(message);
   const existing = blocks.findIndex((block) => block.type === 'permission' && block.request.id === request.id);
@@ -282,6 +363,24 @@ function expirePendingPermission(request: PermissionRequestData): PermissionRequ
     : request;
 }
 
+function normalizeTrailingReasoning(message: ChatMessage): ChatMessage {
+  const blocks = message.blocks;
+  if (!blocks || blocks.length === 0) return message;
+  let lastContent = -1;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (blocks[i].type !== 'reasoning') { lastContent = i; break; }
+  }
+  if (lastContent < 0 || lastContent === blocks.length - 1) return message;
+  // Late or replayed reasoning chunks can land at the tail (retried streams,
+  // reload races). Move the trailing reasoning run back before the last
+  // content block — the round whose thinking it was. A message that ends
+  // mid-think (no content after the reasoning started) is left alone.
+  const trailing = blocks.slice(lastContent + 1);
+  const next = [...blocks.slice(0, lastContent + 1)];
+  next.splice(lastContent, 0, ...trailing);
+  return { ...message, blocks: next };
+}
+
 function settleOpenTools(
   message: ChatMessage,
   status: 'incomplete' | 'error',
@@ -304,10 +403,12 @@ function settleOpenTools(
       message = updatePermissionBlock(message, block.request.id, expirePendingPermission);
     }
   }
-  if (!tools) return message;
-  return tools.reduce<ChatMessage>(
-    (updatedMessage, tool) => upsertToolBlock(updatedMessage, tool),
-    { ...message, toolCalls: tools },
+  if (!tools) return normalizeTrailingReasoning(message);
+  return normalizeTrailingReasoning(
+    tools.reduce<ChatMessage>(
+      (updatedMessage, tool) => upsertToolBlock(updatedMessage, tool),
+      { ...message, toolCalls: tools },
+    ),
   );
 }
 
@@ -623,6 +724,16 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       return { ...state, messages: msgs };
     }
 
+    case 'APPEND_REASONING': {
+      const msgs = [...state.messages];
+      const assistantIndex = lastAssistantIndex(msgs);
+      const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
+      if (assistant) {
+        msgs[assistantIndex] = appendReasoningBlock(assistant, action.content);
+      }
+      return { ...state, messages: msgs };
+    }
+
     case 'TOOL_BATCH_START': {
       const msgs = [...state.messages];
       const assistantIndex = lastAssistantIndex(msgs);
@@ -861,6 +972,9 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       if (assistant) {
         msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'incomplete');
       }
+      // A finished turn can no longer be answered by the daemon: settle any
+      // question card still pending in ANY message, not just the last one.
+      const settled = settleOpenQuestionBlocks(msgs);
       // action.tokens is a number (total), not a tokenCount object
       const tokenCount = typeof action.tokens === 'number'
         ? { prompt: 0, completion: 0, total: action.tokens }
@@ -869,7 +983,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
         ...state,
         isGenerating: false,
         recoveryLocked: false,
-        messages: msgs,
+        messages: settled,
         tokenCount,
       };
     }
@@ -881,7 +995,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       if (assistant) {
         msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'incomplete');
       }
-      return { ...state, isGenerating: false, recoveryLocked: false, messages: msgs, queuedMessages: [] };
+      return { ...state, isGenerating: false, recoveryLocked: false, messages: settleOpenQuestionBlocks(msgs), queuedMessages: [] };
     }
 
     case 'GENERATION_ERROR': {
@@ -891,13 +1005,16 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       if (assistant) {
         msgs[assistantIndex] = settleOpenTools({ ...assistant, streaming: false }, 'error', action.message);
       }
+      // An errored turn can no longer be answered by the daemon either: settle
+      // open question cards exactly like DONE/STOPPED.
+      const settled = settleOpenQuestionBlocks(msgs);
       const errMsg: ChatMessage = {
         id: nextId(),
         role: 'error',
         text: action.message,
         timestamp: Date.now(),
       };
-      return { ...state, isGenerating: false, recoveryLocked: false, messages: [...msgs, errMsg], queuedMessages: [] };
+      return { ...state, isGenerating: false, recoveryLocked: false, messages: [...settled, errMsg], queuedMessages: [] };
     }
 
     case 'RECOVERY_REQUIRED':
@@ -1067,7 +1184,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       // Convert daemon message format to our ChatMessage format
       const messages: ChatMessage[] = [];
 
-      for (const m of action.messages) {
+      for (const [rawIndex, m] of action.messages.entries()) {
         const role = normalizeRole(m.role);
 
         if (role === 'tool') {
@@ -1155,7 +1272,23 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           streaming: false,
           timestamp: Date.now(),
         };
-        messages.push({ ...message, blocks: role === 'assistant' ? blocksFromLegacyMessage(message) : undefined });
+        const built = { ...message, blocks: role === 'assistant' ? blocksFromLegacyMessage(message) : undefined };
+        // Reasoning is not part of the persisted history; the reload payload
+        // carries it keyed by raw message index. It is inserted before the
+        // first answer content — thinking precedes what it produced.
+        const restored = role === 'assistant'
+          ? action.restoredReasoning?.find((r) => r.index === rawIndex)
+          : undefined;
+        if (restored?.content && built.blocks) {
+          const at = built.blocks.findIndex((b) => b.type !== 'reasoning');
+          const insertAt = at < 0 ? built.blocks.length : at;
+          built.blocks = [
+            ...built.blocks.slice(0, insertAt),
+            { id: `${built.id}-restored-reasoning`, type: 'reasoning' as const, content: restored.content },
+            ...built.blocks.slice(insertAt),
+          ];
+        }
+        messages.push(built);
       }
       const mergedMessages = mergeTerminalIntoHistory(messages, action.terminal, state.locale);
       // Derive todos from the transcript FIRST (authoritative while the todowrite
@@ -1272,6 +1405,39 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           };
         });
       }
+      return { ...state, messages: msgs };
+    }
+
+    case 'USER_INPUT_REQUEST': {
+      const msgs = [...state.messages];
+      const assistantIndex = lastAssistantIndex(msgs);
+      const assistant = assistantIndex >= 0 ? msgs[assistantIndex] : undefined;
+      if (assistant) {
+        msgs[assistantIndex] = upsertQuestionBlock(assistant, action.request);
+      }
+      return { ...state, messages: msgs };
+    }
+
+    case 'USER_INPUT_RESOLVED': {
+      const msgs = state.messages.map((message) => updateQuestionBlock(message, action.requestId, (request) => ({
+        ...request,
+        status: action.status,
+      })));
+      return { ...state, messages: msgs };
+    }
+
+    case 'USER_INPUT_RESULT': {
+      const msgs = state.messages.map((message) => updateQuestionBlock(message, action.requestId, (request) =>
+        action.success
+          ? { ...request, status: 'answered', error: undefined }
+          // An expired rejection means the question is gone on the daemon
+          // (never mounted or already settled): no retry is possible.
+          : action.expired
+            ? { ...request, status: 'expired', error: action.message || '' }
+            // An empty error string means "no detail given": the card falls
+            // back to the localized notAccepted copy.
+            : { ...request, status: 'pending', error: action.message || '' },
+      ));
       return { ...state, messages: msgs };
     }
 

@@ -320,6 +320,153 @@
   overflow-wrap: anywhere;
 }
 
+.reasoning-block {
+  width: 100%;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-medium);
+  padding: 4px 8px;
+  font-size: 0.92em;
+  color: var(--app-secondary-foreground, inherit);
+}
+
+.reasoning-block summary {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--app-secondary-foreground, inherit);
+  /* Chromium drops the native ::marker once display is not list-item. */
+  list-style: none;
+}
+
+.reasoning-block summary::before {
+  content: '▸';
+  font-size: 0.8em;
+  opacity: 0.7;
+}
+
+.reasoning-block[open] summary::before {
+  content: '▾';
+}
+
+.reasoning-title {
+  font-weight: 500;
+}
+
+.reasoning-status {
+  opacity: 0.7;
+  font-size: 0.9em;
+}
+
+.reasoning-content {
+  margin-top: 6px;
+  padding-left: 8px;
+  border-left: 2px solid var(--app-input-border);
+  opacity: 0.85;
+}
+
+.user-input-block {
+  width: 100%;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-medium);
+  padding: 10px 12px;
+  font-size: 0.95em;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.user-input-header {
+  font-weight: 600;
+}
+
+.user-input-question {
+  color: var(--app-secondary-foreground, inherit);
+}
+
+.user-input-status {
+  color: var(--app-secondary-foreground, inherit);
+  font-size: calc(var(--app-font-size, 13px) * 12 / 13);
+}
+
+.user-input-batch-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.user-input-error {
+  color: var(--app-error-foreground, #c74e39);
+  font-size: calc(var(--app-font-size, 13px) * 12 / 13);
+}
+
+.user-input-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.user-input-option {
+  text-align: left;
+  background: transparent;
+  border: 1px solid var(--app-input-border);
+  color: var(--app-primary-foreground);
+  border-radius: var(--corner-radius-small);
+  padding: 6px 10px;
+  font-family: inherit;
+  font-size: calc(var(--app-font-size, 13px) * 12 / 13);
+  cursor: pointer;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.user-input-option.active {
+  border-color: var(--app-brand-button);
+}
+
+.user-input-option-desc {
+  color: var(--app-secondary-foreground);
+  font-size: 0.9em;
+}
+
+.user-input-text {
+  width: 100%;
+  background: transparent;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-small);
+  color: var(--app-primary-foreground);
+  padding: 6px 8px;
+  resize: vertical;
+  font-family: inherit;
+  font-size: calc(var(--app-font-size, 13px) * 12 / 13);
+}
+
+.user-input-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.user-input-submit,
+.user-input-decline {
+  border: 1px solid var(--app-input-border);
+  background: transparent;
+  color: var(--app-primary-foreground);
+  border-radius: var(--corner-radius-small);
+  padding: 4px 14px;
+  font-family: inherit;
+  font-size: calc(var(--app-font-size, 13px) * 12 / 13);
+  cursor: pointer;
+}
+
+.user-input-submit:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .assistant-status-meta {
   flex-shrink: 0;
   color: var(--app-secondary-foreground);

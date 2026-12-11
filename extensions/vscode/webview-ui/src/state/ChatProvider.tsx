@@ -118,6 +118,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           markStreamActivity();
           dispatch({ type: 'APPEND_TEXT', content: msg.content });
           break;
+        case 'reasoning':
+          markStreamActivity();
+          dispatch({ type: 'APPEND_REASONING', content: msg.content });
+          break;
         case 'toolBatchStart':
           markStreamActivity();
           dispatch({ type: 'TOOL_BATCH_START', calls: msg.calls });
@@ -293,6 +297,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             messages: msg.messages,
             terminal: msg.terminal,
             todos: msg.todos,
+            restoredReasoning: msg.restoredReasoning,
           });
           break;
         case 'context':
@@ -329,6 +334,35 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             approvalId: msg.approvalId,
             expired: msg.expired,
             success: msg.success,
+            message: msg.message,
+          });
+          break;
+        case 'userInputRequest':
+          markStreamActivity();
+          dispatch({
+            type: 'USER_INPUT_REQUEST',
+            request: {
+              sessionId: msg.sessionId,
+              requestId: msg.requestId,
+              header: msg.payload.header,
+              question: msg.payload.question,
+              mode: msg.payload.mode,
+              options: msg.payload.options,
+              questions: msg.payload.questions,
+              custom: msg.payload.custom,
+              status: 'pending',
+            },
+          });
+          break;
+        case 'userInputResolved':
+          dispatch({ type: 'USER_INPUT_RESOLVED', requestId: msg.requestId, status: 'answered' });
+          break;
+        case 'userInputResponseResult':
+          dispatch({
+            type: 'USER_INPUT_RESULT',
+            requestId: msg.requestId,
+            success: msg.success,
+            expired: msg.expired,
             message: msg.message,
           });
           break;
