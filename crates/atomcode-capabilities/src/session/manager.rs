@@ -6624,15 +6624,19 @@ pub(crate) fn for_each_jsonl_line(
 pub(super) fn for_each_jsonl_line_limited(
     path: &Path,
     limit: usize,
-    shared: bool,
+    event_log: bool,
     mut visit: impl FnMut(&[u8]) -> SessionResult<()>,
 ) -> SessionResult<(usize, usize)> {
     let limit = limit.min(MAX_JSONL_BYTES);
-    let kind = if shared { "session scan" } else { "transcript" };
+    let kind = if event_log {
+        "session scan"
+    } else {
+        "transcript"
+    };
     let size = regular_file_len(path)?;
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
-    if shared {
+    if event_log {
         retry_transient_file_access(|| {
             fs2::FileExt::try_lock_shared(&file).map_err(|e| io_at(path, e))
         })?;
@@ -6676,6 +6680,10 @@ pub(super) fn for_each_jsonl_line_limited(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
+        } else if event_log {
+            // The writer commits a fact with its newline. The fragment still
+            // counts against the read budgets, but must not reach the parser.
+            break;
         }
         visit(&line)?;
     }

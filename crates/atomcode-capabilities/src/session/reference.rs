@@ -323,10 +323,11 @@ pub fn query(
         }
         let (message, summary) = visible[position];
         let text: String = message.text.chars().take(remaining.min(4000)).collect();
-        remaining -= text.chars().count();
+        let excerpt_chars = text.chars().count();
+        remaining -= excerpt_chars;
         rows.push(serde_json::json!({"position": position, "role": if *summary {"summary"} else if message.role == Role::User {"user"} else {"assistant"}, "text": text,
             "matched": needle.is_empty() || message.text.to_lowercase().contains(&needle),
-            "text_partial": message.text.chars().count() > 4000 || partial}));
+            "text_partial": excerpt_chars < message.text.chars().count() || partial}));
         consumed += 1;
     }
     // Select recent windows first, but present each page in conversation order.
@@ -508,6 +509,65 @@ mod tests {
             before,
             std::fs::read(manager.events_path(&reference.id).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn references_ignore_an_uncommitted_event_tail() {
+        use atomcode_kernel::message::Message;
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let (manager, reference) = seed(root.path(), vec![Message::user("committed prompt")]);
+        let path = manager.events_path(&reference.id).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"seq\":").unwrap();
+        drop(file);
+        let before = std::fs::read(&path).unwrap();
+
+        let allowed = [reference];
+        let request = ReferenceQuery {
+            source: format!("{}/{}", allowed[0].bucket, allowed[0].id),
+            ..Default::default()
+        };
+        assert!(resolve(root.path(), &allowed)
+            .unwrap()
+            .contains("committed prompt"));
+        assert!(query(root.path(), &allowed, &request)
+            .unwrap()
+            .contains("committed prompt"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn detailed_queries_mark_text_clipped_by_the_remaining_page_budget() {
+        use atomcode_kernel::message::Message;
+
+        let root = tempfile::tempdir().unwrap();
+        let (_, reference) = seed(
+            root.path(),
+            vec![
+                Message::user("甲".repeat(4000)),
+                Message::assistant("乙".repeat(4000), vec![]),
+                Message::user("丙".repeat(4000)),
+                Message::assistant("丁".repeat(3900), vec![]),
+                Message::user("尾".repeat(200)),
+            ],
+        );
+        let request = ReferenceQuery {
+            source: format!("{}/{}", reference.bucket, reference.id),
+            limit: Some(5),
+            ..Default::default()
+        };
+        let page: serde_json::Value =
+            serde_json::from_str(&query(root.path(), &[reference], &request).unwrap()).unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[3]["text_partial"], false);
+        assert_eq!(rows[4]["text"], "尾".repeat(100));
+        assert_eq!(rows[4]["text_partial"], true);
     }
 
     #[test]
