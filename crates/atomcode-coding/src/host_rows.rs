@@ -3656,10 +3656,28 @@ impl PolicyCommand {
             _ => "?",
         }
     }
+
+    /// The command body, apart from the agent it is reached through: `how`
+    /// reads the pending intervention and must not resolve it.
+    async fn execute(&self, word: &str) -> Result<String, String> {
+        let pending = self
+            .0
+            .pending_policy()
+            .await
+            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
+        match policy_step(&pending, word)? {
+            PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
+            PolicyStep::Choices(text) => Ok(text),
+            PolicyStep::Resolve(action) => {
+                self.0.resolve_policy(pending.id, action).await?;
+                Ok(format!("按 `{word}` 往下走。"))
+            }
+        }
+    }
 }
 
 /// What a typed policy word does without touching the pending intervention.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum PolicyStep {
     /// Show the fixed safe path; the intervention stays pending.
     Instructions,
@@ -3711,22 +3729,7 @@ impl atomcode_harness::commands::CatalogCommand for PolicyCommand {
         _agent: Arc<atomcode_harness::agent::Agent>,
         args: &str,
     ) -> Result<String, String> {
-        // Both judgements are this row's (`docs/adr/0021` §8): whether anything
-        // is waiting, and whether this is one of its ways out.
-        let pending = self
-            .0
-            .pending_policy()
-            .await
-            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
-        let word = args.trim();
-        match policy_step(&pending, word)? {
-            PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
-            PolicyStep::Choices(text) => Ok(text),
-            PolicyStep::Resolve(action) => {
-                self.0.resolve_policy(pending.id, action).await?;
-                Ok(format!("按 `{word}` 往下走。"))
-            }
-        }
+        self.execute(args.trim()).await
     }
 }
 
@@ -5071,11 +5074,56 @@ impl atomcode_harness::commands::CatalogCommand for QualityCommand {
 
 #[cfg(test)]
 mod policy_step_tests {
-    use super::{policy_step, PolicyCommand, PolicyStep};
+    use super::{policy_step, t, Msg, PolicyCommand, PolicyStep};
+    use async_trait::async_trait;
     use atomcode_kernel::event::{PolicyIntervention, PolicyRecoveryAction as A};
+    use std::sync::Arc;
+
+    /// Only answers what is pending; resolving is the bug this test guards.
+    struct PendingOnly(Option<PolicyIntervention>);
+
+    #[async_trait]
+    impl crate::runtime::RuntimeCommands for PendingOnly {
+        async fn start_goal(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pause_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn start_loop(&self, _: String, _: Option<u32>) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_loop(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn queue_local_context(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pending_policy(&self) -> Option<PolicyIntervention> {
+            self.0.clone()
+        }
+        async fn resolve_policy(&self, _: u64, _: A) -> Result<(), String> {
+            unreachable!("how must not resolve the intervention")
+        }
+        async fn change_directory(&self, _: std::path::PathBuf) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+    }
+
+    #[tokio::test]
+    async fn how_returns_the_safe_path_without_resolving() {
+        let command = PolicyCommand(Arc::new(PendingOnly(Some(
+            PolicyIntervention::credential_shell_blocked(),
+        ))));
+        let text = command.execute("how").await.unwrap();
+        assert_eq!(text, t(Msg::PolicyRecoverySafeInstructions));
+    }
 
     #[test]
-    fn how_shows_the_safe_path_without_resolving() {
+    fn policy_step_returns_instructions_for_how() {
         let pending = PolicyIntervention::credential_shell_blocked();
         assert_eq!(policy_step(&pending, "how"), Ok(PolicyStep::Instructions));
     }
@@ -5111,6 +5159,13 @@ mod policy_step_tests {
             Ok(PolicyStep::Choices(text)) => assert!(text.contains("done")),
             other => panic!("expected choices, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_words_map_to_their_actions() {
+        assert_eq!(PolicyCommand::action("done"), Some(A::CompleteExternally));
+        assert_eq!(PolicyCommand::action("skip"), Some(A::SkipStep));
         assert_eq!(PolicyCommand::action("how"), Some(A::ViewSafeInstructions));
+        assert_eq!(PolicyCommand::action("end"), Some(A::EndTask));
     }
 }
