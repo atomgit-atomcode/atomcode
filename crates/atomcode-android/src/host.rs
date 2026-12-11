@@ -137,19 +137,28 @@ fn record_sessions_choice(data_dir: &std::path::Path, choice: SessionsChoice) {
 /// off-device should reach this port, and the token guards what does.
 const LOOPBACK: &str = "127.0.0.1";
 
-/// The published provider market, seeded into a fresh install's `config.toml`.
+/// The published plugin market, seeded into a fresh install's `config.toml`.
 ///
-/// This APK ships **no** runtime at all — every provider (bash, make/tcc, zig,
-/// clang, node, go, …) is downloaded from a market on demand. Without a default
-/// base the plugin page opened on "market not configured" and the only way in was
-/// to know this URL by hand, which is the same as having no market.
+/// This APK ships **no** runtime at all — every plugin (cpython, numpy, lua,
+/// node, quickjs, …) is downloaded from a market on demand, and so is every
+/// provider APK (bash, make/tcc, zig, clang, go, …). Without a default base the
+/// plugin page opened on "market not configured" and the only way in was to know
+/// this URL by hand, which is the same as having no market.
+///
+/// The repository carries both halves in one `market.json`: `plugins[]` for the
+/// runtime packages and `helpers[]` for the provider APKs (the apps whose
+/// binaries have to be `execve`d, which Android only allows from another APK's
+/// `nativeLibraryDir`). That is why the default base is the plugin catalog and
+/// not the provider repository: one fetch fills both the plugin list and the
+/// provider rows, whose install button downloads the APK and hands it to the
+/// system installer.
 ///
 /// Seeded only when `[market] base` is absent, so a person who points it at their
 /// own repository (or clears it) keeps that choice. The AtomGit **API** endpoint
 /// is deliberate: the web `raw/branch/…` URL returns the SPA's HTML shell, not
 /// the file (measured — see `docs/plugin-market.md`).
 const DEFAULT_MARKET_BASE: &str =
-    "https://api.atomgit.com/api/v5/repos/qiaoen_python/atomcode-android-plugins/raw";
+    "https://api.atomgit.com/api/v5/repos/qiaoen_python/atomcode-plugins/raw";
 
 /// What Android hands the host: where the product tree lives, where the agent
 /// should start working, and where the bundled tools are installed.

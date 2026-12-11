@@ -4,17 +4,17 @@ Android 端「运行时插件」的市场源。目标是把「装什么」从翻
 变成按分类浏览——就像外卖平台用「疯狂星期四」「新人特惠」这类侧栏分区，而不是把所有店
 铺平铺成一列。`numpy`、`cpython` 归在 `python` 下，`node` 归在 `js` 下。
 
-**市场仓库与 `atomcode` 主仓相互独立**。这里描述的插件仓库（CPython/numpy/lua/sqlite3/
-cheaders/node/quickjs/svg/cffi/text/zig-lib，11 个条目）本地位于 `E:/atomcode-plugins`，
-**没有配置 remote，尚未发布到任何地方**——组织下建仓的权限仍在等，这与下面第 3 节
-`android-next-steps.md` 里 provider（独立 APK）走的是另一个、已经发布的仓库是两件事，
-不要混着看。这里只放元数据与包体，不含客户端代码。
+**市场仓库与 `atomcode` 主仓相互独立**。插件仓库（CPython/numpy/lua/sqlite3/
+cheaders/node/quickjs/svg/cffi/text/zig-lib 加两个 MCP 包，13 个条目）已发布为
+`qiaoen_python/atomcode-plugins`（2026-12-11），APK 里的默认 `[market] base` 指向它。
+这里只放元数据与包体，不含客户端代码。
 
-（provider 市场 `qiaoen_python/atomcode-android-plugins` 已于 2026-11-01 发布到
-AtomGit，见 `docs/android-next-steps.md` 对应小节；它和这份插件仓库是两套独立的
-`market base`/`helper.json`，provider 走 `helper.json` 的 `helpers` 数组，插件走
-`market.json` 的 `plugins` 数组加 `catalog.tsv`。两者可以共用同一个 `market.json`
-的 `plugins` + `helpers` 字段，但目前分别落在两个仓库里。）
+provider（独立 APK）的包体仍由另一个仓库托管：`qiaoen_python/atomcode-android-plugins`
+（2026-11-01 发布，见 `docs/android-next-steps.md` 对应小节），14 个 provider APK 放在
+它的 Release 附件里。**插件仓库的 `market.json` 同时列出 `plugins` 与 `helpers`**
+（helpers 从 `helpers.json` 原样引用，`artifact.kind = "url"` 直链对方附件），所以客户端
+只需要一个基址：一次拉取既渲染插件卡片，也渲染 provider 行——那一行的「安装」按钮会下载
+APK 并交给系统安装器。
 
 ## 三层元数据
 
@@ -191,17 +191,18 @@ version = "1.0.0"
 
 ```sh
 # 1) 在 atomcode 里构建出 dist/<name>-<version>-arm64.tar.gz
-# 2) 在 catalog.tsv 加一行：name / title / category / tags / summary
-# 3) 发布
-cd E:/atomcode-plugins
-tools/publish.sh                 # 默认 STORAGE=repo-lfs
-STORAGE=repo-plain tools/publish.sh   # 换后端
+# 2) 拷进插件仓库的 packages/，在 tools/write_market.py 的 PLUGINS 表加一行
+#    （name / title / category / tags / summary / 包文件名）
+# 3) 重算清单：哈希、单插件索引与包外 .sha256 一起刷新
+python tools/write_market.py
 # 4) 提交推送
 git add . && git commit -m "feat(plugins): add <name>" && git push
 ```
 
-`publish.sh` 会：把 `index.json` 注入包体（保留软链等成员）→ 生成包外 `.sha256` →
-写 `plugins/<name>/index.json` → 重算 `market.json`。
+`tools/write_market.py` 会：从包体自身的 `package.json` 取版本与入口 → 从文件重算体积与
+sha256 → 写 `plugins/<name>/index.json` 与 `packages/<file>.sha256` → 重算 `market.json`
+（`helpers` 取自 `helpers.json`，原样保留）。清单和字节永远一起刷新，装不上旧哈希的包不会
+留在清单里。
 
 ## 客户端契约
 
@@ -284,8 +285,9 @@ node --test /tmp/out
 
 ## 已知边界
 
-- 这份插件仓库（`E:/atomcode-plugins`）还没推送，客户端目前指向设备本地目录；等组织
-  建仓权限到位，把 `base` 换成 raw 链接即可，代码不用改。
+- 插件仓库已发布（`qiaoen_python/atomcode-plugins`，`storage = "repo-plain"`），默认基址
+  就是它的 AtomGit API raw 地址；断网时仍可把整个仓库推到
+  `/sdcard/Download/atomcode-plugins` 并让 `base` 指向本地目录，行为不变。
 - **AtomGit 的 raw 链接已经在 provider 仓库上验证过，结论定了**（2026-11-01）：
   - 网页版端点 `atomgit.com/<owner>/<repo>/raw/branch/<ref>/<path>` 返回 SPA 的
     HTML 壳（`Content-Type: text/html`），**不能用**；
