@@ -4,9 +4,114 @@ use agent_client_protocol::schema::v1::{
     ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use atomcode_kernel::event::AgentEvent;
+use atomcode_kernel::message::CompactTrigger;
 
 const POLICY_INTERVENTION_NOTICE: &str =
     "Credential protection blocked an unsafe shell operation. Complete the authenticated step in a separate terminal and then ask AtomCode to continue, skip the blocked step, or end the task. Do not paste credentials into chat.";
+
+const COMPACTION_META_KEY: &str = "atomcode.compaction";
+
+/// Human-readable label for a compaction trigger, appended to the notice text.
+fn trigger_label(trigger: &CompactTrigger) -> String {
+    match trigger {
+        CompactTrigger::Auto { .. } => "auto".to_string(),
+        CompactTrigger::Manual { focus: Some(focus) } if !focus.is_empty() => {
+            format!("manual: {focus}")
+        }
+        CompactTrigger::Manual { .. } => "manual".to_string(),
+        CompactTrigger::Overflow { attempt } => format!("overflow recovery attempt {attempt}"),
+    }
+}
+
+/// Translate the kernel's compaction lifecycle events into a display notice
+/// plus the machine-readable facts a host needs (trigger, sizes, outcome).
+///
+/// The ACP schema has no dedicated `compaction` update variant, so both chains
+/// ship the notice as an agent message chunk whose `_meta["atomcode.compaction"]`
+/// carries the structured payload. Returning `None` means the event is not a
+/// compaction lifecycle event; the caller falls through to its other mappings.
+pub(crate) fn compaction_notice(
+    ev: &AgentEvent,
+) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+    let mut facts = serde_json::Map::new();
+    match ev {
+        AgentEvent::CompactionStarted { trigger } => {
+            facts.insert("phase".into(), "started".into());
+            facts.insert(
+                "trigger".into(),
+                serde_json::to_value(trigger).unwrap_or(serde_json::Value::Null),
+            );
+            Some((
+                format!("Compacting conversation ({})…", trigger_label(trigger)),
+                facts,
+            ))
+        }
+        AgentEvent::Compacted {
+            diagnostic,
+            trigger,
+            epoch,
+            removed,
+            bytes_before,
+            bytes_after,
+            committed,
+            ..
+        } => {
+            facts.insert("phase".into(), "completed".into());
+            facts.insert(
+                "trigger".into(),
+                serde_json::to_value(trigger).unwrap_or(serde_json::Value::Null),
+            );
+            facts.insert("epoch".into(), (*epoch).into());
+            facts.insert("removed".into(), (*removed).into());
+            facts.insert("bytesBefore".into(), (*bytes_before).into());
+            facts.insert("bytesAfter".into(), (*bytes_after).into());
+            facts.insert("committed".into(), (*committed).into());
+            if let Some(diagnostic) = diagnostic {
+                facts.insert("diagnostic".into(), diagnostic.code().into());
+            }
+            let text = if *committed {
+                format!(
+                    "Compacted conversation ({}): {} → {} bytes, {} messages removed.",
+                    trigger_label(trigger),
+                    bytes_before,
+                    bytes_after,
+                    removed
+                )
+            } else if let Some(diagnostic) = diagnostic {
+                format!(
+                    "Compaction skipped ({}): {}; history unchanged at {} bytes.",
+                    trigger_label(trigger),
+                    diagnostic.code(),
+                    bytes_before
+                )
+            } else {
+                format!(
+                    "Nothing to compact ({}); history unchanged at {} bytes.",
+                    trigger_label(trigger),
+                    bytes_before
+                )
+            };
+            Some((text, facts))
+        }
+        AgentEvent::CompactionFailed { trigger, error } => {
+            facts.insert("phase".into(), "failed".into());
+            facts.insert(
+                "trigger".into(),
+                serde_json::to_value(trigger).unwrap_or(serde_json::Value::Null),
+            );
+            facts.insert("error".into(), error.message().into());
+            Some((
+                format!(
+                    "Compaction failed ({}): {}",
+                    trigger_label(trigger),
+                    error.message()
+                ),
+                facts,
+            ))
+        }
+        _ => None,
+    }
+}
 
 pub fn tool_kind(name: &str) -> ToolKind {
     let n = name.to_ascii_lowercase();
@@ -122,6 +227,20 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
             u64::from(meta.used_tokens),
             u64::from(meta.ctx_window),
         ))),
+        // Compaction lifecycle facts used to fall through here silently, so a
+        // client saw the next `usage_update.used` drop with no explanation. The
+        // notice is a standalone chunk (no `messageId`): it must not append to
+        // whatever model output is currently streaming.
+        AgentEvent::CompactionStarted { .. }
+        | AgentEvent::Compacted { .. }
+        | AgentEvent::CompactionFailed { .. } => {
+            let (text, facts) = compaction_notice(ev)?;
+            let mut meta = serde_json::Map::new();
+            meta.insert(COMPACTION_META_KEY.into(), facts.into());
+            Some(SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(ContentBlock::Text(TextContent::new(text))).meta(meta),
+            ))
+        }
         _ => None,
     }
 }
@@ -333,6 +452,95 @@ mod tests {
         assert_eq!(tool_kind("grep"), ToolKind::Search);
         assert_eq!(tool_kind("web_fetch"), ToolKind::Fetch);
         assert_eq!(tool_kind("totally_unknown"), ToolKind::Other);
+    }
+
+    fn compaction_meta(u: &agent_client_protocol::schema::v1::SessionUpdate) -> serde_json::Value {
+        serde_json::to_value(u).unwrap()["_meta"]["atomcode.compaction"].clone()
+    }
+
+    #[test]
+    fn compaction_started_forwards_a_notice_with_the_trigger() {
+        let event = AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Auto { utilization: 0.75 },
+        };
+        let u =
+            event_to_update(&event, Some("m1")).expect("compaction started must not be dropped");
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+        let text = v["content"]["text"].as_str().unwrap();
+        assert!(text.contains("Compacting"));
+        assert!(text.contains("auto"));
+        let meta = compaction_meta(&u);
+        assert_eq!(meta["phase"], "started");
+        assert_eq!(meta["trigger"]["Auto"]["utilization"], 0.75);
+    }
+
+    #[test]
+    fn compacted_forwards_before_and_after_bytes_with_the_trigger() {
+        let event = AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 3,
+            removed: 2,
+            bytes_before: 1000,
+            bytes_after: 250,
+            committed: true,
+            snapshot: None,
+        };
+        let u = event_to_update(&event, None).expect("compacted must not be dropped");
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+        let text = v["content"]["text"].as_str().unwrap();
+        assert!(text.contains("1000"));
+        assert!(text.contains("250"));
+        let meta = compaction_meta(&u);
+        assert_eq!(meta["phase"], "completed");
+        assert_eq!(
+            meta["trigger"]["Manual"],
+            serde_json::json!({ "focus": null })
+        );
+        assert_eq!(meta["bytesBefore"], 1000);
+        assert_eq!(meta["bytesAfter"], 250);
+        assert_eq!(meta["removed"], 2);
+        assert_eq!(meta["committed"], true);
+    }
+
+    #[test]
+    fn compacted_refusal_reports_the_diagnostic() {
+        let event = AgentEvent::Compacted {
+            diagnostic: Some(atomcode_kernel::message::CompactionDiagnostic::SummaryFailed),
+            trigger: CompactTrigger::Overflow { attempt: 1 },
+            epoch: 3,
+            removed: 0,
+            bytes_before: 900,
+            bytes_after: 900,
+            committed: false,
+            snapshot: None,
+        };
+        let u = event_to_update(&event, None).expect("refused compaction must not be dropped");
+        let value = serde_json::to_value(&u).unwrap();
+        let text = value["content"]["text"].as_str().unwrap();
+        assert!(text.contains("summary_failed"));
+        let meta = compaction_meta(&u);
+        assert_eq!(meta["diagnostic"], "summary_failed");
+        assert_eq!(meta["committed"], false);
+        assert_eq!(meta["trigger"]["Overflow"]["attempt"], 1);
+    }
+
+    #[test]
+    fn compaction_failed_forwards_the_error_and_trigger() {
+        let event = AgentEvent::CompactionFailed {
+            trigger: CompactTrigger::Manual { focus: None },
+            error: atomcode_kernel::checkpoint::CompactionCheckpointError::new("disk full"),
+        };
+        let u = event_to_update(&event, None).expect("compaction failure must not be dropped");
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+        assert!(v["content"]["text"].as_str().unwrap().contains("disk full"));
+        let meta = compaction_meta(&u);
+        assert_eq!(meta["phase"], "failed");
+        assert_eq!(meta["error"], "disk full");
+        assert_eq!(meta["trigger"]["Manual"]["focus"], serde_json::Value::Null);
     }
 
     #[test]

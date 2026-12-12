@@ -297,6 +297,24 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
             u64::from(meta.used_tokens),
             u64::from(meta.ctx_window),
         ))),
+        // Compaction lifecycle events are forwarded on the v2 chain too, or a
+        // client would only notice the next `usage_update.used` drop. v2
+        // requires a message id, so the notice gets its own derived id instead
+        // of appending to the streaming model output.
+        AgentEvent::CompactionStarted { .. }
+        | AgentEvent::Compacted { .. }
+        | AgentEvent::CompactionFailed { .. } => {
+            let (text, facts) = crate::acp::translate::compaction_notice(ev)?;
+            let mut meta = serde_json::Map::new();
+            meta.insert("atomcode.compaction".into(), facts.into());
+            Some(SessionUpdate::AgentMessageChunk(
+                ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                    format!("{message_id}:compaction"),
+                )
+                .meta(meta),
+            ))
+        }
         _ => None,
     }
 }
@@ -1365,6 +1383,43 @@ mod tests {
         assert_eq!(v["sessionUpdate"], "usage_update");
         assert_eq!(v["used"], 100);
         assert_eq!(v["size"], 200_000);
+    }
+
+    #[test]
+    fn v2_compaction_events_forward_a_notice_with_its_own_message_id() {
+        use atomcode_kernel::message::CompactTrigger;
+
+        let started = event_to_update(
+            &AgentEvent::CompactionStarted {
+                trigger: CompactTrigger::Auto { utilization: 0.8 },
+            },
+            "m1",
+        )
+        .expect("compaction started must not be dropped");
+        let v = serde_json::to_value(&started).unwrap();
+        assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(v["messageId"], "m1:compaction");
+        assert_eq!(v["_meta"]["atomcode.compaction"]["phase"], "started");
+
+        let compacted = event_to_update(
+            &AgentEvent::Compacted {
+                diagnostic: None,
+                trigger: CompactTrigger::Manual { focus: None },
+                epoch: 1,
+                removed: 3,
+                bytes_before: 800,
+                bytes_after: 300,
+                committed: true,
+                snapshot: None,
+            },
+            "m1",
+        )
+        .expect("compacted must not be dropped");
+        let v = serde_json::to_value(&compacted).unwrap();
+        let meta = &v["_meta"]["atomcode.compaction"];
+        assert_eq!(meta["bytesBefore"], 800);
+        assert_eq!(meta["bytesAfter"], 300);
+        assert_eq!(meta["trigger"]["Manual"]["focus"], serde_json::Value::Null);
     }
 
     #[test]
