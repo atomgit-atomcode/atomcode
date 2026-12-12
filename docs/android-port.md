@@ -1203,9 +1203,10 @@ Checked 111 modules (31 built-in, 65 shared, …, 13 missing)
 | `python3 -m pip install six` | ✅ 下载并安装 → `import six` = 1.17.0 |
 
 所以那份报告的「HTTPS 必须交给 curl」「pip 这条路走不通」两条结论，在补上 OpenSSL 之后
-都不再成立。**仍然成立的**是剩下那批缺件：`sqlite3`、`ctypes`、`bz2`、`lzma`、`curses`、
-`readline`——它们各自还缺一个库（libsqlite3、libffi、libbz2、liblzma、ncurses），补法相同，
-只是还没有做。
+都不再成立。**当时**剩下那批缺件——`sqlite3`、`ctypes`、`bz2`、`lzma`、`curses`、
+`readline`（各缺一个库：libsqlite3、libffi、libbz2、liblzma、ncurses）——已在后文逐个补上：
+现在发布的包里 `lib-dynload` 有 74 个模块，`import sqlite3 / ctypes / bz2 / lzma / curses /
+readline` 全部可用。
 
 一个小坑：`ensurepip` 会把 `pip` 启动脚本装到 `<package>/bin`，那个目录不在 `PATH` 上
 （会打印一条 warning）。用 `python3 -m pip …` 即可，不必依赖那个脚本。
