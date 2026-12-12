@@ -20,6 +20,7 @@ import { SessionBrowse } from './SessionBrowse';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
+import { StreamTextFlush } from '../lib/streamTextFlush';
 import { TodoGuidanceSources } from './TodoGuidanceSources';
 import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
@@ -840,6 +841,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef<string | null>(null);
   const liveAbortRef = useRef<AbortController | null>(null);
+  // Streaming reply text reaches the transcript at a fixed rate (one update per
+  // window) instead of once per SSE fragment: Markdown re-parses and re-sanitizes
+  // the whole reply on every render, so per-fragment commits made parsing cost
+  // follow the model's chunking. Flushed before every non-text event and at
+  // stream end; discarded when the transcript it was headed for is replaced.
+  const streamTextRef = useRef<StreamTextFlush | null>(null);
+  if (streamTextRef.current === null) {
+    streamTextRef.current = new StreamTextFlush((text) => appendToLastAssistant(text));
+  }
   const [liveTurnRevision, setLiveTurnRevision] = useState(0);
   const liveLifecycleRef = useRef(createLiveLifecycleState());
   // Wall-clock of the last byte received on the /live stream (any event OR the
@@ -2209,6 +2219,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         onSessionId(e.session_id);
         todoTitlesRef.current.clear();
         resetTodoBatch(true, false);
+        streamTextRef.current?.discard();
         setMessages([]);
         setLoading(true);
         // bot review P2: 切换会话时重置搜索状态,避免残留关键词过滤新会话、matchIdx 超界致计数错乱。
@@ -3035,6 +3046,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   function handleEvent(event: SSEEvent) {
+    // Buffered reply text must land on screen before whatever follows it: tool
+    // rows, approval cards, artifacts and terminals all keep their order.
+    if (event.type !== 'text') streamTextRef.current?.flush();
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active);
@@ -3066,7 +3080,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         break;
 
       case 'text':
-        appendToLastAssistant(event.content);
+        streamTextRef.current?.push(event.content);
         break;
 
       case 'reasoning':
@@ -3583,6 +3597,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         setPolicyIntervention(null);
       }
     } finally {
+      // Commit the tail of a stream that ended without a further event (cancel,
+      // transport loss); drop it only when this transcript was replaced, so
+      // buffered text can never surface in another conversation.
+      if (sessionGenerationRef.current === requestGeneration) streamTextRef.current?.flush();
+      else streamTextRef.current?.discard();
       if (abortRef.current === controller) abortRef.current = null;
       if (
         requestIdRef.current === requestId &&
