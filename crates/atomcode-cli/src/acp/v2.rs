@@ -510,6 +510,7 @@ pub async fn run_prompt_turn_v2(
 ) -> Result<(), agent_client_protocol::Error> {
     let mut wire = V2Wire {
         cx: cx.clone(),
+        sessions: sessions.clone(),
         sid: sid.clone(),
         cwd: None,
     };
@@ -519,9 +520,8 @@ pub async fn run_prompt_turn_v2(
         sid.0.as_ref(),
         text,
         images,
-        // v2 has no attachment concept on the wire: `has_attachments` only
-        // gates v1's local slash interception, which v2 never runs (slash
-        // input reaches the kernel as text), so `false` is always correct.
+        // v2 has no attachment concept on the wire, so nothing can be silently
+        // dropped by a local slash handler: `has_attachments` is always false.
         false,
         &msg_ids,
         cancellation,
@@ -532,14 +532,15 @@ pub async fn run_prompt_turn_v2(
 /// The v2 chain's protocol surface for the shared turn driver
 /// ([`crate::acp::turn`]).
 ///
-/// Owns the v2 `SessionId`. v2 has no local slash commands (slash input goes
-/// to the kernel as text) and its tool-call updates are upserts, so unlike the
-/// v1 wire there is no slash table and no `announced` set — an approval
+/// Owns the v2 `SessionId`. Both chains run the advertised slash commands
+/// locally (that advertisement is the contract); v2's tool-call updates are
+/// upserts, so unlike the v1 wire there is no `announced` set — an approval
 /// announcement is itself the record, and the kernel's `ToolStarted` flows
 /// through the generic translation as an upsert transition.
 #[derive(Clone)]
 struct V2Wire {
     cx: ConnectionTo<Client>,
+    sessions: Sessions,
     sid: SessionId,
     cwd: Option<std::path::PathBuf>,
 }
@@ -585,12 +586,53 @@ impl TurnWire for V2Wire {
 
     async fn try_slash(
         &mut self,
-        _text: &str,
-        _has_attachments: bool,
-        _msg_id: &str,
+        text: &str,
+        has_attachments: bool,
+        msg_id: &str,
     ) -> Result<bool, agent_client_protocol::Error> {
-        // v2 slash input reaches the kernel as text — never intercepted.
-        Ok(false)
+        // Same gate as v1: attachment-carrying prompts reach the kernel whole,
+        // and only the advertised table is intercepted.
+        let Some((cmd, arg)) = crate::acp::commands::interceptable_slash(text, has_attachments)
+        else {
+            return Ok(false);
+        };
+        // The commands advertised on this channel (`available_commands_update`)
+        // are the ones it runs itself. Advertising them while sending the text
+        // to the kernel made `/compact` a question about compaction instead of
+        // a compaction — the advertisement is the contract, so run them here.
+        let reply = match cmd {
+            // Config commands ride the v2 config-option path, so the catalog
+            // update they produce is the same shape
+            // `session/set_config_option` emits (never a v1 notification).
+            "model" | "effort" | "build" | "auto" | "plan" => {
+                self.apply_config_command(cmd, arg).await
+            }
+            _ => {
+                let v1_sid = agent_client_protocol::schema::v1::SessionId::new(self.sid.0.clone());
+                let reply = crate::acp::commands::execute_slash_command(
+                    cmd,
+                    arg,
+                    &self.sessions,
+                    &self.cx,
+                    &v1_sid,
+                )
+                .await;
+                Ok(reply)
+            }
+        };
+        let Ok(Some(reply)) = reply else {
+            return Ok(false);
+        };
+        self.notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+            ContentBlock::Text(TextContent::new(reply)),
+            MessageId::new(msg_id.to_string()),
+        )))?;
+        // v2 has no deferred responder: the turn ends with the `idle` transition
+        // the streaming loop would otherwise emit.
+        self.notify(SessionUpdate::StateUpdate(StateUpdate::Idle(
+            IdleStateUpdate::new().stop_reason(StopReason::EndTurn),
+        )))?;
+        Ok(true)
     }
 
     fn translate(&self, ev: &AgentEvent, msg_id: &str) -> Option<Self::Update> {
@@ -765,6 +807,45 @@ impl TurnWire for V2Wire {
     }
 }
 
+impl V2Wire {
+    /// Apply a `/model`-style command through the shared config path, then
+    /// report the new catalog on the v2 wire.
+    ///
+    /// The shared apply path is the v1 one on purpose: both chains must mutate
+    /// the exact same session state. Only the *notification* is chain-specific
+    /// — v2 emits `config_option_update` (it has no `current_mode_update`), so
+    /// a slash command and `session/set_config_option` cannot diverge.
+    async fn apply_config_command(
+        &self,
+        cmd: &str,
+        arg: &str,
+    ) -> Result<Option<String>, agent_client_protocol::Error> {
+        use super::options::{MODEL_CONFIG_ID, MODE_CONFIG_ID, REASONING_EFFORT_CONFIG_ID};
+        use agent_client_protocol::schema::v1::SessionConfigOptionValue as V1Value;
+        let (config_id, value) = match cmd {
+            "model" => (MODEL_CONFIG_ID, arg),
+            "effort" => (REASONING_EFFORT_CONFIG_ID, arg),
+            "build" => (MODE_CONFIG_ID, atomcode_coding::RuntimeMode::Build.wire()),
+            "auto" => (MODE_CONFIG_ID, atomcode_coding::RuntimeMode::Auto.wire()),
+            _ => (MODE_CONFIG_ID, atomcode_coding::RuntimeMode::Plan.wire()),
+        };
+        let req = agent_client_protocol::schema::v1::SetSessionConfigOptionRequest::new(
+            agent_client_protocol::schema::v1::SessionId::new(self.sid.0.clone()),
+            config_id,
+            V1Value::value_id(value.to_string()),
+        );
+        match super::options::apply_session_config_option(&self.sessions, &req).await {
+            Ok((catalog, _)) => {
+                self.notify(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(
+                    v1_to_v2_config_options(&catalog),
+                )))?;
+                Ok(Some(format!("/{cmd}: {value} applied")))
+            }
+            Err(error) => Ok(Some(format!("/{cmd}: {error}"))),
+        }
+    }
+}
+
 /// Build the v2 agent chain for [`crate::acp::serve_over`]'s protocol router.
 pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
     use super::authentication;
@@ -899,6 +980,7 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                         id.0.as_ref(),
                         V2Wire {
                             cx: cx.clone(),
+                            sessions: sessions.clone(),
                             sid: id.clone().into(),
                             cwd: None,
                         },
@@ -1126,6 +1208,7 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                             req.session_id.0.as_ref(),
                             V2Wire {
                                 cx: cx.clone(),
+                                sessions: sessions.clone(),
                                 sid: req.session_id.clone(),
                                 cwd: None,
                             },

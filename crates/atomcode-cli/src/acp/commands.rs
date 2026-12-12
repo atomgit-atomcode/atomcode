@@ -242,6 +242,20 @@ pub fn parse_slash_command(text: &str) -> Option<(&'static str, &str)> {
         .map(|c| (c.name, arg))
 }
 
+/// The one gate both wires use to decide "run this locally, or send it to the
+/// kernel as text".
+///
+/// It exists so the advertisement and the execution cannot drift apart again:
+/// what `available_commands_update` names is what this returns `Some` for, on
+/// every chain. A prompt carrying attachments is never intercepted — a local
+/// handler would silently drop them.
+pub fn interceptable_slash(text: &str, has_attachments: bool) -> Option<(&'static str, &str)> {
+    if has_attachments {
+        return None;
+    }
+    parse_slash_command(text)
+}
+
 /// Parse `/cmd arg` against the **agent's** catalog — the commands this channel
 /// does not run itself.
 ///
@@ -648,6 +662,48 @@ mod tests {
         // Known commands that are not ACP-enabled also fall through.
         assert_eq!(parse_slash_command("/login"), None);
         assert_eq!(parse_slash_command("/think"), None);
+    }
+
+    #[test]
+    fn every_advertised_command_is_interceptable_on_both_wires() {
+        // The advertisement is a promise: a name `available_commands_update`
+        // sends must be one the receiving chain runs itself. #1888 was exactly
+        // that promise broken — `compact` was advertised while the v2 chain
+        // forwarded the text to the kernel, so `/compact` became a question
+        // about compaction instead of a compaction.
+        for name in available_acp_commands_v2(&[])
+            .into_iter()
+            .map(|command| command.name)
+        {
+            assert_eq!(
+                interceptable_slash(&format!("/{name}"), false).map(|(found, _)| found.to_string()),
+                Some(name.clone()),
+                "advertised v2 `/{name}` must be run locally"
+            );
+        }
+        for name in available_acp_commands(&[])
+            .into_iter()
+            .map(|command| command.name)
+        {
+            assert_eq!(
+                interceptable_slash(&format!("/{name}"), false).map(|(found, _)| found.to_string()),
+                Some(name.clone()),
+                "advertised v1 `/{name}` must be run locally"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attachment_bearing_prompt_is_never_intercepted() {
+        // A local handler cannot deliver images/resources, so such a prompt
+        // must reach the kernel whole.
+        assert_eq!(interceptable_slash("/compact", true), None);
+        assert_eq!(
+            interceptable_slash("/compact", false),
+            Some(("compact", ""))
+        );
+        // Unknown `/…` is ordinary text for the model.
+        assert_eq!(interceptable_slash("/nope", false), None);
     }
 
     #[test]

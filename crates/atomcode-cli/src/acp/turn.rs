@@ -67,8 +67,9 @@ pub(crate) trait TurnWire: Send {
     /// without a kernel round-trip. Returns `false` when the prompt must reach
     /// the kernel whole (not a slash command, an unknown `/…`, or attachment
     /// prompts — a local handler would silently drop attachments).
-    /// v1 executes its slash command table locally; v2 sends slash input to
-    /// the kernel and never intercepts.
+    /// Both chains execute the command table they advertise; each renders the
+    /// reply in its own wire shape (v1 answers the responder, v2 emits a chunk
+    /// plus the `idle` transition).
     async fn try_slash(
         &mut self,
         text: &str,

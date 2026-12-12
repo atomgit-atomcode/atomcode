@@ -618,37 +618,33 @@ impl TurnWire for V1Wire {
         // eligible: a prompt that carries images/resources must reach the
         // kernel whole (a local handler would silently drop the attachments).
         // Unknown `/…` inputs fall through to the kernel.
-        if !has_attachments {
-            if let Some((cmd, arg)) = crate::acp::commands::parse_slash_command(text) {
-                if let Some(reply) = crate::acp::commands::execute_slash_command(
-                    cmd,
-                    arg,
-                    &self.sessions,
-                    &self.cx,
-                    &self.sid,
-                )
-                .await
-                {
-                    self.cx.send_notification(SessionNotification::new(
-                        self.sid.clone(),
-                        SessionUpdate::AgentMessageChunk(
-                            agent_client_protocol::schema::v1::ContentChunk::new(
-                                ContentBlock::Text(
-                                    agent_client_protocol::schema::v1::TextContent::new(reply),
-                                ),
-                            )
-                            .message_id(MessageId::new(msg_id.to_string())),
-                        ),
-                    ))?;
-                    let responder = self
-                        .responder
-                        .take()
-                        .expect("v1 responder use is exclusive");
-                    responder.respond(PromptResponse::new(
-                        agent_client_protocol::schema::v1::StopReason::EndTurn,
-                    ))?;
-                    return Ok(true);
-                }
+        if let Some((cmd, arg)) = crate::acp::commands::interceptable_slash(text, has_attachments) {
+            if let Some(reply) = crate::acp::commands::execute_slash_command(
+                cmd,
+                arg,
+                &self.sessions,
+                &self.cx,
+                &self.sid,
+            )
+            .await
+            {
+                self.cx.send_notification(SessionNotification::new(
+                    self.sid.clone(),
+                    SessionUpdate::AgentMessageChunk(
+                        agent_client_protocol::schema::v1::ContentChunk::new(ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(reply),
+                        ))
+                        .message_id(MessageId::new(msg_id.to_string())),
+                    ),
+                ))?;
+                let responder = self
+                    .responder
+                    .take()
+                    .expect("v1 responder use is exclusive");
+                responder.respond(PromptResponse::new(
+                    agent_client_protocol::schema::v1::StopReason::EndTurn,
+                ))?;
+                return Ok(true);
             }
         }
         Ok(false)
