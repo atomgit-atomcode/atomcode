@@ -644,7 +644,7 @@ fn unix_shell_for(ohos: bool, bash_present: bool) -> &'static str {
 }
 
 /// Whether an executable `bash` sits in a directory of `PATH`. Not cached: it is a
-/// few `stat`s per command, and a bash installed after launch should be picked up.
+/// few filesystem checks per command, and a bash installed after launch should be picked up.
 #[cfg(not(windows))]
 fn bash_on_path() -> bool {
     std::env::var_os("PATH")
@@ -662,10 +662,17 @@ fn bash_in_paths(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> bool {
 /// compiled wherever its caller [`bash_in_paths`] is, and nowhere else.
 #[cfg(not(windows))]
 fn dir_has_bash(dir: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(dir.join("bash"))
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = dir.join("bash");
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path is a live, NUL-terminated string for the duration of the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
 /// Short label for the system-prompt `Shell:` line on Windows: the POSIX bash when one
@@ -5826,9 +5833,18 @@ mod tests {
         let bash = dir.path().join("bash");
         std::fs::write(&bash, "#!/bin/sh\n").unwrap();
         assert!(!dir_has_bash(dir.path()), "a file nobody may execute");
-        let mut mode = std::fs::metadata(&bash).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-        std::fs::set_permissions(&bash, mode).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root can execute a file whenever any execute bit is set.
+        if !crate::process_utils::is_running_as_admin() {
+            std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o001)).unwrap();
+            assert_eq!(
+                unix_shell_for(true, bash_in_paths([dir.path().to_path_buf()])),
+                "sh",
+                "an execute bit for other users does not make bash executable by its owner"
+            );
+        }
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(dir_has_bash(dir.path()), "an executable file");
         assert!(!dir_has_bash(&bash), "a file is not a directory to search");
 
