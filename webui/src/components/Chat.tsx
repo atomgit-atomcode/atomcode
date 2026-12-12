@@ -24,6 +24,7 @@ import { TodoGuidanceSources } from './TodoGuidanceSources';
 import { nextContextSummary } from '../lib/contextSummaries';
 import { groupedTimelinePage } from '../lib/groupedTimeline.ts';
 import { adjacentTimelineStart, archivedMessage, assistantTurnRange, boundedTimelineRange, cacheSession, residentStart, segmentMessages, targetTimelineStart, timelineLimits } from '../lib/timelineMemory';
+import { StreamTextBuffer } from '../lib/streamTextFlush';
 import { useTimelineMessages, useTimelinePage, useTimelineSearch } from '../lib/useTimelineMessages';
 import { loadAfterSessionSwitch } from '../lib/sessionSwitch';
 import { detectSlashMenuQuery } from '../lib/slashCommands';
@@ -998,6 +999,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+  // Streamed text is coalesced before it reaches the transcript: one state update
+  // per window instead of one per SSE chunk, so a long reply stops re-parsing its
+  // whole Markdown per chunk (#1830). Anything with a visible order (tool rows,
+  // approvals, terminals) flushes first — see `flushStreamText`.
+  const streamTextRef = useRef<StreamTextBuffer | null>(null);
+  if (streamTextRef.current === null) {
+    streamTextRef.current = new StreamTextBuffer(text => appendToLastAssistant(text));
+  }
+  const flushStreamText = () => streamTextRef.current?.flushNow();
+  useEffect(() => () => streamTextRef.current?.dispose(), []);
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return;
     const media = window.matchMedia('(pointer: coarse)');
@@ -1176,6 +1187,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       const detachedRequestId = requestIdRef.current;
       const detachedController = abortRef.current;
+      // Commit buffered text to THIS session before its snapshot is cached or the
+      // canvas is handed to the next one.
+      flushStreamText();
       if (prevId && messagesRef.current.length > 0) {
         cacheSession(messageCacheCountRef.current, prevId, messagesRef.current.length);
         cacheSession(messageCacheRef.current, prevId, messagesRef.current.slice(residentStart(messagesRef.current, limits.resident, limits.residentBytes)).filter(message => !message.archiveKey));
@@ -2015,6 +2029,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   function onLiveEvent(e: LiveWireEvent) {
+    // Same ordering rule as `handleEvent`: a live snapshot, turn terminal or tool
+    // event must not overtake text still inside the coalescing window.
+    if (e.type !== 'text') flushStreamText();
     if (e.type === 'loop_changed') {
       recapAutonomy.current.loop = e.active;
       setLoopSampledAt(Date.now());
@@ -3035,6 +3052,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }
 
   function handleEvent(event: SSEEvent) {
+    // A frame that mutates the transcript must not be overtaken by text still
+    // waiting in the flush window: commit the buffered text first so tool rows,
+    // approvals and terminals keep their chronological place.
+    if (event.type !== 'text') flushStreamText();
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active);
@@ -3066,7 +3087,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         break;
 
       case 'text':
-        appendToLastAssistant(event.content);
+        streamTextRef.current?.push(event.content);
         break;
 
       case 'reasoning':
@@ -3571,6 +3592,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         keepStopAlias = true;
         transitionChatRecovery({ type: 'transport_lost' });
         const msg = err instanceof Error ? err.message : String(err);
+        // The error line belongs after every chunk received so far.
+        flushStreamText();
         appendToLastAssistant('\n\n' + t('chat.connError', { msg }));
       }
       if (stillCurrent) {
@@ -3583,6 +3606,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         setPolicyIntervention(null);
       }
     } finally {
+      // A stream that ends without a terminal event (transport closed) still
+      // owes the transcript whatever arrived inside the flush window.
+      flushStreamText();
       if (abortRef.current === controller) abortRef.current = null;
       if (
         requestIdRef.current === requestId &&
