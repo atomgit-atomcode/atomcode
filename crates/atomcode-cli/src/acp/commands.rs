@@ -25,14 +25,14 @@
 
 use agent_client_protocol::schema::v1::{
     AvailableCommand, AvailableCommandInput, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionId, SessionUpdate, SetSessionConfigOptionRequest,
-    UnstructuredCommandInput,
+    SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, UnstructuredCommandInput,
 };
 use agent_client_protocol::{Client, ConnectionTo};
 use atomcode_capabilities::tools::todo::{TodoItem, TodoStatus};
 use atomcode_coding::RuntimeMode;
 use atomcode_host_api::{HostCommand, HostReply};
-use atomcode_kernel::event::AgentCommand;
+use atomcode_kernel::event::{AgentCommand, AgentEvent};
 
 use crate::acp::options::{
     handle_set_session_config_option, MODEL_CONFIG_ID, MODE_CONFIG_ID, REASONING_EFFORT_CONFIG_ID,
@@ -280,6 +280,7 @@ pub async fn execute_slash_command(
     sessions: &Sessions,
     cx: &ConnectionTo<Client>,
     sid: &SessionId,
+    msg_id: &str,
 ) -> Option<String> {
     let out = match cmd {
         "status" => status_text(sessions, sid).await,
@@ -287,7 +288,7 @@ pub async fn execute_slash_command(
         "context" => context_text(sessions, sid).await,
         "todo" => todo_text(sessions, sid).await,
         "undo" => undo_text(sessions, sid, arg).await,
-        "compact" => compact_text(sessions, sid).await,
+        "compact" => compact_text(sessions, sid, cx, msg_id).await,
         "diff" => diff_text(sessions, sid, arg).await,
         "model" | "effort" | "build" | "auto" | "plan" => {
             set_config_text(cmd, arg, sessions, cx, sid).await
@@ -476,21 +477,95 @@ fn first_line_capped(text: &str, max: usize) -> String {
     line.chars().take(max).collect::<String>() + "…"
 }
 
-async fn compact_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
-    let (commands, cwd) = {
+/// How long a manual `/compact` waits for the kernel's compaction lifecycle.
+/// The summary call can be slow; the cap keeps a dead kernel from parking the
+/// session forever.
+const COMPACTION_NOTICE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Consume the session's events until the compaction lifecycle reaches a
+/// terminal fact, handing each one to `on_fact` as it arrives. Returns whether
+/// a terminal (`Compacted` / `CompactionFailed`) was seen; facts that follow it
+/// stay in the channel for the next prompt.
+async fn await_compaction_facts<F>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    mut on_fact: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&AgentEvent) -> Result<(), String>,
+{
+    let deadline = tokio::time::Instant::now() + COMPACTION_NOTICE_PATIENCE;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let terminal = matches!(
+                    ev,
+                    AgentEvent::Compacted { .. } | AgentEvent::CompactionFailed { .. }
+                );
+                on_fact(&ev)?;
+                if terminal {
+                    return Ok(true);
+                }
+            }
+            Ok(None) | Err(_) => return Ok(false),
+        }
+    }
+}
+
+/// Drive one manual compaction and forward its lifecycle to the client.
+///
+/// A manual compaction is not a turn: the kernel answers it with
+/// `CompactionStarted` / `Compacted` / `CompactionFailed` on the session's
+/// event channel, outside any prompt. With no consumer those facts used to sit
+/// in the channel until the NEXT prompt and then be translated there as if they
+/// belonged to it (a stale "compacted" line describing the previous request).
+/// Take the receiver for the exchange and translate the facts exactly like the
+/// turn loop does, so the client sees the compaction when it happens. Taking
+/// the lock before enqueuing the command also serializes this against a
+/// concurrent prompt's receive loop on the same session.
+async fn compact_text(
+    sessions: &Sessions,
+    sid: &SessionId,
+    cx: &ConnectionTo<Client>,
+    msg_id: &str,
+) -> Option<String> {
+    let (commands, events, cwd) = {
         let map = sessions.lock().await;
         let state = map.get(sid.0.as_ref())?;
-        (state.commands.clone(), state.cwd.clone())
+        (
+            state.commands.clone(),
+            std::sync::Arc::clone(&state.events),
+            state.cwd.clone(),
+        )
     };
+    let mut rx = events.lock().await;
     // The kernel compacts the session snapshot; focus is provider-specific and
     // rarely used — default to the whole conversation.
-    match commands.send(AgentCommand::Compact { focus: None }) {
-        Ok(()) => Some(format!(
-            "compact requested for {}; the next request continues on the compacted context",
-            cwd.display()
-        )),
-        Err(e) => Some(format!("compact failed: {e}")),
+    if let Err(e) = commands.send(AgentCommand::Compact { focus: None }) {
+        return Some(format!("compact failed: {e}"));
     }
+    let finished = match await_compaction_facts(&mut rx, |ev| {
+        if let Some(update) = super::translate::event_to_update(ev, Some(msg_id)) {
+            cx.send_notification(SessionNotification::new(sid.clone(), update))
+                .map_err(|e| format!("compact notification failed: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(finished) => finished,
+        Err(message) => return Some(message),
+    };
+    Some(if finished {
+        format!(
+            "compact finished for {}; the next request continues on the compacted context",
+            cwd.display()
+        )
+    } else {
+        format!(
+            "compact still running for {}; its result will be reported before the next request completes",
+            cwd.display()
+        )
+    })
 }
 
 async fn diff_text(sessions: &Sessions, sid: &SessionId, arg: &str) -> Option<String> {
@@ -937,5 +1012,52 @@ mod tests {
         // Something nobody advertises falls through to the model rather than
         // being swallowed.
         assert_eq!(parse_slash_command("/nope"), None);
+    }
+
+    /// A manual `/compact` is not a turn: the kernel emits its lifecycle
+    /// outside any prompt. Those facts must be consumed in the slash exchange
+    /// itself; leaving them in the channel made the NEXT prompt translate a
+    /// stale "compacted" line that described the earlier request.
+    #[tokio::test]
+    async fn a_manual_compaction_consumes_its_lifecycle_at_the_slash_exchange() {
+        use atomcode_kernel::message::CompactTrigger;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Manual { focus: None },
+        })
+        .unwrap();
+        tx.send(AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 2,
+            removed: 3,
+            bytes_before: 900,
+            bytes_after: 400,
+            committed: true,
+            snapshot: None,
+        })
+        .unwrap();
+        // A later turn's fact must stay in the channel for that turn.
+        tx.send(AgentEvent::TurnStarted { turn: None }).unwrap();
+
+        let mut seen = Vec::new();
+        let finished = await_compaction_facts(&mut rx, |ev| {
+            seen.push(matches!(ev, AgentEvent::Compacted { .. }));
+            Ok(())
+        })
+        .await
+        .expect("no notification failure");
+
+        assert!(finished, "the terminal fact was seen");
+        assert_eq!(
+            seen,
+            vec![false, true],
+            "started then completed, and nothing else of the compaction"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(AgentEvent::TurnStarted { .. })),
+            "facts after the terminal stay for the next turn"
+        );
     }
 }

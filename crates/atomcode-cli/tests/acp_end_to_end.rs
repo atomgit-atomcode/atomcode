@@ -2743,3 +2743,104 @@ async fn pending_permission_eof(version: u64) {
         .acquire_lease(native)
         .expect("EOF must release pending-approval session lease");
 }
+
+/// A manual `/compact` runs outside any turn, so the kernel's compaction
+/// lifecycle arrives on the session's event channel while the slash handler is
+/// the only thing draining it. The client must see that lifecycle in THIS
+/// exchange; when nothing consumed the channel the facts sat there until the
+/// next prompt and were then reported as if they described that request.
+#[tokio::test]
+#[serial_test::serial]
+async fn manual_compact_reports_its_lifecycle_in_the_same_exchange() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    std::env::set_var("ATOMCODE_HOME", home.path());
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+
+    // One scripted turn gives the session something to compact; the summary
+    // call may ask for another script, so the queue falls back to a bare
+    // `Done` once it is empty.
+    let stub = MockProvider::new(vec![vec![
+        StreamEvent::TextDelta("hello".into()),
+        StreamEvent::Done { truncated: false },
+    ]])
+    .with_ctx_window(200_000);
+
+    let (agent_channel, client_channel) = Channel::duplex();
+    let opts = AcpServeOptions {
+        engine: Some(dummy_engine()),
+        provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(stub)))),
+        auto_approve: true,
+        ..Default::default()
+    };
+    let _agent_task = tokio::spawn(async move { serve_over(opts, agent_channel).await });
+
+    let updates: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let updates_for_handler = Arc::clone(&updates);
+    let cwd_path = cwd.path().to_path_buf();
+
+    let client_run = Client
+        .builder()
+        .on_receive_notification(
+            move |notif: SessionNotification, _cx| {
+                let updates = Arc::clone(&updates_for_handler);
+                async move {
+                    updates
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(&notif.update).unwrap());
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client_channel, |conn: ConnectionTo<_>| async move {
+            conn.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let new = conn
+                .send_request(NewSessionRequest::new(cwd_path))
+                .block_task()
+                .await?;
+            let sid = new.session_id.clone();
+            conn.send_request(PromptRequest::new(
+                sid.clone(),
+                vec![ContentBlock::Text(TextContent::new("hi"))],
+            ))
+            .block_task()
+            .await?;
+            let compact = conn
+                .send_request(PromptRequest::new(
+                    sid,
+                    vec![ContentBlock::Text(TextContent::new("/compact"))],
+                ))
+                .block_task()
+                .await?;
+            Ok(serde_json::to_value(&compact).unwrap())
+        });
+
+    let compact = tokio::time::timeout(Duration::from_secs(30), client_run)
+        .await
+        .expect("client interaction timed out")
+        .expect("client run failed");
+    assert_eq!(
+        compact["stopReason"], "end_turn",
+        "/compact must end its turn: {compact}"
+    );
+
+    let got = updates.lock().unwrap().clone();
+    let phases: Vec<&str> = got
+        .iter()
+        .filter(|u| u["_meta"]["atomcode.compaction"].is_object())
+        .map(|u| {
+            u["_meta"]["atomcode.compaction"]["phase"]
+                .as_str()
+                .unwrap_or("")
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        vec!["started", "completed"],
+        "the client saw the compaction progress and outcome in this exchange: {got:#?}"
+    );
+}
