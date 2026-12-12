@@ -772,10 +772,23 @@ fn runtime_notice(event: &AgentEvent) -> Option<String> {
             Some(seconds) => format!("Rate limited. Retrying in {seconds}s."),
             None => "Rate limited. Waiting to retry.".into(),
         }),
+        AgentEvent::CompactionStarted {
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { .. },
+        } => Some("Compacting conversation context (requested).".into()),
         AgentEvent::CompactionStarted { .. } => Some("Compacting conversation context.".into()),
+        // A compacted conversation makes `usage_update.used` drop with no other
+        // trace, so the notice carries the facts that explain the drop: how much
+        // left the window and how many messages were folded. Without them a
+        // client cannot tell "compaction ran" from "the session was reset".
         AgentEvent::Compacted {
-            committed: true, ..
-        } => Some("Conversation context compacted.".into()),
+            committed: true,
+            removed,
+            bytes_before,
+            bytes_after,
+            ..
+        } => Some(format!(
+            "Conversation context compacted: {removed} messages removed, {bytes_before} → {bytes_after} bytes."
+        )),
         AgentEvent::Compacted {
             committed: false, ..
         } => Some("Compaction ended without changing the conversation.".into()),
@@ -932,6 +945,41 @@ mod tests {
             assert_eq!(update["toolCallId"], "step");
             assert_eq!(update["content"][0]["content"]["text"], "first\nsecond");
         }
+    }
+
+    #[test]
+    fn a_compaction_notice_explains_the_context_drop_it_caused() {
+        // `usage_update.used` falls right after a compaction; the notice is the
+        // only thing that can tell the client WHY, so it must carry the numbers.
+        let committed = super::AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            epoch: 2,
+            removed: 7,
+            bytes_before: 4096,
+            bytes_after: 1024,
+            committed: true,
+            snapshot: None,
+        };
+        assert_eq!(
+            super::runtime_notice(&committed).as_deref(),
+            Some("Conversation context compacted: 7 messages removed, 4096 → 1024 bytes.")
+        );
+        // A refused compaction never claims a shrink it did not make.
+        let refused = super::AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            epoch: 1,
+            removed: 0,
+            bytes_before: 4096,
+            bytes_after: 4096,
+            committed: false,
+            snapshot: None,
+        };
+        assert_eq!(
+            super::runtime_notice(&refused).as_deref(),
+            Some("Compaction ended without changing the conversation.")
+        );
     }
 
     #[test]
