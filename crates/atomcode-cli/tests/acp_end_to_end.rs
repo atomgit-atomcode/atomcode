@@ -2829,18 +2829,44 @@ async fn manual_compact_reports_its_lifecycle_in_the_same_exchange() {
     );
 
     let got = updates.lock().unwrap().clone();
-    let phases: Vec<&str> = got
+    let notices: Vec<&serde_json::Value> = got
         .iter()
         .filter(|u| u["_meta"]["atomcode.compaction"].is_object())
+        .collect();
+    let phases: Vec<&str> = notices
+        .iter()
         .map(|u| {
             u["_meta"]["atomcode.compaction"]["phase"]
                 .as_str()
                 .unwrap_or("")
         })
         .collect();
+    // The kernel announces `CompactionStarted` only when it is about to run the
+    // slow drain/summarize (`will_summarize` in `atomcode-capabilities`): a
+    // one-turn conversation has nothing older than the active turn to drain, so
+    // this compaction is a no-op and goes straight to its terminal. What the
+    // exchange owes the client is that terminal — and, when the kernel did
+    // announce a start, that it arrived before the outcome.
     assert_eq!(
-        phases,
-        vec!["started", "completed"],
-        "the client saw the compaction progress and outcome in this exchange: {got:#?}"
+        phases.last(),
+        Some(&"completed"),
+        "the client saw the compaction's outcome in this exchange: {got:#?}"
+    );
+    assert!(
+        phases
+            .iter()
+            .all(|phase| *phase == "started" || *phase == "completed"),
+        "only compaction lifecycle phases belong here: {phases:?}"
+    );
+    assert_eq!(
+        phases.iter().filter(|phase| **phase == "completed").count(),
+        1,
+        "one outcome for one /compact: {phases:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|u| { u["_meta"]["atomcode.compaction"]["trigger"]["Manual"].is_object() }),
+        "every notice describes the manual exchange this prompt opened: {got:#?}"
     );
 }

@@ -28,7 +28,7 @@ use agent_client_protocol::schema::v1::{
     SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, UnstructuredCommandInput,
 };
-use agent_client_protocol::{Client, ConnectionTo};
+use agent_client_protocol::{Client, ConnectionTo, RequestCancellation};
 use atomcode_capabilities::tools::todo::{TodoItem, TodoStatus};
 use atomcode_coding::RuntimeMode;
 use atomcode_host_api::{HostCommand, HostReply};
@@ -281,6 +281,7 @@ pub async fn execute_slash_command(
     cx: &ConnectionTo<Client>,
     sid: &SessionId,
     msg_id: &str,
+    cancellation: Option<&RequestCancellation>,
 ) -> Option<String> {
     let out = match cmd {
         "status" => status_text(sessions, sid).await,
@@ -288,7 +289,7 @@ pub async fn execute_slash_command(
         "context" => context_text(sessions, sid).await,
         "todo" => todo_text(sessions, sid).await,
         "undo" => undo_text(sessions, sid, arg).await,
-        "compact" => compact_text(sessions, sid, cx, msg_id).await,
+        "compact" => compact_text(sessions, sid, cx, msg_id, cancellation).await,
         "diff" => diff_text(sessions, sid, arg).await,
         "model" | "effort" | "build" | "auto" | "plan" => {
             set_config_text(cmd, arg, sessions, cx, sid).await
@@ -483,7 +484,24 @@ fn first_line_capped(text: &str, max: usize) -> String {
 /// can end is a fact this wait recognises (see [`compaction_end`]).
 const COMPACTION_NOTICE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// How the compaction exchange `/compact` opened actually ended.
+/// How long one wait may keep the session's events receiver before handing it
+/// back.
+///
+/// That receiver is the session's single consumer: a prompt for the same
+/// session queues on its mutex and, once it holds it, keeps it for its whole
+/// turn. A `/compact` that held the mutex while it waited for a summary parked
+/// that prompt for up to [`COMPACTION_NOTICE_PATIENCE`] — minutes of a session
+/// blocked behind work the prompt has nothing to do with, with no way to call
+/// it off short of killing the connection. So the wait takes the receiver in
+/// slices and gives it back in between: at most one slice of delay for anyone
+/// else, and no unbounded claim on the stream.
+const COMPACTION_LOCK_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The session's events receiver, as both the wait and a prompt turn hold it.
+type SessionEvents =
+    std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<AgentEvent>>>;
+
+/// What `/compact` may say about an exchange it was asked to wait on.
 #[derive(Debug, PartialEq, Eq)]
 enum CompactionEnd {
     /// A terminal kernel fact arrived (`Compacted` / `CompactionFailed`). What
@@ -496,19 +514,29 @@ enum CompactionEnd {
     /// Covers both a refusal we were told about and a closed event channel,
     /// which is the same ending with nothing left to say it.
     NoResult(String),
-    /// Nothing terminal arrived before the patience ran out.
+    /// Nothing terminal arrived before the patience ran out. The exchange is
+    /// still open and someone keeps reading it (see [`keep_reading_compaction`]).
     Unanswered,
+    /// The client withdrew the request that asked for this compaction. The
+    /// compaction itself was never withdrawn — the kernel keeps running it and
+    /// someone keeps reading its outcome — but nobody is waiting on it any more.
+    Cancelled,
 }
 
 /// Which events end the `/compact` exchange — and there are more than the two
 /// terminal kernel facts.
 ///
+/// Only a compaction a person asked for can end it:
+/// [`super::translate::is_manual_compaction`] decides, so an `Auto` or
+/// `Overflow` attempt the kernel ran on its own — same channel, its own
+/// exchange — cannot be taken for this one's answer and reported as if the
+/// context had shrunk when the compaction the person asked for is still
+/// running.
+///
 /// A compaction can end without a kernel result in two ways, and waiting for a
 /// `Compacted` that can never come parked the `/compact` request for the whole
-/// patience (with the session's events lock held, so the client's next prompt
-/// queued behind it) only to answer "still running; its result will be reported
-/// before the next request completes" about a compaction that had already
-/// stopped:
+/// patience only to answer "still running; its result will be reported before
+/// the next request completes" about a compaction that had already stopped:
 ///
 /// * the runtime is reconfigured or shut down mid-summary. The host says so on
 ///   this channel — an `Error` carrying [`COMPACTION_INTERRUPTED_CODE`], not a
@@ -525,12 +553,14 @@ enum CompactionEnd {
 fn compaction_end(ev: &AgentEvent, receipt: &str) -> Option<CompactionEnd> {
     match ev {
         // `committed` is the difference the client asked about: a refused
-        // compaction (net-loss guard, no-op plan) rewrote nothing.
+        // compaction (net-loss guard, no-op plan) rewrote nothing. The trigger
+        // is the difference between this exchange and a background attempt.
         AgentEvent::Compacted {
             committed,
             diagnostic,
+            trigger,
             ..
-        } => Some(if *committed {
+        } if super::translate::is_manual_compaction(trigger) => Some(if *committed {
             CompactionEnd::Finished
         } else {
             CompactionEnd::NoResult(match diagnostic {
@@ -538,7 +568,9 @@ fn compaction_end(ev: &AgentEvent, receipt: &str) -> Option<CompactionEnd> {
                 None => "nothing was compacted".to_string(),
             })
         }),
-        AgentEvent::CompactionFailed { error, .. } => {
+        AgentEvent::CompactionFailed { trigger, error }
+            if super::translate::is_manual_compaction(trigger) =>
+        {
             Some(CompactionEnd::NoResult(error.message().to_string()))
         }
         AgentEvent::Error { message, code, .. }
@@ -553,23 +585,58 @@ fn compaction_end(ev: &AgentEvent, receipt: &str) -> Option<CompactionEnd> {
     }
 }
 
+/// Wait for the client to withdraw the request this wait serves, or forever
+/// when there is no such request (a wait resumed in the background is nobody's
+/// to withdraw — it outlives the request that started it on purpose).
+async fn until_withdrawn(cancellation: Option<&RequestCancellation>) {
+    match cancellation {
+        Some(cancellation) => cancellation.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Consume the session's events until the compaction exchange reaches its end,
 /// handing each fact to `on_fact` as it arrives. Facts that follow the terminal
 /// stay in the channel for the next prompt.
-async fn await_compaction_facts<F>(
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+///
+/// The receiver is taken one [`COMPACTION_LOCK_SLICE`] at a time (see that
+/// constant for why) and `withdrawal` is the signal that nobody wants the
+/// answer any more (the request was cancelled). `recv` is cancel-safe, so a
+/// slice that ends without a fact loses nothing from the channel.
+async fn await_compaction_facts<F, W>(
+    events: &SessionEvents,
     receipt: &str,
+    withdrawal: W,
     mut on_fact: F,
 ) -> Result<CompactionEnd, String>
 where
     F: FnMut(&AgentEvent) -> Result<(), String>,
+    W: std::future::Future<Output = ()>,
 {
     let deadline = tokio::time::Instant::now() + COMPACTION_NOTICE_PATIENCE;
+    let withdrawal = withdrawal;
+    tokio::pin!(withdrawal);
     loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
+        // Even taking the receiver is interruptible: a prompt turn may be
+        // holding it for minutes, and a request already withdrawn has no reason
+        // to queue behind that.
+        let mut rx = tokio::select! {
+            _ = &mut withdrawal => return Ok(CompactionEnd::Cancelled),
+            rx = events.lock() => rx,
+        };
+        let slice_end = (tokio::time::Instant::now() + COMPACTION_LOCK_SLICE).min(deadline);
+        let received = tokio::select! {
+            // The request that asked for this compaction may be withdrawn
+            // mid-summary (`$/cancel_request`). Waiting on would then be a
+            // promise made to nobody — and the lock a claim nobody needs.
+            _ = &mut withdrawal => return Ok(CompactionEnd::Cancelled),
+            received = tokio::time::timeout_at(slice_end, rx.recv()) => received,
+        };
+        match received {
             Ok(Some(ev)) => {
                 let end = compaction_end(&ev, receipt);
                 on_fact(&ev)?;
+                drop(rx);
                 if let Some(end) = end {
                     return Ok(end);
                 }
@@ -581,11 +648,51 @@ where
                     "the runtime went away before the compaction answered".to_string(),
                 ))
             }
-            // Only the patience running out is "unanswered": the compaction may
-            // still be running and may still report.
-            Err(_) => return Ok(CompactionEnd::Unanswered),
+            // Nothing in this slice. Hand the receiver back so a prompt queued
+            // behind it can run, and come again: only the patience running out
+            // means the compaction is still going unanswered.
+            Err(_) => {
+                drop(rx);
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(CompactionEnd::Unanswered);
+                }
+                tokio::task::yield_now().await;
+            }
         }
     }
+}
+
+/// Keep a consumer on a compaction exchange `/compact` stopped waiting for.
+///
+/// The reply has to be timely, but the exchange is not over: the summary may
+/// still be running and its terminal fact will arrive on the session's channel.
+/// With nobody reading, that fact waits for the NEXT prompt and is then
+/// translated as part of that turn — a "compacted" notice about a request the
+/// person has moved on from. So the reply hands the channel to one more reader:
+/// the same wait, without a request to answer and with its own patience, that
+/// forwards whatever the exchange still says to the client. It competes with
+/// prompt turns on the same sliced mutex, so it never holds the session.
+fn keep_reading_compaction(
+    events: SessionEvents,
+    cx: ConnectionTo<Client>,
+    sid: SessionId,
+    receipt: String,
+    msg_id: String,
+) {
+    tokio::spawn(async move {
+        let mut forward = |ev: &AgentEvent| -> Result<(), String> {
+            if let Some(update) = super::translate::event_to_update(ev, Some(&msg_id)) {
+                cx.send_notification(SessionNotification::new(sid.clone(), update))
+                    .map_err(|e| format!("compact notification failed: {e}"))?;
+            }
+            Ok(())
+        };
+        if let Err(message) =
+            await_compaction_facts(&events, &receipt, until_withdrawn(None), &mut forward).await
+        {
+            eprintln!("acp: {message}");
+        }
+    });
 }
 
 /// Drive one manual compaction and forward its lifecycle to the client.
@@ -595,15 +702,16 @@ where
 /// event channel, outside any prompt. With no consumer those facts used to sit
 /// in the channel until the NEXT prompt and then be translated there as if they
 /// belonged to it (a stale "compacted" line describing the previous request).
-/// Take the receiver for the exchange and translate the facts exactly like the
-/// turn loop does, so the client sees the compaction when it happens. Taking
-/// the lock before enqueuing the command also serializes this against a
-/// concurrent prompt's receive loop on the same session.
+/// Wait on the channel and translate the facts exactly like the turn loop does,
+/// so the client sees the compaction when it happens. The receiver is taken
+/// before the command is enqueued and then in slices, so the wait cannot
+/// interleave with a concurrent prompt's receive loop while never parking one.
 async fn compact_text(
     sessions: &Sessions,
     sid: &SessionId,
     cx: &ConnectionTo<Client>,
     msg_id: &str,
+    cancellation: Option<&RequestCancellation>,
 ) -> Option<String> {
     let (commands, events, cwd) = {
         let map = sessions.lock().await;
@@ -614,20 +722,25 @@ async fn compact_text(
             state.cwd.clone(),
         )
     };
-    let mut rx = events.lock().await;
     // Send it as a receipted command. A refusal then comes back as a
     // `Rejected` naming this exchange — a fact this wait can end on, instead of
     // a sentence nobody can tell apart from any other warning on the channel.
     let receipt = format!("{msg_id}:compact");
     // The kernel compacts the session snapshot; focus is provider-specific and
     // rarely used — default to the whole conversation.
-    if let Err(e) = commands.send(AgentCommand::Tagged {
-        id: receipt.clone(),
-        command: Box::new(AgentCommand::Compact { focus: None }),
-    }) {
-        return Some(format!("compact failed: {e}"));
+    {
+        // Held just across the enqueue: no other consumer can be mid-`recv` as
+        // the command goes in, so the facts it produces start on a quiet
+        // channel. It is given straight back — the wait takes its own slices.
+        let _quiet_channel = events.lock().await;
+        if let Err(e) = commands.send(AgentCommand::Tagged {
+            id: receipt.clone(),
+            command: Box::new(AgentCommand::Compact { focus: None }),
+        }) {
+            return Some(format!("compact failed: {e}"));
+        }
     }
-    let end = match await_compaction_facts(&mut rx, &receipt, |ev| {
+    let end = match await_compaction_facts(&events, &receipt, until_withdrawn(cancellation), |ev| {
         if let Some(update) = super::translate::event_to_update(ev, Some(msg_id)) {
             cx.send_notification(SessionNotification::new(sid.clone(), update))
                 .map_err(|e| format!("compact notification failed: {e}"))?;
@@ -651,10 +764,35 @@ async fn compact_text(
             "compact ended without a result for {}: {why}; nothing was compacted, so the next request continues on the unchanged context",
             cwd.display()
         ),
-        CompactionEnd::Unanswered => format!(
-            "compact still running for {}; its result will be reported before the next request completes",
-            cwd.display()
-        ),
+        // The request wants an answer; the exchange is not over, so an answer
+        // is not the whole truth either. Say what is true and let one more
+        // reader report the outcome when it comes.
+        CompactionEnd::Unanswered => {
+            keep_reading_compaction(
+                events,
+                cx.clone(),
+                sid.clone(),
+                receipt,
+                msg_id.to_string(),
+            );
+            format!(
+                "compact still running for {}; its result will be reported before the next request completes",
+                cwd.display()
+            )
+        }
+        CompactionEnd::Cancelled => {
+            keep_reading_compaction(
+                events,
+                cx.clone(),
+                sid.clone(),
+                receipt,
+                msg_id.to_string(),
+            );
+            format!(
+                "compact cancelled for {}: stopped waiting; the compaction itself keeps running and its result will be reported as a session update",
+                cwd.display()
+            )
+        }
     })
 }
 
@@ -1104,6 +1242,11 @@ mod tests {
         assert_eq!(parse_slash_command("/nope"), None);
     }
 
+    /// The session's events receiver, as the table hands it to a wait.
+    fn shared(rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) -> SessionEvents {
+        std::sync::Arc::new(tokio::sync::Mutex::new(rx))
+    }
+
     /// A manual `/compact` is not a turn: the kernel emits its lifecycle
     /// outside any prompt. Those facts must be consumed in the slash exchange
     /// itself; leaving them in the channel made the NEXT prompt translate a
@@ -1112,7 +1255,8 @@ mod tests {
     async fn a_manual_compaction_consumes_its_lifecycle_at_the_slash_exchange() {
         use atomcode_kernel::message::CompactTrigger;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::CompactionStarted {
             trigger: CompactTrigger::Manual { focus: None },
         })
@@ -1132,7 +1276,7 @@ mod tests {
         tx.send(AgentEvent::TurnStarted { turn: None }).unwrap();
 
         let mut seen = Vec::new();
-        let finished = await_compaction_facts(&mut rx, RECEIPT, |ev| {
+        let finished = await_compaction_facts(&events, RECEIPT, std::future::pending(), |ev| {
             seen.push(matches!(ev, AgentEvent::Compacted { .. }));
             Ok(())
         })
@@ -1150,9 +1294,111 @@ mod tests {
             "started then completed, and nothing else of the compaction"
         );
         assert!(
-            matches!(rx.try_recv(), Ok(AgentEvent::TurnStarted { .. })),
+            matches!(
+                events.lock().await.try_recv(),
+                Ok(AgentEvent::TurnStarted { .. })
+            ),
             "facts after the terminal stay for the next turn"
         );
+    }
+
+    /// A background compaction on the same channel is a different exchange: it
+    /// does not end this wait, and its terminal is not reported as this
+    /// `/compact`'s answer. `Auto`/`Overflow` attempts run inside a turn, where
+    /// the kernel may finish one while a manual compaction is still being
+    /// waited on.
+    #[tokio::test]
+    async fn a_background_compaction_does_not_end_the_manual_wait() {
+        use atomcode_kernel::message::CompactTrigger;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
+        tx.send(AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Auto { utilization: 0.9 },
+            epoch: 7,
+            removed: 4,
+            bytes_before: 1000,
+            bytes_after: 300,
+            committed: true,
+            snapshot: None,
+        })
+        .unwrap();
+        tx.send(AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 8,
+            removed: 2,
+            bytes_before: 900,
+            bytes_after: 400,
+            committed: true,
+            snapshot: None,
+        })
+        .unwrap();
+
+        let mut triggers = Vec::new();
+        let end = await_compaction_facts(&events, RECEIPT, std::future::pending(), |ev| {
+            if let AgentEvent::Compacted { trigger, .. } = ev {
+                triggers.push(super::super::translate::is_manual_compaction(trigger));
+            }
+            Ok(())
+        })
+        .await
+        .expect("no notification failure");
+
+        assert_eq!(end, CompactionEnd::Finished, "the manual terminal ends it");
+        assert_eq!(
+            triggers,
+            vec![false, true],
+            "the background terminal was forwarded but did not end the wait"
+        );
+    }
+
+    /// The wait gives the receiver back between slices, so a prompt queued
+    /// behind it is not parked for the patience. The criterion is behavioural:
+    /// another task gets the mutex while this wait is still running.
+    #[tokio::test]
+    async fn the_wait_yields_the_events_lock_between_slices() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let events = shared(rx);
+        let waiting = tokio::spawn({
+            let events = events.clone();
+            async move {
+                let _ =
+                    await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(()))
+                        .await;
+            }
+        });
+
+        // A prompt turn that holds the receiver for a whole turn blocks it, but
+        // a task asking for it while the wait idles between slices must get it.
+        // Let the spawned wait take the mutex at least once first, so the
+        // acquisition below is a real contest and not a race won by the wait not
+        // having started.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the wait is still running: it is the one that holds the receiver"
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), events.lock())
+            .await
+            .expect("the wait must not keep the receiver while it idles");
+
+        drop(got);
+        // The compaction ends, so the wait finishes rather than sitting on the
+        // patience and the test leaves nothing running.
+        tx.send(AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            epoch: 1,
+            removed: 1,
+            bytes_before: 900,
+            bytes_after: 400,
+            committed: true,
+            snapshot: None,
+        })
+        .unwrap();
+        waiting.await.unwrap();
     }
 
     /// The receipt this exchange sends. Tests name the same one, so a `Rejected`
@@ -1187,7 +1433,8 @@ mod tests {
         use atomcode_kernel::message::CompactTrigger;
 
         // 1. The runtime was reconfigured while the summary was running.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::CompactionStarted {
             trigger: CompactTrigger::Manual { focus: None },
         })
@@ -1196,7 +1443,7 @@ mod tests {
             .unwrap();
         let end = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            await_compaction_facts(&mut rx, RECEIPT, |_| Ok(())),
+            await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(())),
         )
         .await
         .expect("an interruption must end the wait, not sit on the patience")
@@ -1209,7 +1456,8 @@ mod tests {
         // 2. The host refused the command before it started: the receipt comes
         //    back `Rejected`, which names this exchange rather than the host's
         //    wording.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::Rejected {
             command: RECEIPT.to_string(),
             error: CommandError::Unavailable,
@@ -1217,7 +1465,7 @@ mod tests {
         .unwrap();
         let end = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            await_compaction_facts(&mut rx, RECEIPT, |_| Ok(())),
+            await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(())),
         )
         .await
         .expect("a refusal must end the wait, not sit on the patience")
@@ -1230,7 +1478,8 @@ mod tests {
         // 3. Nothing else does — the negative control. Another command's
         //    receipt and an ordinary host warning are not this exchange's end,
         //    and the compaction that follows still is.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::Error {
             message: "the turn was not written down".into(),
             http_status: None,
@@ -1259,7 +1508,7 @@ mod tests {
         })
         .unwrap();
         let forwarded = std::cell::Cell::new(0usize);
-        let end = await_compaction_facts(&mut rx, RECEIPT, |_| {
+        let end = await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| {
             forwarded.set(forwarded.get() + 1);
             Ok(())
         })
@@ -1278,7 +1527,8 @@ mod tests {
         //    context".
         use atomcode_kernel::message::CompactionDiagnostic;
 
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::Compacted {
             diagnostic: Some(CompactionDiagnostic::SummaryFailed),
             trigger: CompactTrigger::Manual { focus: None },
@@ -1290,7 +1540,7 @@ mod tests {
             snapshot: None,
         })
         .unwrap();
-        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+        let end = await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(()))
             .await
             .expect("no notification failure");
         assert_eq!(
@@ -1299,16 +1549,55 @@ mod tests {
         );
 
         //    And a compaction whose checkpoint failed says why.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
         tx.send(AgentEvent::CompactionFailed {
             trigger: CompactTrigger::Manual { focus: None },
             error: atomcode_kernel::checkpoint::CompactionCheckpointError::new("disk full"),
         })
         .unwrap();
-        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+        let end = await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(()))
             .await
             .expect("no notification failure");
         assert_eq!(end, CompactionEnd::NoResult("disk full".into()));
+    }
+
+    /// A withdrawn request stops the wait without inventing a result: the
+    /// compaction was never cancelled, so the answer may not claim one either
+    /// way. This is what makes `/compact` interruptible — before it, the only
+    /// way out of a 300-second summary was to kill the connection.
+    #[tokio::test]
+    async fn a_withdrawn_request_ends_the_wait_without_a_result() {
+        use atomcode_kernel::message::CompactTrigger;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = shared(rx);
+        tx.send(AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Manual { focus: None },
+        })
+        .unwrap();
+
+        // The withdrawal signal is the future `compact_text` builds from the
+        // request's cancellation marker.
+        let (withdraw, withdrawn) = tokio::sync::oneshot::channel::<()>();
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_compaction_facts(
+                &events,
+                RECEIPT,
+                async move {
+                    let _ = withdrawn.await;
+                },
+                |_| Ok(()),
+            ),
+        );
+        // Withdraw while the wait is parked on the (idle) channel, then read it.
+        withdraw.send(()).unwrap();
+        let end = end
+            .await
+            .expect("a withdrawn request must not wait for the patience")
+            .expect("no notification failure");
+        assert_eq!(end, CompactionEnd::Cancelled);
     }
 
     /// A closed event channel means the runtime is gone, not that a compaction
@@ -1317,9 +1606,10 @@ mod tests {
     /// leaves the outcome unknown.
     #[tokio::test]
     async fn a_runtime_that_disappears_is_an_answer_not_an_ongoing_compaction() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let events = shared(rx);
         drop(tx);
-        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+        let end = await_compaction_facts(&events, RECEIPT, std::future::pending(), |_| Ok(()))
             .await
             .expect("no notification failure");
         assert_eq!(

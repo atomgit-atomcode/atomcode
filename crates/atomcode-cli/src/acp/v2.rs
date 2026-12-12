@@ -300,7 +300,9 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
         // Compaction lifecycle events are forwarded on the v2 chain too, or a
         // client would only notice the next `usage_update.used` drop. v2
         // requires a message id, so the notice gets its own derived id instead
-        // of appending to the streaming model output.
+        // of appending to the streaming model output. Only a compaction a
+        // person asked for is said at all — a background attempt stays off the
+        // transcript, as it does on the v1 chain.
         AgentEvent::CompactionStarted { .. }
         | AgentEvent::Compacted { .. }
         | AgentEvent::CompactionFailed { .. } => v2_compaction_chunk(ev, message_id),
@@ -319,8 +321,18 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
 /// Package one compaction fact as a v2 `agent_message_chunk`: its own derived
 /// message id (a notice is not part of the streaming answer), the sentence for
 /// the person, and `_meta["atomcode.compaction"]` for the host.
+///
+/// The id carries the phase: `started` and `completed` are two different
+/// messages, not two chunks of one. Sharing an id made a client that groups
+/// chunks by id fold the outcome into the progress line — the "compacting…"
+/// sentence rewritten in place instead of a second notice saying what happened.
 fn v2_compaction_chunk(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdate> {
     let (text, facts) = crate::acp::translate::compaction_notice(ev)?;
+    let phase = facts
+        .get("phase")
+        .and_then(|phase| phase.as_str())
+        .unwrap_or("notice")
+        .to_string();
     let mut meta = serde_json::Map::new();
     // Shared with the v1 chain so the `_meta` key cannot drift between them.
     meta.insert(
@@ -330,7 +342,7 @@ fn v2_compaction_chunk(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
     Some(SessionUpdate::AgentMessageChunk(
         ContentChunk::new(
             ContentBlock::Text(TextContent::new(text)),
-            format!("{message_id}:compaction"),
+            format!("{message_id}:compaction:{phase}"),
         )
         .meta(meta),
     ))
@@ -1408,14 +1420,14 @@ mod tests {
 
         let started = event_to_update(
             &AgentEvent::CompactionStarted {
-                trigger: CompactTrigger::Auto { utilization: 0.8 },
+                trigger: CompactTrigger::Manual { focus: None },
             },
             "m1",
         )
         .expect("compaction started must not be dropped");
         let v = serde_json::to_value(&started).unwrap();
         assert_eq!(v["sessionUpdate"], "agent_message_chunk");
-        assert_eq!(v["messageId"], "m1:compaction");
+        assert_eq!(v["messageId"], "m1:compaction:started");
         assert_eq!(v["_meta"]["atomcode.compaction"]["phase"], "started");
 
         let compacted = event_to_update(
@@ -1433,6 +1445,10 @@ mod tests {
         )
         .expect("compacted must not be dropped");
         let v = serde_json::to_value(&compacted).unwrap();
+        // A completed notice is its own message, not more of the "compacting…"
+        // line: a client grouping chunks by id must not fold the outcome into
+        // the progress sentence.
+        assert_eq!(v["messageId"], "m1:compaction:completed");
         let meta = &v["_meta"]["atomcode.compaction"];
         assert_eq!(meta["bytesBefore"], 800);
         assert_eq!(meta["bytesAfter"], 300);
@@ -1453,7 +1469,7 @@ mod tests {
         )
         .expect("an interrupted compaction must not be dropped");
         let v = serde_json::to_value(&interrupted).unwrap();
-        assert_eq!(v["messageId"], "m1:compaction");
+        assert_eq!(v["messageId"], "m1:compaction:interrupted");
         assert_eq!(v["_meta"]["atomcode.compaction"]["phase"], "interrupted");
     }
 

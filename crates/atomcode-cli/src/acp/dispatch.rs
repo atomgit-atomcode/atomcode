@@ -497,6 +497,11 @@ impl TurnWire for V1Wire {
         // Unknown `/…` inputs fall through to the kernel.
         if !has_attachments {
             if let Some((cmd, arg)) = crate::acp::commands::parse_slash_command(text) {
+                // The request's own cancellation marker, so a command that has
+                // to wait (`/compact` waits for a summary) can be called off by
+                // the client that asked for it. The SDK flips this marker when
+                // it receives `$/cancel_request` for this prompt.
+                let cancellation = self.responder.as_ref().map(|r| r.cancellation());
                 if let Some(reply) = crate::acp::commands::execute_slash_command(
                     cmd,
                     arg,
@@ -504,6 +509,7 @@ impl TurnWire for V1Wire {
                     &self.cx,
                     &self.sid,
                     msg_id,
+                    cancellation.as_ref(),
                 )
                 .await
                 {

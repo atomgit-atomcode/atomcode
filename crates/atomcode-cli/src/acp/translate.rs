@@ -36,16 +36,55 @@ fn trigger_label(trigger: &CompactTrigger) -> String {
     }
 }
 
+/// Whether this compaction is one a person asked for.
+///
+/// Only those get a sentence the client shows as conversation. An `Auto` or
+/// `Overflow` attempt is the kernel's own housekeeping: the daemon keeps it on
+/// its live view and the TUI keeps it on a progress line, never in the
+/// transcript. An ACP `agent_message_chunk` *is* the transcript — it lands in
+/// the middle of whatever the model is answering — so those attempts stay off
+/// the wire, exactly as they stay off the screen. Their effect remains
+/// observable: the `usage_update` that follows reports the smaller context.
+///
+/// It is also what tells one compaction exchange from another: the `/compact`
+/// wait ends only on a compaction it opened (`commands::compaction_end`), so a
+/// background attempt finishing while that wait is in flight cannot be taken
+/// for its answer.
+pub(crate) fn is_manual_compaction(trigger: &CompactTrigger) -> bool {
+    matches!(trigger, CompactTrigger::Manual { .. })
+}
+
+/// The trigger a compaction fact names, or `None` for anything else (including
+/// the interruption `Error`, which carries no trigger because nothing about the
+/// compaction reached the kernel to put one there).
+fn compaction_trigger(ev: &AgentEvent) -> Option<&CompactTrigger> {
+    match ev {
+        AgentEvent::CompactionStarted { trigger }
+        | AgentEvent::Compacted { trigger, .. }
+        | AgentEvent::CompactionFailed { trigger, .. } => Some(trigger),
+        _ => None,
+    }
+}
+
 /// Translate the kernel's compaction lifecycle events into a display notice
 /// plus the machine-readable facts a host needs (trigger, sizes, outcome).
 ///
 /// The ACP schema has no dedicated `compaction` update variant, so both chains
 /// ship the notice as an agent message chunk whose `_meta["atomcode.compaction"]`
 /// carries the structured payload. Returning `None` means the event is not a
-/// compaction lifecycle event; the caller falls through to its other mappings.
+/// compaction fact the client should show: either it is not a compaction event
+/// at all, or it is a background attempt no person asked for (see
+/// [`is_manual_compaction`]).
 pub(crate) fn compaction_notice(
     ev: &AgentEvent,
 ) -> Option<(String, serde_json::Map<String, serde_json::Value>)> {
+    // A background compaction is not conversation: drop it before building a
+    // sentence nobody asked for.
+    if let Some(trigger) = compaction_trigger(ev) {
+        if !is_manual_compaction(trigger) {
+            return None;
+        }
+    }
     let mut facts = serde_json::Map::new();
     match ev {
         AgentEvent::CompactionStarted { trigger } => {
@@ -268,7 +307,8 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
         // Compaction lifecycle facts used to fall through here silently, so a
         // client saw the next `usage_update.used` drop with no explanation. The
         // notice is a standalone chunk (no `messageId`): it must not append to
-        // whatever model output is currently streaming.
+        // whatever model output is currently streaming. Only compactions a
+        // person asked for are said at all — see [`is_manual_compaction`].
         AgentEvent::CompactionStarted { .. }
         | AgentEvent::Compacted { .. }
         | AgentEvent::CompactionFailed { .. } => compaction_chunk(ev),
@@ -498,7 +538,9 @@ mod tests {
     #[test]
     fn compaction_started_forwards_a_notice_with_the_trigger() {
         let event = AgentEvent::CompactionStarted {
-            trigger: CompactTrigger::Auto { utilization: 0.75 },
+            trigger: CompactTrigger::Manual {
+                focus: Some("the API notes".into()),
+            },
         };
         let u =
             event_to_update(&event, Some("m1")).expect("compaction started must not be dropped");
@@ -506,10 +548,38 @@ mod tests {
         assert_eq!(v["sessionUpdate"], "agent_message_chunk");
         let text = v["content"]["text"].as_str().unwrap();
         assert!(text.contains("Compacting"));
-        assert!(text.contains("auto"));
+        assert!(text.contains("the API notes"));
         let meta = compaction_meta(&u);
         assert_eq!(meta["phase"], "started");
-        assert_eq!(meta["trigger"]["Auto"]["utilization"], 0.75);
+        assert_eq!(meta["trigger"]["Manual"]["focus"], "the API notes");
+    }
+
+    /// A background attempt is the kernel's own housekeeping, not conversation.
+    /// The daemon keeps it on its live view and the TUI on a progress line; a
+    /// chunk here would land in the middle of whatever the model is answering.
+    #[test]
+    fn a_background_compaction_stays_off_the_conversation() {
+        let auto = AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Auto { utilization: 0.75 },
+        };
+        assert!(
+            event_to_update(&auto, Some("m1")).is_none(),
+            "an auto compaction is not a message the client should show"
+        );
+        let overflow = AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Overflow { attempt: 2 },
+            epoch: 5,
+            removed: 2,
+            bytes_before: 900,
+            bytes_after: 400,
+            committed: true,
+            snapshot: None,
+        };
+        assert!(
+            event_to_update(&overflow, None).is_none(),
+            "an overflow recovery is not a message either"
+        );
     }
 
     #[test]
@@ -546,7 +616,7 @@ mod tests {
     fn compacted_refusal_reports_the_diagnostic() {
         let event = AgentEvent::Compacted {
             diagnostic: Some(atomcode_kernel::message::CompactionDiagnostic::SummaryFailed),
-            trigger: CompactTrigger::Overflow { attempt: 1 },
+            trigger: CompactTrigger::Manual { focus: None },
             epoch: 3,
             removed: 0,
             bytes_before: 900,
@@ -561,7 +631,7 @@ mod tests {
         let meta = compaction_meta(&u);
         assert_eq!(meta["diagnostic"], "summary_failed");
         assert_eq!(meta["committed"], false);
-        assert_eq!(meta["trigger"]["Overflow"]["attempt"], 1);
+        assert_eq!(meta["trigger"]["Manual"]["focus"], serde_json::Value::Null);
     }
 
     #[test]
