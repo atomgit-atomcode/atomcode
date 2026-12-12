@@ -9,7 +9,7 @@ use atomcode_kernel::message::CompactTrigger;
 const POLICY_INTERVENTION_NOTICE: &str =
     "Credential protection blocked an unsafe shell operation. Complete the authenticated step in a separate terminal and then ask AtomCode to continue, skip the blocked step, or end the task. Do not paste credentials into chat.";
 
-const COMPACTION_META_KEY: &str = "atomcode.compaction";
+pub(crate) const COMPACTION_META_KEY: &str = "atomcode.compaction";
 
 /// Whether this `code` marks the end of a compaction attempt the runtime could
 /// not finish (it was reconfigured, shut down or found unavailable).

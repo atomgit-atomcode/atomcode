@@ -493,6 +493,8 @@ enum CompactionEnd {
     /// The runtime went away underneath the attempt (reconfigured, shut down,
     /// unavailable) or refused the command. No kernel fact will follow, and
     /// nothing was compacted — the context is exactly as long as it was.
+    /// Covers both a refusal we were told about and a closed event channel,
+    /// which is the same ending with nothing left to say it.
     NoResult(String),
     /// Nothing terminal arrived before the patience ran out.
     Unanswered,
@@ -572,8 +574,16 @@ where
                     return Ok(end);
                 }
             }
-            // The runtime is gone (the channel closed) or the patience ran out.
-            Ok(None) | Err(_) => return Ok(CompactionEnd::Unanswered),
+            // The runtime is gone (the channel closed) — no fact can follow, so
+            // this exchange got an answer: nothing was compacted.
+            Ok(None) => {
+                return Ok(CompactionEnd::NoResult(
+                    "the runtime went away before the compaction answered".to_string(),
+                ))
+            }
+            // Only the patience running out is "unanswered": the compaction may
+            // still be running and may still report.
+            Err(_) => return Ok(CompactionEnd::Unanswered),
         }
     }
 }
@@ -1299,5 +1309,23 @@ mod tests {
             .await
             .expect("no notification failure");
         assert_eq!(end, CompactionEnd::NoResult("disk full".into()));
+    }
+
+    /// A closed event channel means the runtime is gone, not that a compaction
+    /// is still running: nobody is left to report a result, so the exchange must
+    /// not promise one before the next request. Only the patience running out
+    /// leaves the outcome unknown.
+    #[tokio::test]
+    async fn a_runtime_that_disappears_is_an_answer_not_an_ongoing_compaction() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        drop(tx);
+        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+            .await
+            .expect("no notification failure");
+        assert_eq!(
+            end,
+            CompactionEnd::NoResult("the runtime went away before the compaction answered".into()),
+            "a closed channel is the runtime going away: nothing was compacted"
+        );
     }
 }

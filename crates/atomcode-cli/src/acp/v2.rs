@@ -322,7 +322,11 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
 fn v2_compaction_chunk(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdate> {
     let (text, facts) = crate::acp::translate::compaction_notice(ev)?;
     let mut meta = serde_json::Map::new();
-    meta.insert("atomcode.compaction".into(), facts.into());
+    // Shared with the v1 chain so the `_meta` key cannot drift between them.
+    meta.insert(
+        crate::acp::translate::COMPACTION_META_KEY.into(),
+        facts.into(),
+    );
     Some(SessionUpdate::AgentMessageChunk(
         ContentChunk::new(
             ContentBlock::Text(TextContent::new(text)),
