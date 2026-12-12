@@ -840,6 +840,18 @@ enum Commands {
     Resume {
         /// Session ID or name to resume.
         session: Option<String>,
+        /// Prompt to run in headless (non-interactive) mode instead of opening
+        /// the TUI on the resumed session. Same as `-p` on `--resume`.
+        #[arg(
+            short = 'p',
+            long,
+            value_name = "PROMPT",
+            conflicts_with = "prompt_file"
+        )]
+        prompt: Option<String>,
+        /// Read the headless prompt from a UTF-8 file (alternative to `-p`).
+        #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+        prompt_file: Option<std::path::PathBuf>,
     },
     /// Upgrade atomcode in-place to the latest released version
     Upgrade {
@@ -1873,7 +1885,8 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     }
 
     // No --help was passed. Parse normally to get the Cli struct.
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    fold_resume_headless(&mut cli)?;
     // Headless startup can fail before the runtime is built. Keep its output
     // free of terminal restore escapes on those paths too.
     HEADLESS_MODE.store(
@@ -1895,6 +1908,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         tokio::task::spawn_blocking(move || run_codingplan_core(&path, None, true)).await??;
         return Ok(0);
     }
+
     if matches!(
         &cli.command,
         None | Some(Commands::Resume { .. } | Commands::Acp)
@@ -2134,7 +2148,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // this selector applied (see the launch flow).
     let resume_selector: Option<ResumeSelector> = if let Some(sel) = cli.resume.clone() {
         Some(ResumeSelector::Specific(sel))
-    } else if let Some(Commands::Resume { session }) = &cli.command {
+    } else if let Some(Commands::Resume { session, .. }) = &cli.command {
         Some(match session {
             Some(s) => ResumeSelector::Specific(s.clone()),
             None => ResumeSelector::Latest,
@@ -3432,6 +3446,37 @@ fn init_file_logging() {
         .with_env_filter(filter)
         .with_writer(std::sync::Mutex::new(file))
         .try_init(); // Err only if a subscriber is already set — fine, ignore.
+}
+
+/// `resume <id> -p "…"` is the headless form the `--help` text promises
+/// ("Mirrors `--resume`"). The `resume` subcommand is not a terminal command —
+/// it falls through to the normal launch — so its headless input has to reach
+/// the same top-level field `--resume` reads. Folding it here keeps one launch
+/// path and one source of truth for "is this headless".
+fn fold_resume_headless(cli: &mut Cli) -> anyhow::Result<()> {
+    let Some(Commands::Resume {
+        prompt,
+        prompt_file,
+        ..
+    }) = &mut cli.command
+    else {
+        return Ok(());
+    };
+    let prompt = prompt.take();
+    let prompt_file = prompt_file.take();
+    if prompt.is_none() && prompt_file.is_none() {
+        return Ok(());
+    }
+    // `atomcode -p a resume <id> -p b` names two different prompts for one
+    // launch; refuse instead of silently picking one.
+    if cli.prompt.is_some() || cli.prompt_file.is_some() {
+        anyhow::bail!(
+            "headless prompt given twice: pass `-p` either before `resume` or after it, not both"
+        );
+    }
+    cli.prompt = prompt;
+    cli.prompt_file = prompt_file;
+    Ok(())
 }
 
 fn resolve_prompt_overrides(cli: &Cli) -> anyhow::Result<atomcode_coding::host::PromptOverrides> {
@@ -6217,7 +6262,7 @@ mod tests {
         assert!(skipped.contains("1 hook;") && skipped.contains("\"OnUserPromptSubmit\""));
     }
     use super::{
-        apply_cli_runtime_overrides, atomcode_log_path, close_thinking_chunk,
+        apply_cli_runtime_overrides, atomcode_log_path, close_thinking_chunk, fold_resume_headless,
         format_thinking_chunk, format_verbose_tool_chunk, headless_completion_exit_code,
         headless_completion_notify_reason, headless_denial_exit_code, hook_status_notices,
         interactive_provider_bootstrap, is_completion_invocation, launch_warnings,
@@ -6463,14 +6508,51 @@ mod tests {
         let c = Cli::try_parse_from(["atomcode", "resume", "sid"]).unwrap();
         assert!(matches!(
             c.command,
-            Some(Commands::Resume { session: Some(s) }) if s == "sid"
+            Some(Commands::Resume { session: Some(s), .. }) if s == "sid"
         ));
         // bare `resume` → most recent.
         let c = Cli::try_parse_from(["atomcode", "resume"]).unwrap();
         assert!(matches!(
             c.command,
-            Some(Commands::Resume { session: None })
+            Some(Commands::Resume { session: None, .. })
         ));
+        // `resume <id> -p "…"` → headless resume, same field `--resume` reads.
+        let mut c = Cli::try_parse_from(["atomcode", "resume", "sid", "-p", "hi"]).unwrap();
+        assert!(matches!(
+            &c.command,
+            Some(Commands::Resume { session: Some(s), prompt: Some(p), .. })
+                if s == "sid" && p == "hi"
+        ));
+        fold_resume_headless(&mut c).unwrap();
+        assert_eq!(c.prompt.as_deref(), Some("hi"));
+        assert!(c.prompt_file.is_none());
+        // … still headless when the prompt comes from a file.
+        let mut c =
+            Cli::try_parse_from(["atomcode", "resume", "sid", "--prompt-file", "p.txt"]).unwrap();
+        fold_resume_headless(&mut c).unwrap();
+        assert_eq!(
+            c.prompt_file.as_deref(),
+            Some(std::path::Path::new("p.txt"))
+        );
+        // No prompt → the TUI launch stays as it was.
+        let mut c = Cli::try_parse_from(["atomcode", "resume", "sid"]).unwrap();
+        fold_resume_headless(&mut c).unwrap();
+        assert!(c.prompt.is_none());
+        // `-p` and `--prompt-file` are exclusive within the subcommand too.
+        assert!(Cli::try_parse_from([
+            "atomcode",
+            "resume",
+            "sid",
+            "-p",
+            "hi",
+            "--prompt-file",
+            "p.txt"
+        ])
+        .is_err());
+        // Two spellings of the headless prompt on one launch are refused.
+        let mut c =
+            Cli::try_parse_from(["atomcode", "-p", "a", "resume", "sid", "-p", "b"]).unwrap();
+        assert!(fold_resume_headless(&mut c).is_err());
         // `--resume` conflicts with `--continue`.
         assert!(Cli::try_parse_from(["atomcode", "-p", "hi", "-c", "--resume", "x"]).is_err());
     }
