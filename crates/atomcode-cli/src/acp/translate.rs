@@ -46,6 +46,15 @@ fn trigger_label(trigger: &CompactTrigger) -> String {
 /// the wire, exactly as they stay off the screen. Their effect remains
 /// observable: the `usage_update` that follows reports the smaller context.
 ///
+/// This covers the silent case without a second rule: an `Auto` compaction that
+/// only stubbed stale tool output (`removed == 0`, the kernel's
+/// `CompactionOutcome::is_silent_auto_tool_fold`) would otherwise repeat
+/// "Compacted conversation (auto): … 0 messages removed." once per fold, in the
+/// middle of a long turn. Being `Auto`, it is dropped like every other
+/// background attempt — the discriminator is the trigger a person did not
+/// choose, never the removal count, so a manual `/compact` that removed nothing
+/// still gets its "Nothing to compact (manual)" sentence.
+///
 /// It is also what tells one compaction exchange from another: the `/compact`
 /// wait ends only on a compaction it opened (`commands::compaction_end`), so a
 /// background attempt finishing while that wait is in flight cannot be taken
@@ -580,6 +589,74 @@ mod tests {
             event_to_update(&overflow, None).is_none(),
             "an overflow recovery is not a message either"
         );
+    }
+
+    /// The silent case named by the kernel's `is_silent_auto_tool_fold`: an
+    /// `Auto` fold that stubbed tool output and removed no message. Left on the
+    /// wire, a long turn would insert one "0 messages removed" notice per fold
+    /// into the client's transcript — twice, once for the start and once for the
+    /// outcome. The trigger, not the removal count, is what keeps it off.
+    #[test]
+    fn a_silent_auto_tool_fold_never_reaches_the_transcript() {
+        let started = AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Auto { utilization: 0.8 },
+        };
+        assert!(event_to_update(&started, Some("m1")).is_none());
+
+        let folded = AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Auto { utilization: 0.8 },
+            epoch: 7,
+            removed: 0,
+            bytes_before: 1200,
+            bytes_after: 900,
+            committed: true,
+            snapshot: None,
+        };
+        assert!(
+            event_to_update(&folded, Some("m1")).is_none(),
+            "a silent tool fold must not become a conversation message"
+        );
+
+        let nothing_to_do = AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Auto { utilization: 0.8 },
+            epoch: 7,
+            removed: 0,
+            bytes_before: 1200,
+            bytes_after: 1200,
+            committed: false,
+            snapshot: None,
+        };
+        assert!(
+            event_to_update(&nothing_to_do, None).is_none(),
+            "an uncommitted auto attempt says nothing either"
+        );
+    }
+
+    /// A manual `/compact` that folded nothing is still a person's exchange and
+    /// still gets its sentence: suppressing by `removed == 0` instead of by
+    /// trigger would swallow it.
+    #[test]
+    fn a_manual_compaction_that_removed_nothing_is_still_said() {
+        let event = AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 7,
+            removed: 0,
+            bytes_before: 1200,
+            bytes_after: 1200,
+            committed: false,
+            snapshot: None,
+        };
+        let u = event_to_update(&event, None).expect("a manual no-op is a visible outcome");
+        let text = serde_json::to_value(&u).unwrap()["content"]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("Nothing to compact"));
+        assert!(text.contains("manual"));
+        assert!(!text.contains("auto"));
     }
 
     #[test]
