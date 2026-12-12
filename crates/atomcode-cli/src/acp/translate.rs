@@ -11,6 +11,19 @@ const POLICY_INTERVENTION_NOTICE: &str =
 
 const COMPACTION_META_KEY: &str = "atomcode.compaction";
 
+/// Whether this `code` marks the end of a compaction attempt the runtime could
+/// not finish (it was reconfigured, shut down or found unavailable).
+///
+/// `CompactionCompletion::Interrupted` is not a `CompactionFailed`: the kernel
+/// never came back with a result, so nothing was checkpointed and nothing was
+/// lost. It is still the fact that ends the attempt — the ACP `/compact` wait
+/// keys on it, and it reaches the client as `phase: interrupted` — and it is a
+/// code rather than the notice's prose so neither side depends on one
+/// language's wording.
+pub(crate) fn is_compaction_interruption(code: Option<&str>) -> bool {
+    code == Some(crate::host::COMPACTION_INTERRUPTED_CODE)
+}
+
 /// Human-readable label for a compaction trigger, appended to the notice text.
 fn trigger_label(trigger: &CompactTrigger) -> String {
     match trigger {
@@ -109,8 +122,33 @@ pub(crate) fn compaction_notice(
                 facts,
             ))
         }
+        // The third way a compaction ends, and the one that produced no kernel
+        // fact at all: the runtime went away underneath it. Skipped, a client
+        // stayed on "Compacting conversation…" forever with no outcome — the
+        // hole this whole mapping exists to close.
+        AgentEvent::Error { message, code, .. } if is_compaction_interruption(code.as_deref()) => {
+            facts.insert("phase".into(), "interrupted".into());
+            facts.insert("error".into(), message.clone().into());
+            Some((message.clone(), facts))
+        }
         _ => None,
     }
+}
+
+/// Package one compaction fact as the standalone `agent_message_chunk` the v1
+/// chain sends: the sentence for the person plus `_meta["atomcode.compaction"]`
+/// for the host.
+///
+/// No `messageId` on this chain: the notice is not part of whatever model
+/// output is streaming, and stamping the turn's id on it would append a
+/// non-answer to the answer.
+fn compaction_chunk(ev: &AgentEvent) -> Option<SessionUpdate> {
+    let (text, facts) = compaction_notice(ev)?;
+    let mut meta = serde_json::Map::new();
+    meta.insert(COMPACTION_META_KEY.into(), facts.into());
+    Some(SessionUpdate::AgentMessageChunk(
+        ContentChunk::new(ContentBlock::Text(TextContent::new(text))).meta(meta),
+    ))
 }
 
 pub fn tool_kind(name: &str) -> ToolKind {
@@ -233,13 +271,12 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
         // whatever model output is currently streaming.
         AgentEvent::CompactionStarted { .. }
         | AgentEvent::Compacted { .. }
-        | AgentEvent::CompactionFailed { .. } => {
-            let (text, facts) = compaction_notice(ev)?;
-            let mut meta = serde_json::Map::new();
-            meta.insert(COMPACTION_META_KEY.into(), facts.into());
-            Some(SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(ContentBlock::Text(TextContent::new(text))).meta(meta),
-            ))
+        | AgentEvent::CompactionFailed { .. } => compaction_chunk(ev),
+        // A compaction the runtime could not finish is a fact of the same
+        // lifecycle, and the only one that otherwise left the client with a
+        // "Compacting…" and no outcome at all.
+        AgentEvent::Error { code, .. } if is_compaction_interruption(code.as_deref()) => {
+            compaction_chunk(ev)
         }
         _ => None,
     }
@@ -541,6 +578,43 @@ mod tests {
         assert_eq!(meta["phase"], "failed");
         assert_eq!(meta["error"], "disk full");
         assert_eq!(meta["trigger"]["Manual"]["focus"], serde_json::Value::Null);
+    }
+
+    /// The third ending: the runtime went away mid-summary, so the kernel never
+    /// answered. Before this mapping the client's last word on the compaction
+    /// was "Compacting conversation (…)" — for good.
+    #[test]
+    fn a_compaction_the_runtime_could_not_finish_is_still_a_visible_outcome() {
+        let event = AgentEvent::Error {
+            message: "the compaction was interrupted — the context is as long as it was".into(),
+            http_status: None,
+            code: Some(crate::host::COMPACTION_INTERRUPTED_CODE.into()),
+            retryable: None,
+            retry_after_secs: None,
+            ends_turn: false,
+        };
+        let u = event_to_update(&event, Some("m1")).expect("interruption must not be dropped");
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+        assert!(
+            v.get("messageId").is_none(),
+            "the notice is not part of the streaming answer: {v}"
+        );
+        let meta = compaction_meta(&u);
+        assert_eq!(meta["phase"], "interrupted");
+        assert!(meta["error"].as_str().unwrap().contains("interrupted"));
+
+        // An ordinary host warning is still not a compaction fact — the notice
+        // may not swallow every `Error` that crosses the channel.
+        let warning = AgentEvent::Error {
+            message: "the turn was not written down".into(),
+            http_status: None,
+            code: None,
+            retryable: None,
+            retry_after_secs: None,
+            ends_turn: false,
+        };
+        assert!(event_to_update(&warning, Some("m1")).is_none());
     }
 
     #[test]

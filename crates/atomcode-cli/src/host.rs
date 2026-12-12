@@ -673,7 +673,7 @@ fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, an
 
 /// A refusal in words, for a front end that was sent no receipt and so has only
 /// this channel to hear it on.
-fn refused_words(error: &CommandError) -> String {
+pub(crate) fn refused_words(error: &CommandError) -> String {
     match error {
         CommandError::StaleQuestion => "that question is no longer waiting for an answer".into(),
         CommandError::NotRunning => "nothing is running to act on".into(),
@@ -1290,7 +1290,15 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
             }
             // 打断了也要说。不说的话屏上只是「开始压缩」后面什么都没有,
             // 而上下文还是原来那么长 —— 下一句话照样会撞上它。
-            CompactionCompletion::Interrupted { .. } => Some(said(tr(SMsg::CompactionInterrupted))),
+            //
+            // 这条也带着机器可读的 code:一次压缩的结束不止「成功 / 失败」两
+            // 种,驱动若要等它结束(`acp/commands.rs` 的 `/compact` 就在等),
+            // 只认 `Compacted` / `CompactionFailed` 会一直等到超时,而驱动又
+            // 不该去对这句话的措辞 —— 措辞归语言表。
+            CompactionCompletion::Interrupted { .. } => Some(said_coded(
+                tr(SMsg::CompactionInterrupted),
+                Some(COMPACTION_INTERRUPTED_CODE),
+            )),
         },
         CodingRuntimeEvent::ControllerWarning(message)
         | CodingRuntimeEvent::PersistenceWarning(message) => Some(AgentEvent::Error {
@@ -1441,15 +1449,30 @@ fn goal_ending(progress: &atomcode_coding::GoalProgress) -> Option<bool> {
     }
 }
 
+/// 一次压缩「没有结果地结束」时那句话上带的 code。
+///
+/// 压缩的结束有三种,而不是两种:`Compacted` 与 `CompactionFailed` 是内核给出
+/// 的结果,`CompactionCompletion::Interrupted` 是**运行时在中间换了 / 关了 /
+/// 不可用**,内核根本没回来 —— 它并不是「压缩失败」(什么都没写过,也就什么都
+/// 没丢),所以不冒充 `CompactionFailed`。但它是这次尝试的**终点**:等在那里的
+/// 驱动(`acp/commands.rs` 的 `/compact`)必须能立刻收场,不能靠对那句话的措辞
+/// 去猜(措辞归语言表),所以这里挂一个 code。
+pub(crate) const COMPACTION_INTERRUPTED_CODE: &str = "compaction_interrupted";
+
 /// 一句给人看的话,走屏幕画警告的那条路。
 ///
 /// `AgentEvent::Error` 是这块屏幕唯一会把它画出来的形状
 /// (`tui/src/plugin.rs` 的 `say_refused`),和 `ControllerWarning` 走的是同一条。
 fn said(message: std::borrow::Cow<'_, str>) -> AgentEvent {
+    said_coded(message, None)
+}
+
+/// 同上,再带一个机器可读的 code(屏幕上不多画一个字,驱动却不用猜措辞)。
+fn said_coded(message: std::borrow::Cow<'_, str>, code: Option<&str>) -> AgentEvent {
     AgentEvent::Error {
         message: message.into_owned(),
         http_status: None,
-        code: None,
+        code: code.map(str::to_string),
         retryable: None,
         // 一句"给人看的话"(识图失败、压缩被打断…):它不是回合的收尾错误。
         retry_after_secs: None,
@@ -3900,6 +3923,23 @@ mod tests {
             },
         });
         assert!(!said.trim().is_empty(), "打断了也要说:{said}");
+
+        // 而且它是一次压缩的**终点**,不只是屏幕上多一句话:等这次压缩结束的
+        // 驱动(ACP 的 `/compact`)靠这个 code 认出终点 —— 内核不会再有
+        // `Compacted` / `CompactionFailed` 来了,没有它就只能等到超时。
+        match translate(CodingRuntimeEvent::CompactionFinished {
+            completion: CompactionCompletion::Interrupted {
+                trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+                reason: atomcode_coding::CompactionInterruption::RuntimeShutdown,
+            },
+        }) {
+            Some(AgentEvent::Error { code, .. }) => assert_eq!(
+                code.as_deref(),
+                Some(super::COMPACTION_INTERRUPTED_CODE),
+                "打断带着终点 code"
+            ),
+            other => panic!("没有 code:{other:?}"),
+        }
     }
 
     /// 两个开关真的管用 —— 拨了不响,和拨了没反应,是两件事。

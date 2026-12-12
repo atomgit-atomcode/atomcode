@@ -303,20 +303,33 @@ pub fn event_to_update(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdat
         // of appending to the streaming model output.
         AgentEvent::CompactionStarted { .. }
         | AgentEvent::Compacted { .. }
-        | AgentEvent::CompactionFailed { .. } => {
-            let (text, facts) = crate::acp::translate::compaction_notice(ev)?;
-            let mut meta = serde_json::Map::new();
-            meta.insert("atomcode.compaction".into(), facts.into());
-            Some(SessionUpdate::AgentMessageChunk(
-                ContentChunk::new(
-                    ContentBlock::Text(TextContent::new(text)),
-                    format!("{message_id}:compaction"),
-                )
-                .meta(meta),
-            ))
+        | AgentEvent::CompactionFailed { .. } => v2_compaction_chunk(ev, message_id),
+        // The runtime could not finish the compaction (it was reconfigured,
+        // shut down or found unavailable): the kernel never answers, so this is
+        // the last word on that attempt and the client has to get it.
+        AgentEvent::Error { code, .. }
+            if crate::acp::translate::is_compaction_interruption(code.as_deref()) =>
+        {
+            v2_compaction_chunk(ev, message_id)
         }
         _ => None,
     }
+}
+
+/// Package one compaction fact as a v2 `agent_message_chunk`: its own derived
+/// message id (a notice is not part of the streaming answer), the sentence for
+/// the person, and `_meta["atomcode.compaction"]` for the host.
+fn v2_compaction_chunk(ev: &AgentEvent, message_id: &str) -> Option<SessionUpdate> {
+    let (text, facts) = crate::acp::translate::compaction_notice(ev)?;
+    let mut meta = serde_json::Map::new();
+    meta.insert("atomcode.compaction".into(), facts.into());
+    Some(SessionUpdate::AgentMessageChunk(
+        ContentChunk::new(
+            ContentBlock::Text(TextContent::new(text)),
+            format!("{message_id}:compaction"),
+        )
+        .meta(meta),
+    ))
 }
 
 /// Build the v2 `session/update` replay sequence for a resumed session
@@ -1420,6 +1433,24 @@ mod tests {
         assert_eq!(meta["bytesBefore"], 800);
         assert_eq!(meta["bytesAfter"], 300);
         assert_eq!(meta["trigger"]["Manual"]["focus"], serde_json::Value::Null);
+
+        // The runtime went away mid-summary: no kernel result will ever come,
+        // so this notice is the client's only outcome.
+        let interrupted = event_to_update(
+            &AgentEvent::Error {
+                message: "the compaction was interrupted".into(),
+                http_status: None,
+                code: Some(crate::host::COMPACTION_INTERRUPTED_CODE.into()),
+                retryable: None,
+                retry_after_secs: None,
+                ends_turn: false,
+            },
+            "m1",
+        )
+        .expect("an interrupted compaction must not be dropped");
+        let v = serde_json::to_value(&interrupted).unwrap();
+        assert_eq!(v["messageId"], "m1:compaction");
+        assert_eq!(v["_meta"]["atomcode.compaction"]["phase"], "interrupted");
     }
 
     #[test]

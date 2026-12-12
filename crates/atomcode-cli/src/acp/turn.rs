@@ -353,6 +353,18 @@ pub(crate) async fn run_turn<W: TurnWire>(
                 }
             }
             Some(AgentEvent::TurnComplete { reason, .. }) => break Ok(reason),
+            // The other way a compaction ends, and it is not an error of this
+            // turn: the runtime went away underneath the attempt (reconfigured,
+            // shut down, unavailable) so no kernel result will ever follow.
+            // Taken as a turn `Error` it was only kept as `last_error`, and the
+            // client's last word on the compaction stayed "Compacting
+            // conversation (…)" — the outcome it never heard. Say it, and keep
+            // the turn going: what ended is the compaction, not the turn.
+            Some(ev) if ended_by_a_compaction_interruption(&ev) => {
+                if let Some(update) = wire.translate(&ev, &msg_id) {
+                    wire.notify(update)?;
+                }
+            }
             Some(AgentEvent::Error { message, .. }) => {
                 // Do NOT break — keep looping so the trailing `TurnComplete`
                 // is consumed and cannot poison the next turn on this session.
@@ -488,6 +500,20 @@ pub(crate) async fn run_turn<W: TurnWire>(
         }
     }
     wire.finish(terminal, last_error, &msg_id)
+}
+
+/// Whether this event is the end of a compaction the runtime could not finish.
+///
+/// The host says so as an `Error` carrying a code rather than as
+/// `CompactionFailed`: nothing was checkpointed, so nothing was lost. It is
+/// still a compaction *outcome* this turn owes the client, and it is not an
+/// error of the turn itself.
+fn ended_by_a_compaction_interruption(ev: &AgentEvent) -> bool {
+    matches!(
+        ev,
+        AgentEvent::Error { code, .. }
+            if crate::acp::translate::is_compaction_interruption(code.as_deref())
+    )
 }
 
 /// Fold "the turn finished but its record did not" into what the turn reports.

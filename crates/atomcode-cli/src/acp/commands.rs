@@ -479,17 +479,69 @@ fn first_line_capped(text: &str, max: usize) -> String {
 
 /// How long a manual `/compact` waits for the kernel's compaction lifecycle.
 /// The summary call can be slow; the cap keeps a dead kernel from parking the
-/// session forever.
+/// session forever. It is a backstop and nothing else — every way a compaction
+/// can end is a fact this wait recognises (see [`compaction_end`]).
 const COMPACTION_NOTICE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Consume the session's events until the compaction lifecycle reaches a
-/// terminal fact, handing each one to `on_fact` as it arrives. Returns whether
-/// a terminal (`Compacted` / `CompactionFailed`) was seen; facts that follow it
+/// How the compaction exchange `/compact` opened actually ended.
+#[derive(Debug, PartialEq, Eq)]
+enum CompactionEnd {
+    /// A terminal kernel fact arrived (`Compacted` / `CompactionFailed`). What
+    /// it says about the history was already forwarded to the client as one
+    /// `atomcode.compaction` notice.
+    Finished,
+    /// The runtime went away underneath the attempt (reconfigured, shut down,
+    /// unavailable) or refused the command. No kernel fact will follow, and
+    /// nothing was compacted — the context is exactly as long as it was.
+    NoResult(String),
+    /// Nothing terminal arrived before the patience ran out.
+    Unanswered,
+}
+
+/// Which events end the `/compact` exchange — and there are more than the two
+/// terminal kernel facts.
+///
+/// A compaction can end without a kernel result in two ways, and waiting for a
+/// `Compacted` that can never come parked the `/compact` request for the whole
+/// patience (with the session's events lock held, so the client's next prompt
+/// queued behind it) only to answer "still running; its result will be reported
+/// before the next request completes" about a compaction that had already
+/// stopped:
+///
+/// * the runtime is reconfigured or shut down mid-summary. The host says so on
+///   this channel — an `Error` carrying [`COMPACTION_INTERRUPTED_CODE`], not a
+///   `CompactionFailed` (nothing was checkpointed, so nothing was lost);
+/// * the `Compact` command is refused before it starts. The receipt this
+///   exchange sent comes back `Rejected`, which names the exchange rather than
+///   the words the host chose.
+///
+/// Both are terminations of *this* exchange. Neither is guessed from a message:
+/// a host warning that is not about compaction keeps the wait going.
+fn compaction_end(ev: &AgentEvent, receipt: &str) -> Option<CompactionEnd> {
+    match ev {
+        AgentEvent::Compacted { .. } | AgentEvent::CompactionFailed { .. } => {
+            Some(CompactionEnd::Finished)
+        }
+        AgentEvent::Error { message, code, .. }
+            if super::translate::is_compaction_interruption(code.as_deref()) =>
+        {
+            Some(CompactionEnd::NoResult(message.clone()))
+        }
+        AgentEvent::Rejected { command, error } if command == receipt => {
+            Some(CompactionEnd::NoResult(crate::host::refused_words(error)))
+        }
+        _ => None,
+    }
+}
+
+/// Consume the session's events until the compaction exchange reaches its end,
+/// handing each fact to `on_fact` as it arrives. Facts that follow the terminal
 /// stay in the channel for the next prompt.
 async fn await_compaction_facts<F>(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    receipt: &str,
     mut on_fact: F,
-) -> Result<bool, String>
+) -> Result<CompactionEnd, String>
 where
     F: FnMut(&AgentEvent) -> Result<(), String>,
 {
@@ -497,16 +549,14 @@ where
     loop {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(ev)) => {
-                let terminal = matches!(
-                    ev,
-                    AgentEvent::Compacted { .. } | AgentEvent::CompactionFailed { .. }
-                );
+                let end = compaction_end(&ev, receipt);
                 on_fact(&ev)?;
-                if terminal {
-                    return Ok(true);
+                if let Some(end) = end {
+                    return Ok(end);
                 }
             }
-            Ok(None) | Err(_) => return Ok(false),
+            // The runtime is gone (the channel closed) or the patience ran out.
+            Ok(None) | Err(_) => return Ok(CompactionEnd::Unanswered),
         }
     }
 }
@@ -538,12 +588,19 @@ async fn compact_text(
         )
     };
     let mut rx = events.lock().await;
+    // Send it as a receipted command. A refusal then comes back as a
+    // `Rejected` naming this exchange — a fact this wait can end on, instead of
+    // a sentence nobody can tell apart from any other warning on the channel.
+    let receipt = format!("{msg_id}:compact");
     // The kernel compacts the session snapshot; focus is provider-specific and
     // rarely used — default to the whole conversation.
-    if let Err(e) = commands.send(AgentCommand::Compact { focus: None }) {
+    if let Err(e) = commands.send(AgentCommand::Tagged {
+        id: receipt.clone(),
+        command: Box::new(AgentCommand::Compact { focus: None }),
+    }) {
         return Some(format!("compact failed: {e}"));
     }
-    let finished = match await_compaction_facts(&mut rx, |ev| {
+    let end = match await_compaction_facts(&mut rx, &receipt, |ev| {
         if let Some(update) = super::translate::event_to_update(ev, Some(msg_id)) {
             cx.send_notification(SessionNotification::new(sid.clone(), update))
                 .map_err(|e| format!("compact notification failed: {e}"))?;
@@ -552,19 +609,25 @@ async fn compact_text(
     })
     .await
     {
-        Ok(finished) => finished,
+        Ok(end) => end,
         Err(message) => return Some(message),
     };
-    Some(if finished {
-        format!(
+    Some(match end {
+        CompactionEnd::Finished => format!(
             "compact finished for {}; the next request continues on the compacted context",
             cwd.display()
-        )
-    } else {
-        format!(
+        ),
+        // Said as the exchange's answer rather than as a warning: the client
+        // asked for a compaction and gets, in the same reply, whether it
+        // happened and what the conversation is standing on now.
+        CompactionEnd::NoResult(why) => format!(
+            "compact ended without a result for {}: {why}; nothing was compacted, so the next request continues on the unchanged context",
+            cwd.display()
+        ),
+        CompactionEnd::Unanswered => format!(
             "compact still running for {}; its result will be reported before the next request completes",
             cwd.display()
-        )
+        ),
     })
 }
 
@@ -1042,14 +1105,18 @@ mod tests {
         tx.send(AgentEvent::TurnStarted { turn: None }).unwrap();
 
         let mut seen = Vec::new();
-        let finished = await_compaction_facts(&mut rx, |ev| {
+        let finished = await_compaction_facts(&mut rx, RECEIPT, |ev| {
             seen.push(matches!(ev, AgentEvent::Compacted { .. }));
             Ok(())
         })
         .await
         .expect("no notification failure");
 
-        assert!(finished, "the terminal fact was seen");
+        assert_eq!(
+            finished,
+            CompactionEnd::Finished,
+            "the terminal fact was seen"
+        );
         assert_eq!(
             seen,
             vec![false, true],
@@ -1058,6 +1125,124 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Ok(AgentEvent::TurnStarted { .. })),
             "facts after the terminal stay for the next turn"
+        );
+    }
+
+    /// The receipt this exchange sends. Tests name the same one, so a `Rejected`
+    /// for some other command cannot end this wait.
+    const RECEIPT: &str = "m1:compact";
+
+    fn interruption(words: &str) -> AgentEvent {
+        AgentEvent::Error {
+            message: words.to_string(),
+            http_status: None,
+            code: Some(crate::host::COMPACTION_INTERRUPTED_CODE.into()),
+            retryable: None,
+            retry_after_secs: None,
+            ends_turn: false,
+        }
+    }
+
+    /// Only these three shapes end a `/compact`, and the wait must end on them
+    /// **immediately**.
+    ///
+    /// The two kernel terminals used to be the whole list, so a compaction the
+    /// runtime could not finish (reconfigured / shut down mid-summary) or a
+    /// `Compact` the host refused parked the request for the full 300s patience
+    /// — holding the session's events lock the whole time — and then answered
+    /// "still running; its result will be reported before the next request
+    /// completes" about a compaction that had already stopped and would never
+    /// report anything. The one-second timeout is the criterion: it fails on the
+    /// old behaviour without asserting how long "immediate" is.
+    #[tokio::test]
+    async fn an_interruption_or_a_refusal_ends_the_wait_immediately() {
+        use atomcode_kernel::event::CommandError;
+        use atomcode_kernel::message::CompactTrigger;
+
+        // 1. The runtime was reconfigured while the summary was running.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Manual { focus: None },
+        })
+        .unwrap();
+        tx.send(interruption("the compaction was interrupted"))
+            .unwrap();
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_compaction_facts(&mut rx, RECEIPT, |_| Ok(())),
+        )
+        .await
+        .expect("an interruption must end the wait, not sit on the patience")
+        .expect("no notification failure");
+        assert_eq!(
+            end,
+            CompactionEnd::NoResult("the compaction was interrupted".into())
+        );
+
+        // 2. The host refused the command before it started: the receipt comes
+        //    back `Rejected`, which names this exchange rather than the host's
+        //    wording.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::Rejected {
+            command: RECEIPT.to_string(),
+            error: CommandError::Unavailable,
+        })
+        .unwrap();
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            await_compaction_facts(&mut rx, RECEIPT, |_| Ok(())),
+        )
+        .await
+        .expect("a refusal must end the wait, not sit on the patience")
+        .expect("no notification failure");
+        assert!(
+            matches!(&end, CompactionEnd::NoResult(why) if why == &crate::host::refused_words(&CommandError::Unavailable)),
+            "{end:?}"
+        );
+
+        // 3. Nothing else does — the negative control. Another command's
+        //    receipt and an ordinary host warning are not this exchange's end,
+        //    and the compaction that follows still is.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::Error {
+            message: "the turn was not written down".into(),
+            http_status: None,
+            code: None,
+            retryable: None,
+            retry_after_secs: None,
+            ends_turn: false,
+        })
+        .unwrap();
+        tx.send(AgentEvent::Rejected {
+            command: "someone-else".into(),
+            error: CommandError::Busy {
+                reason: "working".into(),
+            },
+        })
+        .unwrap();
+        tx.send(AgentEvent::Compacted {
+            diagnostic: None,
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 4,
+            removed: 1,
+            bytes_before: 500,
+            bytes_after: 200,
+            committed: true,
+            snapshot: None,
+        })
+        .unwrap();
+        let forwarded = std::cell::Cell::new(0usize);
+        let end = await_compaction_facts(&mut rx, RECEIPT, |_| {
+            forwarded.set(forwarded.get() + 1);
+            Ok(())
+        })
+        .await
+        .expect("no notification failure");
+        assert_eq!(end, CompactionEnd::Finished);
+        assert_eq!(
+            forwarded.get(),
+            3,
+            "the two facts that are not this exchange's end were still forwarded"
         );
     }
 }
