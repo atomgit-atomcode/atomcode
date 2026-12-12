@@ -203,6 +203,10 @@ impl SessionContextHook {
         let shell = if cfg!(windows) {
             crate::tools::bash::windows_shell_label(crate::tools::bash::windows_bash_active())
                 .to_string()
+        } else if cfg!(target_env = "ohos") {
+            // There the tool runs `sh` or a bash the person installed, whichever
+            // `unix_shell` finds — not `$SHELL`, which names the terminal's shell.
+            crate::tools::bash::unix_shell().to_string()
         } else {
             std::env::var("SHELL").unwrap_or_else(|_| "sh".into())
         };
