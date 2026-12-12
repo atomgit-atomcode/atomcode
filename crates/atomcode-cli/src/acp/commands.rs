@@ -516,11 +516,28 @@ enum CompactionEnd {
 ///   the words the host chose.
 ///
 /// Both are terminations of *this* exchange. Neither is guessed from a message:
-/// a host warning that is not about compaction keeps the wait going.
+/// a host warning that is not about compaction keeps the wait going. And a
+/// kernel fact is not automatically "it worked" either: `Compacted` with
+/// `committed: false` and `CompactionFailed` both leave the history exactly as
+/// long as it was, so the answer may not claim a compaction.
 fn compaction_end(ev: &AgentEvent, receipt: &str) -> Option<CompactionEnd> {
     match ev {
-        AgentEvent::Compacted { .. } | AgentEvent::CompactionFailed { .. } => {
-            Some(CompactionEnd::Finished)
+        // `committed` is the difference the client asked about: a refused
+        // compaction (net-loss guard, no-op plan) rewrote nothing.
+        AgentEvent::Compacted {
+            committed,
+            diagnostic,
+            ..
+        } => Some(if *committed {
+            CompactionEnd::Finished
+        } else {
+            CompactionEnd::NoResult(match diagnostic {
+                Some(diagnostic) => format!("nothing was compacted ({})", diagnostic.code()),
+                None => "nothing was compacted".to_string(),
+            })
+        }),
+        AgentEvent::CompactionFailed { error, .. } => {
+            Some(CompactionEnd::NoResult(error.message().to_string()))
         }
         AgentEvent::Error { message, code, .. }
             if super::translate::is_compaction_interruption(code.as_deref()) =>
@@ -1244,5 +1261,43 @@ mod tests {
             3,
             "the two facts that are not this exchange's end were still forwarded"
         );
+
+        // 4. A kernel fact is a terminal, not automatically a success: a
+        //    `Compacted` that rewrote nothing (net-loss guard / no-op plan) must
+        //    not be answered with "the next request continues on the compacted
+        //    context".
+        use atomcode_kernel::message::CompactionDiagnostic;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::Compacted {
+            diagnostic: Some(CompactionDiagnostic::SummaryFailed),
+            trigger: CompactTrigger::Manual { focus: None },
+            epoch: 4,
+            removed: 0,
+            bytes_before: 900,
+            bytes_after: 900,
+            committed: false,
+            snapshot: None,
+        })
+        .unwrap();
+        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+            .await
+            .expect("no notification failure");
+        assert_eq!(
+            end,
+            CompactionEnd::NoResult("nothing was compacted (summary_failed)".into())
+        );
+
+        //    And a compaction whose checkpoint failed says why.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::CompactionFailed {
+            trigger: CompactTrigger::Manual { focus: None },
+            error: atomcode_kernel::checkpoint::CompactionCheckpointError::new("disk full"),
+        })
+        .unwrap();
+        let end = await_compaction_facts(&mut rx, RECEIPT, |_| Ok(()))
+            .await
+            .expect("no notification failure");
+        assert_eq!(end, CompactionEnd::NoResult("disk full".into()));
     }
 }
