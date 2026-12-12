@@ -884,6 +884,9 @@ class AgentService : Service() {
             "com.atomcode.tools.unzip",
             "com.atomcode.tools.tar",
             "com.atomcode.tools.perl",
+            // The Rust toolchain: rustc/cargo are APK-carried like every other
+            // program, and the sysroot they read is the `rust-sysroot` data package.
+            "com.atomcode.tools.rust",
         )
         /**
          * 空闲时多久问一次 daemon。

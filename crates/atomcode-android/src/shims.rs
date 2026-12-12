@@ -236,6 +236,16 @@ pub const PROVIDER_TOOLS: &[(&str, &str)] = &[
     // perl: the driver is `libperl-driver.so` because `libperl.so` is the shared
     // library it links against, and both cannot share a stem in jniLibs.
     ("perl", "libperl-driver.so"),
+    // The Rust toolchain. `rustc` is the launcher compiled from
+    // scripts/termux/launcher/rustc.c, not the Termux stub: the stub is
+    // `librustc-real.so`, and the sysroot is a data package (`rust-sysroot`) that
+    // only the launcher knows how to point the compiler at.
+    ("rustc", "librustc.so"),
+    ("cargo", "libcargo.so"),
+    ("rustdoc", "librustdoc.so"),
+    ("clippy-driver", "libclippy-driver.so"),
+    ("cargo-clippy", "libcargo-clippy.so"),
+    ("cargo-fmt", "libcargo-fmt.so"),
 ];
 
 /// The tools Go's driver execs from `$GOROOT/pkg/tool/android_arm64/`.
@@ -562,6 +572,14 @@ pub fn install(
         if !include.exists() && clang_data.join("usr/include").is_dir() {
             let _ = symlink(Path::new("usr/include"), &include);
         }
+    }
+    // The rust sysroot (`lib/rustlib` with the target's rlibs, ~83 MB packed) is a
+    // data package, read at compile time. rustc derives its sysroot from its own
+    // location — nativeLibraryDir, where the package is not — so the launcher the
+    // provider ships reads this variable and passes `--sysroot`.
+    let rust_sysroot = data_dir.join("rust");
+    if rust_sysroot.is_dir() {
+        std::env::set_var("ATOMCODE_RUST_SYSROOT", &rust_sysroot);
     }
     // Zig 在 APK 的 nativeLibraryDir 里找 `../lib`（不存在），只认 `$ZIG_LIB_DIR`。
     // 标准库由 `zig-lib` 数据包链接到 `<data>/zig`——链接本身就是标准库目录（下面直接

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A provider is a carrier package: no activity, no dex, no data. Android unpacks
+  `lib*.so` from the APK into `nativeLibraryDir`, which is the one directory this
+  product may execute from; the market's shims then link `<product>/bin/rustc` at
+  that file. `hasCode=false` states the "no dex" part rather than implying it.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application
+        android:allowBackup="false"
+        android:hasCode="false"
+        android:label="Rust 工具链" />
+
+</manifest>

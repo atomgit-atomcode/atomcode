@@ -1,0 +1,35 @@
+# rust provider: `rustc` / `cargo` and the toolchain pieces Termux ships.
+#
+# Shape is forced by §P5.7: programs must live in nativeLibraryDir, everything
+# read-only is a data package. Measured on the Termux rust 1.100.1 deb:
+#
+#   bin/rustc                          4.7 KB stub; NEEDED librustc_driver-<hash>.so
+#   lib/librustc_driver-<hash>.so      83 MB — the compiler itself
+#   lib/rustlib/                       539 MB — sysroot: rlibs + target metadata
+#   bin/cargo                          25 MB; NEEDED libssl.so.3 / libcrypto.so.3 /
+#                                     libz.so.1 (versioned sonames → data/libs)
+#
+# `rustc` is NOT compiled as a launcher-only name here, unlike clang: the stub is
+# the real entry point and its driver is a shared object. The launcher
+# (scripts/termux/launcher/rustc.c) takes the command name and injects `--sysroot`
+# before exec'ing this stub, because rustc derives its sysroot from its own
+# location — nativeLibraryDir, where the data package is not.
+exec bin/rustc rustc-real
+exec bin/cargo cargo
+exec bin/rustdoc rustdoc
+exec bin/cargo-clippy cargo-clippy
+exec bin/cargo-fmt cargo-fmt
+exec bin/clippy-driver clippy-driver
+# `rust-lld` is a symlink the Termux package leaves unresolved (bin/rust-lld is not
+# a file in the extracted tree); `lld` is the entity, and it is what rustc's
+# `-C linker=…` and `ld.lld` reach for.
+exec bin/lld lld
+# The archiver and linker rustc calls by default (`-C linker`, `ar`).
+exec bin/llvm-ar ar
+exec bin/llvm-ranlib ranlib
+# The compiler: a real shared object that the stub loads.
+lib lib/librustc_driver-7c55a7ac12f3acc9.so
+# The sysroot: read at compile time, never executed. Only the target this product
+# runs on — the deb also ships armv7/i686/x86_64 rlibs, ~400 MB nothing here can
+# use.
+data lib/rustlib/aarch64-linux-android

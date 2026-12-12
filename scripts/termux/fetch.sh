@@ -32,6 +32,20 @@ CACHE=${1:?usage: fetch.sh <cache-dir> <package>...}
 shift
 [ "$#" -gt 0 ] || { echo "error: no packages named" >&2; exit 2; }
 
+# `python3` on a Windows build host is often the Microsoft Store stub, which exits
+# 49 ("Python was not found") instead of running anything. Resolve an interpreter
+# that actually executes, instead of assuming the Unix name.
+PY=${PYTHON:-}
+if [ -z "$PY" ]; then
+  for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys' >/dev/null 2>&1; then
+      PY=$candidate
+      break
+    fi
+  done
+fi
+[ -n "$PY" ] || { echo "error: no working python interpreter on the build host" >&2; exit 1; }
+
 IDX_DIR=$CACHE/index
 DEB_DIR=$CACHE/debs
 ROOT=$CACHE/root
@@ -153,13 +167,39 @@ for pkg in "${order[@]}"; do
   deb="$DEB_DIR/$pkg.deb"
   stage="$work/$pkg"
   mkdir -p "$stage"
-  ( cd "$stage" && ar x "$deb" )
+  # `ar` is binutils, which a Windows/MSYS build host does not have (measured:
+  # "ar: command not found"). The member table is ten lines of format, so read it
+  # in Python instead of requiring the whole archive toolchain on the host.
+  if command -v ar >/dev/null 2>&1; then
+    ( cd "$stage" && ar x "$deb" )
+  else
+    "$PY" - "$deb" "$stage" <<'UNAR'
+import os
+import sys
+
+deb, out = sys.argv[1], sys.argv[2]
+with open(deb, "rb") as archive:
+    if archive.read(8) != b"!<arch>\n":
+        raise SystemExit(f"{deb}: not an ar archive")
+    while True:
+        header = archive.read(60)
+        if len(header) < 60:
+            break
+        name = header[0:16].decode().strip().rstrip("/")
+        size = int(header[48:58].decode().strip())
+        body = archive.read(size)
+        if size % 2:
+            archive.read(1)
+        with open(os.path.join(out, name), "wb") as member:
+            member.write(body)
+UNAR
+  fi
   data=$(find "$stage" -maxdepth 1 -name 'data.tar*' -print -quit)
   [ -n "$data" ] || { echo "error: $pkg has no data.tar member" >&2; exit 1; }
   # extract.py, not tar: it strips the device path (`data/data/com.termux/
   # files/usr`) and materialises symlinks, which Windows cannot create for a
   # target that has not been written yet.
-  python3 "$EXTRACT" "$data" "$ROOT"
+  "$PY" "$EXTRACT" "$data" "$ROOT"
   rm -rf "$stage"
 done
 
