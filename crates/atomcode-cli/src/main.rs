@@ -876,6 +876,11 @@ enum Commands {
         #[arg(long)]
         local: bool,
     },
+    /// Skill 管理
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
     /// Telemetry controls
     Telemetry {
         #[command(subcommand)]
@@ -1121,6 +1126,13 @@ enum MarketplaceCli {
     Update { name: String },
     /// List registered marketplaces.
     List,
+}
+
+/// `atomcode skill …` 的子命令（#1853）。
+#[derive(Debug, clap::Subcommand)]
+enum SkillAction {
+    /// 扫描 skill 目录并报告问题（文件与行号），不启动会话
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -2101,6 +2113,16 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 }
                 return Ok(0);
             }
+            Commands::Skill { action } => match action {
+                SkillAction::Check => {
+                    HEADLESS_MODE.store(true, Ordering::Relaxed);
+                    let code = run_skill_check();
+                    telemetry
+                        .shutdown(std::time::Duration::from_millis(500))
+                        .await;
+                    return Ok(code);
+                }
+            },
             Commands::Webui {
                 port,
                 host,
@@ -4117,6 +4139,57 @@ fn cli_config_path(cli_config: Option<&std::path::Path>) -> std::path::PathBuf {
     }
 }
 
+/// `atomcode skill check` (#1853): scan the same skill directories the session
+/// would, and report every problem — failed assets, parse diagnostics, trust
+/// withheld skills — with file (and line, when the frontmatter parser knows
+/// it), without starting a session. Returns the process exit code: 0 when
+/// clean, 1 when any load error or error-level diagnostic was found.
+fn run_skill_check() -> i32 {
+    let home = atomcode_harness::model_source::user_home().unwrap_or_else(|| PathBuf::from("."));
+    let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let product = atomcode_coding::config::product_dirs_from_env();
+    let dirs = atomcode_capabilities::skills::standard_skill_dirs(
+        atomcode_capabilities::skills::SkillRoots {
+            home: &home,
+            project: &project,
+            dirs: &product,
+        },
+    );
+    if dirs.is_empty() {
+        println!("no skill directories found; nothing to check");
+        return 0;
+    }
+    for dir in &dirs {
+        println!("scanning {}", dir.display());
+    }
+    let registry = atomcode_capabilities::skills::SkillRegistry::load(&dirs);
+    let mut errors = 0usize;
+    for asset in registry.failed() {
+        errors += 1;
+        println!("error {} — {}", asset.path.display(), asset.reason);
+    }
+    for diagnostic in registry.diagnostics() {
+        if diagnostic.warning {
+            println!("warning {} — {}", diagnostic.path.display(), diagnostic.reason);
+        } else {
+            errors += 1;
+            println!("error {} — {}", diagnostic.path.display(), diagnostic.reason);
+        }
+    }
+    for skill in registry.withheld() {
+        println!("withheld {} — source is not trusted yet", skill.source_path.display());
+    }
+    println!(
+        "{} skill asset(s) scanned clean",
+        registry.discovered().len()
+    );
+    if errors > 0 {
+        1
+    } else {
+        0
+    }
+}
+
 async fn run_import_command(
     json: bool,
     apply: bool,
@@ -4313,6 +4386,9 @@ async fn handle_command(
         }
         Commands::Daemon { .. } => {
             unreachable!("Daemon is handled inline in run() before handle_command")
+        }
+        Commands::Skill { .. } => {
+            unreachable!("Skill is handled inline in run() before handle_command")
         }
         Commands::Webui { .. } => {
             unreachable!("Webui is handled inline in run() before handle_command")

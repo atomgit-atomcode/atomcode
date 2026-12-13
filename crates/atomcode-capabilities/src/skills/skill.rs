@@ -332,6 +332,10 @@ struct Frontmatter {
     /// through the same `tools_error` slot as a bad `allowed-tools` list, so
     /// the loader's single diagnostic path carries it out.
     args_error: Option<String>,
+    /// The 1-based source line of each frontmatter key that can raise a
+    /// diagnostic (`auto-load`, `args`, `display-name`, `allowed-tools`),
+    /// recorded while parsing so `skill check` can point at the line (#1853).
+    pub key_lines: std::collections::BTreeMap<String, usize>,
 }
 
 impl Default for Frontmatter {
@@ -347,6 +351,7 @@ impl Default for Frontmatter {
             auto_load_error: None,
             args_requirement: ArgsRequirement::Unspecified,
             args_error: None,
+            key_lines: Default::default(),
         }
     }
 }
@@ -473,7 +478,13 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
     let mut tools_seen = false;
     // `description: >` / `|` / an empty value continue on the indented lines below.
     let mut desc_block: Option<(bool, Vec<&str>)> = None;
-    for line in block.lines() {
+    // The block starts right after the opening `---` line, so its first line
+    // is source line 2 of the file (#1853: diagnostics carry line numbers).
+    for (offset, line) in block.lines().enumerate() {
+        let line_no = offset + 2;
+        let note_key = |fm: &mut Frontmatter, key: &str| {
+            fm.key_lines.entry(key.into()).or_insert(line_no);
+        };
         if let Some((_, lines)) = desc_block.as_mut() {
             if line.trim().is_empty() || line.starts_with(' ') || line.starts_with('\t') {
                 lines.push(line.trim());
@@ -514,6 +525,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
         if let Some(v) = line.strip_prefix("name:") {
             fm.name = Some(fm_value(v));
         } else if let Some(v) = line.strip_prefix("display-name:") {
+            note_key(&mut fm, "display-name");
             fm.display_name = Some(fm_value(v));
         } else if let Some(v) = line.strip_prefix("description:") {
             match without_yaml_comment(v).trim() {
@@ -525,6 +537,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
             .strip_prefix("allowed-tools:")
             .or_else(|| line.strip_prefix("allowed_tools:"))
         {
+            note_key(&mut fm, "allowed-tools");
             // Both spellings describe one grant. Do not silently choose or merge
             // declarations when a skill supplies the field more than once.
             if tools_seen {
@@ -540,6 +553,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 Err(error) => fm.tools_error = Some(error),
             }
         } else if let Some(v) = line.strip_prefix("auto-load:") {
+            note_key(&mut fm, "auto-load");
             if fm.auto_load != AutoLoad::Unspecified {
                 fm.auto_load = AutoLoad::Never;
                 fm.auto_load_error =
@@ -562,6 +576,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
             // Mirror core: only the literal `false` hides it; anything else stays true.
             fm.user_invocable = v.trim() != "false";
         } else if let Some(v) = line.strip_prefix("args:") {
+            note_key(&mut fm, "args");
             // Three declared values, matched case-insensitively so a person who
             // writes `args: Required` is not punished; anything else is a
             // diagnostic rather than a silent fallback to `optional` (which
@@ -763,12 +778,21 @@ fn build_skill(
     // widen what the skill is allowed to touch, so it must refuse to load. An
     // unknown `args:` value degrades to the default instead, and is reported
     // here so the person can fix the typo without losing the command.
+    // `skill check` reports file + line (#1853): a frontmatter key's line is
+    // known while parsing, so warnings carry it inline instead of the
+    // registry needing a second parse.
+    let at = |key: &str| {
+        fm.key_lines
+            .get(key)
+            .map(|line| format!("line {line}: "))
+            .unwrap_or_default()
+    };
     let mut warnings = Vec::new();
     if let Some(error) = fm.auto_load_error {
-        warnings.push(error);
+        warnings.push(format!("{}{error}", at("auto-load")));
     }
     if let Some(error) = fm.args_error {
-        warnings.push(error);
+        warnings.push(format!("{}{error}", at("args")));
     }
     let declared_name = fm.name.as_deref().unwrap_or(default_name);
     // Some catalogs use `name` as a human-readable title. The install name
@@ -807,8 +831,10 @@ fn build_skill(
             })
         {
             warnings.push(
-                "invalid display-name: expected at most 128 visible characters; using skill name"
-                    .into(),
+                format!(
+                    "{}invalid display-name: expected at most 128 visible characters; using skill name",
+                    at("display-name")
+                ),
             );
             None
         } else {
@@ -1196,6 +1222,47 @@ mod tests {
             vec!["read_file".to_string(), "bash".to_string()]
         );
         assert_eq!(body.trim(), "body here");
+    }
+
+    /// #1853：解析警告携带行号（`line N:` 前缀），指向出错的那一行。
+    /// `args:` 在第 4 行（`---` 为第 1 行）。
+    #[test]
+    fn args_warning_reports_the_frontmatter_line() {
+        let content = "---\nname: a\ndescription: d\nargs: sometimes\n---\nbody\n";
+        let parsed = build_skill(
+            content,
+            "a",
+            Path::new("."),
+            Path::new("./SKILL.md"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|w| w.contains("line 4:") && w.contains("invalid args value")),
+            "warnings: {:?}",
+            parsed.warnings
+        );
+
+        // 无问题的 frontmatter 不带行号前缀。
+        let clean = "---\nname: a\ndescription: d\n---\nbody\n";
+        let parsed = build_skill(
+            clean,
+            "a",
+            Path::new("."),
+            Path::new("./SKILL.md"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            parsed.warnings.iter().all(|w| !w.contains("line ")),
+            "warnings: {:?}",
+            parsed.warnings
+        );
     }
 
     /// Published skills write long descriptions as YAML block scalars. Read as one
