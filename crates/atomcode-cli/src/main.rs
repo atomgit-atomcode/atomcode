@@ -4139,22 +4139,32 @@ fn cli_config_path(cli_config: Option<&std::path::Path>) -> std::path::PathBuf {
     }
 }
 
-/// `atomcode skill check` (#1853): scan the same skill directories the session
-/// would, and report every problem — failed assets, parse diagnostics, trust
-/// withheld skills — with file (and line, when the frontmatter parser knows
-/// it), without starting a session. Returns the process exit code: 0 when
-/// clean, 1 when any load error or error-level diagnostic was found.
+/// `atomcode skill check` (#1853): scan the session's standard skill
+/// directories — the same roots the harness's skills row resolves, without
+/// `SkillsRow.dirs`/`project_root` overrides (known limitation) — and report
+/// every problem: failed assets, parse diagnostics, trust-withheld skills,
+/// with file (and line, when the frontmatter parser knows it), without
+/// starting a session. Returns the process exit code: 0 unless a load error
+/// (a failed asset or error-level diagnostic) was found; overridden-by-priority
+/// notices and warnings are informational.
 fn run_skill_check() -> i32 {
+    let product = atomcode_coding::config::product_dirs_from_env();
     let home = atomcode_harness::model_source::user_home().unwrap_or_else(|| PathBuf::from("."));
+    // Mirror harness plugins/capabilities.rs: a "." home is the fallback, not a
+    // real choice — the product's own user dir is the person's home there.
+    let home = if home == std::path::Path::new(".") {
+        product.user().to_path_buf()
+    } else {
+        home
+    };
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let product = atomcode_coding::config::product_dirs_from_env();
-    let dirs = atomcode_capabilities::skills::standard_skill_dirs(
-        atomcode_capabilities::skills::SkillRoots {
-            home: &home,
-            project: &project,
-            dirs: &product,
-        },
-    );
+    let roots = atomcode_capabilities::skills::SkillRoots {
+        home: &home,
+        project: &project,
+        dirs: &product,
+    };
+    let dirs = atomcode_capabilities::skills::standard_skill_dirs(roots);
     if dirs.is_empty() {
         println!("no skill directories found; nothing to check");
         return 0;
@@ -4162,13 +4172,40 @@ fn run_skill_check() -> i32 {
     for dir in &dirs {
         println!("scanning {}", dir.display());
     }
-    let registry = atomcode_capabilities::skills::SkillRegistry::load(&dirs);
+    // Trust exactly like the session does (SkillTrust::project), so the
+    // "withheld" report cannot scare users into trust actions the session
+    // would not need.
+    let registry = atomcode_capabilities::skills::SkillRegistry::load_trusting(
+        &dirs,
+        &[],
+        atomcode_capabilities::skills::SkillTrust::project(
+            atomcode_capabilities::skills::SkillRoots {
+                home: &home,
+                project: &project,
+                dirs: &product,
+            },
+        ),
+    );
     let mut errors = 0usize;
     for asset in registry.failed() {
         errors += 1;
         println!("error {} — {}", asset.path.display(), asset.reason);
     }
+    let failed_paths: std::collections::BTreeSet<PathBuf> =
+        registry.failed().iter().map(|a| a.path.clone()).collect();
     for diagnostic in registry.diagnostics() {
+        // Parse rejections are already reported via failed() above — printing
+        // the warning twin would double-report the same problem.
+        if failed_paths.contains(&diagnostic.path) {
+            continue;
+        }
+        // An "overridden by …" diagnostic rides the error channel (warning:
+        // false) but is informational: lower-priority duplicates losing to a
+        // higher-priority root is the documented behaviour, not a failure.
+        if !diagnostic.warning && diagnostic.reason.starts_with("overridden by ") {
+            println!("info {} — {}", diagnostic.path.display(), diagnostic.reason);
+            continue;
+        }
         if diagnostic.warning {
             println!("warning {} — {}", diagnostic.path.display(), diagnostic.reason);
         } else {
@@ -4180,8 +4217,9 @@ fn run_skill_check() -> i32 {
         println!("withheld {} — source is not trusted yet", skill.source_path.display());
     }
     println!(
-        "{} skill asset(s) scanned clean",
-        registry.discovered().len()
+        "{} discovered / {} withheld",
+        registry.discovered().len(),
+        registry.withheld().len()
     );
     if errors > 0 {
         1

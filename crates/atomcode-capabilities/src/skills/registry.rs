@@ -1154,7 +1154,16 @@ mod tests {
         );
         let diagnostics = reg.diagnostics();
         assert_eq!(diagnostics.len(), 1);
-        assert!(diagnostics[0].reason.contains("overridden by"));
+        // `atomcode skill check` 区分 override 与真失败靠的是这个前缀
+        // （starts_with("overridden by ")）——改措辞会静默改变 check 的
+        // error 计数，所以这里钉死精确形态（#1853）。
+        assert!(
+            diagnostics[0]
+                .reason
+                .starts_with("overridden by "),
+            "{:?}",
+            diagnostics[0].reason
+        );
         assert!(!diagnostics[0].warning);
     }
 

@@ -771,8 +771,18 @@ fn build_skill(
     directory_style: bool,
 ) -> Result<Parsed, String> {
     let (fm, template) = parse_frontmatter(content);
+    // `skill check` reports file + line (#1853): a frontmatter key's line is
+    // known while parsing, so diagnostics carry it inline instead of the
+    // registry needing a second parse. Defined before the fatal path so
+    // `allowed-tools` errors are line-anchored too.
+    let at = |key: &str| {
+        fm.key_lines
+            .get(key)
+            .map(|line| format!("line {line}: "))
+            .unwrap_or_default()
+    };
     if let Some(error) = fm.tools_error {
-        return Err(error);
+        return Err(format!("{}{error}", at("allowed-tools")));
     }
     // `allowed-tools` errors stay fatal: a malformed grant would otherwise
     // widen what the skill is allowed to touch, so it must refuse to load. An
@@ -781,12 +791,6 @@ fn build_skill(
     // `skill check` reports file + line (#1853): a frontmatter key's line is
     // known while parsing, so warnings carry it inline instead of the
     // registry needing a second parse.
-    let at = |key: &str| {
-        fm.key_lines
-            .get(key)
-            .map(|line| format!("line {line}: "))
-            .unwrap_or_default()
-    };
     let mut warnings = Vec::new();
     if let Some(error) = fm.auto_load_error {
         warnings.push(format!("{}{error}", at("auto-load")));
