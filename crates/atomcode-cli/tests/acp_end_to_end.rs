@@ -3740,3 +3740,105 @@ async fn pending_permission_eof(version: u64, goal: bool) {
         .acquire_lease(native)
         .expect("EOF must release pending-approval session lease");
 }
+
+/// A client-injected MCP server this agent does not advertise must not be
+/// silently dropped: both protocol versions report it by name in the
+/// session/new response `_meta.atomcode.ignoredMcpServers`.
+#[tokio::test]
+#[serial_test::serial]
+async fn session_new_reports_ignored_mcp_servers_in_meta() {
+    let home = tempfile::tempdir().expect("home tempdir");
+    std::env::set_var("ATOMCODE_HOME", home.path());
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+
+    for version in [1u64, 2u64] {
+        let stub = MockProvider::new(vec![vec![
+            StreamEvent::TextDelta("ok".into()),
+            StreamEvent::Done { truncated: false },
+        ]])
+        .with_ctx_window(200_000);
+        let (agent_channel, client_channel) = Channel::duplex();
+        let opts = AcpServeOptions {
+            engine: Some(dummy_engine()),
+            provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(stub)))),
+            auto_approve: false,
+            ..Default::default()
+        };
+        let agent_task = tokio::spawn(async move { serve_over(opts, agent_channel).await });
+        let cwd_path = cwd.path().to_path_buf();
+
+        let client_run = async move {
+            if version == 1 {
+                use agent_client_protocol::schema::v1::{McpServer, McpServerSse};
+                Client
+                    .builder()
+                    .connect_with(client_channel, move |conn: ConnectionTo<_>| async move {
+                        let _init = conn
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task()
+                            .await?;
+                        let new = conn
+                            .send_request(NewSessionRequest::new(cwd_path).mcp_servers(vec![
+                                McpServer::Sse(McpServerSse::new(
+                                    "events",
+                                    "https://events.example.com/mcp",
+                                )),
+                            ]))
+                            .block_task()
+                            .await?;
+                        let wire = serde_json::to_value(&new).unwrap();
+                        assert_eq!(
+                            wire["_meta"]["atomcode.ignoredMcpServers"],
+                            serde_json::json!(["events"]),
+                            "v1 session/new must surface the ignored server name: {wire}"
+                        );
+                        Ok(())
+                    })
+                    .await
+            } else {
+                use agent_client_protocol::schema::v2::{
+                    Implementation, InitializeRequest as V2InitializeRequest, McpServer,
+                    NewSessionRequest as V2NewSessionRequest,
+                };
+                let other: McpServer =
+                    serde_json::from_value(serde_json::json!({"type": "sse", "name": "events"}))
+                        .unwrap();
+                Client
+                    .v2()
+                    .connect_with(
+                        client_channel,
+                        move |conn: ConnectionTo<_>| async move {
+                            let _init = conn
+                                .send_request(V2InitializeRequest::new(
+                                    ProtocolVersion::V2,
+                                    Implementation::new("acp-meta-test", "1.0"),
+                                ))
+                                .block_task()
+                                .await?;
+                            let new = conn
+                                .send_request(
+                                    V2NewSessionRequest::new(cwd_path)
+                                        .mcp_servers(vec![other]),
+                                )
+                                .block_task()
+                                .await?;
+                            let wire = serde_json::to_value(&new).unwrap();
+                            assert_eq!(
+                                wire["_meta"]["atomcode.ignoredMcpServers"],
+                                serde_json::json!(["events"]),
+                                "v2 session/new must surface the server name, not the transport discriminator: {wire}"
+                            );
+                            Ok(())
+                        },
+                    )
+                    .await
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(30), client_run)
+            .await
+            .expect("ignored-mcp-meta client run timed out")
+            .expect("ignored-mcp-meta client run failed");
+        agent_task.abort();
+    }
+}

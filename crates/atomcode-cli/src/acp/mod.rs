@@ -387,6 +387,9 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         if !catalog.is_empty() {
                             resp = resp.config_options(catalog);
                         }
+                        if let Some(meta) = mcp::ignored_mcp_servers_meta(&ignored) {
+                            resp = resp.meta(meta);
+                        }
                         responder.respond(resp)?;
                         dispatch::start_v1_events(
                             &cx, &sessions, &id,
@@ -459,6 +462,9 @@ fn build_v1_agent(state: SharedState) -> impl ConnectTo<Client> + 'static {
                         let mut resp = LoadSessionResponse::new().modes(session_mode_state(mode));
                         if !catalog.is_empty() {
                             resp = resp.config_options(catalog);
+                        }
+                        if let Some(meta) = mcp::ignored_mcp_servers_meta(&ignored) {
+                            resp = resp.meta(meta);
                         }
                         responder.respond(resp)?;
                         dispatch::start_v1_events(

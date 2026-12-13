@@ -111,6 +111,35 @@ pub fn acp_mcp_server_configs(mcp_servers: &[McpServer]) -> (Vec<McpServerConfig
     (configs, ignored)
 }
 
+/// Wire key under which ACP session responses report the client-injected MCP
+/// servers this agent did NOT connect. Shared by the v1 and v2 handlers so both
+/// protocols expose the ignored list under one shape.
+pub const IGNORED_MCP_SERVERS_META_KEY: &str = "atomcode.ignoredMcpServers";
+
+/// Build the session-response `_meta` that carries `atomcode.ignoredMcpServers`.
+///
+/// Returns `None` when nothing was ignored, so a clean session response keeps
+/// its previous wire shape.
+pub fn ignored_mcp_servers_meta(
+    names: &[String],
+) -> Option<agent_client_protocol::schema::v1::Meta> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut meta = agent_client_protocol::schema::v1::Meta::new();
+    meta.insert(
+        IGNORED_MCP_SERVERS_META_KEY.to_owned(),
+        serde_json::Value::Array(
+            names
+                .iter()
+                .cloned()
+                .map(serde_json::Value::String)
+                .collect(),
+        ),
+    );
+    Some(meta)
+}
+
 /// Log the subset of client-requested MCP servers this agent does NOT connect —
 /// transports it does not advertise (`sse`, unknown/future variants) or
 /// malformed stdio entries. Advertised transports (stdio, http) ARE connected
@@ -233,5 +262,22 @@ mod tests {
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].name, "ok");
         assert_eq!(ignored, vec!["rel", ""]);
+    }
+
+    #[test]
+    fn ignored_mcp_servers_meta_carries_names_under_the_wire_key() {
+        assert!(
+            ignored_mcp_servers_meta(&[]).is_none(),
+            "nothing ignored → no _meta, so a clean response keeps its shape"
+        );
+
+        let meta = ignored_mcp_servers_meta(&["events".to_owned(), "rel".to_owned()])
+            .expect("non-empty ignored list yields _meta");
+        assert_eq!(
+            serde_json::Value::Object(meta),
+            serde_json::json!({
+                "atomcode.ignoredMcpServers": ["events", "rel"]
+            })
+        );
     }
 }

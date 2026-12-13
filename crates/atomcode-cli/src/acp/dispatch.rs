@@ -85,6 +85,9 @@ pub async fn handle_new_session(
     if !catalog.is_empty() {
         resp = resp.config_options(catalog);
     }
+    if let Some(meta) = crate::acp::mcp::ignored_mcp_servers_meta(&ignored) {
+        resp = resp.meta(meta);
+    }
     Ok(resp)
 }
 
