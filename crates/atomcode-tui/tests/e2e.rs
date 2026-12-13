@@ -8374,7 +8374,10 @@ async fn a_bang_line_comes_back_with_up() {
                 .join("\n")
         })
         .unwrap_or_default();
-    assert!(input.contains("!echo one"), "↑ 翻回来的是那一行:\n{screen}");
+    assert!(
+        input.contains("! echo one"),
+        "↑ 翻回来的是那一行:\n{screen}"
+    );
     task.abort();
 }
 

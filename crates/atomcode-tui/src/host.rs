@@ -15577,7 +15577,11 @@ mod tests {
         };
         say(1, "First question");
         answer(1);
-        say(2, "Second question\nwith long details");
+        let shell_context = crate::shell::as_context("ls", &"command output ".repeat(100));
+        say(
+            2,
+            &format!("{shell_context}\n\nSecond question\nwith long details"),
+        );
         answer(2);
         let frame = h.compose((40, 15));
         let header = frame
@@ -15585,6 +15589,7 @@ mod tests {
             .expect("long turn pins its prompt");
         assert_eq!(header.lines.len(), 1);
         assert!(header.lines[0].plain().contains("Second question"));
+        assert!(!header.lines[0].plain().contains("<bash-"));
         assert!(
             h.row_index.lock().unwrap().loaded_start > 0,
             "the input header remains available even outside the measured history tail"

@@ -9657,8 +9657,13 @@ impl Tui {
             }
             Action::Insert(c) => {
                 let at = m.caret.min(m.input.len());
-                m.input.insert(at, c);
-                m.caret = at + c.len_utf8();
+                if c == '!' && m.input.is_empty() {
+                    m.input.push_str("! ");
+                    m.caret = m.input.len();
+                } else {
+                    m.input.insert(at, c);
+                    m.caret = at + c.len_utf8();
+                }
             }
             Action::Backspace => {
                 if let Some(range) = selected_input {
@@ -13657,6 +13662,30 @@ mod retract_tests {
             retract_decision(&events, 3, "你好"),
             RetractDecision::Take(3)
         );
+    }
+
+    #[test]
+    fn typing_bang_in_an_empty_draft_adds_the_shell_separator() {
+        use crate::keymap::Action;
+
+        let (host, tui) = super::assemble(crate::surface::Headless::new(80, 24));
+        tui.act(Action::Insert('!'), &tui.client);
+        {
+            let moment = host.moment.read().unwrap();
+            assert_eq!(moment.input, "! ");
+            assert_eq!(moment.caret, 2);
+        }
+        for c in "ls".chars() {
+            tui.act(Action::Insert(c), &tui.client);
+        }
+        {
+            let moment = host.moment.read().unwrap();
+            assert_eq!(crate::shell::asks_for_shell(&moment.input), Some("ls"));
+        }
+        tui.act(Action::Clear, &tui.client);
+        tui.act(Action::Insert('a'), &tui.client);
+        tui.act(Action::Insert('!'), &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, "a!");
     }
 
     /// A message that carried a `!` command is logged with the command in front

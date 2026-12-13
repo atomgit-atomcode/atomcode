@@ -919,7 +919,8 @@ impl Content for UserSaid {
         "user"
     }
     fn prompt_header(&self, width: u16) -> Option<Line> {
-        let mut chars = self.0.chars();
+        let (_, said) = crate::shell::split_context(&self.0);
+        let mut chars = said.chars();
         let prefix: String = chars.by_ref().take(512).collect();
         let omitted = chars.next().is_some();
         let clean = crate::text::for_buffer(&prefix);
