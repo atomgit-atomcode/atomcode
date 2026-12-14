@@ -1260,7 +1260,7 @@ impl Tool for BashPollTool {
             "properties": {
                 "job_id": { "type": "string", "description": "The job id returned by bash_start" },
                 "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "Default exit accumulates output during the bounded wait; output returns early on new output. Both return on status changes." },
-                "wait_ms": { "type": "integer", "minimum": 0, "default": 10000, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
+                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
             },
             "required": ["job_id"]
         })
@@ -1317,6 +1317,15 @@ async fn execute_poll(
             if r.truncated {
                 body.push_str("[earlier output dropped — buffer is capped]\n");
             }
+            // The clamp note goes BEFORE the status line, never after: downstream consumers
+            // (`discipline::verify::background_exit_code`, `loop_policy::pending_background_wait`)
+            // parse the LAST line as the tool status. Appending after it would strip the
+            // over-ceiling poll of both its exit-code receipt and its legitimate-wait
+            // exemption — the opposite of what the note is for.
+            if let Some(note) = &clamp_note {
+                body.push_str(note.trim_start_matches('\n'));
+                body.push('\n');
+            }
             body.push_str(&r.text);
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
@@ -1333,9 +1342,6 @@ async fn execute_poll(
             }
             if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
                 super::exit_diagnostic::append_note(&mut result, preview.is_some());
-            }
-            if let Some(note) = clamp_note {
-                result.content.push_str(&note);
             }
             result
         }
@@ -2241,6 +2247,38 @@ mod tests {
         assert!(poll(&id).is_err(), "a collected terminal job is reaped");
     }
 
+    /// An over-ceiling `wait_ms` on a job that has ALREADY EXITED must still end with the
+    /// status line — the clamp note sits before it, never after. `background_exit_code`
+    /// parses the last line for the exit receipt; a trailing note would void it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn over_ceiling_wait_on_an_exited_job_keeps_the_status_line_last() {
+        let (id, tx, process) = poll_job().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(Chunk::Stdout(b"done\n".to_vec())).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            process.finish.cancel();
+        });
+        // Let the job finish before the over-ceiling poll lands.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let args = json!({"job_id": id, "wait_ms": u64::MAX}).to_string();
+        let result = BashPollTool.execute(&args, &ctx(Path::new("."))).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+            "over-ceiling wait must surface the clamp: {}",
+            result.content
+        );
+        assert_eq!(
+            result.content.lines().last().unwrap_or_default(),
+            "status: exited (code 0)",
+            "status line must stay last after an exited-job clamp note: {}",
+            result.content
+        );
+    }
+
     /// The receipt is read by every host; how to wait is the host policy's call,
     /// so a notified job's receipt names no wait for the model to copy.
     #[tokio::test]
@@ -2380,6 +2418,13 @@ mod tests {
             } else {
                 assert_eq!(result.content, "status: running");
             }
+            // The clamp note must NEVER displace the status line: `background_exit_code`
+            // and `pending_background_wait` parse the last line as the tool status.
+            assert!(
+                result.content.lines().last().unwrap_or_default() == "status: running",
+                "status line must stay last even with a clamp note: {}",
+                result.content
+            );
             assert_eq!(started.elapsed(), Duration::from_millis(expected_ms));
             assert!(
                 !process.finish.is_cancelled(),
