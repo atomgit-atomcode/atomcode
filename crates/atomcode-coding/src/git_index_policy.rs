@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::git_index;
+use atomcode_capabilities::tools::git_index::SPLIT;
 use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
 use atomcode_harness::seams::{ApprovalSvc, Decision, ShellSvc, ToolsSvc, NEVER_GRANT};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
@@ -13,11 +14,58 @@ use serde_json::Value;
 /// Echo the refused invocation back with the reason. A model whose chained
 /// `git add … && git commit …` is refused otherwise re-issues a near-identical
 /// chain; seeing exactly which invocation was refused, next to the instruction
-/// to split it, converges the retry in one step.
-fn refusal_with_invocation(reason: &str, command: &str) -> String {
-    format!(
-        "{reason} The refused invocation was `{command}` — run each git command as its own bash call, nothing chained before or after."
-    )
+/// to fix it, converges the retry in one step. The guidance follows the refusal
+/// REASON, never the command's text: only a refusal whose reason is the
+/// chain-shape marker [`SPLIT`] carries a chain to split. The other refusals
+/// here are shape-independent — no shell world, no approval policy, a human
+/// denial, the index changing under review — and pointing those at "split it"
+/// or "re-issue one command" would send the model after a fix that is not the
+/// problem. Within a `SPLIT` refusal the split test is
+/// [`git_index::is_chain_command`], which tracks quote state on the raw line so
+/// a `;` or `&&` inside a quoted string (one argument, not a chain) is not read
+/// as a chain; an unsafe shape (`$`/backtick) yields [`git_index::ChainShape::Unsafe`],
+/// which falls back to the neutral single-command hint rather than claiming
+/// "no chain" for a form the scan cannot read. The tool name is echoed because
+/// the gate also covers PowerShell dialects, where a `bash` tool may not exist.
+/// Long commands are capped: a several-KB heredoc echoed into the refusal
+/// re-enters the context on every retry.
+fn refusal_with_invocation(reason: &str, tool: &str, command: &str) -> String {
+    const MAX_ECHO: usize = 180;
+    let shown = if command.chars().count() > MAX_ECHO {
+        let head: String = command.chars().take(MAX_ECHO).collect();
+        format!("{head}… [truncated]")
+    } else {
+        command.to_string()
+    };
+    // Chain-split guidance only where the refusal is the chain-shape marker.
+    // A definite chain gets the split hint; a single command gets the neutral
+    // single-command hint. An unsafe shape (`$`/backtick) gets NEITHER claim:
+    // the scan could not read it, so telling it "there is no chain to split"
+    // would assert the opposite of what the shape may actually be — it gets a
+    // shape-independent hint instead.
+    let guidance = if reason == SPLIT {
+        match git_index::is_chain_command(command) {
+            git_index::ChainShape::Chain => {
+                format!("run each git command as its own `{tool}` call, nothing chained before or after")
+            }
+            git_index::ChainShape::Single => {
+                "re-issue it as a single reviewable git command — there is no chain to split here"
+                    .to_string()
+            }
+            git_index::ChainShape::Unsafe => {
+                "re-issue it as a single reviewable git command without dynamic expansion, or split it into separate calls"
+                    .to_string()
+            }
+        }
+    } else {
+        String::new()
+    };
+    let tail = if guidance.is_empty() {
+        String::new()
+    } else {
+        format!(" — {guidance}")
+    };
+    format!("Refused: {reason} The refused invocation was `{tool}: {shown}`{tail}.")
 }
 
 struct ReviewTool {
@@ -55,14 +103,6 @@ struct GitIndexGate {
 #[async_trait]
 impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
     async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
-        let refuse = |reason: &str| {
-            Some(ToolResult {
-                call_id: exec.call.id.clone(),
-                content: format!("Refused: {reason}"),
-                is_error: true,
-                images: vec![],
-            })
-        };
         let powershell =
             atomcode_capabilities::tools::powershell::is_powershell_tool(&exec.call.name);
         if !matches!(exec.call.name.as_str(), "bash" | "bash_start") && !powershell {
@@ -73,6 +113,16 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         };
         let Some(command) = value.get("command").and_then(Value::as_str) else {
             return None;
+        };
+        // Every refusal below echoes the invocation: the model must see WHICH
+        // call was refused without re-deriving it from the reason text.
+        let refuse = |reason: &str| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: refusal_with_invocation(reason, &exec.call.name, command),
+                is_error: true,
+                images: vec![],
+            })
         };
         let world = self.ctx.service::<ShellSvc>();
         let dialect = if powershell {
@@ -86,7 +136,7 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let plan = match git_index::classify_in(command, dialect) {
             Ok(None) => return None,
             Ok(Some(plan)) => plan,
-            Err(reason) => return refuse(&refusal_with_invocation(&reason, command)),
+            Err(reason) => return refuse(&reason),
         };
         let Some(mut shell) = world else {
             return refuse("Git index inspection is unavailable; no command was executed.");
@@ -100,7 +150,7 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let review = match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
             Ok(None) => return None,
             Ok(Some(review)) => review,
-            Err(reason) => return refuse(&refusal_with_invocation(&reason, command)),
+            Err(reason) => return refuse(&reason),
         };
         let (Some(policy), Some(tools)) = (
             self.ctx.service::<ApprovalSvc>(),
@@ -438,6 +488,67 @@ mod tests {
             "refusal must echo the invocation so the retry converges: {}",
             result.content
         );
+        assert!(
+            result.content.contains("single reviewable git command"),
+            "actual: {}",
+            result.content
+        );
+        // A chained command keeps the split guidance: its chain is the fix,
+        // and the guidance names the actual tool, not a hardcoded dialect.
+        let chained = "git add user.txt && git commit -m fix";
+        let result = run(root.path(), chained, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains(chained),
+            "refusal must echo the invocation: {}",
+            result.content
+        );
+        assert!(result.content.contains("its own `bash` call"));
         assert!(result.content.contains("nothing chained before or after"));
+        // The guidance is keyed on the refusal REASON, not the command text:
+        // only the chain-shape `SPLIT` refusal carries a split/re-issue hint.
+        // A separator inside a quoted string is one argument, so the chain test
+        // tracks quote state before matching — `git add "a;b"` is NOT a chain.
+        // Pin the contract directly across the three shape verdicts.
+        assert!(!git_index::is_chain_command("git add \"a;b\"").is_chain());
+        assert!(git_index::is_chain_command("git add a && git commit").is_chain());
+        assert!(!git_index::is_chain_command("git add --patch \"a b\"").is_chain());
+        // A trailing newline is not a chain; a newline between two invocations
+        // is. A `$`/backtick inside quotes is Unsafe, never "no chain".
+        assert!(!git_index::is_chain_command("git add a\n").is_chain());
+        assert!(git_index::is_chain_command("git add a\ngit commit").is_chain());
+        assert!(matches!(
+            git_index::is_chain_command("git add \"$F\""),
+            git_index::ChainShape::Unsafe
+        ));
+        // A redirect `&>` is not a separator; a bare `&` (background) joins work.
+        assert!(!git_index::is_chain_command("git add a 2>&1").is_chain());
+        assert!(git_index::is_chain_command("git add a & git commit").is_chain());
+        // A multi-line quoted string: the closing quote does not reopen, and a
+        // real `&&` after it is still a chain.
+        assert!(git_index::is_chain_command("git add \"multi\nline\" && git commit").is_chain());
+        // A leading comment line does not make a single command a chain.
+        assert!(!git_index::is_chain_command("# comment\ngit add a").is_chain());
+        // A quoted-separator single command still gets the single-command line,
+        // never the split guidance.
+        let quoted_sep = "git add --patch \"a;b\"";
+        let result = run(root.path(), quoted_sep, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(
+            !result.content.contains("nothing chained before or after"),
+            "a quoted separator is not a chain: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("single reviewable git command"),
+            "actual: {}",
+            result.content
+        );
+        // A several-KB command echo is capped, or every retry re-pays it.
+        let long = format!("git add --patch {}", "x".repeat(400));
+        let result = run(root.path(), &long, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(result.content.contains("[truncated]"));
+        assert!(!result.content.contains(&long));
     }
 }

@@ -6,7 +6,12 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
+/// The chain-shape refusal's reason text. Exported because a downstream gate
+/// (coding's GitIndexGate) classifies refusals by this reason to pick the retry
+/// guidance: only a refusal whose reason is THIS marker carries a chain to
+/// split; environment/approval refusals are shape-independent and must not be
+/// pointed at a chain split.
+pub const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +54,134 @@ fn literal(word: &str) -> Option<String> {
         }
     }
     quote.is_none().then_some(out)
+}
+
+/// Whether a command carries a real chain (two invocations joined by `&&`,
+/// `||`, `;`, `|`, `&`, or a newline), or whether the shape is too unsafe to
+/// call either way. A separator sitting inside a quoted string is one argument,
+/// not a chain, so the scan tracks quote state on the RAW line — splitting into
+/// words first loses the quote pairing (`"a;b"` decodes as three words whose
+/// quotes never close, and the `;` looks like a chain). A `$` or backtick makes
+/// the form unsafe (dynamic expansion) rather than a plain chain: it stops the
+/// scan with an [`ChainShape::Unsafe`] verdict rather than a false "no chain",
+/// so the caller falls back to a neutral retry hint instead of telling the model
+/// to split a chain that is actually there.
+pub enum ChainShape {
+    /// Two invocations are joined by a chain separator.
+    Chain,
+    /// A single command with no chain separator between invocations.
+    Single,
+    /// The shape is unsafe (a `$`/backtick expansion, or a form the scan cannot
+    /// read); the caller must not claim "no chain" from it.
+    Unsafe,
+}
+
+impl ChainShape {
+    /// True only when the shape is a definite chain. `Unsafe` and `Single` are
+    /// both false, so a caller reading this as "chain vs not" never treats an
+    /// unsafe form as a plain single command.
+    pub fn is_chain(self) -> bool {
+        matches!(self, ChainShape::Chain)
+    }
+}
+
+pub fn is_chain_command(source: &str) -> ChainShape {
+    // Quote state carries across the WHOLE source, not reset per line: a quoted
+    // string may span lines, and resetting would read a closing quote as an
+    // opening one and swallow a real `&&` that follows it.
+    //
+    // A newline separates invocations only when the NEXT non-blank, non-comment
+    // line carries real content. A trailing newline has no next line, so
+    // `git add a\n` stays Single; `git add a\ngit commit` and `# c\ngit add a`
+    // are read correctly (the comment line is not an invocation). A `;`/`|`/`&&`
+    // /bare `&` outside quotes is an immediate chain; a `&` before `>` or an fd
+    // number is redirection (`2>&1`), not a separator. A `$`/backtick is unsafe.
+    let mut quote: Option<char> = None;
+    let mut last_outside: Option<char> = None;
+    // Lines split on '\n'; `line_has_content` is whether the current line (so
+    // far) carries a real invocation. `pending_next` is whether a newline has
+    // been seen and we are waiting to see if the next line is a real invocation.
+    let mut line_has_content = false;
+    let mut pending_next = false;
+    let mut chars = source.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Outside quotes, a `#` starts a comment that runs to the newline.
+        if quote.is_none() && ch == '#' {
+            while let Some(&next) = chars.peek() {
+                if next == '\n' {
+                    break;
+                }
+                chars.next();
+            }
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            // A `$`/backtick inside a double quote is still a dynamic expansion
+            // the scan cannot read as a plain chain; `Unsafe` says so instead of
+            // a false "no chain".
+            Some('"') if matches!(ch, '$' | '`') => return ChainShape::Unsafe,
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    line_has_content = true;
+                }
+                '$' | '`' => return ChainShape::Unsafe,
+                ';' | '|' => return ChainShape::Chain,
+                // `>` is a redirection, never a chain separator.
+                '>' => line_has_content = true,
+                // A newline ends the current line; whether it separates two
+                // invocations is decided when the next line's content is seen.
+                '\n' => {
+                    if line_has_content {
+                        pending_next = true;
+                    }
+                    line_has_content = false;
+                    last_outside = None;
+                }
+                // A lone `&` is a background job, not a chain — UNLESS it is
+                // `&&`. A `&` immediately followed by `>` or an fd number is
+                // redirection syntax (`2>&1`): a no-op, so neither the `&` nor
+                // the digit after it trips a chain verdict.
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        return ChainShape::Chain;
+                    }
+                    if chars
+                        .peek()
+                        .is_some_and(|next| *next == '>' || next.is_ascii_digit())
+                    {
+                        // `&>` redirection or `&1`-style fd target: not a separator.
+                        continue;
+                    }
+                    // A bare `&` (background) still joins work; treat it as
+                    // a chain separator like the reviewer's `git add x & git commit`.
+                    return ChainShape::Chain;
+                }
+                // The fd number of `2>&1`: redirection syntax, not content —
+                // only when it directly follows a `&` or `>`.
+                c if c.is_ascii_digit() && matches!(last_outside, Some('&') | Some('>')) => {}
+                c if !c.is_whitespace() => {
+                    line_has_content = true;
+                    // A real invocation after a newline is a chain: two
+                    // invocations joined by the newline between them.
+                    if pending_next {
+                        return ChainShape::Chain;
+                    }
+                }
+                _ => {}
+            },
+        }
+        if quote.is_none() {
+            last_outside = Some(ch);
+        }
+    }
+    // Unterminated quote at EOF: the shape is unreadable, not "no chain".
+    if quote.is_some() {
+        return ChainShape::Unsafe;
+    }
+    ChainShape::Single
 }
 fn base(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
