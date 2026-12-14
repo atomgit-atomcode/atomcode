@@ -94,6 +94,48 @@ fn a_valid_project_skill_exits_zero() {
 }
 
 #[test]
+fn configured_check_reports_project_trust_without_failing_strict_mode() {
+    use atomcode_capabilities::project_trust::{digest, grant};
+
+    let project = Project::new();
+    let relative = ".atomcode/skills/project-tool/SKILL.md";
+    let contents = "---\nname: project-tool\nallowed-tools: Read\n---\nbody\n";
+    project.write(relative, contents);
+    let path = project.project.join(relative);
+    let home_skill = project.home.join("skills/user-tool/SKILL.md");
+    std::fs::create_dir_all(home_skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        home_skill,
+        "---\nname: user-tool\nallowed-tools: Read\n---\nbody\n",
+    )
+    .unwrap();
+
+    let output = project.run(&["check", "--strict", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["loaded"], 2);
+    assert_eq!(report["findings"], serde_json::json!([]));
+    let withheld = report["withheld"].as_array().unwrap();
+    assert_eq!(withheld.len(), 1);
+    assert!(PathBuf::from(withheld[0].as_str().unwrap()).ends_with(relative));
+
+    let output = project.run(&["check", "--strict"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(stdout_of(&output).contains("[trust]"));
+
+    grant(
+        &project.home,
+        &project.project,
+        &[(path, digest(contents.as_bytes()))],
+    )
+    .unwrap();
+    let output = project.run(&["check", "--strict", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout_of(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report.get("withheld").is_none(), "{report}");
+}
+
+#[test]
 fn an_error_names_the_file_and_the_line() {
     let project = Project::new();
     let skill = ".atomcode/skills/bad/SKILL.md";
@@ -201,6 +243,11 @@ fn file_bundle_and_default_scan_report_the_same_diagnostics() {
             "---\nname: Example Skill\nauto-load: bogus\n---\nbody\n",
             "warning",
             3,
+        ),
+        (
+            "---\nname: example\nauto-load: debugging\nauto-load: off\n---\nbody\n",
+            "warning",
+            4,
         ),
         ("---\nname: example\n", "frontmatter", 1),
     ] {

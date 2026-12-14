@@ -9,6 +9,7 @@
 //! frontmatter a second way; the checks below only inspect the parsed
 //! [`Skill`] and the source text around it.
 
+use super::authority::SkillTrust;
 use super::registry::{
     EntryKind, FailedAsset, LoadFailure, SkillRegistry, SkillRoots, TemplateDirectory,
 };
@@ -47,6 +48,9 @@ pub struct SkillCheckReport {
     /// Definitions in effect after applying source precedence.
     pub loaded: usize,
     pub findings: Vec<SkillCheckFinding>,
+    /// Active skills whose runtime authority is withheld for the current project.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<PathBuf>,
 }
 
 impl SkillCheckReport {
@@ -116,6 +120,17 @@ pub fn check_sources(
     explicit: &[PathBuf],
     plugins: &[TemplateDirectory],
 ) -> SkillCheckReport {
+    check_sources_with_trust(dirs, explicit, plugins, None)
+}
+
+/// Check configured sources with the host's project trust decision, when available.
+/// Withheld paths are informational and do not count as findings.
+pub fn check_sources_with_trust(
+    dirs: &[PathBuf],
+    explicit: &[PathBuf],
+    plugins: &[TemplateDirectory],
+    trust: Option<SkillTrust>,
+) -> SkillCheckReport {
     let mut report = SkillCheckReport::default();
     let valid = dirs
         .iter()
@@ -139,9 +154,19 @@ pub fn check_sources(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let registry = SkillRegistry::load(&valid);
+    let report_trust = trust.is_some();
+    let registry = SkillRegistry::load_trusting(&valid, &[], trust.unwrap_or_default());
     for (dir, namespace, kind) in plugins {
         registry.load_template_dir(dir, Some(namespace), *kind);
+    }
+    if report_trust {
+        report.withheld = registry
+            .withheld()
+            .into_iter()
+            .map(|skill| skill.source_path.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
     }
     check_registry(&registry, report)
 }

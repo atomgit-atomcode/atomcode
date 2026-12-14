@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use atomcode_capabilities::skills::{
-    check_paths, check_sources, CheckSeverity, SkillCheckFinding, SkillCheckReport,
+    check_paths, check_sources_with_trust, CheckSeverity, SkillCheckFinding, SkillCheckReport,
+    SkillRoots, SkillTrust,
 };
 use clap::Subcommand;
 
@@ -85,7 +86,12 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
     );
     let plugins =
         atomcode_capabilities::plugin::loader::installed_plugin_skill_dirs(&product, &project);
-    let mut report = check_sources(&dirs, &explicit, &plugins);
+    let trust = SkillTrust::project(SkillRoots {
+        home: home.as_deref().unwrap_or_else(|| product.user()),
+        project: &project,
+        dirs: &product,
+    });
+    let mut report = check_sources_with_trust(&dirs, &explicit, &plugins, Some(trust));
     report
         .findings
         .extend(warnings.into_iter().map(|message| SkillCheckFinding {
@@ -163,6 +169,12 @@ fn print_text(report: &SkillCheckReport) {
     );
     for finding in &report.findings {
         println!("{}", format_finding(finding));
+    }
+    for path in &report.withheld {
+        println!(
+            "info    {}: [trust] shell snippets and tool grants need project authorization",
+            path.display()
+        );
     }
 }
 
