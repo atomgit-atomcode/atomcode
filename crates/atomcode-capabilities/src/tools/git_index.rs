@@ -105,8 +105,14 @@ pub fn is_chain_command(source: &str) -> ChainShape {
     let mut pending_next = false;
     let mut chars = source.chars().peekable();
     while let Some(ch) = chars.next() {
-        // Outside quotes, a `#` starts a comment that runs to the newline.
-        if quote.is_none() && ch == '#' {
+        // Outside quotes, a `#` at the START OF A WORD starts a comment that runs
+        // to the newline. Mid-word (`a#b`) the `#` is a literal character, not a
+        // comment — treating it as one would skip the rest of the word and miss a
+        // real chain that follows it (`git add a#b && git commit`).
+        if quote.is_none()
+            && ch == '#'
+            && (last_outside.is_none() || last_outside.is_some_and(|c| c.is_whitespace()))
+        {
             while let Some(&next) = chars.peek() {
                 if next == '\n' {
                     break;
@@ -121,6 +127,13 @@ pub fn is_chain_command(source: &str) -> ChainShape {
             // the scan cannot read as a plain chain; `Unsafe` says so instead of
             // a false "no chain".
             Some('"') if matches!(ch, '$' | '`') => return ChainShape::Unsafe,
+            // Inside a double quote, `\` escapes the next character: `\"` is a
+            // literal quote, not a close. Without this an escaped quote closes the
+            // string early and the rest of the line is mis-scanned. (Single quotes
+            // are fully literal in shell — no escape — so only `"` is handled.)
+            Some('"') if ch == '\\' => {
+                chars.next();
+            }
             Some(_) => {}
             None => match ch {
                 '\'' | '"' => {
@@ -160,12 +173,24 @@ pub fn is_chain_command(source: &str) -> ChainShape {
                     return ChainShape::Chain;
                 }
                 // The fd number of `2>&1`: redirection syntax, not content —
-                // only when it directly follows a `&` or `>`.
-                c if c.is_ascii_digit() && matches!(last_outside, Some('&') | Some('>')) => {}
+                // only when it directly follows a `>`. The `&` arm above always
+                // consumes or short-circuits before `last_outside` is updated
+                // (a bare `&` returns Chain, a `&>`/`&digit` redirection
+                // `continue`s), so `last_outside` is never `'&'` — matching it
+                // here would be a dead branch that hides that invariant.
+                c if c.is_ascii_digit() && last_outside == Some('>') => {}
                 c if !c.is_whitespace() => {
                     line_has_content = true;
                     // A real invocation after a newline is a chain: two
                     // invocations joined by the newline between them.
+                    //
+                    // Known heuristic limits (accepted, P3): a heredoc body or a
+                    // line-continuation (`\` at end of line) is not tracked, so
+                    // its lines read as separate invocations and a single command
+                    // can be judged Chain. Both are rare inside a git-index guard
+                    // (the SPLIT reason already steers heredocs to `-F <file>`),
+                    // and a wrong Chain verdict costs one extra round, not a
+                    // wrong execution.
                     if pending_next {
                         return ChainShape::Chain;
                     }

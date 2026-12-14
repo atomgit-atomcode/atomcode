@@ -43,14 +43,21 @@ fn refusal_with_invocation(reason: &str, tool: &str, command: &str) -> String {
     // the scan could not read it, so telling it "there is no chain to split"
     // would assert the opposite of what the shape may actually be — it gets a
     // shape-independent hint instead.
+    //
+    // The hints are deliberately NON-absolute. The raw-line scan cannot see a
+    // chain wrapped in a quoted string or `bash -lc "…"` (the separator is one
+    // argument to the scan, though the shell would re-parse and run it), and a
+    // trailing `2>&1 | tail` is allowed by the SPLIT reason itself — so neither
+    // "there is no chain to split" nor "nothing chained before or after" is a
+    // claim the scan can honestly make. Each hint points at the likely fix
+    // without asserting a shape fact the scan may have wrong.
     let guidance = if reason == SPLIT {
         match git_index::is_chain_command(command) {
             git_index::ChainShape::Chain => {
-                format!("run each git command as its own `{tool}` call, nothing chained before or after")
+                format!("run each git command as its own `{tool}` call")
             }
             git_index::ChainShape::Single => {
-                "re-issue it as a single reviewable git command — there is no chain to split here"
-                    .to_string()
+                "re-issue it as a single reviewable git command".to_string()
             }
             git_index::ChainShape::Unsafe => {
                 "re-issue it as a single reviewable git command without dynamic expansion, or split it into separate calls"
@@ -504,7 +511,14 @@ mod tests {
             result.content
         );
         assert!(result.content.contains("its own `bash` call"));
-        assert!(result.content.contains("nothing chained before or after"));
+        // The split hint is deliberately non-absolute: the raw-line scan cannot
+        // vouch that nothing else is chained (a trailing `2>&1 | tail` is allowed
+        // by the SPLIT reason itself), so it must not claim it.
+        assert!(
+            !result.content.contains("nothing chained before or after"),
+            "the split hint must stay non-absolute: {}",
+            result.content
+        );
         // The guidance is keyed on the refusal REASON, not the command text:
         // only the chain-shape `SPLIT` refusal carries a split/re-issue hint.
         // A separator inside a quoted string is one argument, so the chain test
@@ -529,6 +543,13 @@ mod tests {
         assert!(git_index::is_chain_command("git add \"multi\nline\" && git commit").is_chain());
         // A leading comment line does not make a single command a chain.
         assert!(!git_index::is_chain_command("# comment\ngit add a").is_chain());
+        // A `#` mid-word is a literal character, not a comment: the rest of the
+        // word still scans, so a real chain after it is not missed.
+        assert!(git_index::is_chain_command("git add a#b && git commit").is_chain());
+        // Inside a double quote, `\"` is a literal quote, not a close: the string
+        // stays open and a `&&` after it is still seen as a chain.
+        assert!(git_index::is_chain_command("git add \"a\\\"b\" && git commit").is_chain());
+        assert!(!git_index::is_chain_command("git add \"a\\\"b\"").is_chain());
         // A quoted-separator single command still gets the single-command line,
         // never the split guidance.
         let quoted_sep = "git add --patch \"a;b\"";
