@@ -425,8 +425,14 @@ const MAX_SCAN_LINES: usize = 20_000;
 const MAX_EXCERPT_CHARS: usize = 2000;
 const MAX_EXCERPT_LINES: usize = 40;
 
+// Real use logs: of 45 `old_string not found` errors, 7 were a RETRY with the SAME
+// old_string — the model re-sent the identical fragment that just failed. The error already
+// hands back the current text, so the only missing piece is telling it plainly that the
+// retry it is about to make cannot succeed.
 const REREAD_HINT: &str =
-    "Re-read the file and copy the exact current text (including whitespace).";
+    "Re-read the file and copy the exact current text (including whitespace). Do NOT retry \
+     with the same old_string — it just failed and will fail identically; the file's current \
+     text must come from a fresh read, not from the fragment you already sent.";
 
 /// A verbatim window of the file's CURRENT text around `center` (0-based line index),
 /// sized to cover roughly what `old_string` spanned. Returns `(first, last, text)` with
@@ -510,11 +516,15 @@ fn closest_match_hint(content: &str, old_string: &str) -> String {
     match current_text_window(&lines, index, old_string.lines().count()) {
         Some((first, last, text)) => format!(
             "{head} The file's CURRENT text for lines {first}-{last} follows verbatim — build \
-             old_string from it rather than from memory:\n\
+             old_string from it rather than from memory, and do NOT retry with the old_string \
+             you just sent (it failed and will fail identically):\n\
              --- current lines {first}-{last} ---\n{text}\n--- end current lines ---"
         ),
         None => {
-            format!("{head} Re-read the surrounding block and retry with its exact current text.")
+            format!(
+                "{head} Re-read the surrounding block and retry with its exact current \
+                     text — do NOT reuse the old_string that just failed."
+            )
         }
     }
 }
@@ -1108,6 +1118,14 @@ mod tests {
             .content
             .contains("closest current line starts at line 1"));
         assert!(result.content.contains("def test_rate_limit()"));
+        // Real logs: 7 of 45 not-found errors were a retry with the SAME old_string. The
+        // error must say plainly that this retry cannot succeed. (Case-insensitive: the
+        // verbatim-window branch words it "do NOT retry", the short hint "Do NOT retry".)
+        assert!(
+            result.content.to_ascii_lowercase().contains("not retry"),
+            "must forbid the identical retry: {}",
+            result.content
+        );
     }
 
     /// The whole point of the excerpt: the model can build the next `old_string` from the
@@ -1158,6 +1176,13 @@ mod tests {
             "do not ask for a re-read while handing back the block: {}",
             result.content
         );
+        // Handing back the block is only useful if the model builds the NEXT old_string
+        // from it — forbid re-sending the fragment that just failed.
+        assert!(
+            result.content.contains("do NOT retry"),
+            "must forbid the identical retry: {}",
+            result.content
+        );
     }
 
     /// A file whose closest line alone busts the excerpt budget (minified bundle, one-line
@@ -1183,6 +1208,11 @@ mod tests {
             result.content
         );
         assert!(result.content.contains("Re-read"), "{}", result.content);
+        assert!(
+            result.content.contains("do NOT reuse"),
+            "the short hint must also forbid the identical retry: {}",
+            result.content
+        );
     }
 
     /// The excerpt is bounded: a long block near the match cannot flood the model's
