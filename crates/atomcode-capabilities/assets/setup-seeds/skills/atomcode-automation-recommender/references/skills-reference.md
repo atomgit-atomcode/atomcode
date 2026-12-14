@@ -25,11 +25,15 @@ Some pre-built skills are available through the setup installer (`atomcode setup
 | **sql-optimization-patterns** | Query optimization |
 | **frontend-testing** | Vitest + RTL tests |
 
-### Built-in Commands (installed via `atomcode setup`)
+### Slash Commands
+
+`/review` and `/changelog` are built into the product. The other entries are
+common conventions you can create yourself under `.atomcode/commands/<name>.md`
+(`atomcode setup` installs the automation-recommender skill, not these commands).
 
 | Command | Best For |
 |---------|----------|
-| **/review** | Code review workflow |
+| **/review** | Code review workflow (built in) |
 | **/refactor** | Code refactoring |
 | **/lint** | Linting workflow |
 | **/clippy** | Rust clippy checks |
@@ -37,8 +41,7 @@ Some pre-built skills are available through the setup installer (`atomcode setup
 | **/cargo-run** | Rust build & run |
 | **/pytest** | Python test runner |
 | **/tsc-check** | TypeScript type checking |
-| **/changelog** | Changelog generation |
-| **/fixissue** | Issue fixing workflow |
+| **/changelog** | Changelog generation (built in) |
 
 ---
 
