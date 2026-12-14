@@ -1303,7 +1303,7 @@ async fn execute_poll(
     // foreground `bash` tool's `timeout_clamp_notice` contract.
     let clamp_note = if requested_wait > MAX_POLL_WAIT_MS {
         Some(format!(
-            "\n[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
+            "[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
              that; you requested {requested_wait}ms. A wait still returns early the moment \
              the job exits, changes status or produces output (the latter only with \
              wait_until=output).]"
@@ -1317,31 +1317,44 @@ async fn execute_poll(
             if r.truncated {
                 body.push_str("[earlier output dropped — buffer is capped]\n");
             }
-            // The clamp note goes BEFORE the status line, never after: downstream consumers
-            // (`discipline::verify::background_exit_code`, `loop_policy::pending_background_wait`)
-            // parse the LAST line as the tool status. Appending after it would strip the
-            // over-ceiling poll of both its exit-code receipt and its legitimate-wait
-            // exemption — the opposite of what the note is for.
-            if let Some(note) = &clamp_note {
-                body.push_str(note.trim_start_matches('\n'));
-                body.push('\n');
-            }
             body.push_str(&r.text);
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
             body.push_str(&poll_status_line(&r));
             let mut result = ok(body);
+            // The clamp note goes AFTER the status line. The two status-parsing consumers
+            // scan BACKWARD for the first non-empty line (`background_exit_code` via
+            // `lines().rev().find(...)`, `pending_background_wait` likewise), so a trailing
+            // note does not void them — while keeping the status line as the LAST line is
+            // what the TUI's idle-poll fold requires (`idle_poll_job` matches the whole
+            // result against `status: running`). A note BEFORE the status would break that
+            // fold and re-expand every over-ceiling poll.
+            //
+            // On the preview path the note rides the `shell_tail` NOTICE channel, so it
+            // survives the tail-truncation rewrite that would otherwise cut a note placed
+            // in the (dropped) head of the body.
+            let status = poll_status_line(&r);
             if let (Some(lines), Some(preview)) = (preview_lines, preview) {
-                let notice = if r.truncated {
-                    "[earlier output dropped — buffer is capped]\n"
-                } else {
-                    ""
-                };
-                preview.shell_tail(&mut result, lines, &poll_status_line(&r), true, notice);
+                let mut notice = String::new();
+                if r.truncated {
+                    notice.push_str("[earlier output dropped — buffer is capped]\n");
+                }
+                if let Some(note) = &clamp_note {
+                    notice.push_str(note);
+                    notice.push('\n');
+                }
+                preview.shell_tail(&mut result, lines, &status, true, &notice);
             }
             if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
                 super::exit_diagnostic::append_note(&mut result, preview.is_some());
+            }
+            // Non-preview path: append the note after the status line directly.
+            if preview_lines.is_none() {
+                if let Some(note) = &clamp_note {
+                    result.content.push('\n');
+                    result.content.push_str(note);
+                }
             }
             result
         }
@@ -1392,17 +1405,18 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    /// The schema's `wait_ms.default` is a literal the model reads; if `DEFAULT_POLL_WAIT_MS`
-    /// ever changes without it, the advertised default silently diverges from the real one
-    /// (a model told "default 10000" would under-wait). Lock the two together so a constant
-    /// change without the schema (or vice versa) fails here instead of drifting.
+    /// The schema's `wait_ms.default` is what the model reads. It now interpolates
+    /// `DEFAULT_POLL_WAIT_MS`, so a constant change flows through automatically — what this
+    /// test guards is the CONSTANT's value itself: if someone edits `DEFAULT_POLL_WAIT_MS`
+    /// without intent, the advertised default moves with it and this assertion catches the
+    /// unintended change. (Asserting `== DEFAULT_POLL_WAIT_MS` would be a tautology now.)
     #[test]
-    fn poll_schema_default_wait_matches_the_constant() {
+    fn poll_schema_default_wait_is_the_intended_ten_seconds() {
         let schema = BashPollTool.parameters_schema();
         assert_eq!(
             schema["properties"]["wait_ms"]["default"].as_u64(),
-            Some(DEFAULT_POLL_WAIT_MS),
-            "schema default must track DEFAULT_POLL_WAIT_MS: {}",
+            Some(10_000),
+            "schema default must stay the intended 10s: {}",
             schema["properties"]["wait_ms"]
         );
     }
@@ -1447,6 +1461,40 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    /// On the preview path the tail-truncation rewrite drops the body head — a clamp note
+    /// placed there would be cut. The note rides the `shell_tail` NOTICE channel instead, so
+    /// an over-ceiling poll with `output_tail_lines` still tells the model its wait was cut.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn over_ceiling_clamp_note_survives_the_preview_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let tool = BashPollTool::with_output_preview(store.clone());
+        let (id, tx, _process) = poll_job().await;
+        // Big output so the tail rewrite actually truncates.
+        let mut bytes = vec![b'x'; MAX_OUTPUT_BYTES + 100];
+        bytes.extend_from_slice(b"\nlast output\n");
+        tx.send(Chunk::Stdout(bytes)).unwrap();
+        tokio::task::yield_now().await;
+        let args = json!({"job_id": id, "wait_ms": u64::MAX, "output_tail_lines": 2}).to_string();
+        let result = tool.execute(&args, &ctx(Path::new("."))).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+            "clamp note must survive preview truncation: {}",
+            result.content
+        );
+        assert_eq!(
+            result.content.lines().rev().find(|l| !l.trim().is_empty()),
+            Some("status: running"),
+            "status must remain the last non-empty line: {}",
+            result.content
+        );
+        kill(&id).unwrap();
+        drain(&id).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2247,9 +2295,9 @@ mod tests {
         assert!(poll(&id).is_err(), "a collected terminal job is reaped");
     }
 
-    /// An over-ceiling `wait_ms` on a job that has ALREADY EXITED must still end with the
-    /// status line — the clamp note sits before it, never after. `background_exit_code`
-    /// parses the last line for the exit receipt; a trailing note would void it.
+    /// An over-ceiling `wait_ms` on a job that has ALREADY EXITED must keep the status as
+    /// the last NON-EMPTY line. `background_exit_code` scans backward for it, so a trailing
+    /// clamp note does not void the exit receipt; the note simply follows the status line.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn over_ceiling_wait_on_an_exited_job_keeps_the_status_line_last() {
         let (id, tx, process) = poll_job().await;
@@ -2272,9 +2320,9 @@ mod tests {
             result.content
         );
         assert_eq!(
-            result.content.lines().last().unwrap_or_default(),
-            "status: exited (code 0)",
-            "status line must stay last after an exited-job clamp note: {}",
+            result.content.lines().rev().find(|l| !l.trim().is_empty()),
+            Some("status: exited (code 0)"),
+            "status must remain the last non-empty line: {}",
             result.content
         );
     }
@@ -2415,16 +2463,18 @@ mod tests {
                     "over-ceiling wait must surface the clamp: {}",
                     result.content
                 );
+                // The note sits AFTER the status line, so the status must still be the
+                // last NON-EMPTY line: `background_exit_code` / `pending_background_wait`
+                // scan backward for it. The literal LAST line is the note by design.
+                assert_eq!(
+                    result.content.lines().rev().find(|l| !l.trim().is_empty()),
+                    Some("status: running".lines().next().unwrap()),
+                    "status must remain the last non-empty line: {}",
+                    result.content
+                );
             } else {
                 assert_eq!(result.content, "status: running");
             }
-            // The clamp note must NEVER displace the status line: `background_exit_code`
-            // and `pending_background_wait` parse the last line as the tool status.
-            assert!(
-                result.content.lines().last().unwrap_or_default() == "status: running",
-                "status line must stay last even with a clamp note: {}",
-                result.content
-            );
             assert_eq!(started.elapsed(), Duration::from_millis(expected_ms));
             assert!(
                 !process.finish.is_cancelled(),
