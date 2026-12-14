@@ -401,6 +401,8 @@ async fn execute(
                         &tool.parameters_schema(),
                     );
                     let run = tool.execute(&arguments, &tool_ctx);
+                    // `arguments` is a Cow: borrowed (no copy) when nothing was
+                    // coerced, owned only when a field was actually converted.
                     let output_call = (!model_call && !wraps_result && wrapper.is_none())
                         .then(|| (call.id.clone(), ctx.clone()));
                     let mut result = LIVE_OUTPUT_CALL.scope(output_call, run).await;

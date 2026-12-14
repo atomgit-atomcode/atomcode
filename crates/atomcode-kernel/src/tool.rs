@@ -367,14 +367,21 @@ pub trait Tool: Send + Sync + std::any::Any {
 /// touched, and an unparsable value keeps failing the tool's own validation —
 /// the coercion can only narrow the error surface, never widen what a tool
 /// accepts.
-pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> String {
+pub fn coerce_tool_arguments<'a>(arguments: &'a str, schema: &serde_json::Value) -> std::borrow::Cow<'a, str> {
+    // Defense-in-depth bound, matching `repair_tool_args`: a multi-hundred-KB
+    // argument is either already-valid (the tool parses it directly) or
+    // hopeless — don't run a full DOM parse over a giant blob. Caps the work
+    // and allocation on pathological input.
+    const MAX_COERCE_BYTES: usize = 512 * 1024;
+    if arguments.len() > MAX_COERCE_BYTES {
+        return std::borrow::Cow::Borrowed(arguments);
+    }
     // Cheap pre-check before the full parse: a schema with no coercible
     // property (no `integer`/`number`/`boolean` declaration) can never change
-    // the arguments, so the hot path skips parsing and copying the whole
-    // argument string. The schema is the tool's own declaration, so this is
-    // exact, not a heuristic.
+    // the arguments, so the hot path skips parsing entirely. The schema is the
+    // tool's own declaration, so this is exact, not a heuristic.
     let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
-        return arguments.to_string();
+        return std::borrow::Cow::Borrowed(arguments);
     };
     if !properties.values().any(|declared| {
         declared
@@ -382,13 +389,13 @@ pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> Str
             .and_then(|t| t.as_str())
             .is_some_and(|t| matches!(t, "integer" | "number" | "boolean"))
     }) {
-        return arguments.to_string();
+        return std::borrow::Cow::Borrowed(arguments);
     }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return arguments.to_string();
+        return std::borrow::Cow::Borrowed(arguments);
     };
     let Some(object) = value.as_object_mut() else {
-        return arguments.to_string();
+        return std::borrow::Cow::Borrowed(arguments);
     };
     let mut changed = false;
     for (key, declared) in properties {
@@ -439,9 +446,9 @@ pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> Str
         }
     }
     if changed {
-        value.to_string()
+        std::borrow::Cow::Owned(value.to_string())
     } else {
-        arguments.to_string()
+        std::borrow::Cow::Borrowed(arguments)
     }
 }
 
@@ -857,26 +864,50 @@ mod tests {
             serde_json::json!({"properties": {"id": {"type": "string"}, "n": {"type": "integer"}}});
         // A string field that looks like a number stays a string.
         assert_eq!(
-            coerce_tool_arguments(r#"{"id":"123","n":"7"}"#, &schema),
+            &*coerce_tool_arguments(r#"{"id":"123","n":"7"}"#, &schema),
             r#"{"id":"123","n":7}"#
         );
         // Not a number after all: the tool's own validation still rejects it.
         assert_eq!(
-            coerce_tool_arguments(r#"{"n":"abc"}"#, &schema),
+            &*coerce_tool_arguments(r#"{"n":"abc"}"#, &schema),
             r#"{"n":"abc"}"#
         );
+        // The unchanged path BORROWS (no copy): the returned Cow points at the
+        // input slice, so a no-coercion call allocates nothing.
+        let input = r#"{"n":"abc"}"#;
+        assert!(matches!(
+            coerce_tool_arguments(input, &schema),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn oversized_arguments_skip_coercion_and_borrow() {
+        // A multi-hundred-KB argument is not run through the DOM parse (the
+        // defense-in-depth bound matching `repair_tool_args`); it is returned
+        // borrowed, verbatim.
+        let big = format!("{{\"n\":\"{}\"}}", "x".repeat(600 * 1024));
+        let schema = serde_json::json!({"properties": {"n": {"type": "integer"}}});
+        let out = coerce_tool_arguments(&big, &schema);
+        assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*out, big.as_str());
     }
 
     #[test]
     fn malformed_arguments_and_missing_schemas_are_returned_verbatim() {
         assert_eq!(
-            coerce_tool_arguments("{not json", &serde_json::json!({})),
+            &*coerce_tool_arguments("{not json", &serde_json::json!({})),
             "{not json"
         );
         let no_properties = serde_json::json!({"type": "object"});
         assert_eq!(
-            coerce_tool_arguments(r#"{"limit":"100"}"#, &no_properties),
+            &*coerce_tool_arguments(r#"{"limit":"100"}"#, &no_properties),
             r#"{"limit":"100"}"#
         );
+        // Malformed JSON also borrows (the parse failed, nothing changed).
+        assert!(matches!(
+            coerce_tool_arguments("{not json", &serde_json::json!({})),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }
