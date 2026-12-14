@@ -4,6 +4,8 @@ use agent_client_protocol::schema::v1::{
     ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use atomcode_kernel::event::AgentEvent;
+use atomcode_kernel::message::CompactTrigger;
+use serde_json::{json, Map, Value};
 
 const POLICY_INTERVENTION_NOTICE: &str =
     "Credential protection blocked an unsafe shell operation. Complete the authenticated step in a separate terminal and then ask AtomCode to continue, skip the blocked step, or end the task. Do not paste credentials into chat.";
@@ -81,12 +83,74 @@ pub fn event_to_update(ev: &AgentEvent, message_id: Option<&str>) -> Option<Sess
     event_to_update_at(ev, message_id, None)
 }
 
+/// ACP has no dedicated compaction update. Attach its facts to a thought chunk
+/// so clients can react to the lifecycle without parsing the display text.
+pub(super) fn compaction_notice(ev: &AgentEvent) -> Option<(String, Map<String, Value>)> {
+    let (trigger, text, mut facts) = match ev {
+        AgentEvent::CompactionStarted { trigger } => (
+            trigger,
+            if matches!(trigger, CompactTrigger::Manual { .. }) {
+                "Compacting conversation context (requested).".into()
+            } else {
+                "Compacting conversation context.".into()
+            },
+            json!({"phase": "started"}),
+        ),
+        AgentEvent::Compacted {
+            trigger,
+            removed,
+            bytes_before,
+            bytes_after,
+            committed,
+            ..
+        } => (
+            trigger,
+            if *committed {
+                format!(
+                    "Conversation context compacted: {removed} messages removed, {bytes_before} → {bytes_after} bytes."
+                )
+            } else {
+                "Compaction ended without changing the conversation.".into()
+            },
+            json!({
+                "phase": "finished",
+                "committed": committed,
+                "removed": removed,
+                "bytesBefore": bytes_before,
+                "bytesAfter": bytes_after,
+            }),
+        ),
+        AgentEvent::CompactionFailed { trigger, .. } => (
+            trigger,
+            "Conversation compaction failed.".into(),
+            json!({"phase": "failed", "committed": false}),
+        ),
+        _ => return None,
+    };
+    facts["trigger"] = json!(match trigger {
+        CompactTrigger::Auto { .. } => "auto",
+        CompactTrigger::Manual { .. } => "manual",
+        CompactTrigger::Overflow { .. } => "overflow",
+    });
+    Some((
+        text,
+        Map::from_iter([("atomcode.compaction".into(), facts)]),
+    ))
+}
+
 pub(super) fn event_to_update_at(
     ev: &AgentEvent,
     message_id: Option<&str>,
     cwd: Option<&std::path::Path>,
 ) -> Option<SessionUpdate> {
     let msg = message_id.map(MessageId::new);
+    if let Some((text, meta)) = compaction_notice(ev) {
+        return Some(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(text)))
+                .message_id(msg)
+                .meta(meta),
+        ));
+    }
     match ev {
         AgentEvent::TextDelta(s) => Some(SessionUpdate::AgentMessageChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(s.clone())))

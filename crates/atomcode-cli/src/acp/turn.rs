@@ -612,6 +612,16 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                     wire.notify_tool_progress(call_id, progress, shell, first, (visible_delta, line_start), &msg_id)?;
                     None
                 }
+                Some(event @ (AgentEvent::CompactionStarted { .. }
+                    | AgentEvent::Compacted { .. }
+                    | AgentEvent::CompactionFailed { .. })) => {
+                    // A compaction notice owns its own chunk id. The active
+                    // model round keeps its id across this status update.
+                    if let Some(update) = wire.translate(&event, &next_message_id(msg_ids)) {
+                        wire.notify(update)?;
+                    }
+                    None
+                }
                 Some(event) => {
                     if let Some(notice) = runtime_notice(&event) {
                         let status_id = next_message_id(msg_ids);
@@ -772,27 +782,6 @@ fn runtime_notice(event: &AgentEvent) -> Option<String> {
             Some(seconds) => format!("Rate limited. Retrying in {seconds}s."),
             None => "Rate limited. Waiting to retry.".into(),
         }),
-        AgentEvent::CompactionStarted {
-            trigger: atomcode_kernel::message::CompactTrigger::Manual { .. },
-        } => Some("Compacting conversation context (requested).".into()),
-        AgentEvent::CompactionStarted { .. } => Some("Compacting conversation context.".into()),
-        // A compacted conversation makes `usage_update.used` drop with no other
-        // trace, so the notice carries the facts that explain the drop: how much
-        // left the window and how many messages were folded. Without them a
-        // client cannot tell "compaction ran" from "the session was reset".
-        AgentEvent::Compacted {
-            committed: true,
-            removed,
-            bytes_before,
-            bytes_after,
-            ..
-        } => Some(format!(
-            "Conversation context compacted: {removed} messages removed, {bytes_before} → {bytes_after} bytes."
-        )),
-        AgentEvent::Compacted {
-            committed: false, ..
-        } => Some("Compaction ended without changing the conversation.".into()),
-        AgentEvent::CompactionFailed { .. } => Some("Conversation compaction failed.".into()),
         _ => None,
     }
 }
@@ -949,11 +938,15 @@ mod tests {
 
     #[test]
     fn a_compaction_notice_explains_the_context_drop_it_caused() {
-        // `usage_update.used` falls right after a compaction; the notice is the
-        // only thing that can tell the client WHY, so it must carry the numbers.
+        use atomcode_kernel::message::CompactTrigger;
+        use serde_json::json;
+
+        let started = super::AgentEvent::CompactionStarted {
+            trigger: CompactTrigger::Manual { focus: None },
+        };
         let committed = super::AgentEvent::Compacted {
             diagnostic: None,
-            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            trigger: CompactTrigger::Auto { utilization: 0.8 },
             epoch: 2,
             removed: 7,
             bytes_before: 4096,
@@ -961,14 +954,10 @@ mod tests {
             committed: true,
             snapshot: None,
         };
-        assert_eq!(
-            super::runtime_notice(&committed).as_deref(),
-            Some("Conversation context compacted: 7 messages removed, 4096 → 1024 bytes.")
-        );
         // A refused compaction never claims a shrink it did not make.
         let refused = super::AgentEvent::Compacted {
             diagnostic: None,
-            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+            trigger: CompactTrigger::Overflow { attempt: 0 },
             epoch: 1,
             removed: 0,
             bytes_before: 4096,
@@ -976,10 +965,54 @@ mod tests {
             committed: false,
             snapshot: None,
         };
-        assert_eq!(
-            super::runtime_notice(&refused).as_deref(),
-            Some("Compaction ended without changing the conversation.")
-        );
+        let failed = super::AgentEvent::CompactionFailed {
+            trigger: CompactTrigger::Manual { focus: None },
+            error: atomcode_kernel::checkpoint::CompactionCheckpointError::new("disk full"),
+        };
+        for (event, text, facts) in [
+            (
+                started,
+                "Compacting conversation context (requested).",
+                json!({"phase": "started", "trigger": "manual"}),
+            ),
+            (
+                committed,
+                "Conversation context compacted: 7 messages removed, 4096 → 1024 bytes.",
+                json!({"phase": "finished", "trigger": "auto", "committed": true, "removed": 7, "bytesBefore": 4096, "bytesAfter": 1024}),
+            ),
+            (
+                refused,
+                "Compaction ended without changing the conversation.",
+                json!({"phase": "finished", "trigger": "overflow", "committed": false, "removed": 0, "bytesBefore": 4096, "bytesAfter": 4096}),
+            ),
+            (
+                failed,
+                "Conversation compaction failed.",
+                json!({"phase": "failed", "trigger": "manual", "committed": false}),
+            ),
+        ] {
+            let expected = json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": "compact-message",
+                "content": {"type": "text", "text": text},
+                "_meta": {"atomcode.compaction": facts},
+            });
+            assert_eq!(
+                serde_json::to_value(
+                    crate::acp::translate::event_to_update(&event, Some("compact-message"))
+                        .unwrap()
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    crate::acp::v2::event_to_update(&event, "compact-message").unwrap()
+                )
+                .unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

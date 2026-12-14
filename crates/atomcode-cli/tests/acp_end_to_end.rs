@@ -33,7 +33,7 @@ use atomcode::acp::{serve_over, AcpServeOptions};
 use atomcode_coding::{CodingAgentConfig, CodingProviderFactory, ProviderBuildError};
 use atomcode_kernel::provider::LlmProvider;
 use atomcode_kernel::stream::{ProviderError, StreamEvent};
-use atomcode_kernel::testkit::MockProvider;
+use atomcode_kernel::testkit::{MockProvider, RecordingProvider};
 
 struct StubProviderFactory(Arc<dyn LlmProvider>);
 
@@ -182,8 +182,12 @@ cp "$2" "${2%/*}/auth.toml"
 }
 
 fn read_then_reply(cwd: &std::path::Path, reply: &str) -> MockProvider {
+    MockProvider::new(read_then_reply_events(cwd, reply)).with_ctx_window(200_000)
+}
+
+fn read_then_reply_events(cwd: &std::path::Path, reply: &str) -> Vec<Vec<StreamEvent>> {
     std::fs::write(cwd.join("notes.txt"), "first line\nsecond line\n").unwrap();
-    MockProvider::new(vec![
+    vec![
         vec![
             StreamEvent::ToolCall(atomcode_kernel::tool::ToolCall {
                 id: "read-notes".into(),
@@ -196,8 +200,7 @@ fn read_then_reply(cwd: &std::path::Path, reply: &str) -> MockProvider {
             StreamEvent::TextDelta(reply.into()),
             StreamEvent::Done { truncated: false },
         ],
-    ])
-    .with_ctx_window(200_000)
+    ]
 }
 
 fn assert_read_location(update: &serde_json::Value, cwd: &std::path::Path) {
@@ -791,15 +794,21 @@ async fn error_turn_does_not_poison_next_prompt_on_same_session() {
 #[tokio::test]
 #[serial_test::serial]
 async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
+    const PNG: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     let home = tempfile::tempdir().expect("home tempdir");
     std::env::set_var("ATOMCODE_HOME", home.path());
     let cwd = tempfile::tempdir().expect("cwd tempdir");
 
-    let stub = read_then_reply(cwd.path(), "hello-v2");
+    let stub = RecordingProvider::new(read_then_reply_events(cwd.path(), "hello-v2"))
+        .with_ctx_window(200_000);
+    let calls = stub.calls();
+    let mut config = dummy_engine().to_coding_config(cwd.path().to_owned());
+    config.supports_vision = true;
 
     let (agent_channel, client_channel) = Channel::duplex();
     let opts = AcpServeOptions {
-        engine: Some(dummy_engine()),
+        engine: Some(EngineConfig::from_coding_config(config)),
         provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(stub)))),
         auto_approve: false,
         ..Default::default()
@@ -816,8 +825,9 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
 
     use agent_client_protocol::schema::v2::{
         CloseSessionRequest as V2CloseSessionRequest, ContentBlock as V2ContentBlock,
-        InitializeRequest as V2InitializeRequest, NewSessionRequest as V2NewSessionRequest,
-        OtherReplayFrom, PromptRequest as V2PromptRequest, ReplayFrom, ReplayFromStart,
+        ImageContent as V2ImageContent, InitializeRequest as V2InitializeRequest, MediaType,
+        NewSessionRequest as V2NewSessionRequest, OtherReplayFrom,
+        PromptRequest as V2PromptRequest, ReplayFrom, ReplayFromStart,
         ResumeSessionRequest as V2ResumeSessionRequest, TextContent as V2TextContent,
         UpdateSessionNotification,
     };
@@ -859,11 +869,18 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
                     .await?;
                 let sid = new.session_id.clone();
 
-                // prompt: the ACK is immediate (`{}`); completion is async via updates.
+                // A slash command with an image is routed as a model prompt.
+                // The ACK is immediate and completion arrives via updates.
                 let prompt = cx
                     .send_request(V2PromptRequest::new(
                         sid.clone(),
-                        vec![V2ContentBlock::Text(V2TextContent::new("hi"))],
+                        vec![
+                            V2ContentBlock::Text(V2TextContent::new("/compact")),
+                            V2ContentBlock::Image(V2ImageContent::new(
+                                PNG,
+                                MediaType::new("image/png"),
+                            )),
+                        ],
                     ))
                     .block_task()
                     .await?;
@@ -941,6 +958,16 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
         .expect("v2 client run timed out")
         .expect("v2 client run failed");
 
+    {
+        let calls = calls.lock().unwrap();
+        let (messages, _, _) = calls.first().expect("the prompt reached the model");
+        let user = messages
+            .iter()
+            .find(|m| m.role == atomcode_kernel::message::Role::User && m.text == "/compact")
+            .expect("the slash text reached the model");
+        assert_eq!(user.images.len(), 1);
+        assert_eq!(user.images[0].data, PNG);
+    }
     let got = updates.lock().unwrap().clone();
     let reads: Vec<_> = got
         .iter()
@@ -980,7 +1007,7 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
     let replay_user = got.iter().find(|u| u["sessionUpdate"] == "user_message");
     assert_eq!(
         replay_user.and_then(|u| u["content"][0]["text"].as_str()),
-        Some("hi"),
+        Some("/compact"),
         "replay must include the persisted user message: {got:?}"
     );
     let replay_agent = got.iter().find(|u| u["sessionUpdate"] == "agent_message");
@@ -990,6 +1017,127 @@ async fn v2_client_negotiates_and_runs_prompt_lifecycle() {
         "replay must include the persisted agent reply: {got:?}"
     );
 
+    agent_task.abort();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn v2_reports_automatic_compaction_before_updated_usage() {
+    use agent_client_protocol::schema::v2 as acp;
+    use atomcode_kernel::{stream::TokenUsage, tool::ToolCall};
+    use tokio::sync::Notify;
+
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("ATOMCODE_HOME", home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let cwd_path = cwd.path().to_path_buf();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(cwd_path.join("hay.txt"), lines).unwrap();
+    let usage = |prompt| {
+        StreamEvent::Usage(TokenUsage {
+            prompt,
+            ..Default::default()
+        })
+    };
+    let answer = |text: &str, prompt| {
+        vec![
+            StreamEvent::TextDelta(text.into()),
+            usage(prompt),
+            StreamEvent::Done { truncated: false },
+        ]
+    };
+    let provider = MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(ToolCall {
+                id: "grep-haystack".into(),
+                name: "grep".into(),
+                arguments: r#"{"pattern":"needle","path":"hay.txt","max_results":200}"#.into(),
+            }),
+            StreamEvent::Done { truncated: false },
+        ],
+        answer("Found the matching lines.", 3000),
+        answer("Noted.", 150_000),
+        answer("Continuing.", 3000),
+    ])
+    .with_ctx_window(200_000);
+    let mut config = dummy_engine().to_coding_config(cwd_path.clone());
+    config.compact_stub_recent_budget = Some(128);
+    let (agent, client) = Channel::duplex();
+    let agent_task = tokio::spawn(serve_over(
+        AcpServeOptions {
+            engine: Some(EngineConfig::from_coding_config(config)),
+            provider_factory: Some(Arc::new(StubProviderFactory(Arc::new(provider)))),
+            ..Default::default()
+        },
+        agent,
+    ));
+    let idle = Arc::new(Notify::new());
+    let saw_idle = idle.clone();
+    let updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = updates.clone();
+    let client_run = Client
+        .v2()
+        .on_receive_notification(
+            move |notification: acp::UpdateSessionNotification, _| {
+                let update = serde_json::to_value(notification.update).unwrap();
+                let is_idle =
+                    update["sessionUpdate"] == "state_update" && update["state"] == "idle";
+                received.lock().unwrap().push(update);
+                if is_idle {
+                    saw_idle.notify_one();
+                }
+                async { Ok(()) }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client, move |cx: ConnectionTo<_>| async move {
+            cx.send_request(acp::InitializeRequest::new(
+                ProtocolVersion::V2,
+                acp::Implementation::new("compaction-fixture", "1"),
+            ))
+            .block_task()
+            .await?;
+            let session = cx
+                .send_request(acp::NewSessionRequest::new(cwd_path))
+                .block_task()
+                .await?
+                .session_id;
+            for text in ["search for needle", "remember that", "carry on"] {
+                cx.send_request(acp::PromptRequest::new(
+                    session.clone(),
+                    vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+                ))
+                .block_task()
+                .await?;
+                idle.notified().await;
+            }
+            cx.send_request(acp::CloseSessionRequest::new(session))
+                .block_task()
+                .await?;
+            Ok(())
+        });
+    tokio::time::timeout(Duration::from_secs(20), client_run)
+        .await
+        .expect("ACP compaction exchange timed out")
+        .expect("ACP compaction exchange failed");
+
+    let updates = updates.lock().unwrap();
+    let (index, facts) = updates
+        .iter()
+        .enumerate()
+        .map(|(index, update)| (index, &update["_meta"]["atomcode.compaction"]))
+        .find(|(_, facts)| facts["trigger"] == "auto" && facts["committed"] == true)
+        .unwrap_or_else(|| panic!("missing committed automatic compaction: {updates:?}"));
+    assert_eq!(facts["phase"], "finished");
+    assert!(facts["bytesAfter"].as_u64().unwrap() < facts["bytesBefore"].as_u64().unwrap());
+    assert!(updates[..index]
+        .iter()
+        .any(|update| update["sessionUpdate"] == "usage_update" && update["used"] == 150_000));
+    assert!(updates[index + 1..]
+        .iter()
+        .any(|update| update["sessionUpdate"] == "usage_update" && update["used"] == 3000));
     agent_task.abort();
 }
 

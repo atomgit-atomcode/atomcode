@@ -281,6 +281,11 @@ fn event_to_update_at(
     message_id: &str,
     cwd: Option<&std::path::Path>,
 ) -> Option<SessionUpdate> {
+    if let Some((text, meta)) = super::translate::compaction_notice(ev) {
+        return Some(SessionUpdate::AgentThoughtChunk(
+            ContentChunk::new(ContentBlock::Text(TextContent::new(text)), message_id).meta(meta),
+        ));
+    }
     match ev {
         AgentEvent::TextDelta(s) => Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
             ContentBlock::Text(TextContent::new(s.clone())),
@@ -502,27 +507,24 @@ fn replay_entries_to_v2_updates(
 pub async fn run_prompt_turn_v2(
     cx: ConnectionTo<Client>,
     sessions: Sessions,
-    sid: SessionId,
-    text: String,
-    images: Vec<ImageContent>,
+    req: PromptRequest,
     msg_ids: Arc<AtomicU64>,
     cancellation: RequestCancellation,
 ) -> Result<(), agent_client_protocol::Error> {
+    let (text, images, has_attachments) = prompt_text_v2(&req);
     let mut wire = V2Wire {
         cx: cx.clone(),
         sessions: sessions.clone(),
-        sid: sid.clone(),
+        sid: req.session_id.clone(),
         cwd: None,
     };
     crate::acp::turn::run_turn(
         &mut wire,
         &sessions,
-        sid.0.as_ref(),
+        req.session_id.0.as_ref(),
         text,
         images,
-        // v2 has no attachment concept on the wire, so nothing can be silently
-        // dropped by a local slash handler: `has_attachments` is always false.
-        false,
+        has_attachments,
         &msg_ids,
         cancellation,
     )
@@ -1012,8 +1014,6 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     // v2: ack immediately, run the lifecycle off the dispatch
                     // loop so cancel/permission responses keep flowing. Clone the
                     // hand-offs so the async closure stays re-callable.
-                    let (text, images) = prompt_text_v2(&req);
-                    let sid = req.session_id.clone();
                     let turn_sessions = Arc::clone(&sessions);
                     let turn_msg_ids = Arc::clone(&prompt_msg_ids);
                     // The SDK flips this request's cancellation marker even
@@ -1024,16 +1024,8 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     cx.spawn({
                         let cx = cx.clone();
                         async move {
-                            run_prompt_turn_v2(
-                                cx,
-                                turn_sessions,
-                                sid,
-                                text,
-                                images,
-                                turn_msg_ids,
-                                cancellation,
-                            )
-                            .await
+                            run_prompt_turn_v2(cx, turn_sessions, req, turn_msg_ids, cancellation)
+                                .await
                         }
                     })?;
                     responder.respond(PromptResponse::new())
@@ -1300,16 +1292,18 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
         )
 }
 
-/// Extract the user text + image blocks from a v2 prompt request.
+/// Extract the text and images, and preserve whether a v2 prompt carried attachments.
 ///
 /// Mirrors the v1 [`crate::acp::dispatch::prompt_text`]: `ResourceLink`
 /// (baseline) is rendered as an inline `[resource: …]` marker so the reference
 /// survives into the kernel prompt instead of being silently dropped, and an
 /// embedded `Resource` is inlined the same way v1 inlines it.
-fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
+fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>, bool) {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut has_attachments = false;
     for block in &req.prompt {
+        has_attachments |= !matches!(block, ContentBlock::Text(_));
         match block {
             ContentBlock::Text(t) => text.push_str(&t.text),
             ContentBlock::Image(image) => {
@@ -1350,7 +1344,7 @@ fn prompt_text_v2(req: &PromptRequest) -> (String, Vec<ImageContent>) {
             _ => {}
         }
     }
-    (text, images)
+    (text, images, has_attachments)
 }
 
 /// Convert client-injected v2 `mcpServers` into coding MCP configs.
@@ -2014,7 +2008,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        let (text, images) = prompt_text_v2(&req);
+        let (text, images, has_attachments) = prompt_text_v2(&req);
         assert_eq!(
             text,
             format!(
@@ -2023,6 +2017,7 @@ mod tests {
             )
         );
         assert!(images.is_empty());
+        assert!(has_attachments);
     }
 
     #[test]
