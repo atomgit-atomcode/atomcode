@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use atomcode_harness::events::ToolExec;
 use atomcode_harness::exec::execute_nested;
-use atomcode_harness::seams::{ToolBox, ToolsSvc};
+use atomcode_harness::seams::{ToolBox, ToolDispatch, ToolDispatchSvc, ToolPreparation, ToolsSvc};
 use atomcode_kernel::tool::{Tool, ToolCall, ToolContext, ToolResult};
 use atomcode_plexus::App;
+use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 /// A tool that records the exact argument string it was handed, so the test can
@@ -145,5 +146,101 @@ async fn the_dispatch_point_passes_unparsable_and_malformed_values_through() {
     assert_eq!(
         received, malformed,
         "malformed JSON reaches the tool byte-for-byte: {received:?}"
+    );
+}
+
+/// A dispatch policy that records the arguments it sees at BOTH observation
+/// points: `prepare` (the approval/preparation stage, which runs before the
+/// execution body) and `dispatch` (around the body). The two must differ — the
+/// preparation stage judges the model's ORIGINAL quoted arguments, the body
+/// runs on the coerced ones. If someone moves the coercion earlier (next to
+/// `repair_tool_args`, or over `exec.call.arguments` in place), `prepare` would
+/// start seeing the coerced form and this test fails.
+struct ArgsRecorder {
+    prepared_args: Mutex<Option<String>>,
+    dispatched_args: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl ToolDispatch for ArgsRecorder {
+    async fn prepare(
+        &self,
+        call: &ToolCall,
+        _: &Arc<dyn Tool>,
+    ) -> Result<Option<ToolPreparation>, String> {
+        *self.prepared_args.lock().unwrap() = Some(call.arguments.clone());
+        Ok(Some(ToolPreparation {
+            generation: 1,
+            token: "test".into(),
+            ask_reason: None,
+        }))
+    }
+    async fn dispatch(
+        &self,
+        call: &ToolCall,
+        _: &ToolContext,
+        _: &Arc<dyn Tool>,
+        _: &ToolPreparation,
+        _: bool,
+        body: BoxFuture<'_, ToolResult>,
+    ) -> ToolResult {
+        *self.dispatched_args.lock().unwrap() = Some(call.arguments.clone());
+        body.await
+    }
+}
+
+#[tokio::test]
+async fn the_coercion_runs_after_approval_and_preparation_see_the_original_arguments() {
+    // The PR's core safety argument lives in a comment: coercion must stay
+    // LATE — approval, the receipt key, and risk all judge the model's
+    // original text. Pin it end to end: the preparation stage sees the raw
+    // quoted scalars, the tool receives the coerced ones.
+    let app = App::new(Default::default(), Default::default());
+    let ctx = app.context();
+    let seen: SeenBox = Arc::new(Mutex::new(None));
+    let tool: Arc<dyn Tool> = Arc::new(EchoingTool {
+        seen: seen.clone(),
+    });
+    let tools = Arc::new(ToolBox::new());
+    tools.register(tool.clone()).unwrap();
+    let _catalog = ctx.provide::<ToolsSvc>(tools).unwrap();
+    let recorder = Arc::new(ArgsRecorder {
+        prepared_args: Mutex::new(None),
+        dispatched_args: Mutex::new(None),
+    });
+    let _dispatch = ctx.provide::<ToolDispatchSvc>(recorder.clone()).unwrap();
+    let original = r#"{"limit":"100","note":"keep"}"#;
+    let exec = ToolExec {
+        call: ToolCall {
+            id: "c3".into(),
+            name: "echo".into(),
+            arguments: original.into(),
+        },
+        turn: 1,
+        round: 0,
+        working_dir: Default::default(),
+        authorization: Default::default(),
+    };
+    let result =
+        execute_nested(&ctx, CancellationToken::new(), Default::default(), exec, tool.clone(), None)
+            .await;
+    assert!(!result.is_error, "the coerced call must succeed: {}", result.content);
+
+    let prepared = recorder
+        .prepared_args
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("prepare ran");
+    assert_eq!(
+        prepared, original,
+        "the preparation stage must judge the model's ORIGINAL arguments: {prepared:?}"
+    );
+    let received = seen.lock().unwrap().clone().expect("the tool ran");
+    let parsed: serde_json::Value = serde_json::from_str(&received).unwrap();
+    assert_eq!(
+        parsed["limit"],
+        serde_json::json!(100),
+        "the tool must receive the COERCED arguments: {received:?}"
     );
 }

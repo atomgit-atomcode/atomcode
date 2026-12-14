@@ -367,6 +367,35 @@ pub trait Tool: Send + Sync + std::any::Any {
 /// touched, and an unparsable value keeps failing the tool's own validation —
 /// the coercion can only narrow the error surface, never widen what a tool
 /// accepts.
+/// The coercion target a schema `type` declaration resolves to, if any. JSON
+/// Schema allows `type` to be a string OR an array of strings; the array form
+/// (`["integer","null"]` — an optional numeric field) is common, so a single
+/// string match would skip every optional field. Returns the FIRST coercible
+/// member (`integer`/`number`/`boolean`) in declaration order; `null` and any
+/// other member are ignored (a string value is never coerced to `null`).
+fn coerce_target(declared: &serde_json::Value) -> Option<&'static str> {
+    let coercible = |t: &str| matches!(t, "integer" | "number" | "boolean");
+    match declared.get("type")? {
+        serde_json::Value::String(t) if coercible(t) => Some(match t.as_str() {
+            "integer" => "integer",
+            "number" => "number",
+            "boolean" => "boolean",
+            _ => return None,
+        }),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| {
+            item.as_str()
+                .filter(|t| coercible(t))
+                .map(|t| match t {
+                    "integer" => "integer",
+                    "number" => "number",
+                    "boolean" => "boolean",
+                    _ => unreachable!("filtered by coercible"),
+                })
+        }),
+        _ => None,
+    }
+}
+
 pub fn coerce_tool_arguments<'a>(arguments: &'a str, schema: &serde_json::Value) -> std::borrow::Cow<'a, str> {
     // Defense-in-depth bound, matching `repair_tool_args`: a multi-hundred-KB
     // argument is either already-valid (the tool parses it directly) or
@@ -383,12 +412,7 @@ pub fn coerce_tool_arguments<'a>(arguments: &'a str, schema: &serde_json::Value)
     let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
         return std::borrow::Cow::Borrowed(arguments);
     };
-    if !properties.values().any(|declared| {
-        declared
-            .get("type")
-            .and_then(|t| t.as_str())
-            .is_some_and(|t| matches!(t, "integer" | "number" | "boolean"))
-    }) {
+    if !properties.values().any(|declared| coerce_target(declared).is_some()) {
         return std::borrow::Cow::Borrowed(arguments);
     }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
@@ -399,7 +423,10 @@ pub fn coerce_tool_arguments<'a>(arguments: &'a str, schema: &serde_json::Value)
     };
     let mut changed = false;
     for (key, declared) in properties {
-        let Some(declared_type) = declared.get("type").and_then(|t| t.as_str()) else {
+        // `coerce_target` resolves both the string and the array form of the
+        // `type` declaration — an optional numeric field (`["integer","null"]`)
+        // is a common schema shape and must not be skipped.
+        let Some(declared_type) = coerce_target(declared) else {
             continue;
         };
         let Some(slot) = object.get_mut(key.as_str()) else {
@@ -909,5 +936,29 @@ mod tests {
             coerce_tool_arguments("{not json", &serde_json::json!({})),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn array_form_type_declarations_are_coerced_too() {
+        // JSON Schema allows `type` to be an array; the optional-numeric shape
+        // (`["integer","null"]`) is common and must not be skipped — a quoted
+        // scalar in such a field is coerced exactly like the string form. The
+        // first coercible member wins; a non-coercible array (all `string`/`null`)
+        // is left untouched.
+        let schema = serde_json::json!({
+            "properties": {
+                "optional_count": {"type": ["integer", "null"]},
+                "optional_flag": {"type": ["boolean", "null"]},
+                "plain": {"type": ["string", "null"]}
+            }
+        });
+        let coerced = serde_json::from_str::<serde_json::Value>(&coerce_tool_arguments(
+            r#"{"optional_count":"7","optional_flag":"false","plain":"8"}"#,
+            &schema,
+        ))
+        .unwrap();
+        assert_eq!(coerced["optional_count"], serde_json::json!(7));
+        assert_eq!(coerced["optional_flag"], serde_json::json!(false));
+        assert_eq!(coerced["plain"], serde_json::json!("8"), "a string-only array stays a string");
     }
 }
