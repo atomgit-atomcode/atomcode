@@ -1293,16 +1293,24 @@ async fn execute_poll(
         Ok(lines) => lines,
         Err(error) => return err(format!("bash_poll: {error}")),
     };
-    if let Err(e) = wait_for_poll(
-        &a.job_id,
-        a.wait_ms.unwrap_or(DEFAULT_POLL_WAIT_MS),
-        a.wait_until,
-        ctx,
-    )
-    .await
-    {
+    let requested_wait = a.wait_ms.unwrap_or(DEFAULT_POLL_WAIT_MS);
+    if let Err(e) = wait_for_poll(&a.job_id, requested_wait, a.wait_until, ctx).await {
         return err(e);
     }
+    // A silently-clamped `wait_ms` leaves the model unable to tell "not done yet" from
+    // "cut to the ceiling" — it then re-sends the same long wait, the exact poll-loop waste
+    // this ceiling exists to prevent. Surface the clamp on EVERY outcome, mirroring the
+    // foreground `bash` tool's `timeout_clamp_notice` contract.
+    let clamp_note = if requested_wait > MAX_POLL_WAIT_MS {
+        Some(format!(
+            "\n[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
+             that; you requested {requested_wait}ms. A wait still returns early the moment \
+             the job exits, changes status or produces output (the latter only with \
+             wait_until=output).]"
+        ))
+    } else {
+        None
+    };
     match poll(&a.job_id) {
         Ok(r) => {
             let mut body = String::new();
@@ -1325,6 +1333,9 @@ async fn execute_poll(
             }
             if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
                 super::exit_diagnostic::append_note(&mut result, preview.is_some());
+            }
+            if let Some(note) = clamp_note {
+                result.content.push_str(&note);
             }
             result
         }
@@ -1374,6 +1385,21 @@ impl Tool for BashKillTool {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// The schema's `wait_ms.default` is a literal the model reads; if `DEFAULT_POLL_WAIT_MS`
+    /// ever changes without it, the advertised default silently diverges from the real one
+    /// (a model told "default 10000" would under-wait). Lock the two together so a constant
+    /// change without the schema (or vice versa) fails here instead of drifting.
+    #[test]
+    fn poll_schema_default_wait_matches_the_constant() {
+        let schema = BashPollTool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["wait_ms"]["default"].as_u64(),
+            Some(DEFAULT_POLL_WAIT_MS),
+            "schema default must track DEFAULT_POLL_WAIT_MS: {}",
+            schema["properties"]["wait_ms"]
+        );
+    }
 
     /// `bash_start` must reach the SAME "Always allow" verdict as foreground `bash` — its
     /// own `risk` says a backgrounded command is exactly as dangerous. This asserts the two
@@ -2326,18 +2352,34 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn poll_wait_is_bounded_and_does_not_stop_a_silent_job() {
         let (id, _tx, process) = poll_job().await;
-        for (args, expected_ms) in [
-            (json!({"job_id": id}), 10000),
-            (json!({"job_id": id, "wait_ms": null}), 10000),
-            (json!({"job_id": id, "wait_ms": 0}), 0),
-            (json!({"job_id": id, "wait_ms": u64::MAX}), MAX_POLL_WAIT_MS),
+        for (args, expected_ms, expect_clamp_note) in [
+            (json!({"job_id": id}), 10000, false),
+            (json!({"job_id": id, "wait_ms": null}), 10000, false),
+            (json!({"job_id": id, "wait_ms": 0}), 0, false),
+            // Over-ceiling: the wait is clamped AND the clamp is surfaced (no silent
+            // downgrade — the model must know its request was cut, or it re-sends it).
+            (
+                json!({"job_id": id, "wait_ms": u64::MAX}),
+                MAX_POLL_WAIT_MS,
+                true,
+            ),
         ] {
             let started = tokio::time::Instant::now();
             let result = BashPollTool
                 .execute(&args.to_string(), &ctx(Path::new(".")))
                 .await;
             assert!(!result.is_error, "{}", result.content);
-            assert_eq!(result.content, "status: running");
+            if expect_clamp_note {
+                assert!(
+                    result
+                        .content
+                        .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+                    "over-ceiling wait must surface the clamp: {}",
+                    result.content
+                );
+            } else {
+                assert_eq!(result.content, "status: running");
+            }
             assert_eq!(started.elapsed(), Duration::from_millis(expected_ms));
             assert!(
                 !process.finish.is_cancelled(),

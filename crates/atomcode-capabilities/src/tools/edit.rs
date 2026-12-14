@@ -1185,6 +1185,35 @@ mod tests {
         );
     }
 
+    /// Both `REREAD_HINT` early returns (first non-empty line shorter than 4 chars; no
+    /// file line sharing a ≥4-char prefix with the wanted line) carry the short hint —
+    /// and the short hint must forbid re-sending the failed fragment. Pure ⇒ no file IO.
+    #[test]
+    fn short_hint_branches_carry_the_reread_and_no_retry_guidance() {
+        // Branch 1: wanted first non-empty line < 4 chars.
+        let too_short = closest_match_hint("def test_rate_limit():\n    pass\n", "ab\n");
+        assert_eq!(too_short, REREAD_HINT);
+        assert!(too_short.contains("Re-read the file"), "{too_short}");
+        assert!(
+            too_short.contains("Do NOT retry"),
+            "short hint must forbid the identical retry: {too_short}"
+        );
+        // Branch 2: no file line shares a ≥4-char prefix with the wanted line.
+        let no_overlap = closest_match_hint("def alpha():\n    pass\n", "zzzqqqq never present\n");
+        assert_eq!(no_overlap, REREAD_HINT);
+        assert!(
+            no_overlap.contains("Do NOT retry"),
+            "short hint must forbid the identical retry: {no_overlap}"
+        );
+        // The no-window fallback (closest line found, excerpt unquotable) also forbids it.
+        let no_window =
+            closest_match_hint(&"x".repeat(MAX_EXCERPT_CHARS * 2), "x".repeat(10).as_str());
+        assert!(
+            no_window.contains("do NOT reuse"),
+            "no-window fallback must forbid reuse: {no_window}"
+        );
+    }
+
     /// A file whose closest line alone busts the excerpt budget (minified bundle, one-line
     /// JSON) gets no excerpt — a truncated line cannot be copied exactly, so the short
     /// hint is the honest answer.
