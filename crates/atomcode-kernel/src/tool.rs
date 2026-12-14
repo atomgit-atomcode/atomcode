@@ -368,13 +368,26 @@ pub trait Tool: Send + Sync + std::any::Any {
 /// the coercion can only narrow the error surface, never widen what a tool
 /// accepts.
 pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> String {
+    // Cheap pre-check before the full parse: a schema with no coercible
+    // property (no `integer`/`number`/`boolean` declaration) can never change
+    // the arguments, so the hot path skips parsing and copying the whole
+    // argument string. The schema is the tool's own declaration, so this is
+    // exact, not a heuristic.
+    let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
+        return arguments.to_string();
+    };
+    if !properties.values().any(|declared| {
+        declared
+            .get("type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| matches!(t, "integer" | "number" | "boolean"))
+    }) {
+        return arguments.to_string();
+    }
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
         return arguments.to_string();
     };
     let Some(object) = value.as_object_mut() else {
-        return arguments.to_string();
-    };
-    let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) else {
         return arguments.to_string();
     };
     let mut changed = false;
@@ -396,9 +409,20 @@ pub fn coerce_tool_arguments(arguments: &str, schema: &serde_json::Value) -> Str
                 .or_else(|| raw.parse::<u64>().ok().map(serde_json::Number::from))
                 .map(serde_json::Value::Number),
             "number" => raw
-                .parse::<f64>()
+                // Preserve integer precision: a `number`-declared field holding a
+                // large integer (beyond f64's 2^53 exact range) must not lose
+                // digits through f64. Try the exact integer forms first (as the
+                // `integer` branch does), then fall back to f64 for genuine
+                // floats.
+                .parse::<i64>()
                 .ok()
-                .and_then(serde_json::Number::from_f64)
+                .map(serde_json::Number::from)
+                .or_else(|| raw.parse::<u64>().ok().map(serde_json::Number::from))
+                .or_else(|| {
+                    raw.parse::<f64>()
+                        .ok()
+                        .and_then(serde_json::Number::from_f64)
+                })
                 .map(serde_json::Value::Number),
             "boolean" => match raw.as_str() {
                 "true" => Some(serde_json::Value::Bool(true)),
@@ -801,6 +825,30 @@ mod tests {
             .unwrap(),
             serde_json::json!({"limit": 100, "rate": 1.5, "force": true, "pattern": "abc"})
         );
+    }
+
+    #[test]
+    fn number_coercion_preserves_large_integer_precision() {
+        // Beyond f64's 2^53 exact range, a float round-trip would silently drop
+        // digits. The `number` branch tries the exact integer forms first, so a
+        // large integer declared as `number` keeps every digit (the `integer`
+        // branch already did; this pins the parity).
+        let schema = serde_json::json!({"properties": {"big": {"type": "number"}}});
+        let coerced =
+            serde_json::from_str::<serde_json::Value>(&coerce_tool_arguments(
+                r#"{"big":"9007199254740993"}"#,
+                &schema,
+            ))
+            .unwrap();
+        assert_eq!(coerced["big"].as_i64(), Some(9007199254740993));
+        // A genuine float still coerces through f64.
+        let float_schema = serde_json::json!({"properties": {"rate": {"type": "number"}}});
+        let float_coerced = serde_json::from_str::<serde_json::Value>(&coerce_tool_arguments(
+            r#"{"rate":"1.5"}"#,
+            &float_schema,
+        ))
+        .unwrap();
+        assert_eq!(float_coerced["rate"].as_f64(), Some(1.5));
     }
 
     #[test]
