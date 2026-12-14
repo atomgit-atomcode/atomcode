@@ -970,10 +970,12 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                     .await?;
                     let (_, catalog) =
                         super::sessions::session_options(&sessions, id.0.as_ref()).await?;
-                    responder.respond(
-                        NewSessionResponse::new(id.clone())
-                            .config_options(v1_to_v2_config_options(&catalog)),
-                    )?;
+                    let mut resp = NewSessionResponse::new(id.clone())
+                        .config_options(v1_to_v2_config_options(&catalog));
+                    if let Some(meta) = crate::acp::mcp::ignored_mcp_servers_meta(&ignored) {
+                        resp = resp.meta(meta);
+                    }
+                    responder.respond(resp)?;
                     crate::acp::turn::start_session_events(
                         &cx,
                         &sessions,
@@ -1198,10 +1200,12 @@ pub(crate) fn build_v2_agent(state: SharedState) -> impl ConnectTo<Client> + 'st
                         }
                         let (_, catalog) =
                             super::sessions::session_options(&sessions, v1_sid.0.as_ref()).await?;
-                        responder.respond(
-                            ResumeSessionResponse::new()
-                                .config_options(v1_to_v2_config_options(&catalog)),
-                        )?;
+                        let mut resp = ResumeSessionResponse::new()
+                            .config_options(v1_to_v2_config_options(&catalog));
+                        if let Some(meta) = crate::acp::mcp::ignored_mcp_servers_meta(&ignored) {
+                            resp = resp.meta(meta);
+                        }
+                        responder.respond(resp)?;
                         crate::acp::turn::start_session_events(
                             &cx,
                             &sessions,
@@ -1425,9 +1429,16 @@ fn v2_mcp_server_configs(mcp_servers: &[McpServer]) -> (Vec<McpServerConfig>, Ve
                 });
             }
             // `Acp` (MCP-over-ACP) is feature-gated upstream and this agent
-            // does not advertise it; unknown `other` transports keep their raw
-            // type discriminator so the client can see what was not connected.
-            McpServer::Other(o) => ignored.push(o.type_.clone()),
+            // does not advertise it; unknown `other` transports are reported by
+            // their server name like the v1 SSE twin, falling back to the raw
+            // transport discriminator only when the payload carries no name.
+            McpServer::Other(o) => ignored.push(
+                o.fields
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| o.type_.clone()),
+            ),
             _ => {}
         }
     }
@@ -1626,8 +1637,8 @@ mod tests {
         );
         assert_eq!(
             ignored,
-            vec!["sse".to_string()],
-            "only the unadvertised `other` transport is ignored"
+            vec!["events".to_string()],
+            "the ignored entry reports the server name, matching the v1 SSE twin"
         );
         let http = configs
             .iter()
