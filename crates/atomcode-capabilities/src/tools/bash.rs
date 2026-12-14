@@ -1154,14 +1154,10 @@ fn timeout_clamp_notice(secs: u64, requested: Option<u64>) -> Option<String> {
 /// asked for 330, got 300" — is surfaced separately by [`timeout_clamp_notice`], appended to
 /// every outcome, so it isn't repeated here.)
 fn timeout_message(secs: u64, command: &str) -> String {
-    // Compile/test-shaped commands routinely outlive the ceiling, so the generic "raise the
-    // timeout" advice is a dead end for them: real use logs show the model re-running the
-    // SAME build command at the ceiling over and over instead of backgrounding it. Name the
-    // pattern and route it to `bash_start` first; anything else keeps the knob-first wording.
     let long_running = is_long_running_command(command);
     if secs >= MAX_TIMEOUT_SECS {
         let pattern = if long_running {
-            " Commands like this (compiles/builds/test runs) routinely exceed the ceiling."
+            " Builds and tests can need more time than the foreground ceiling."
         } else {
             ""
         };
@@ -1172,13 +1168,10 @@ fn timeout_message(secs: u64, command: &str) -> String {
              `bash_kill`.{pattern}"
         )
     } else if long_running {
-        // The knob still has room, but for this command shape it is not enough — pointing
-        // at it first would just burn another ceiling-timeout round before `bash_start`.
         format!(
-            "bash: timed out after {secs}s. This looks like a compile/build/test command, \
-             which routinely exceeds the {MAX_TIMEOUT_SECS}s ceiling — raising `timeout` will \
-             not save it. Run it with `bash_start` to background it, then collect output with \
-             `bash_poll`."
+            "bash: timed out after {secs}s. For a build or test that needs more time, \
+             prefer `bash_start` to run it in the background, then collect output \
+             with `bash_poll`."
         )
     } else {
         format!(
@@ -1188,64 +1181,61 @@ fn timeout_message(secs: u64, command: &str) -> String {
     }
 }
 
-/// Whether a command looks compile/build/test shaped — the class that routinely outlives
-/// the foreground `timeout` ceiling (real use logs: build scripts, `make`/`cmake`, test
-/// runners and scoring scripts are the commands that time out at the ceiling and then get
-/// re-run at the ceiling instead of being backgrounded). Deliberately conservative: it only
-/// shapes the ADVICE text, so a miss leaves today's wording untouched; a false positive
-/// costs one slightly different hint, never a behaviour change. Matched on word-ish tokens
-/// so `makefile` / `my_build_script.sh` do not trip it.
+/// Recognize likely builds and tests from parsed invocations for timeout advice.
 fn is_long_running_command(command: &str) -> bool {
-    // Word-ish tokens (standalone word, or the basename of a path segment / script name):
-    // a bare substring match would trip on `my_build_helper.sh`, `latest_test_results`, etc.
-    // The script names (`go.sh`, `ab.sh`, `run_*`) come from real timeout logs: these are
-    // the commands that actually outlive the ceiling. They shape ADVICE text only, so a
-    // false positive costs one hint, never a behaviour change.
-    const WORDS: &[&str] = &[
-        "make",
-        "cmake",
-        "ninja",
-        "gradle",
-        "mvn",
-        "pytest",
-        "compile",
-        "build",
-        "test",
-        "scoring",
-        "benchmark",
-        "go",  // go.sh (build+test script in the logs); `go build/test` covered by PHRASES
-        "ab",  // ab.sh (A/B benchmark script in the logs)
-        "run", // run_build.sh / run_test.sh style script names
-    ];
-    // Multi-word phrases matched as a unit (space-separated).
-    const PHRASES: &[&str] = &["cargo build", "cargo test", "go build", "go test"];
-    let lower = command.to_ascii_lowercase();
-    if PHRASES.iter().any(|p| lower.contains(p)) {
-        return true;
-    }
-    // Only the COMMAND POSITION counts, never an argument: `grep -r benchmark results/`
-    // has `benchmark` as a FLAG value, not the thing being run. Split into pipeline/chain
-    // segments and inspect each segment's first word (plus its basename, so `./run_build.sh`
-    // and `tools/ab.sh` still match). A leading `bash`/`sh`/`zsh` wrapper is skipped so
-    // `bash go.sh` / `bash tools/ab.sh v165` (the real log commands) are judged on `go.sh`/
-    // `ab.sh`, the actual long-running script.
-    lower
-        .split(['&', '|', ';', '\n'])
-        .filter_map(|seg| {
-            let mut words = seg.split_whitespace();
-            // Skip a shell-wrapper head so the real script is the judged token.
-            let first = words.find(|w| !matches!(*w, "bash" | "sh" | "zsh" | "cmd"));
-            first.map(|w| w.rsplit(['/', '\\']).next().unwrap_or(w))
+    bash_invocations(command).is_some_and(|invocations| {
+        invocations.into_iter().any(|invocation| {
+            let program = shell_command_basename(&invocation.command);
+            let args = invocation.arguments.as_slice();
+            if args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--help" | "--version"))
+            {
+                return false;
+            }
+            match program {
+                "cargo" | "cargo.exe" => {
+                    let args = match args {
+                        [toolchain, rest @ ..] if toolchain.starts_with('+') => rest,
+                        _ => args,
+                    };
+                    match args {
+                        [subcommand, ..] if matches!(subcommand.as_str(), "build" | "test") => true,
+                        [subcommand, action, ..] => subcommand == "nextest" && action == "run",
+                        _ => false,
+                    }
+                }
+                "go" | "go.exe" => {
+                    matches!(args.first().map(String::as_str), Some("build" | "test"))
+                }
+                "cmake" | "cmake.exe" => args.first().is_some_and(|arg| arg == "--build"),
+                "make" | "make.exe" | "ninja" | "ninja.exe" | "gradle" | "mvn" | "pytest"
+                | "pytest.exe" => true,
+                "bash" | "bash.exe" | "sh" | "zsh" => args
+                    .first()
+                    .is_some_and(|script| is_build_script(shell_command_basename(script))),
+                _ => is_build_script(program),
+            }
         })
-        .any(|base| {
-            WORDS.iter().any(|w| {
-                base == *w
-                    || base.starts_with(&format!("{w}."))
-                    || base.starts_with(&format!("{w}-"))
-                    || base.starts_with(&format!("{w}_"))
-                    || base.starts_with(&format!("{w}sh"))
-            })
-        })
+    })
+}
+
+fn shell_command_basename(word: &str) -> &str {
+    word.trim_matches(['\'', '"'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+}
+
+fn is_build_script(name: &str) -> bool {
+    name.strip_suffix(".sh").is_some_and(|stem| {
+        matches!(
+            stem,
+            "go" | "ab" | "build" | "compile" | "test" | "scoring" | "benchmark"
+        ) || ["run_", "build_", "compile_", "test_"]
+            .iter()
+            .any(|prefix| stem.starts_with(prefix))
+    })
 }
 
 /// Rewrite the tool names in a timeout message for the `pwsh` label. Only the message head
@@ -6663,7 +6653,7 @@ mod tests {
         );
         // An ordinary command at the ceiling keeps the plain wording — no compile pattern note.
         assert!(
-            !m.contains("routinely exceed"),
+            !m.contains("Builds and tests"),
             "ordinary command must not get the compile-pattern note: {m}"
         );
     }
@@ -6681,48 +6671,61 @@ mod tests {
         ] {
             let m = timeout_message(MAX_TIMEOUT_SECS, cmd);
             assert!(
-                m.contains("routinely exceed the ceiling"),
+                m.contains("Builds and tests"),
                 "{cmd} must get the compile-pattern note: {m}"
             );
             assert!(m.contains("bash_start"), "{cmd}: {m}");
         }
     }
 
-    /// Below the ceiling, a compile/build-shaped command is NOT pointed at the `timeout`
-    /// knob first: raising it cannot save this class (it outlives the ceiling anyway), so
-    /// the message routes it straight to `bash_start`. An ordinary command keeps the knob.
+    /// A timed-out build gets a background recommendation. Other commands keep
+    /// the general advice for a timeout below the ceiling.
     #[test]
     fn timeout_message_below_ceiling_routes_compile_straight_to_background() {
         let m = timeout_message(60, "make -j8");
         assert!(
             !m.contains("pass a larger"),
-            "compile command must not be pointed at the dead-end knob: {m}"
+            "the message should recommend the background path first: {m}"
         );
         assert!(m.contains("bash_start"), "{m}");
         assert!(
-            m.contains(&format!("{MAX_TIMEOUT_SECS}s ceiling")),
-            "must explain why the knob cannot help: {m}"
+            !m.contains("will not save it"),
+            "the command shape does not prove the build needs longer than the ceiling: {m}"
         );
         // Ordinary command below ceiling keeps the knob-first wording.
         let plain = timeout_message(60, "sleep 90");
         assert!(plain.contains("pass a larger `timeout`"), "{plain}");
     }
 
-    /// The long-running classifier is word-ish, not substring: script/file names that merely
-    /// CONTAIN a keyword must not trip it (advice text stays honest), while real build/test
-    /// invocations must.
     #[test]
-    fn is_long_running_command_is_word_boundaries_not_substrings() {
-        assert!(is_long_running_command("make -j4"));
-        assert!(is_long_running_command("cmake .. && make"));
-        assert!(is_long_running_command("cargo test --release"));
-        assert!(is_long_running_command("pytest tests/ -x"));
-        assert!(is_long_running_command("./run_build.sh"));
-        assert!(is_long_running_command("bash go.sh")); // go.sh is a build script in the logs
-        assert!(!is_long_running_command("cat my_build_helper.txt"));
-        assert!(!is_long_running_command("echo testing 123"));
-        assert!(!is_long_running_command("grep -r benchmark results/"));
-        assert!(!is_long_running_command("ls"));
+    fn timeout_guidance_uses_parsed_command_positions_and_subcommands() {
+        for command in [
+            "make -j4",
+            "cmake .. && make",
+            "cargo   test --release",
+            "cargo +nightly test",
+            "cargo nextest run",
+            "cd ui && go build",
+            "pytest tests/ -x",
+            "./run_build.sh",
+            "bash 'tools/ab.sh' v165",
+        ] {
+            assert!(is_long_running_command(command), "{command}");
+        }
+        for command in [
+            "cat my_build_helper.txt",
+            "grep -F 'cargo build' README.md",
+            "echo 'text; make -j4'",
+            "grep -r benchmark results/",
+            "test -f file",
+            "go version",
+            "cargo metadata",
+            "cargo nextest list",
+            "make --version",
+            "ls",
+        ] {
+            assert!(!is_long_running_command(command), "{command}");
+        }
     }
 
     /// pwsh retargeting rewrites the head and `bash_start` but must leave `bash_poll` /

@@ -53,12 +53,9 @@ const MAX_BACKGROUND_JOBS: usize = 64;
 const NOTICE_TAIL_CHARS: usize = 2000;
 
 const DEFAULT_POLL_WAIT_MS: u64 = 10_000;
-/// The bounded-wait ceiling, aligned with the foreground `bash` timeout ceiling
-/// (300s). A build that legitimately takes minutes should be collectable in ONE bounded
-/// poll instead of a stream of 60s polls — every poll is a full model round, so the old
-/// 60s cap multiplied request count on exactly the long builds that matter most. The wait
-/// still returns EARLY on exit/status-change/output; the ceiling is only the fallback when
-/// nothing changes, so raising it costs latency only for jobs that stay silent.
+/// A long bounded wait can collect a multi-minute build in one model round.
+/// Both wait modes return on job exit or a status change. Only the output mode
+/// also returns early on new output.
 const MAX_POLL_WAIT_MS: u64 = 300_000;
 static NEXT_POLL_WAIT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1161,9 +1158,10 @@ impl Tool for BashStartTool {
                  before answering. Stop it with bash_kill {{\"job_id\":\"{id}\"}}."
             )),
             Ok(id) => ok(format!(
-                "Started background job {id}. Collect output with bash_poll {{\"job_id\":\"{id}\",\"wait_ms\":{}}}, \
-                 the longest single wait (it returns early the moment the job exits, changes \
-                 status or produces output — repeat only while it keeps reporting running). Do not use \
+                "Started background job {id}. Collect output with bash_poll {{\"job_id\":\"{id}\",\"wait_ms\":{}}} \
+                 to wait for exit or a status change within one bounded wait. Set \
+                 wait_until to output if you need to return early on new output. Repeat only \
+                 while the job keeps reporting running. Do not use \
                  sleep or restart the same command while waiting. Stop it with bash_kill {{\"job_id\":\"{id}\"}}.",
                 MAX_POLL_WAIT_MS
             )),
@@ -1222,12 +1220,10 @@ fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
         "Read output produced by a background `bash_start` job since your last poll, plus \
          whether it is still running or has exited. Waits up to wait_ms (default 10000, \
-         clamped to this tool's maximum), collecting output until exit, status change or \
-         timeout — it returns EARLY the moment any of those happens, so a long wait costs \
-         nothing when the job finishes first. For a job expected to run a while (builds, \
-         compiles, test runs), pass a LONG wait_ms in one call instead of a stream of short \
-         polls — every poll is a full round. Set wait_until to \
-         output to return early on new output; 0 checks immediately. Use this instead \
+         clamped to this tool's maximum). The default wait_until=exit accumulates output \
+         until exit, status change or the wait deadline. Set wait_until=output to also \
+         return early on new output. To wait for a build or test to finish, use one long \
+         wait instead of a stream of short polls. A wait_ms of 0 checks immediately. Use this instead \
          of shell sleep. If this job has notify_on_exit enabled and the host resumes you on \
          completion, end your response and collect once with wait_ms 0 after the notification. \
          Otherwise wait with bash_poll and repeat while it reports \
@@ -1264,7 +1260,7 @@ impl Tool for BashPollTool {
             "properties": {
                 "job_id": { "type": "string", "description": "The job id returned by bash_start" },
                 "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "Default exit accumulates output during the bounded wait; output returns early on new output. Both return on status changes." },
-                "wait_ms": { "type": "integer", "minimum": 0, "default": 10000, "description": "Maximum wait in milliseconds, clamped to this tool's maximum; collects output until exit, status change or timeout, returning early on any of them. Use a long value in one call for a job expected to run a while instead of repeating short polls; 0 for an immediate check." }
+                "wait_ms": { "type": "integer", "minimum": 0, "default": 10000, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
             },
             "required": ["job_id"]
         })
@@ -2242,6 +2238,31 @@ mod tests {
             .contains("Unless the host says it resumes you"));
         let _ = BashKillTool
             .execute(&json!({"job_id":id}).to_string(), &ctx(dir.path()))
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_manual_start_receipt_distinguishes_completion_from_new_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let context = ctx(dir.path());
+        let started = BashStartTool::default()
+            .execute(
+                &json!({"command":"true","notify_on_exit":false}).to_string(),
+                &context,
+            )
+            .await;
+        assert!(!started.is_error, "{}", started.content);
+        let (_, poll) = started
+            .content
+            .split_once("Collect output with bash_poll ")
+            .unwrap();
+        let (args, guidance) = poll.split_once(" to wait for ").unwrap();
+        let parsed: PollArgs = serde_json::from_str(args).unwrap();
+        assert_eq!(parsed.wait_ms, Some(MAX_POLL_WAIT_MS));
+        assert!(matches!(parsed.wait_until, PollWaitUntil::Exit));
+        assert!(guidance.contains("wait_until to output"));
+        let _ = BashKillTool
+            .execute(&json!({"job_id":parsed.job_id}).to_string(), &context)
             .await;
     }
 
