@@ -469,7 +469,8 @@ impl Tool for BashTool {
                 // `bash_start`, the background path every platform has.
                 Ok(None) => {
                     process.kill().await;
-                    err(if self.label == "pwsh" { timeout_message(secs).replace("bash_start", "pwsh_start").replacen("bash:", "pwsh:", 1) } else { timeout_message(secs) })
+                    let msg = timeout_message(secs, &a.command);
+                    err(if self.label == "pwsh" { retarget_pwsh(msg) } else { msg })
                 }
             }
         };
@@ -1152,13 +1153,32 @@ fn timeout_clamp_notice(secs: u64, requested: Option<u64>) -> Option<String> {
 /// Object), so a >ceiling command finally has somewhere to go. (The clamp itself — "you
 /// asked for 330, got 300" — is surfaced separately by [`timeout_clamp_notice`], appended to
 /// every outcome, so it isn't repeated here.)
-fn timeout_message(secs: u64) -> String {
+fn timeout_message(secs: u64, command: &str) -> String {
+    // Compile/test-shaped commands routinely outlive the ceiling, so the generic "raise the
+    // timeout" advice is a dead end for them: real use logs show the model re-running the
+    // SAME build command at the ceiling over and over instead of backgrounding it. Name the
+    // pattern and route it to `bash_start` first; anything else keeps the knob-first wording.
+    let long_running = is_long_running_command(command);
     if secs >= MAX_TIMEOUT_SECS {
+        let pattern = if long_running {
+            " Commands like this (compiles/builds/test runs) routinely exceed the ceiling."
+        } else {
+            ""
+        };
         format!(
             "bash: timed out after {secs}s, which is this tool's maximum. A longer single \
              command is not available — run it with `bash_start` (it backgrounds the command \
              and returns immediately), then collect output with `bash_poll` and stop it with \
-             `bash_kill`."
+             `bash_kill`.{pattern}"
+        )
+    } else if long_running {
+        // The knob still has room, but for this command shape it is not enough — pointing
+        // at it first would just burn another ceiling-timeout round before `bash_start`.
+        format!(
+            "bash: timed out after {secs}s. This looks like a compile/build/test command, \
+             which routinely exceeds the {MAX_TIMEOUT_SECS}s ceiling — raising `timeout` will \
+             not save it. Run it with `bash_start` to background it, then collect output with \
+             `bash_poll`."
         )
     } else {
         format!(
@@ -1166,6 +1186,76 @@ fn timeout_message(secs: u64) -> String {
              if this command legitimately needs longer, or run it with `bash_start` to background it."
         )
     }
+}
+
+/// Whether a command looks compile/build/test shaped — the class that routinely outlives
+/// the foreground `timeout` ceiling (real use logs: build scripts, `make`/`cmake`, test
+/// runners and scoring scripts are the commands that time out at the ceiling and then get
+/// re-run at the ceiling instead of being backgrounded). Deliberately conservative: it only
+/// shapes the ADVICE text, so a miss leaves today's wording untouched; a false positive
+/// costs one slightly different hint, never a behaviour change. Matched on word-ish tokens
+/// so `makefile` / `my_build_script.sh` do not trip it.
+fn is_long_running_command(command: &str) -> bool {
+    // Word-ish tokens (standalone word, or the basename of a path segment / script name):
+    // a bare substring match would trip on `my_build_helper.sh`, `latest_test_results`, etc.
+    // The script names (`go.sh`, `ab.sh`, `run_*`) come from real timeout logs: these are
+    // the commands that actually outlive the ceiling. They shape ADVICE text only, so a
+    // false positive costs one hint, never a behaviour change.
+    const WORDS: &[&str] = &[
+        "make",
+        "cmake",
+        "ninja",
+        "gradle",
+        "mvn",
+        "pytest",
+        "compile",
+        "build",
+        "test",
+        "scoring",
+        "benchmark",
+        "go",  // go.sh (build+test script in the logs); `go build/test` covered by PHRASES
+        "ab",  // ab.sh (A/B benchmark script in the logs)
+        "run", // run_build.sh / run_test.sh style script names
+    ];
+    // Multi-word phrases matched as a unit (space-separated).
+    const PHRASES: &[&str] = &["cargo build", "cargo test", "go build", "go test"];
+    let lower = command.to_ascii_lowercase();
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // Only the COMMAND POSITION counts, never an argument: `grep -r benchmark results/`
+    // has `benchmark` as a FLAG value, not the thing being run. Split into pipeline/chain
+    // segments and inspect each segment's first word (plus its basename, so `./run_build.sh`
+    // and `tools/ab.sh` still match). A leading `bash`/`sh`/`zsh` wrapper is skipped so
+    // `bash go.sh` / `bash tools/ab.sh v165` (the real log commands) are judged on `go.sh`/
+    // `ab.sh`, the actual long-running script.
+    lower
+        .split(['&', '|', ';', '\n'])
+        .filter_map(|seg| {
+            let mut words = seg.split_whitespace();
+            // Skip a shell-wrapper head so the real script is the judged token.
+            let first = words.find(|w| !matches!(*w, "bash" | "sh" | "zsh" | "cmd"));
+            first.map(|w| w.rsplit(['/', '\\']).next().unwrap_or(w))
+        })
+        .any(|base| {
+            WORDS.iter().any(|w| {
+                base == *w
+                    || base.starts_with(&format!("{w}."))
+                    || base.starts_with(&format!("{w}-"))
+                    || base.starts_with(&format!("{w}_"))
+                    || base.starts_with(&format!("{w}sh"))
+            })
+        })
+}
+
+/// Rewrite the tool names in a timeout message for the `pwsh` label. Only the message head
+/// (`bash:` → `pwsh:`) and `bash_start` → `pwsh_start` are retargeted: `bash_poll` /
+/// `bash_kill` are GLOBALLY registered under those exact names (no pwsh variants exist —
+/// `pwsh_start`'s own description says "use bash_poll/bash_kill for its job ID"), so
+/// rewriting them would point at tools that are not mounted. Pure ⇒ unit-testable.
+fn retarget_pwsh(msg: String) -> String {
+    msg.replace("bash_start", "pwsh_start")
+        .replacen("bash:", "pwsh:", 1)
 }
 
 /// Detect bash constructs that cmd.exe cannot interpret. When bash is absent and we must
@@ -6562,7 +6652,7 @@ mod tests {
     /// `bash_start`.
     #[test]
     fn timeout_message_at_ceiling_points_at_bash_start() {
-        let m = timeout_message(MAX_TIMEOUT_SECS);
+        let m = timeout_message(MAX_TIMEOUT_SECS, "sleep 999");
         assert!(
             !m.contains("pass a larger"),
             "must not point at a maxed knob: {m}"
@@ -6571,6 +6661,82 @@ mod tests {
             m.contains("bash_start"),
             "must point at the background tool: {m}"
         );
+        // An ordinary command at the ceiling keeps the plain wording — no compile pattern note.
+        assert!(
+            !m.contains("routinely exceed"),
+            "ordinary command must not get the compile-pattern note: {m}"
+        );
+    }
+
+    /// A compile/build-shaped command that hit the ceiling is told its shape is the reason:
+    /// real use logs show the model re-running the SAME build at the ceiling instead of
+    /// backgrounding it, so the ceiling message must name the pattern for this class.
+    #[test]
+    fn timeout_message_at_ceiling_names_compile_pattern() {
+        for cmd in [
+            "make -j8",
+            "cmake --build build",
+            "bash tools/ab.sh v165",
+            "cargo build --release",
+        ] {
+            let m = timeout_message(MAX_TIMEOUT_SECS, cmd);
+            assert!(
+                m.contains("routinely exceed the ceiling"),
+                "{cmd} must get the compile-pattern note: {m}"
+            );
+            assert!(m.contains("bash_start"), "{cmd}: {m}");
+        }
+    }
+
+    /// Below the ceiling, a compile/build-shaped command is NOT pointed at the `timeout`
+    /// knob first: raising it cannot save this class (it outlives the ceiling anyway), so
+    /// the message routes it straight to `bash_start`. An ordinary command keeps the knob.
+    #[test]
+    fn timeout_message_below_ceiling_routes_compile_straight_to_background() {
+        let m = timeout_message(60, "make -j8");
+        assert!(
+            !m.contains("pass a larger"),
+            "compile command must not be pointed at the dead-end knob: {m}"
+        );
+        assert!(m.contains("bash_start"), "{m}");
+        assert!(
+            m.contains(&format!("{MAX_TIMEOUT_SECS}s ceiling")),
+            "must explain why the knob cannot help: {m}"
+        );
+        // Ordinary command below ceiling keeps the knob-first wording.
+        let plain = timeout_message(60, "sleep 90");
+        assert!(plain.contains("pass a larger `timeout`"), "{plain}");
+    }
+
+    /// The long-running classifier is word-ish, not substring: script/file names that merely
+    /// CONTAIN a keyword must not trip it (advice text stays honest), while real build/test
+    /// invocations must.
+    #[test]
+    fn is_long_running_command_is_word_boundaries_not_substrings() {
+        assert!(is_long_running_command("make -j4"));
+        assert!(is_long_running_command("cmake .. && make"));
+        assert!(is_long_running_command("cargo test --release"));
+        assert!(is_long_running_command("pytest tests/ -x"));
+        assert!(is_long_running_command("./run_build.sh"));
+        assert!(is_long_running_command("bash go.sh")); // go.sh is a build script in the logs
+        assert!(!is_long_running_command("cat my_build_helper.txt"));
+        assert!(!is_long_running_command("echo testing 123"));
+        assert!(!is_long_running_command("grep -r benchmark results/"));
+        assert!(!is_long_running_command("ls"));
+    }
+
+    /// pwsh retargeting rewrites the head and `bash_start` but must leave `bash_poll` /
+    /// `bash_kill` alone: they are globally registered under those exact names (no pwsh
+    /// variants exist), so rewriting them would point at unmounted tools.
+    #[test]
+    fn retarget_pwsh_keeps_globally_registered_poll_and_kill() {
+        let m = retarget_pwsh(timeout_message(MAX_TIMEOUT_SECS, "make -j8"));
+        assert!(m.starts_with("pwsh:"), "{m}");
+        assert!(m.contains("pwsh_start"), "{m}");
+        assert!(m.contains("bash_poll"), "poll is global: {m}");
+        assert!(m.contains("bash_kill"), "kill is global: {m}");
+        assert!(!m.contains("pwsh_poll"), "pwsh_poll is not mounted: {m}");
+        assert!(!m.contains("pwsh_kill"), "pwsh_kill is not mounted: {m}");
     }
 
     /// A silently-clamped `timeout` is surfaced (real limit + what was asked); an honored
