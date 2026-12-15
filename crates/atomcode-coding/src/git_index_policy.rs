@@ -1,5 +1,6 @@
 //! Product approval for broad staging and the actual index a commit would use.
 //! Read-only inspection belongs to capabilities; this row owns no Git state.
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -71,6 +72,15 @@ fn refusal_with_invocation(reason: &str, tool: &str, command: &str) -> String {
         String::new()
     } else {
         format!(" — {guidance}")
+    };
+    // The reason is caller-supplied and may lack terminal punctuation (a
+    // `Decision::Deny(why)` from an approval policy, or a bare clause), which
+    // would run the next sentence into it (`...approval.The refused...`). Append
+    // a separator only when the reason does not already end with one.
+    let reason = if reason.chars().last().is_some_and(|c| ".!?".contains(c)) {
+        Cow::Borrowed(reason)
+    } else {
+        Cow::Owned(format!("{reason}."))
     };
     format!("Refused: {reason} The refused invocation was `{tool}: {shown}`{tail}.")
 }
@@ -563,6 +573,24 @@ mod tests {
         assert!(
             result.content.contains("single reviewable git command"),
             "actual: {}",
+            result.content
+        );
+        // The Unsafe shape's guidance is asserted end to end: a `$` expansion is
+        // refused with the shape-INDEPENDENT hint (it makes no "no chain to split"
+        // or "split it" claim the scan cannot vouch for). The Bash fixture's
+        // execute is `unreachable!()`, so a refused command never runs — the
+        // assertion is on the refusal text alone.
+        let unsafe_cmd = "git add \"$F\"";
+        let result = run(root.path(), unsafe_cmd, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(
+            result.content.contains("without dynamic expansion"),
+            "the Unsafe shape must get the shape-independent hint: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("there is no chain to split"),
+            "an unreadable shape must not claim no chain: {}",
             result.content
         );
         // A several-KB command echo is capped, or every retry re-pays it.

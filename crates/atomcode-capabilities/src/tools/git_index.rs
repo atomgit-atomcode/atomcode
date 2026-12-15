@@ -6,11 +6,15 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// The chain-shape refusal's reason text. Exported because a downstream gate
-/// (coding's GitIndexGate) classifies refusals by this reason to pick the retry
-/// guidance: only a refusal whose reason is THIS marker carries a chain to
-/// split; environment/approval refusals are shape-independent and must not be
-/// pointed at a chain split.
+/// The standalone-literal refusal's reason text. Exported because a downstream
+/// gate (coding's GitIndexGate) classifies refusals by this reason to pick the
+/// retry guidance: ONLY a refusal whose reason is THIS marker is a chain-shape
+/// verdict that may carry shape-dependent guidance (a chain to split, or a
+/// single-command hint); environment/approval/human-denial refusals carry OTHER
+/// reasons and are shape-independent, so they must not be pointed at a chain
+/// split. Note SPLIT is also returned for some NON-chain standalone-literal
+/// refusals (e.g. abbreviated options), so the downstream gate re-checks the
+/// command shape rather than trusting the reason alone.
 pub const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
