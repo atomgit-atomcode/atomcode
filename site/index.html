@@ -78,7 +78,7 @@ body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
 .frame i:nth-child(1){left:-6px;top:-6px}.frame i:nth-child(2){right:-6px;top:-6px}
 .frame i:nth-child(3){left:-6px;bottom:-6px}.frame i:nth-child(4){right:-6px;bottom:-6px}
 .hud-primary{display:contents}
-.hero-actions,.rail .rail-close{display:none}
+.hz-fig a,.rail .rail-close{display:none}
 .hud{position:fixed;z-index:45;display:flex;align-items:center;gap:8px;font:12px/1 var(--mono);color:var(--fg2)}
 .hud-tl{top:calc(var(--fr) + 12px);left:calc(var(--fr) + 12px)}
 .hud-tr{top:calc(var(--fr) + 12px);right:calc(var(--fr) + 12px)}
@@ -135,50 +135,80 @@ section{position:relative;padding:150px var(--pad) 0}
 .rv.in{opacity:1;transform:none}
 
 /* ==================== §01 元素卡 Hero ==================== */
-.hero{min-height:max(760px,100svh);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:start;gap:40px;padding:clamp(60px,8vh,88px) var(--pad) 36px;overflow:hidden;overflow:clip;isolation:isolate}
+.hero{min-height:100svh;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);align-items:start;align-content:center;column-gap:40px;padding:clamp(64px,8vh,88px) max(var(--pad),50% - 680px) clamp(44px,6vh,72px);overflow:hidden;overflow:clip;isolation:isolate}
 #surf{padding-top:clamp(48px,5vw,72px)}
 .h-floor{position:absolute;left:-20%;right:-20%;bottom:-6%;height:46%;z-index:-1;pointer-events:none;
   background-image:linear-gradient(rgba(var(--accent-rgb),.16) 1px,transparent 1px),linear-gradient(90deg,rgba(var(--accent-rgb),.16) 1px,transparent 1px);background-size:64px 64px;
   transform:perspective(520px) rotateX(64deg);transform-origin:50% 0;-webkit-mask:linear-gradient(transparent 0,#000 20%,transparent 90%);mask:linear-gradient(transparent 0,#000 20%,transparent 90%);opacity:.5}
-.h-copy{position:relative;z-index:3;max-width:640px}
+.h-copy,.h-demo{position:relative;z-index:3}
+.h-demo{align-self:end}
 .tag{display:inline-flex;align-items:center;gap:10px;font:12px var(--mono);color:var(--fg2);margin-bottom:20px}
-.tag i{width:7px;height:7px;border-radius:50%;background:var(--ph);box-shadow:0 0 10px var(--ph)}
+.tag i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--ph);box-shadow:0 0 10px var(--ph)}
 .hero h1{font:600 clamp(38px,4.7vw,80px)/1.04 var(--sans);letter-spacing:-.045em;color:var(--ink)}
 .hero h1 .dim{display:block;color:transparent;-webkit-text-stroke:1px rgba(var(--ink-rgb),.32)}
 .h-sub{margin:20px 0 24px;max-width:500px;font-size:17px;color:var(--fg2)}
 .h-sub b{color:var(--ink);font-weight:500}.h-sub code{color:var(--ph)}
+/* 首屏短片 */
+.film-link{position:relative;display:block;overflow:hidden;isolation:isolate;border:1px solid var(--line3);border-radius:16px;background:#0f120f;color:#eceee8;box-shadow:0 22px 72px #0002;transition:border-color .25s}
+.film-link img{display:block;width:100%;height:auto;transition:transform .65s var(--ease)}
+.film-link:is(:hover,:focus-visible){border-color:var(--ph)}
+.film-link:is(:hover,:focus-visible) img{transform:scale(1.045)}
+.film-strip{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:12px;padding:12% 4% 4%;background:linear-gradient(transparent,#090c09ed);font:500 clamp(14px,1.15vw,18px) var(--sans)}
+.film-strip svg{width:clamp(40px,3.6vw,54px);height:auto;flex:none;padding:12px;border-radius:50%;background:#c6f24e;color:#0f120f;box-shadow:0 0 25px #c6f24e30}
+.film-strip time{font:13px var(--mono)}
+.film-wave{display:flex;align-items:center;gap:3px;height:20px;color:#c6f24e;margin-left:auto}
+.film-wave i{width:2px;height:7px;border-radius:1px;background:currentColor}
+.film-wave i:nth-child(even){height:14px;animation-delay:-.35s}
+.film-wave i:nth-child(3){height:20px;animation-delay:-.6s}
+.film-link:is(:hover,:focus-visible) i{animation-name:film-level;animation-duration:.65s;animation-iteration-count:infinite;animation-direction:alternate}
+@keyframes film-level{to{transform:scaleY(.35)}}
+html:has(.film[open]){overflow:hidden}
+.film{margin:auto;width:min(1120px,94vw,calc((100dvh - 88px) * 16 / 9));max-width:none;max-height:none;border:1px solid #363e32;border-radius:14px;background:#0f120f;color:#eceee8;box-shadow:0 32px 100px #0009;color-scheme:dark}
+.film::backdrop{background:rgba(5,7,5,.86);backdrop-filter:blur(12px)}
+.film-bar{display:flex;align-items:center;gap:12px;padding:6px 8px 6px 18px;border-bottom:1px solid #30362e}
+.film-bar h2{font:500 15px var(--sans)}
+.film-bar button{margin-left:auto;display:grid;place-items:center;width:44px;height:44px;border-radius:8px;color:#eceee8}
+.film-bar button:hover{color:#c6f24e;background:#252c22}
+.film video{display:block;width:100%;aspect-ratio:16/9;accent-color:#c6f24e;background:#000}
+.film video:focus-visible{outline-offset:-2px}
 /* 光束输入框：光标射出光，照亮 AI 补全 */
-.prompt{position:relative;display:flex;align-items:center;gap:12px;height:62px;max-width:580px;padding:0 10px 0 9px;border:1px solid var(--line2);border-radius:999px;background:rgba(255,255,255,.03);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);overflow:hidden;cursor:text;transition:border-color .3s,box-shadow .3s}
+.prompt{position:relative;display:flex;align-items:center;gap:12px;height:62px;padding:0 10px 0 9px;border:1px solid var(--line2);border-radius:999px;background:rgba(255,255,255,.03);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);overflow:hidden;cursor:text;transition:border-color .3s,box-shadow .3s}
 .prompt.live{border-color:rgba(var(--accent-rgb),.45);box-shadow:0 0 0 4px rgba(var(--accent-rgb),.06)}
 .p-plus{flex:none;display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:var(--ink);color:var(--on-ink);font:300 26px/1 var(--sans)}
 .p-field{position:relative;flex:1;min-width:0;display:flex;align-items:center;white-space:pre;overflow:hidden;font:15px var(--mono);color:var(--ink)}
-.p-typed{flex:none;max-width:70%;overflow:hidden;text-overflow:ellipsis}
+.p-typed{flex:none;max-width:calc(100% - 4px);overflow:hidden;text-overflow:ellipsis}
 .p-caret{flex:none;width:2px;height:22px;margin:0 1px;background:var(--ph);box-shadow:0 0 14px var(--ph),0 0 2px #fff;animation:blink 1.05s steps(1) infinite}
 .p-beam{position:relative;flex:none;width:0;height:22px}
 .p-beam::after{content:"";position:absolute;left:0;top:50%;width:480px;height:170px;transform:translateY(-50%);pointer-events:none;mix-blend-mode:screen;
   background:radial-gradient(ellipse 100% 70% at 0 50%,rgba(var(--accent-rgb),.26),rgba(var(--accent-rgb),.07) 40%,transparent 75%);clip-path:polygon(0 47%,100% 0,100% 100%,0 53%);filter:blur(3px)}
-.p-ghost{flex:none;background:linear-gradient(90deg,#f6ffd9 0,var(--ph) 22%,rgba(var(--accent-rgb),.45) 55%,rgba(var(--ink-rgb),.1) 92%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.p-ghost{flex:none;background:linear-gradient(90deg,#f6ffd9 0,var(--ph) 25%,rgba(var(--accent-rgb),.65));-webkit-background-clip:text;background-clip:text;color:transparent}
 .p-ghost.ph{background:none;color:var(--fg3)}
 .prompt kbd{flex:none;margin-left:auto;position:relative;z-index:2}
 .p-in{position:absolute;inset:0;width:100%;opacity:0;font-size:16px;border:0;background:none;cursor:text;z-index:3}
 @keyframes blink{50%{opacity:0}}
-/* 迷你安装条 */
-.mini-ins{display:grid;gap:10px;max-width:580px;margin-top:18px;font:13px var(--mono)}
+/* 首屏安装区与上方两栏共用左右边界 */
+.mini-ins{grid-column:1/-1;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:12px 24px;margin-top:clamp(26px,4vh,44px);font:13px var(--mono);container-type:inline-size}
 .mini-ins[hidden]{display:none}
-.mini-ins-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px 16px;flex-wrap:wrap}
 .mini-ins h2{margin:0;color:var(--ink);font:600 17px var(--sans)}
-.mini-ins-head a{color:var(--ph);text-decoration:underline;text-underline-offset:3px}
+.mini-ins a{justify-self:end;display:inline-flex;align-items:center;gap:6px;color:var(--ph)}
+.mini-ins a:hover{text-decoration:underline;text-underline-offset:4px}
 .mini-ins .tabs{display:flex;flex-wrap:wrap;gap:4px}
 .mini-ins .tabs button{min-height:34px;padding:0 10px;border-radius:7px;color:var(--fg2)}
 .mini-ins .tabs button:hover{background:var(--bg3)}
 .mini-ins .tabs button.on{color:var(--ink);background:rgba(var(--accent-rgb),.12);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.44)}
-.mini-ins-command{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:12px;padding:10px 12px;border:1px solid var(--line2);border-radius:12px;background:var(--bg2)}
-.mini-ins code{flex:1 1 230px;min-width:0;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
-.mini-ins .cp{min-height:36px;padding:0 12px;border-radius:7px;background:var(--ph);color:var(--on-accent);font-weight:600}
+.mini-ins-command{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:11px 12px 11px 18px;border:1px solid var(--line2);border-radius:12px;background:var(--bg2)}
+.mini-ins-command::before{content:"";flex:none;width:8px;height:8px;border:solid var(--ph);border-width:2px 2px 0 0;transform:rotate(45deg)}
+.mini-ins code{flex:1;min-width:0;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;font-size:clamp(12px,1.38cqw,15px);line-height:1.55}
+.mini-ins .cp{flex:none;min-height:38px;padding:0 14px;border-radius:7px;background:var(--ph);color:var(--on-accent);font-weight:600}
+.mini-ins .cp svg{display:none}
 .mini-ins .cp:hover{background:var(--accent-hover)}
-.h-meta{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:40px;font:11.5px var(--mono);color:var(--fg3)}
+body:has(.mini-ins:not(.off)) .hud-br{display:none}
+.h-meta{grid-column:1/-1;display:flex;align-items:center;gap:clamp(10px,1.3vw,20px);margin-top:24px;font:12px var(--mono);color:var(--fg3)}
+.h-meta>span{display:flex;align-items:center;gap:7px}
+.h-meta>span:not(:last-child){flex:auto}
+.h-meta>span:not(:last-child)::after{content:"";flex:1;height:1px;margin-left:clamp(3px,1.3vw - 7px,13px);background:var(--line2)}
 .h-meta b{color:var(--fg2);font-weight:500}
-/* 3D 机械控制台 + 模型标签（设计交付包），three.js 场景在 assets/console3d.js */
+/* 首屏像素小人和模型标签 */
 .runner{display:grid;width:56px;margin:0 0 14px;pointer-events:none}
 .runner img{grid-area:1/1;display:block;width:100%;height:auto;animation:runner .36s steps(1,end) infinite}
 .runner img+img{opacity:0;animation-delay:-.18s}
@@ -186,27 +216,16 @@ section{position:relative;padding:150px var(--pad) 0}
 .light .hero .runner img{filter:drop-shadow(0 1px 1px rgba(23,32,20,.7))}
 @keyframes runner{0%{opacity:1}50%{opacity:0}}
 @keyframes breathe{50%{opacity:.5;transform:scale(1.08)}}
-.stage{position:relative;width:100%;max-width:720px;height:clamp(560px,72vh,780px);justify-self:center;isolation:isolate}
-/* 控制台背后的一团柔光：深色底上托住金属机身，浅色下减弱 */
-.stage::before{content:"";position:absolute;inset:20% 16% 14% 22%;z-index:-1;border-radius:50%;background:radial-gradient(circle,rgba(var(--accent-rgb),.17),rgba(var(--accent-rgb),.05) 45%,transparent 70%);filter:blur(36px);pointer-events:none}
-.light .stage::before{opacity:.55}
-.console{position:absolute;inset:8% -6% 0 16%}   /* 右移下移，避开左上的模型标签 */
-.console canvas{position:absolute;inset:0;display:block;border-radius:14px}
-.console canvas:focus-visible{outline:2px solid var(--ph);outline-offset:-3px}
-.console-fallback{position:absolute;inset:0;background:url("assets/hero/console-dark.webp") center/contain no-repeat}
-.light .console-fallback{background-image:url("assets/hero/console-light.webp")}
-.console.is-3d .console-fallback{display:none}
-.console:not(.is-3d) canvas{visibility:hidden}
+.stage{grid-area:1/2/3/3;width:100%;margin-top:76px}
 .hz-tag{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;font:12.5px/1.3 var(--mono);color:var(--fg2);white-space:nowrap}
 .hz-tag img{flex:none;width:16px;height:16px}
 :root:not(.light) .hz-tag img.mono{filter:invert(1)}
-.hz-fig,.hz-tags{position:absolute;z-index:2;pointer-events:none}
-.hz-fig{left:0;top:0;color:var(--fg3)}
+.hz-fig{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;font:12px var(--mono);color:var(--fg3)}
 .hz-tags{margin:0;padding:0;list-style:none}
-.hz-models{left:0;top:34px;display:grid;gap:8px;justify-items:start}
+.hz-models{display:grid;grid-template-columns:auto auto;justify-content:space-evenly;gap:8px;margin-top:26px}
 .hz-models .hz-tag{padding:6px 9px;border:1px solid transparent;border-radius:8px;transition:color .35s,border-color .35s,background-color .35s}
 .hz-models .on{color:var(--ink);border-color:rgba(var(--accent-rgb),.34);background:rgba(var(--accent-rgb),.10)}
-.hz-tools{right:0;bottom:0;display:flex;gap:14px;flex-wrap:wrap;justify-content:flex-end}
+.hz-tools{display:flex;gap:20px;margin-top:16px;justify-content:center}
 .hz-tools .hz-tag{color:var(--fg3)}
 
 /* ==================== §02 能力周期表 ==================== */
@@ -539,8 +558,9 @@ section{position:relative;padding:150px var(--pad) 0}
 .rail-bg{position:fixed;inset:0;z-index:45;background:rgba(0,0,0,.55);opacity:0;visibility:hidden;transition:.3s}
 .menu-btn{width:34px;justify-content:center;padding:0;font-size:14px}
 @media (min-width:961px){
-  .hero h1 .dim{white-space:nowrap}
-  .hero .stage{margin-top:clamp(32px,5vh,56px)}
+  .h-copy{container-type:inline-size}
+  .hero h1{font-size:min(4.7vw,13cqw,80px)}
+  .hero h1:lang(en){font-size:min(4.7vw,10.8cqw,80px)}
 }
 @media (min-width:1181px){
   main,footer{margin-left:var(--rw)}
@@ -607,9 +627,32 @@ footer nav a:hover{color:var(--ph)}
   .det-top{grid-row:span 2;border-bottom:0;border-right:1px solid var(--line);flex-direction:column}
   .shells{display:none}
 }
+@media (min-width:961px) and (max-height:800px){
+  .hero{padding-top:52px;padding-bottom:36px}
+  .runner{width:44px;margin-bottom:8px}
+  .tag{margin-bottom:14px}
+  .stage{margin-top:58px}
+  .h-sub{margin:16px 0 18px;font-size:16px}
+  .hz-models{margin-top:18px;row-gap:4px}
+  .hz-tools{margin-top:10px}
+  .mini-ins{margin-top:24px;row-gap:10px}
+  .h-meta{margin-top:16px}
+}
+@media (min-width:761px) and (max-width:1180px){
+  .hero{padding-top:76px;padding-bottom:58px}
+  body:has(.mini-ins:not(.off)) .hud-bl{display:none}
+}
 @media (max-width:960px){
-  .hero{grid-template-columns:minmax(0,1fr);gap:10px;padding-top:76px}
-  .stage{max-width:640px;height:clamp(420px,72vw,600px)}
+  .hero{grid-template-columns:minmax(0,640px);justify-content:center}
+  .h-copy{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;column-gap:10px}
+  .tag{line-height:1.5;margin-bottom:14px;text-wrap:balance}
+  .h-copy h1,.h-sub{grid-column:1/-1}
+  .stage{display:contents}
+  .hz-tags{order:1}
+  .h-demo{margin-top:20px}
+  .mini-ins{column-gap:14px}
+  .mini-ins-command::before{display:none}
+  .mini-ins code{font-size:13px}
   .syn{grid-template-columns:minmax(0,1fr);grid-template-areas:"controls" "route"}
 }
 @media (max-width:760px),(max-height:500px) and (orientation:landscape){
@@ -629,21 +672,23 @@ footer nav a:hover{color:var(--ph)}
   .sh-cell{width:48px;height:48px}.sh-cell b{font-size:20px}
   .sh-meta{display:none}
   .eyebrow{margin-bottom:6px;font-size:11px}
-  .hero{gap:16px;min-height:0;padding-top:calc(var(--mobile-nav) + 28px);padding-bottom:0}
+  .hero{min-height:0;padding-top:calc(var(--mobile-nav) + 20px);padding-bottom:0}
   .hero h1{font-size:clamp(34px,7.8vw,56px);line-height:1.08}
   .hero h1 .dim{color:var(--fg3);-webkit-text-stroke:0}
-  .tag{margin-bottom:16px}
   .h-sub{margin:15px 0 20px;font-size:15px;line-height:1.65}
-  .hero-actions{display:flex;flex-wrap:wrap;gap:8px}
-  .hero-actions .btn{flex:0 1 auto;min-height:44px;padding:0 14px}
-  .hero .prompt,.hero .prompt-note,.hero .h-meta{display:none}
-  .mini-ins{margin-top:16px}
+  .hz-fig{margin:-10px 0 4px}
+  .hz-fig a{display:inline-flex;align-items:center;min-height:44px;color:var(--ph)}
+  .h-demo,.h-meta{display:none}
+  .mini-ins{grid-template-columns:1fr auto;gap:8px;margin-top:16px}
+  .mini-ins .tabs{grid-area:2/1/3/-1;justify-content:space-between}
   .mini-ins .tabs button{padding:0 8px}
-  .runner{width:44px;margin-bottom:12px}
-  .stage{max-width:460px;height:auto;display:grid;gap:6px}
-  .console{position:relative;inset:auto;aspect-ratio:1/.9}
-  .hz-fig{display:none}
-  .hz-tags{position:static;display:flex;flex-wrap:wrap;justify-content:center}
+  .mini-ins-command{padding:10px 12px}
+  .mini-ins code{font-size:clamp(12px,3.2vw,13px)}
+  .mini-ins .cp{display:grid;place-items:center;width:44px;height:44px;padding:0}
+  .mini-ins .cp svg{display:block}
+  .mini-ins .cp span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .runner{width:44px}
+  .hz-tags{display:flex;flex-wrap:wrap;justify-content:center}
   .hz-models{gap:4px}
   .hz-tag{gap:6px;font-size:12px}
   .hz-tag img{width:15px;height:15px}
@@ -714,6 +759,7 @@ footer nav a:hover{color:var(--ph)}
   .tasks button{height:auto}
 }
 @media (max-width:360px){
+  .film-strip{gap:8px}
   .hud-primary .brand{font-size:11px;padding:0 6px}
   .hud-primary .site-mark{width:20px;height:20px}
   .flask-f .btn{width:100%}
@@ -721,10 +767,6 @@ footer nav a:hover{color:var(--ph)}
 @media (max-height:760px) and (min-height:501px) and (min-width:761px){.st p{display:none}.st-term{min-height:120px}.energy{height:90px}.rx-sticky{gap:18px}}
 
 /* ==================== 横屏手机 / 触屏补充适配 ==================== */
-/* 横屏矮屏：首屏元素卡缩小居中 */
-@media (max-height:500px) and (orientation:landscape){
-  .stage{max-width:420px;margin:0 auto}
-}
 /* 横屏刘海：内容左右避开 safe-area */
 @media (max-height:500px) and (orientation:landscape){
   :root{--pad:max(clamp(16px,5vw,32px),calc(env(safe-area-inset-left) + 16px),calc(env(safe-area-inset-right) + 16px))}
@@ -764,7 +806,7 @@ footer nav a:hover{color:var(--ph)}
 .code-copy::backdrop{background:rgba(0,0,0,.55)}
 .code-copy textarea{display:block;width:100%;margin:12px 0;padding:10px;font:13px/1.5 var(--mono);background:var(--bg3);color:var(--ink);border:1px solid var(--line3);border-radius:8px}
 .compare-note{margin:10px 0;color:var(--fg3);font-size:13px}
-.prompt-note{margin-top:18px;font:11px var(--mono);color:var(--fg3)}
+.prompt-note{margin-bottom:7px;font:11px var(--mono);color:var(--fg3)}
 .sf-b p code{color:var(--ink);font-size:.9em}
 .btn[hidden],.pill[hidden]{display:none}
 </style>
@@ -819,6 +861,17 @@ footer nav a:hover{color:var(--ph)}
   </div>
 </dialog>
 
+<dialog class="film" id="film" aria-labelledby="filmTitle">
+  <div class="film-bar">
+    <img src="assets/atomgit-mark.svg" width="22" height="22" alt="">
+    <h2 id="filmTitle" data-i="film.title">AtomCode · 让代码响起来</h2>
+    <button type="button" id="filmClose" aria-label="关闭视频">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 4l12 12M16 4L4 16"/></svg>
+    </button>
+  </div>
+  <video controls playsinline preload="none" aria-labelledby="filmTitle" autofocus></video>
+</dialog>
+
 <main>
 <!-- ==================== §01 元素卡 ==================== -->
 <section class="hero" id="top" tabindex="-1" data-s="top" data-n="§01">
@@ -828,30 +881,21 @@ footer nav a:hover{color:var(--ph)}
     <p class="tag"><i></i><span data-i="tag">开源 · 多模型 · Rust 构建 · MIT</span></p>
     <h1 data-i="h1">终端里的 AI<br>编程智能体<span class="dim">每一步都自我验证</span></h1>
     <p class="h-sub" data-i="sub">读、改、跑、验，像化学反应一样<b>可控、可逆、可复现</b>。接入 OpenAI 兼容模型，用 <code>/undo</code> 回退对话，或用 <code>/rewind</code> 恢复 Git 工作区中的代码。</p>
-    <div class="hero-actions"><a class="btn btn-g" href="#surf" data-i="mn2">产品</a></div>
-    <p class="prompt-note" data-i="demoLabel">输入演示 · 安装后在终端运行 AtomCode</p>
-    <div class="prompt" id="prompt">
-      <span class="p-plus" aria-hidden="true">+</span>
-      <span class="p-field" aria-hidden="true"><span class="p-typed" id="pTyped"></span><span class="p-caret"></span><span class="p-beam"></span><span class="p-ghost" id="pGhost"></span></span>
-      <kbd>Tab</kbd>
-      <input class="p-in" id="pIn" autocomplete="off" spellcheck="false">
-    </div>
-    <noscript><p><a href="docs/zh/getting-started.html">安装指南 / Installation guide</a></p></noscript>
-    <div class="mini-ins" id="miniInstall" hidden>
-      <div class="mini-ins-head"><h2 data-i="mini.title">安装 AtomCode</h2><a href="#install" data-i="mini.more">更多安装方式</a></div>
-      <div class="tabs" id="miniTabs"></div>
-      <div class="mini-ins-command">
-        <code id="miniCmd"></code>
-        <button class="cp" id="miniCp" data-i="cp2">复制命令</button>
-      </div>
-    </div>
-    <div class="h-meta"><span><b>8</b> <span data-i="m1">图谱工具</span></span><span><b>7+</b> <span data-i="m2">模型提供商</span></span><span><b>/undo</b> <span data-i="mUndo">回退对话</span></span><span><b>MIT</b> <span data-i="m3">开源</span></span></div>
   </div>
-  <figure class="stage" id="stage">
-    <figcaption class="hz-tag hz-fig" data-i="en1">FIG.01 · 元素 Ac</figcaption>
-    <div class="console" id="console3d">
-      <div class="console-fallback" aria-hidden="true"></div>
-    </div>
+  <figure class="stage">
+    <figcaption class="hz-fig">
+      <span data-i="en1">FIG.01 · 产品短片</span>
+      <a href="#surf"><span data-i="mn2">产品</span> ↓</a>
+    </figcaption>
+    <a class="film-link" id="filmLink" href="assets/atomcode.mp4" aria-haspopup="dialog" aria-controls="film">
+      <img src="assets/atomcode-poster.webp" alt="" width="1440" height="810" fetchpriority="high">
+      <span class="film-strip">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3 2.6a1 1 0 0 1 1.5-.87l9.3 5.4a1 1 0 0 1 0 1.74l-9.3 5.4A1 1 0 0 1 3 13.4z"/></svg>
+        <span data-i="film.watch">让代码响起来</span>
+        <span class="film-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <time datetime="PT1M">01:00</time>
+      </span>
+    </a>
     <ul class="hz-tags hz-models">
       <li class="hz-tag"><img src="assets/hero/glm.svg" width="16" height="16" alt="">GLM-5.3-Flash</li>
       <li class="hz-tag on"><img src="assets/hero/deepseek.svg" width="16" height="16" alt="">DeepSeek-v4.1-Flash</li>
@@ -863,6 +907,29 @@ footer nav a:hover{color:var(--ph)}
       <li class="hz-tag"><img class="mono" src="assets/hero/mcp.svg" width="16" height="16" alt="">MCP</li>
     </ul>
   </figure>
+  <div class="h-demo">
+    <p class="prompt-note" data-i="demoLabel">输入演示 · 安装后在终端运行 AtomCode</p>
+    <div class="prompt" id="prompt">
+      <span class="p-plus" aria-hidden="true">+</span>
+      <span class="p-field" aria-hidden="true"><span class="p-typed" id="pTyped"></span><span class="p-caret"></span><span class="p-beam"></span><span class="p-ghost" id="pGhost"></span></span>
+      <kbd>Tab</kbd>
+      <input class="p-in" id="pIn" autocomplete="off" spellcheck="false">
+    </div>
+  </div>
+  <noscript><p><a href="docs/zh/getting-started.html">安装指南 / Installation guide</a></p></noscript>
+  <div class="mini-ins" id="miniInstall" hidden>
+    <h2 data-i="mini.title">安装 AtomCode</h2>
+    <div class="tabs" id="miniTabs"></div>
+    <a href="#install"><span data-i="mini.more">更多安装方式</span><span aria-hidden="true">↓</span></a>
+    <div class="mini-ins-command">
+      <code id="miniCmd"></code>
+      <button class="cp" id="miniCp">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg>
+        <span data-i="cp2">复制命令</span>
+      </button>
+    </div>
+  </div>
+  <div class="h-meta"><span><b>8</b> <span data-i="m1">图谱工具</span></span><span><b>7+</b> <span data-i="m2">模型提供商</span></span><span><b>/undo</b> <span data-i="mUndo">回退对话</span></span><span><b>MIT</b> <span data-i="m3">开源</span></span></div>
 </section>
 
 
@@ -1094,7 +1161,6 @@ footer nav a:hover{color:var(--ph)}
   </form>
 </dialog>
 
-<script src="assets/console3d.js" defer></script>
 <script>
 (()=>{'use strict';
 /* ==================== 工具函数 ==================== */
@@ -1186,6 +1252,7 @@ const REPO='https://atomgit.com/atomgit_atomcode/atomcode';
 const T={
  'hud.cmd':'Commands',cp:'Copy',cp2:'Copy command',
  'mini.title':'Install AtomCode','mini.more':'More install options',
+ 'film.watch':'Hear the Code','film.title':'AtomCode · Hear the Code (Chinese)',
  s1:'01 Element',s2:'02 Surfaces',s3:'03 Table',s4:'04 Reaction',s5:'05 Workflow',s6:'06 Synthesis',s7:'07 Docs','hud.doc':'Docs',mn1:'Docs',mn2:'Product',mn3:'Models',mn5:'SkillHub',mn6:'Changelog','u.esc':'esc interrupt','u.ph':'Ask anything, / for commands, @ for context…','u.loc':'Local','u.gh':';  // Ac: prefix fixed ✓',
  'u.eb':'§02 · Surfaces','u.h':'One core<span class="dim">, four surfaces</span>','u.t0':'fix the login callback 404',
  'u.n1':'Terminal TUI','u.d1':'A terminal UI for your shell, editor terminal, or remote server.','u.a1':'Install AtomCode','u.l1':'Download packages →',
@@ -1201,7 +1268,7 @@ const T={
  demoLabel:'Input preview · Install AtomCode to run it in your terminal',
  mUndo:'roll back conversation',copyClose:'Close',
  m1:'graph tools',m2:'providers',m3:'open source',
- en1:'FIG.01 · element Ac',
+ en1:'FIG.01 · Product film',
  't.eb':'§03 · Periodic table of capabilities','t.h':'21 elements<span class="dim"> make one coding agent</span>',
  't.hd':'Hover or use arrow keys to explore','t.hp':'Click to lock · live demo on the right · ⌘K to jump by symbol',
  d1:'Series',d2:'Period · Group',
@@ -1216,6 +1283,25 @@ const T={
 const ZH={};$$('[data-i]:not(.pal-list li)').forEach(el=>ZH[el.dataset.i]=el.innerHTML);
 const SEC={top:{zh:'元素',en:'Element',c:'element'},surf:{zh:'界面',en:'Surfaces',c:'surfaces'},table:{zh:'周期表',en:'Table',c:'table'},rx:{zh:'反应',en:'Reaction',c:'reaction'},iso:{zh:'工作流程',en:'Workflow',c:'workflow'},syn:{zh:'合成',en:'Synthesis',c:'install'},docs:{zh:'文档',en:'Docs',c:'docs'}};
 
+/* 首屏只加载封面，点击再请求视频，关闭后停止播放和下载。 */
+const film=$('#film'),filmLink=$('#filmLink'),player=$('video',film);
+filmLink.addEventListener('click',e=>{
+  if(e.metaKey||e.ctrlKey||e.shiftKey||e.altKey||!film.showModal)return;
+  e.preventDefault();
+  film.showModal();
+  player.poster=$('img',filmLink).src;
+  player.src=filmLink.href;
+  player.play().catch(()=>{if(film.open)player.focus({preventScroll:true})});
+});
+$('#filmClose').onclick=()=>film.close();
+film.addEventListener('click',e=>{if(e.target===film)film.close()});
+film.addEventListener('close',()=>{
+  player.pause();
+  player.removeAttribute('src');
+  player.load();
+  filmLink.focus({preventScroll:true});
+});
+
 /* ==================== §01 原子轨道 + 元素卡 ==================== */
 const MLIST=[
   'Qwen4-35B-A3B',
@@ -1223,37 +1309,18 @@ const MLIST=[
   'Deepseek-v4.1-Flash',
   'Minimax-M3.1-Flash',
 ];
-/* ==================== §01 3D 机械控制台 ==================== */
-// three.js 场景由 assets/console3d.js（defer）提供，DOMContentLoaded 时它已执行完
-const stage=$('#stage');
-let c3=null;
-function bootConsole(){
-  if(c3)return;
-  const host=$('#console3d');
-  try{
-    if(!window.AtomConsole)throw new Error('console3d.js 未加载');
-    c3=AtomConsole.create(host,{light:document.documentElement.classList.contains('light'),zh:lang==='zh',
-      onAvailabilityChange:available=>host.classList.toggle('is-3d',available)});
-    host.classList.add('is-3d');
-  }catch(e){console.warn('AtomCode 3D',e)}
-}
-if(document.readyState==='loading')addEventListener('DOMContentLoaded',bootConsole);else bootConsole();
-// 滚动拆解：控制台滚出视口时模块分层抬起，成爆炸图
-const updateExplode=()=>{if(reduce||!c3)return;const r=stage.getBoundingClientRect();c3.setExplode(-r.top/(r.height*.7))};
-addEventListener('scroll',updateExplode,{passive:true});
-addEventListener('DOMContentLoaded',updateExplode);
 // 模型标签轮流点亮
-const heroModels=$$('.hz-models li');
+const modelsList=$('.hz-models'),heroModels=$$('li',modelsList);
 let activeHeroModel=heroModels.findIndex(li=>li.classList.contains('on'));
-watch(stage);
-setInterval(()=>{if(reduce||!isVis(stage))return;heroModels[activeHeroModel].classList.remove('on');activeHeroModel=(activeHeroModel+1)%heroModels.length;heroModels[activeHeroModel].classList.add('on')},2000);
+watch(modelsList);
+setInterval(()=>{if(reduce||film.open||!isVis(modelsList))return;heroModels[activeHeroModel].classList.remove('on');activeHeroModel=(activeHeroModel+1)%heroModels.length;heroModels[activeHeroModel].classList.add('on')},2000);
 
 /* ==================== §01 光束输入框 ==================== */
 const PDEMO=[
- {t:{zh:'修复登录回调 404',en:'fix the login callback 404'},g:{zh:'，改完跑测试验证',en:', then run the tests'}},
- {t:'/undo',g:{zh:' 2 —— 回退到第 2 轮对话',en:' 2 — roll back to turn 2'}},
- {t:{zh:'给 /api/user 加分页',en:'add pagination to /api/user'},g:{zh:'，并补单元测试',en:' with unit tests'}},
- {t:'/goal',g:{zh:' 支持 GitHub OAuth 登录',en:' support GitHub OAuth login'}},
+ {t:{zh:'把这几个键做成',en:'Turn keys into'},g:{zh:'一台鼓机。',en:' a drum machine.'}},
+ {t:{zh:'每 16 步',en:'Loop every'},g:{zh:'循环一次。',en:' 16 steps.'}},
+ {t:{zh:'加条低音，',en:'Sync the bass'},g:{zh:'跟着底鼓走。',en:' to the kick.'}},
+ {t:{zh:'再加一点',en:'Add a little'},g:{zh:'旋律。',en:' melody.'}},
 ];
 const SLASH=['/undo','/goal','/review','/test','/security','/model','/login','/plugin install'];
 const pTyped=$('#pTyped'),pGhost=$('#pGhost'),pIn=$('#pIn'),promptEl=$('#prompt');
@@ -1295,6 +1362,7 @@ pIn.addEventListener('keydown',e=>{
 });
 
 /* ==================== 安装选择（Hero / HUD / §05 共享） ==================== */
+watch($('#miniInstall'));
 const quickInstall=INSTALL.slice(0,4);
 let sel=0,miniSel=0;
 const downloadRow=$('#downloadRow');
@@ -1824,7 +1892,7 @@ palList.addEventListener('click',e=>{const li=e.target.closest('li[data-i]');if(
 pal.addEventListener('click',e=>{if(e.target===pal)closePal()});
 $('#kBtn').onclick=openPal;
 addEventListener('keydown',e=>{
-  if(copyDialog.open)return;
+  if(copyDialog.open||film.open)return;
   if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();pal.open?closePal():openPal();return}
   if(e.key==='Escape'&&pal.open){closePal();return}
   if(e.key==='Escape'&&railEl.classList.contains('open'))dismissRail();
@@ -1845,7 +1913,6 @@ function renderTheme(){
 function applyTheme(light){
   document.documentElement.classList.toggle('light',light);
   renderTheme();buildCovers();
-  if(c3)c3.setTheme(light);
 }
 themeBtn.onclick=()=>{
   const light=!document.documentElement.classList.contains('light');
@@ -1857,11 +1924,11 @@ function applyLang(){
   document.documentElement.lang=zh?'zh-CN':'en';
   $$('[data-i]:not(.pal-list li)').forEach(el=>{const k=el.dataset.i;el.innerHTML=zh?ZH[k]:(T[k]??ZH[k])});
   $('#langBtn').textContent=zh?'EN':'中';
-  if(c3)c3.setLang(zh);
   $('#langBtn').setAttribute('aria-label',zh?'Switch to English':'切换到中文');
   pal.setAttribute('aria-label',zh?'命令面板':'Command palette');
   palIn.setAttribute('aria-label',zh?'搜索命令':'Search commands');
   copyLabel.textContent=zh?'请手动复制命令':'Copy the command manually';
+  $('#filmClose').setAttribute('aria-label',zh?'关闭视频':'Close video');
   renderTheme();
   palIn.placeholder=zh?'输入命令或元素符号，例如 undo、Ud、npm…':'Type a command or symbol — undo, Ud, npm…';
   pIn.setAttribute('aria-label',zh?'试着向 AtomCode 提问':'Try asking AtomCode');
