@@ -24,11 +24,11 @@ For whoever edits this file; this block is never shown.
 - Compiled into the binary; rebuild to see a change.
 -->
 
-## v5.3.0 (2026-12-11)
+## v5.3.0 (2026-12-15)
 
 ### Overview
 
-The theme of this release is long-session stability, the plugin ecosystem, and multi-window experience. DSH plugins are now bridged into CodingRuntime and the WebUI: trusted plugins can run their tools, views, commands, and workbench panels. Background tasks get their own face: `/work` to inspect and discard jobs, a status-bar indicator on the right, and the daemon's live view sharded per session so several sessions can be alive at once. Terminal and web follow: web sources are shown in replies, the pinned question bar jumps to the original message, and clicking the reasoning status toggles live reasoning. The WebUI supports goal commands in live sessions, a persistent service, and `[webui] port / host` persistence. Performance gets a systematic pass: session metadata cached by file identity, session facts read by borrow instead of deep copy, explicit windows of large files streamed, and CPU cores shared per instance when running multiple instances. The reasoning and compaction paths fix a batch of ordering and omission issues; model-token estimation overflow, split reasoning placeholders, and misjudged compaction pressure are all fixed.
+The theme of this release is long-session stability, the plugin ecosystem, and multi-window experience. DSH plugins are now bridged into CodingRuntime and the WebUI: trusted plugins can run their tools, views, commands, and workbench panels. Background tasks get their own face, and several sessions can be alive at once; terminal and web follow with a batch of interaction improvements; performance gets a systematic pass; the reasoning and compaction paths, the ACP protocol, and a batch of everyday defects are all fixed. Just before release, a few polish items landed: generation stops early on repetition, compaction notices carry full information, and `resume` really supports headless continuation with `-p`.
 
 ### Changes
 
@@ -36,16 +36,19 @@ The theme of this release is long-session stability, the plugin ecosystem, and m
 - **Background task management**: new `/work` to inspect and discard background jobs, and a status-bar indicator on the right for running tasks; the daemon's live view is sharded per session, so multiple sessions can be alive at once.
 - **Jujutsu recognition**: session context and status bars recognize jj (Jujutsu) repositories, fewer repeated probes, and the model no longer treats a jj repository as a non-git one.
 - **Sessions and performance**: session metadata is cached by (path, mtime, len); meta-cache pruning borrows paths; session facts are read by borrow instead of deep-copying the whole conversation; explicit windows of large files are streamed, with a new `read_at` bounded windowed read; cores are shared per instance, so workers no longer let one instance fill the machine.
-- **Session references and long-session statistics**: Session references skip incomplete records at the end of the event log and mark messages clipped by the page budget. Event sessions update turn statistics directly in the index. This avoids rereading the full event log and lets statistics persist when the conversation exceeds the snapshot size limit.
+- **Session references and long-session statistics**: session references skip incomplete records at the end of the event log and mark messages clipped by the page budget; turn statistics are written directly to the index, so statistics persist even when the conversation exceeds the snapshot size limit.
 - **TUI interaction**: web sources are shown in replies; clicking the pinned question bar jumps to the original message; clicking the reasoning status toggles live reasoning; the footer shows the project name beside the Git branch.
-- **WebUI enhancements**: goal commands in live sessions; `[webui] port / host` persist to config; WebUI can run as a persistent service and `npx webui` opens it directly when one is up; EditFile lines show the change size (+N -M); CSP and security headers added.
+- **WebUI enhancements**: goal commands in live sessions; `[webui] port / host` persist to config; WebUI can run as a persistent service and `npx webui` opens it directly when one is up; EditFile lines show the change size (+N -M); CSP and security headers added; streaming replies merge chunks per window, so Markdown parsing no longer scales with chunk count.
 - **CLI and ACP**: `status` and the saved-session list support JSON output; local images can be attached to headless prompts; ACP supports editor-embedded file context (embeddedContext); daemon `/chat` gains the `isolated_workspace` parameter.
+- **`resume` really supports headless continuation**: the `resume` subcommand now honors the `-p` flag its help text advertises (#1867); headless sessions can continue properly.
+- **Generation stops early on repetition**: when a reply falls into a repetition loop, generation terminates early instead of burning tokens and waiting.
+- **ACP protocol fixes**: local commands broadcast by `available_commands_update` (`/compact` and friends) actually execute on the v2 wire instead of being treated as a question; ignored `mcpServers` in `session/new` are reported in the response `_meta`; compaction lifecycle events are forwarded to the wire and compaction notices carry the removed item count and byte change.
 - **New `atomcode skill check`**: validates skills before startup and reports file-and-line diagnostics.
 - **Reasoning and compaction fixes**: reasoning-only model stops recover; repeated and split reasoning placeholders are handled; reasoning and tool batch order are preserved; compaction pressure and interruption handling corrected; request token estimation overflow guarded; user requirements in a compaction summary carry their scope.
 - **Git and gate review**: gate review previews only staged diff entries; commit review is bounded by the staged diff; reviewed commits can trim their output with tail or head; a stuck Git workspace checkpoint is canceled.
 - **Subagents and external agents**: Claude Code quota variants are recognized and backed off; external agent output is capped while read errors are kept; read-only delegations run together in one round; stderr diagnostics are tidied and overlong events are recorded.
 - **Platform and build**: aarch64-linux-android (Termux) builds are supported and install/upgrade/release manifests recognize android-arm64; machine-local state moves into `local/` with a wildcard gitignore sentinel in front; the remaining hard-coded English user prompts go through the bilingual table.
-- **Site and docs**: the whole site aligns with the new visual identity, the first screen is a 3D mechanical console from the design delivery package adapting to dark/light, a WebUI npx start entry was added, and §05 became an "error timeline" comparing two verification rhythms.
+- **Site and docs**: the whole site aligns with the new visual identity, the first screen is a 3D mechanical console adapting to dark/light, and a WebUI npx start entry was added.
 
 ## v5.2.10 (2026-11-30)
 

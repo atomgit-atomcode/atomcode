@@ -22,11 +22,11 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
-## v5.3.0 (2026-12-11)
+## v5.3.0 (2026-12-15)
 
 ### 概览
 
-这一版的主题是长会话稳定性、插件生态与多开体验。DSH 插件正式接入 CodingRuntime 与 WebUI，可信插件的工具、视图、命令和工作台面板可以直接运行；后台任务有了自己的门面：`/work` 查看与丢弃任务、状态栏右侧提示运行状态、daemon 的 live 视图按会话分片，多个会话可以同时活着。终端与网页端同步跟进：TUI 回复里显示 web sources、点击吸顶提问栏定位原始消息、点击推理状态切换实时推理；WebUI 支持实时会话的 goal 命令、常驻服务与 `[webui] port / host` 持久化。性能侧做了成体系的一轮：会话元数据按文件身份缓存、读会话事实改为借用、大文件显式窗口改为流式读取、多开时按实例分核。推理与压缩路径修掉一批顺序与遗漏问题，模型 token 估算溢出、推理占位符拆分、压缩压力误判等缺陷均已修复。
+这一版的主题是长会话稳定性、插件生态与多开体验。DSH 插件正式接入 CodingRuntime 与 WebUI，可信插件的工具、视图、命令和工作台面板可以直接运行；后台任务有了自己的门面，多个会话可以同时活着；终端与网页端同步跟进一批交互增强；性能做了成体系的一轮优化；推理与压缩路径、ACP 协议和一批日常缺陷均已修复。发布前还补上几处收尾：正文复读提前停止、压缩通知信息完整化、`resume` 真正支持 `-p` 无头续跑。
 
 ### 更新内容
 
@@ -34,16 +34,19 @@
 - **后台任务管理**：新增 `/work` 查看与丢弃后台任务，状态栏右侧提示后台任务运行状态；daemon 的 live 视图按会话分片，多个会话可以同时活着。
 - **Jujutsu 识别**：会话上下文与状态栏识别 jj（Jujutsu）仓库，减少重复探测，模型不再把 jj 仓库当成非 git 仓库。
 - **会话与性能**：会话元数据按 (path, mtime, len) 缓存，清理元数据缓存时借用路径；读会话事实改为借用，不再每次深拷贝整个对话；大文件显式窗口改为流式读取，新增 `read_at` 有界窗口读取；多开时按实例分核，worker 数按实例数共享。
-- **会话引用与长会话统计**：引用会话时跳过事件日志末尾未写完的记录，正确标记因分页预算而截断的消息。事件会话的回合统计直接写入索引，省去整份日志的重读。对话超过快照大小上限时，统计仍可保存。
+- **会话引用与长会话统计**：引用会话时跳过事件日志末尾未写完的记录，标记因分页预算截断的消息；回合统计直接写入索引，对话超过快照上限时统计仍可保存。
 - **TUI 交互**：回复里显示 web sources；点击吸顶提问栏定位原始消息；点击推理状态切换实时推理；页脚在 Git 分支旁显示项目名。
-- **WebUI 增强**：实时会话支持 goal 命令；`[webui] port / host` 可持久化到配置；WebUI 可设为常驻服务，`npx webui` 遇到常驻服务直接打开；EditFile 行显示本次改动的行数 (+N -M)；补上 CSP 与安全响应头。
+- **WebUI 增强**：实时会话支持 goal 命令；`[webui] port / host` 可持久化到配置；WebUI 可设为常驻服务，`npx webui` 遇到常驻服务直接打开；EditFile 行显示本次改动的行数 (+N -M)；补上 CSP 与安全响应头；流式回复按窗口合并分片，Markdown 解析次数不再跟随分片数。
 - **CLI 与 ACP**：`status` 与已保存会话列表支持 JSON 输出；headless 提示可附加本地图片；ACP 支持编辑器内嵌的文件上下文（embeddedContext）；daemon `/chat` 新增 `isolated_workspace` 参数。
+- **`resume` 真正支持 `-p` 无头续跑**：修复 `resume` 子命令不支持帮助文档宣称的 `-p` 参数的问题（#1867），无头会话可以正常续跑。
+- **正文复读提前停止**：回复陷入重复循环时提前终止生成，不再空耗 token 与等待。
+- **ACP 协议修复**：`available_commands_update` 广播的本地命令（`/compact` 等）在 v2 wire 下真正执行，不再被当成提问；`session/new` 的 `mcpServers` 被忽略时在响应 `_meta` 中说明；压缩生命周期事件转发到 wire，压缩提示带上移除条数与字节变化。
 - **新增 `atomcode skill check`**：启动前校验 skill 并报告文件与行号诊断。
 - **推理与压缩修复**：推理-only 模型停止可恢复、推理占位符拆分与重复处理、推理与工具批次顺序保持、压缩压力与中断处理修正、请求 token 估算溢出防护；压缩摘要中的用户要求带适用范围。
 - **Git 与门禁审查**：门禁审查改为只预览暂存差异条目、按暂存 diff 限定提交审查、审查过的提交支持 tail/head 裁剪输出；取消卡住的 Git 工作区检查点。
 - **子代理与外部代理**：识别 Claude Code 额度变体并退避；外部代理输出限制与读取错误保留；只读委派单轮并行执行；stderr 诊断整理与超长事件记录。
 - **平台与构建**：支持编译 aarch64-linux-android（Termux），安装、升级与发布清单识别 android-arm64；机器本地状态迁入 `local/` 并前置通配 gitignore 哨兵；剩余硬编码英文用户提示接入中英双语表。
-- **官网与文档**：整站对齐新主视觉，首屏换为设计交付包的 3D 机械控制台并适配深色/浅色；新增 WebUI 的 npx 启动入口；§05 改为「出错时间线」直观对比两种验证节奏。
+- **官网与文档**：整站对齐新主视觉，首屏换为 3D 机械控制台并适配深色/浅色；新增 WebUI 的 npx 启动入口。
 
 ### Issues
 
@@ -68,6 +71,11 @@
 - [#1868 AtomCode 无法识别 jj（Jujutsu）版本控制，导致模型对仓库状态认知混乱](https://atomgit.com/atomgit_atomcode/atomcode/issues/1868)
 - [#1875 Code Review: External-Agent Subagent Drivers](https://atomgit.com/atomgit_atomcode/atomcode/issues/1875)
 - [#1877 Code Review: `atomcode` CodingPlan Module](https://atomgit.com/atomgit_atomcode/atomcode/issues/1877)
+- [#1882 Code Review: auth/ssh/oauth crate](https://atomgit.com/atomgit_atomcode/atomcode/issues/1882)
+- [#1888 ACP：available_commands_update 广播的本地命令（/compact 等）在 v2 wire 下不生效](https://atomgit.com/atomgit_atomcode/atomcode/issues/1888)
+- [#1889 ACP：session/new 的 mcpServers 字段被静默丢弃（无错误无告警），客户端无法按协议注入工具](https://atomgit.com/atomgit_atomcode/atomcode/issues/1889)
+- [#1892 ACP：压缩生命周期事件（CompactionStarted/Compacted）未转发到 wire，客户端对压缩零感知](https://atomgit.com/atomgit_atomcode/atomcode/issues/1892)
+- [#1893 [性能] WebUI 流式回复按分片重复解析整段 Markdown](https://atomgit.com/atomgit_atomcode/atomcode/issues/1893)
 
 ## v5.2.10 (2026-11-30)
 
