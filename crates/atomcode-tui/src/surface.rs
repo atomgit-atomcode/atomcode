@@ -1299,12 +1299,12 @@ impl Terminal {
             screen: false,
         };
         crossterm::terminal::enable_raw_mode()?;
-        // Arm before the first fallible screen write, not after palette probing.
-        arm_panic_restore(None);
+        // Keep ownership through the palette probe and stderr redirect so a
+        // worker cannot restore a half-entered screen.
+        let mut out = arm_panic_restore();
         setup.screen = true;
         #[cfg(unix)]
         arm_signal_restore();
-        let mut out = std::io::stdout();
         out.write_all(ansi::enter().as_bytes())?;
         if crate::caps::wants_keyboard_protocol() {
             out.write_all(ansi::KEYS_ON.as_bytes())?;
@@ -1355,12 +1355,10 @@ impl Terminal {
             None => measure_palette(),
         };
         let stderr = take_stderr();
-        // Armed once the screen is actually taken, so a panic between here and
-        // `restore` gives it back before it prints.
         #[cfg(unix)]
-        arm_panic_restore(stderr.as_ref().map(|held| held.original));
-        #[cfg(not(unix))]
-        arm_panic_restore(None);
+        if let Some(held) = &stderr {
+            STDERR_ORIGINAL.store(held.original, std::sync::atomic::Ordering::SeqCst);
+        }
         link_pointer::POINTER.configure(link_terminal);
         setup.armed = false;
         Ok(Self {
@@ -1408,7 +1406,9 @@ impl Terminal {
             self.state.store(pointer_state(want), Ordering::SeqCst);
             return;
         }
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         if configure_pointer(&mut out, want).is_ok() {
             self.state.store(pointer_state(want), Ordering::SeqCst);
         }
@@ -1438,19 +1438,24 @@ static AWAY_FROM_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 #[cfg(unix)]
 static STDERR_ORIGINAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// Arm the emergency restore, and install the hook the first time.
-///
-/// The descriptor travels as a plain `i32` (`RawFd` is a transparent alias for
-/// `i32` on Unix) so the signature compiles on non-Unix targets too — only the
-/// `#[cfg(unix)]` body actually uses it.
-fn arm_panic_restore(#[allow(unused_variables)] original: Option<i32>) {
-    use std::sync::atomic::Ordering;
-    #[cfg(unix)]
-    STDERR_ORIGINAL.store(original.unwrap_or(-1), Ordering::SeqCst);
-    SCREEN_HELD.store(true, Ordering::SeqCst);
+/// Hold stdout from the ownership check through the last write and flush.
+/// A worker can panic while the UI keeps ticking. Restoration takes the same
+/// lock, so an in-flight write finishes before the handoff and a later one
+/// sees the screen is gone. Stdout is reentrant if its owner panics. The Unix
+/// signal handler must stay lock-free.
+fn screen_output() -> Option<std::io::StdoutLock<'static>> {
+    let out = std::io::stdout().lock();
+    SCREEN_HELD
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then_some(out)
+}
 
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+static PANIC_RESTORE: std::sync::Once = std::sync::Once::new();
+
+/// Install the hook before taking stdout. Replacing a hook can wait for an
+/// in-progress panic whose hook itself needs stdout.
+fn arm_panic_restore() -> std::io::StdoutLock<'static> {
+    PANIC_RESTORE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             emergency_restore();
@@ -1458,6 +1463,9 @@ fn arm_panic_restore(#[allow(unused_variables)] original: Option<i32>) {
             previous(info);
         }));
     });
+    let out = std::io::stdout().lock();
+    SCREEN_HELD.store(true, std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 /// Give the screen back, from anywhere, at most once.
@@ -1560,10 +1568,14 @@ impl Drop for TerminalSetup {
 /// in step for no gain.
 pub fn emergency_restore() {
     use std::sync::atomic::Ordering;
+    // The CLI also calls this on failures before a terminal has ever opened.
+    if !PANIC_RESTORE.is_completed() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
     if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
         return;
     }
-    let mut out = std::io::stdout();
     let _ = link_pointer::POINTER.restore(&mut out);
     let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
     let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
@@ -2747,8 +2759,21 @@ impl Surface for Terminal {
             })
             .flatten();
         let patch = self.patch(underlined.as_ref().unwrap_or(frame));
-        let mut out = std::io::stdout();
-        match write_frame_patch(&mut out, &patch, &self.startup) {
+        let Some(mut out) = screen_output() else {
+            return;
+        };
+        let written = write_frame_patch(&mut out, &patch, &self.startup);
+        if link_feedback {
+            let hover = self.link_hover.lock().expect("link hover poisoned");
+            if !patch.is_empty() {
+                let _ =
+                    link_pointer::POINTER.update_after_terminal_write(&mut out, hover.over_link());
+            } else {
+                let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
+            }
+        }
+        drop(out);
+        match written {
             Ok(Some((total, ui))) => {
                 tracing::info!(target: "atomcode_tui::startup", stage = "first_frame",
                     total_ms = total.as_millis() as u64, ui_ms = ui.as_millis() as u64,
@@ -2758,15 +2783,6 @@ impl Surface for Terminal {
             // failed write/flush rather than treating missing bytes as painted.
             Err(_) => self.painted.forget(),
             Ok(None) => {}
-        }
-        if link_feedback {
-            let hover = self.link_hover.lock().expect("link hover poisoned");
-            if !patch.is_empty() {
-                let _ =
-                    link_pointer::POINTER.update_after_terminal_write(&mut out, hover.over_link());
-            } else {
-                let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
-            }
         }
     }
     fn observe_input(&self, input: &Input) {
@@ -2782,9 +2798,11 @@ impl Surface for Terminal {
         ) {
             return false;
         }
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         let mut hover = self.link_hover.lock().expect("link hover poisoned");
         let changed = hover.observe(input);
-        let mut out = std::io::stdout();
         if matches!(input, Input::Focus(false) | Input::Resize(..)) {
             let _ = link_pointer::POINTER.restore(&mut out);
         } else if matches!(input, Input::Mouse(Click::Hover, ..)) {
@@ -2812,7 +2830,9 @@ impl Surface for Terminal {
         if !on {
             self.hover.store(false, Ordering::SeqCst);
             self.link_hover.lock().expect("link hover poisoned").clear();
-            let _ = link_pointer::POINTER.restore(&mut std::io::stdout());
+            if let Some(mut out) = screen_output() {
+                let _ = link_pointer::POINTER.restore(&mut out);
+            }
         }
         self.refresh_pointer();
     }
@@ -2857,7 +2877,9 @@ impl Surface for Terminal {
         if !self.grab.load(Ordering::SeqCst) || self.showing_transcript() {
             return;
         }
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         let _ = configure_pointer(&mut out, self.pointer_mode());
         if link_pointer::POINTER.enabled() {
             let hover = self.link_hover.lock().expect("link hover poisoned");
@@ -2867,20 +2889,24 @@ impl Surface for Terminal {
     fn forget(&self) {
         self.painted.forget();
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let _ = link_pointer::POINTER.restore(&mut std::io::stdout());
+        if let Some(mut out) = screen_output() {
+            let _ = link_pointer::POINTER.restore(&mut out);
+        }
     }
     /// Off the alternate screen, with the pointer and line wrap the
     /// terminal's again, and the text printed where the shell left off — so it
     /// lands in the terminal's own scrollback.
     fn show_transcript(&self, text: &str) -> bool {
         use std::sync::atomic::Ordering;
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         ensure_console_utf8();
         if self.away.swap(true, Ordering::SeqCst) {
             return true;
         }
         AWAY_FROM_SCREEN.store(true, Ordering::SeqCst);
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let mut out = std::io::stdout();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
         let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
@@ -2896,11 +2922,13 @@ impl Surface for Terminal {
     }
     fn back_from_transcript(&self) {
         use std::sync::atomic::Ordering;
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         ensure_console_utf8();
         if !self.away.swap(false, Ordering::SeqCst) {
             return;
         }
-        let mut out = std::io::stdout();
         let _ = out.write_all(ansi::transcript_back().as_bytes());
         let _ = out.flush();
         console_wrap(false);
@@ -2932,8 +2960,12 @@ impl Surface for Terminal {
         let Some(signal) = stop_signal() else {
             return false;
         };
+        // Keep the handoff serialized through SIGCONT. A concurrent panic
+        // must not restore just before we re-enable the terminal modes.
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let mut out = std::io::stdout();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
         let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
@@ -2969,7 +3001,9 @@ impl Surface for Terminal {
         true
     }
     fn set_title(&self, title: &str) {
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         let _ = out.write_all(crate::ansi::set_title(title).as_bytes());
         let _ = out.flush();
     }
@@ -3065,9 +3099,8 @@ impl Surface for Terminal {
         clipboard_diagnostic("paste_text", read_clipboard_text)
     }
     fn restore(&self) {
-        if SCREEN_HELD.load(std::sync::atomic::Ordering::SeqCst) && !self.showing_transcript() {
-            let _ = std::io::stdout()
-                .write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        if let Some(mut out) = screen_output().filter(|_| !self.showing_transcript()) {
+            let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
         }
         self.painted.forget();
         // The same path a panic takes, so an ordinary exit and a crash cannot
@@ -3155,7 +3188,7 @@ fn send_to_terminal(text: &str) -> Result<(), Copied> {
     if forwarded {
         return Ok(());
     }
-    send_clipboard(std::io::stdout().lock(), text)
+    send_clipboard(screen_output().ok_or(Copied::SendFailed)?, text)
 }
 
 fn send_clipboard(mut out: impl std::io::Write, text: &str) -> Result<(), Copied> {
@@ -3568,7 +3601,17 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let terminal = Terminal {
+        let terminal = test_terminal(true);
+        terminal.set_mouse(true);
+        assert!(
+            !terminal.mouse(),
+            "settings bypassed the effective mouse gate"
+        );
+        assert_eq!(terminal.pointer_mode(), ansi::Pointer::Terminal);
+    }
+
+    fn test_terminal(away: bool) -> Terminal {
+        Terminal {
             raw: false,
             state: std::sync::atomic::AtomicU8::new(pointer_state(ansi::Pointer::Terminal)),
             grab: std::sync::atomic::AtomicBool::new(false),
@@ -3579,17 +3622,61 @@ mod tests {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
-            // Exercise the actual terminal setter without writing to a real tty.
-            away: std::sync::atomic::AtomicBool::new(true),
+            away: std::sync::atomic::AtomicBool::new(away),
             stderr: None,
             margin: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_worker_panic_ends_all_screen_output() {
+        // Isolate the global hook and capture the real terminal's writes.
+        const CHILD: &str = "ATOMCODE_TEST_SCREEN_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "surface::tests::a_worker_panic_ends_all_screen_output",
+                    "--nocapture",
+                    "--color",
+                    "never",
+                ])
+                .env(CHILD, "1")
+                .env("ATOMCODE_MOUSE", "1")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let bytes = String::from_utf8_lossy(&output.stdout);
+            let (before, after) = bytes
+                .split_once(ansi::ALT_SCREEN_OFF)
+                .expect("restored screen");
+            assert!(
+                before.contains(ansi::MOUSE_ON) && before.contains(ansi::MOUSE_OFF),
+                "{before:?}"
+            );
+            assert!(!after.contains('\x1b'), "late terminal output: {after:?}");
+            return;
+        }
+
+        drop(arm_panic_restore());
+        let terminal = test_terminal(false);
         terminal.set_mouse(true);
-        assert!(
-            !terminal.mouse(),
-            "settings bypassed the effective mouse gate"
-        );
-        assert_eq!(terminal.pointer_mode(), ansi::Pointer::Terminal);
+        // A hook also runs when the panicking thread already owns stdout.
+        let worker = std::thread::spawn(|| {
+            let _out = screen_output().expect("screen held by worker");
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        // The UI may still have a tick and a frame to process before abort.
+        terminal.heal_mouse();
+        terminal.present(&Frame::new(12, 2));
+        terminal.set_motion(true);
+        terminal.set_title("late title");
+        terminal.show_transcript("late transcript");
+        terminal.back_from_transcript();
+        terminal.restore();
     }
 
     /// A console's own mode is the answer where there is a console: crossterm
@@ -4170,7 +4257,7 @@ mod tests {
 
         // Arming without having entered anything is safe: nothing was taken,
         // so the restore is a few bytes at a stdout the harness is capturing.
-        arm_panic_restore(None);
+        drop(arm_panic_restore());
         assert!(SCREEN_HELD.load(Ordering::SeqCst), "armed");
         emergency_restore();
         assert!(
