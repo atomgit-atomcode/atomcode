@@ -288,15 +288,10 @@ pub struct InstallRequest {
     /// Expected SHA-256 of the bundle (hex). Verified when present.
     #[serde(default)]
     pub sha256: Option<String>,
-    /// Allow a plaintext `http` bundle URL.
-    ///
-    /// Kept for wire compatibility only: it is **not** enough to authorize a
-    /// plaintext source. The caller is a page, and a page that could open the
-    /// door for its own plaintext remote would defeat the reason the digest is
-    /// required at all — the digest and the bytes travel over the same channel.
+    /// Accepted for wire compatibility only. A page cannot authorize plaintext.
     /// Only the operator's `[market] allow_http` (`config.toml`) counts.
-    #[serde(default)]
-    pub allow_http: bool,
+    #[serde(default, rename = "allow_http")]
+    _allow_http: bool,
 }
 
 /// A link entry, written after every regular file is on disk.
@@ -958,10 +953,9 @@ fn checked_bundle_file(path: &str) -> Result<(std::path::PathBuf, u64), String> 
 
 /// The transport a bundle may come over.
 ///
-/// `https` unless the request **explicitly** opts into plaintext for a remote
-/// the caller controls. The digest is not a substitute: a bundle's sha256 and
-/// its bytes travel over the same channel, so a network that can rewrite one can
-/// rewrite the other — and what gets installed is native code inside the agent.
+/// `https` unless the operator explicitly enables plaintext in `config.toml`.
+/// A bundle and its digest travel over the same channel. Anyone who can
+/// rewrite both can change the native code installed inside the agent.
 fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
     if url.starts_with("https://") {
         return Ok(());
@@ -980,7 +974,7 @@ fn checked_bundle_url(url: &str, allow_http: bool) -> Result<(), String> {
 
 /// Whether this install may use a plaintext `http` transport.
 ///
-/// The request is part of the signature on purpose: `InstallRequest::allow_http`
+/// The request is part of the signature on purpose: the wire field `allow_http`
 /// must **not** be consulted. The caller is a page, and a page that could
 /// authorize its own plaintext remote would make the required digest pointless
 /// (the digest and the bytes share the channel). Only the operator's
@@ -3219,7 +3213,7 @@ mod tests {
     fn a_bundle_without_a_digest_is_refused() {
         let request = InstallRequest {
             url: None,
-            allow_http: false,
+            _allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: None,
         };
@@ -3229,7 +3223,7 @@ mod tests {
         // Present but blank is the same as missing.
         let blank = InstallRequest {
             url: None,
-            allow_http: false,
+            _allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: Some("   ".to_string()),
         };
@@ -3241,7 +3235,7 @@ mod tests {
     fn a_bundle_with_a_digest_keeps_it() {
         let request = InstallRequest {
             url: None,
-            allow_http: false,
+            _allow_http: false,
             path: Some("/tmp/whatever.tar.gz".to_string()),
             sha256: Some("  abc123  ".to_string()),
         };
@@ -3504,14 +3498,18 @@ mod tests {
     /// 的明文源开门，必填摘要就失去意义（摘要与包体同路）。
     #[test]
     fn a_request_cannot_authorize_its_own_plaintext_source() {
-        let request = InstallRequest {
-            url: Some("http://example.test/p.tar.gz".to_string()),
-            path: None,
-            sha256: Some("00".repeat(32)),
-            allow_http: true,
-        };
+        let request: InstallRequest = serde_json::from_value(serde_json::json!({
+            "url": "http://example.test/p.tar.gz",
+            "sha256": "00".repeat(32),
+            "allow_http": true,
+        }))
+        .unwrap();
         assert!(!plaintext_for_install(&request, false));
         assert!(plaintext_for_install(&request, true));
+
+        // The legacy field remains optional and strictly boolean.
+        assert!(serde_json::from_str::<InstallRequest>("{}").is_ok());
+        assert!(serde_json::from_str::<InstallRequest>(r#"{"allow_http":"true"}"#).is_err());
     }
 
     /// 本地包体不能是链接：校验的和装上的必须是同一个文件。
