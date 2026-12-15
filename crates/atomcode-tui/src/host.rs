@@ -14771,6 +14771,7 @@ mod tests {
                 turn: 1,
                 answer: Some(atomcode_harness::seams::ANSWER_ALLOW.into()),
                 by: by.into(),
+                reason: None,
             });
             h.compose((100, 30))
                 .part("stream")

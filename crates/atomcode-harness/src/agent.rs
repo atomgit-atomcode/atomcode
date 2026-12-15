@@ -159,6 +159,27 @@ pub fn record_answered(ctx: &Context, answer: Option<String>) {
 /// person's place (`by_mode`): written as [`crate::seams::ANSWERED_BY_MODE`],
 /// so the record says nobody was asked.
 pub fn record_answered_by(ctx: &Context, answer: Option<String>, by_mode: bool) {
+    record_answered_with(ctx, answer, by_mode, None);
+}
+
+/// Write down that no answer came, and why.
+///
+/// The record is the same [`SessionEvent::Answered`] an answer writes; what it
+/// adds is the `reason` that separates a question nobody answered in time from
+/// one a person refused. Without it a resumed session, or anyone reading the
+/// log back, sees `answer: None` and cannot tell a decision that was never
+/// delivered from a decision that was "no".
+pub fn record_answered_outcome(ctx: &Context, outcome: &crate::seams::AnswerOutcome) {
+    let answer = outcome.answer().map(str::to_string);
+    record_answered_with(ctx, answer, false, outcome.reason().map(str::to_string));
+}
+
+fn record_answered_with(
+    ctx: &Context,
+    answer: Option<String>,
+    by_mode: bool,
+    reason: Option<String>,
+) {
     let Some(log) = person_session(ctx) else {
         return;
     };
@@ -179,6 +200,7 @@ pub fn record_answered_by(ctx: &Context, answer: Option<String>, by_mode: bool) 
             turn: log.current_turn(),
             answer,
             by,
+            reason,
         },
     );
 }
@@ -198,14 +220,29 @@ pub fn record_answered_by(ctx: &Context, answer: Option<String>, by_mode: bool) 
 /// blocked for no reason. See [`SessionEvent::Asked`] and
 /// [`SessionEvent::Answered`].
 pub async fn ask_person(ctx: &Context, question: crate::seams::Question) -> Option<String> {
-    let questions = ctx.service::<crate::seams::UserQuestionsSvc>()?;
+    ask_person_outcome(ctx, question).await.into_answer()
+}
+
+/// [`ask_person`], keeping why there was no answer.
+///
+/// The policy rows that gate a tool call read this rather than the collapsed
+/// `Option`: a question that timed out has to refuse with a reason that says so,
+/// not with the sentence a person's "no" produces — the person never said it.
+pub async fn ask_person_outcome(
+    ctx: &Context,
+    question: crate::seams::Question,
+) -> crate::seams::AnswerOutcome {
+    use crate::seams::{AnswerOutcome, UserQuestionsSvc};
+    let Some(questions) = ctx.service::<UserQuestionsSvc>() else {
+        return AnswerOutcome::Undelivered("no front end can be asked".into());
+    };
     record_asked(ctx, &question);
     // Asked of the *service that will answer*, after the fact is down: a
     // front end that resolves the question by reading back the log would
     // otherwise be racing the write that put it there.
-    let answer = questions.ask(&question).await;
-    record_answered(ctx, answer.clone());
-    answer
+    let outcome = questions.ask_outcome(&question).await;
+    record_answered_outcome(ctx, &outcome);
+    outcome
 }
 
 /// Tool-facing ordinary question exchange. A pending result records that no
@@ -235,6 +272,7 @@ pub async fn ask_person_reply(
                         turn: log.current_turn(),
                         answer: None,
                         by: "pending foreground wait".into(),
+                        reason: None,
                     },
                 );
             }

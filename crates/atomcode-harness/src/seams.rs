@@ -1247,8 +1247,56 @@ pub trait SessionTitle: Send + Sync {
 /// kernel's (`docs/adr/0024` §6). Re-exported where the seams have always named them.
 pub use atomcode_kernel::session::{
     AboutCall, Answer, Question, ANSWERED_BY_MODE, ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL,
-    ANSWER_DENY,
+    ANSWER_DENY, ANSWER_REASON_EXPIRED, ANSWER_REASON_UNDELIVERED,
 };
+
+/// What came of asking a person.
+///
+/// `Option<String>` could not tell three different facts apart: a person said
+/// no, nobody answered in time, and the question never reached anyone. Every
+/// front end that timed out therefore reported a refusal the person never
+/// made, and the model read "the user declined" for a decision that was never
+/// delivered. This is the same answer with the why kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswerOutcome {
+    /// The person answered, with one of the words the question offered.
+    Answered(String),
+    /// The person closed the question without choosing — a refusal they made.
+    Declined,
+    /// Nobody answered before the asker's deadline. Not a refusal.
+    Expired,
+    /// The question could not be put to anyone (no front end, socket gone).
+    Undelivered(String),
+}
+
+impl AnswerOutcome {
+    /// The answer itself, for callers that only act on consent.
+    pub fn answer(&self) -> Option<&str> {
+        match self {
+            Self::Answered(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Collapse to the seam's old contract — `None` for every way of not being
+    /// answered — for callers that have nothing better to say than "no".
+    pub fn into_answer(self) -> Option<String> {
+        match self {
+            Self::Answered(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The [`atomcode_kernel::session::SessionEvent::Answered`] `reason` this
+    /// outcome carries into the log, if any.
+    pub fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Answered(_) | Self::Declined => None,
+            Self::Expired => Some(ANSWER_REASON_EXPIRED),
+            Self::Undelivered(_) => Some(ANSWER_REASON_UNDELIVERED),
+        }
+    }
+}
 
 /// Asking a human. `None` means "no answer" — every caller must treat that as a
 /// refusal, never as consent.
@@ -1257,6 +1305,20 @@ pub trait UserQuestions: Send + Sync {
     fn describe(&self) -> String;
     /// Put the question and wait. The returned string is an [`Answer::value`].
     async fn ask(&self, question: &Question) -> Option<String>;
+
+    /// The same exchange, saying why there was no answer.
+    ///
+    /// The default keeps every front end that only ever answers or refuses
+    /// unchanged: it reads its own [`UserQuestions::ask`], where `None` is a
+    /// refusal the front end made. A front end that knows more — one that can
+    /// time out, or fail to reach anybody — overrides this so a refusal it never
+    /// received is not reported as one the person made.
+    async fn ask_outcome(&self, question: &Question) -> AnswerOutcome {
+        match self.ask(question).await {
+            Some(answer) => AnswerOutcome::Answered(answer),
+            None => AnswerOutcome::Declined,
+        }
+    }
 
     /// Ordinary questions may finish their foreground wait while remaining
     /// answerable. Approval callers continue to use their own decision path.

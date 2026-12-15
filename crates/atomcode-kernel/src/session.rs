@@ -335,6 +335,14 @@ pub enum SessionEvent {
         /// session — a phone and a terminal are not interchangeable answerers,
         /// and a log that cannot tell them apart cannot say who allowed what.
         by: String,
+        /// Why there was no answer, when there is none: [`ANSWER_REASON_EXPIRED`]
+        /// for a question that ran out of time and [`ANSWER_REASON_UNDELIVERED`]
+        /// for one that never reached a front end. Absent is the person's own
+        /// refusal, which is what `answer: None` alone said about every case
+        /// before this field existed — a distinction a reader needs to tell a
+        /// decision nobody made from a decision nobody sent back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// A compaction boundary: everything at or below `through` is replaced by
     /// `summary` for model purposes. The dropped events stay in the log —
@@ -1604,6 +1612,15 @@ pub const ANSWER_ALWAYS: &str = "allow_always";
 /// call is eligible (see [`crate::tool::Tool::allow_all_group`]).
 pub const ANSWER_ALWAYS_ALL: &str = "allow_always_all";
 pub const ANSWER_DENY: &str = "deny";
+
+/// [`SessionEvent::Answered`]'s `reason` for a question that closed without an
+/// answer because nothing came back before the asker's deadline — the front end
+/// never sent the decision. Not a refusal: a person who was never heard is not
+/// a person who said no.
+pub const ANSWER_REASON_EXPIRED: &str = "expired";
+/// [`SessionEvent::Answered`]'s `reason` for a question that never reached
+/// anyone who could answer it (no client connected, the socket gone).
+pub const ANSWER_REASON_UNDELIVERED: &str = "undelivered";
 
 /// A committed conversation summary boundary, excluding tool-output cleanup
 /// and empty/no-op boundaries. This is a presentation fact, not a trigger count.
