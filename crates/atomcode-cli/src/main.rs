@@ -3403,9 +3403,8 @@ fn rotate_log_if_large(path: &std::path::Path) {
 /// subscriber, so every line (including the `atomcode-label:` middleware trace) went
 /// to the no-op dispatcher and vanished. This wires them to a file.
 ///
-/// FILE-ONLY BY DESIGN: the TUI owns the terminal, and the stderr redirect only runs
-/// in the detached-daemon path — writing tracing output to real stderr would corrupt
-/// the interactive display. So we always write to our own file handle, never stderr.
+/// Keep diagnostics off stderr. The TUI redirects it to a file that can be on
+/// the same full disk as the log, so even reporting a failed write can panic.
 ///
 /// Fail-open: any error (can't create dir/file, subscriber already set) leaves the
 /// process running with logging simply disabled. Called once, early.
@@ -3442,6 +3441,7 @@ fn init_file_logging() {
     // traces from tokio workers can't interleave mid-line (a per-`write()` re-lock
     // would). No custom writer needed.
     let _ = tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_ansi(false) // file, not a terminal
         .with_env_filter(filter)
         .with_writer(std::sync::Mutex::new(file))
