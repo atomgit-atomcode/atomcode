@@ -667,6 +667,10 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
                     // An answer nobody offered: consent is only ever the words that
                     // were offered for it.
                     Consent::Unoffered => Decision::Deny(format!("{UNOFFERED} (`{answer}`)")),
+                    // A refusal the person made with an offered word. It has to read
+                    // as a refusal, not as an answer outside the vocabulary — `deny`
+                    // is exactly what the card offered.
+                    Consent::Declined => Decision::Deny(DECLINED.into()),
                 }
             }
             // A question that was never answered is not a person saying no, and
@@ -704,6 +708,8 @@ enum Consent {
     Once,
     Always,
     AlwaysAll(String),
+    /// The person refused with an offered word (`deny`).
+    Declined,
     Unoffered,
 }
 
@@ -712,7 +718,7 @@ enum Consent {
 /// A pure function of the answer and the group the question offered, so what a
 /// word means can be read — and tested — without a tree to ask through.
 fn consent(answer: &str, group: Option<&str>) -> Consent {
-    use crate::seams::{ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL};
+    use crate::seams::{ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY};
     if answer == ANSWER_ALLOW {
         Consent::Once
     } else if answer == ANSWER_ALWAYS {
@@ -722,6 +728,8 @@ fn consent(answer: &str, group: Option<&str>) -> Consent {
             Some(g) => Consent::AlwaysAll(g.to_string()),
             None => Consent::Unoffered,
         }
+    } else if answer == ANSWER_DENY {
+        Consent::Declined
     } else {
         Consent::Unoffered
     }
@@ -925,8 +933,11 @@ mod tests {
             Consent::AlwaysAll("bash".into())
         );
 
-        // A refusal, a blanket nobody offered, and a label instead of a value.
-        assert_eq!(consent(ANSWER_DENY, Some("bash")), Consent::Unoffered);
+        // A refusal reads as the person's refusal, not as an unoffered word:
+        // `deny` is one of the values the approval card offers.
+        assert_eq!(consent(ANSWER_DENY, Some("bash")), Consent::Declined);
+        assert_eq!(consent(ANSWER_DENY, None), Consent::Declined);
+        // A blanket nobody offered, and a label instead of a value.
         assert_eq!(consent(ANSWER_ALWAYS_ALL, None), Consent::Unoffered);
         assert_eq!(consent("allow once", Some("bash")), Consent::Unoffered);
     }
