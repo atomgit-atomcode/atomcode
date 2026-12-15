@@ -3874,11 +3874,13 @@ mod tests {
         with_temp_root(|| {
             let bin = bin_dir();
             std::fs::create_dir_all(&bin).unwrap();
-            std::fs::write(bin.join("pluginhost"), b"stub").unwrap();
-            // Stand in for the APK's nativeLibraryDir: the host's own `python3`
-            // points into a library directory, not at `pluginhost`.
+            // Android links both commands into nativeLibraryDir. The launcher
+            // still points there while the package owns the python3 link.
             let lib = bin.parent().unwrap().join("fakelib");
             std::fs::create_dir_all(&lib).unwrap();
+            std::fs::write(lib.join("libpluginhost.so"), b"stub").unwrap();
+            std::os::unix::fs::symlink(lib.join("libpluginhost.so"), bin.join("pluginhost"))
+                .unwrap();
             std::fs::write(lib.join("libpython3.so"), b"stub").unwrap();
             std::os::unix::fs::symlink(lib.join("libpython3.so"), bin.join("python3")).unwrap();
 
