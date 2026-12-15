@@ -19,6 +19,7 @@ pub mod reasoning_effort;
 pub mod recall;
 pub mod recovery;
 pub mod registries;
+pub(crate) mod reply_loop;
 pub mod self_knowledge;
 pub mod session;
 pub mod session_title;

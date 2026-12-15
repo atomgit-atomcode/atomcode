@@ -113,7 +113,8 @@ pub enum NoticeKind {
     /// The answer hit the output-token limit; the model was asked to resume.
     OutputTruncated,
     /// The turn is ending with its answer still cut off: resuming stopped
-    /// working, and the person has half of something.
+    /// working, or the reply was stopped for repeating itself, and the person
+    /// has half of something.
     OutputLeftCutOff,
     /// A compaction that asks a model has started; the request waits on it.
     Compacting,

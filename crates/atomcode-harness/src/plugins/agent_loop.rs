@@ -477,6 +477,11 @@ async fn stream_once(
     }
 }
 
+/// Said when a reply is stopped for repeating itself. The turn ends there: a
+/// background job's completion still starts the next one.
+const REPLY_LOOP_NOTICE: &str =
+    "模型输出陷入重复，已停止本次生成；重复的部分没有保留。可以发送“继续”或换用其他模型。";
+
 enum StreamAttemptError {
     Request(RequestError),
     ReasoningLoop(ModelResponse),
@@ -540,6 +545,13 @@ async fn stream_attempt(
     let mut guard = atomcode_kernel::reasoning_loop::ReasoningLoopDetector::new(
         options.reasoning_loop_guard.clone().unwrap_or_default(),
     );
+    // The same switch as the reasoning guard: a host that turned loop
+    // detection off gets every reply whole.
+    let mut reply_loop = options
+        .reasoning_loop_guard
+        .as_ref()
+        .map_or(true, |guard| guard.enabled)
+        .then(super::reply_loop::ReplyLoopDetector::new);
     let mut watchdog = atomcode_capabilities::provider::StreamWatchdog::new(first_content, idle);
     loop {
         let next = tokio::select! {
@@ -610,6 +622,38 @@ async fn stream_attempt(
                     reasoning: false,
                 });
                 out.text.push_str(&text);
+                // A reply printing the same few lines over and over would do
+                // so until its output budget runs out, minutes later, and then
+                // be asked to continue. Stopped here instead, keeping what it
+                // said before it started repeating. Not once a tool call has
+                // begun streaming: cutting would leave that call half-written.
+                if let Some(cut) = reply_loop
+                    .as_mut()
+                    .filter(|_| !saw_tool_stream)
+                    .and_then(|detector| detector.push(&text))
+                {
+                    let streamed = out.text.chars().count();
+                    out.text.truncate(cut);
+                    out.text.truncate(out.text.trim_end().len());
+                    tracing::warn!(
+                        turn,
+                        round,
+                        streamed_chars = streamed,
+                        kept_chars = out.text.chars().count(),
+                        "reply repetition stopped"
+                    );
+                    crate::session::commit(
+                        ctx,
+                        session,
+                        SessionEvent::Notice {
+                            turn,
+                            notice: crate::session::NoticeKind::OutputLeftCutOff,
+                            detail: REPLY_LOOP_NOTICE.into(),
+                            retry: None,
+                        },
+                    );
+                    return Ok(out);
+                }
             }
             StreamEvent::Reasoning(text) => {
                 crate::session::commit(
@@ -1601,6 +1645,111 @@ mod content_deadline_tests {
             "preview data never enters a live request"
         );
         // Dropping the request models a runtime disappearing without TurnEnd.
+    }
+
+    /// A reply that keeps printing the same few lines, as a model does that
+    /// means to end its reply and cannot.
+    fn cycling_reply(lead: &str) -> Vec<(u64, StreamEvent)> {
+        let lines = [
+            "No tool calls. End.\n\n",
+            "Final.\n\n",
+            "Producing.\n\n",
+            "（等审计完成通知续上后再提交；无独立动作。）\n\n",
+            "Done.\n\n",
+            "I'll write the minimal line now.\n\n",
+            "No tool calls. End turn.\n\n",
+        ];
+        let mut events = vec![(0, StreamEvent::TextDelta(format!("{lead}\n\n")))];
+        events.extend((0..4000).map(|i| {
+            (
+                0,
+                StreamEvent::TextDelta(lines[(i * 5 + i / 7) % lines.len()].into()),
+            )
+        }));
+        events.push((0, StreamEvent::Done { truncated: true }));
+        events
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_that_keeps_repeating_itself_is_stopped_and_kept_without_the_repeats() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let ctx = app.context();
+        let log = SessionLog::new("reply-loop");
+        let lead = "审计已在后台运行，完成后我会提交修改。";
+        let out = stream_once(
+            &TimedProvider(cycling_reply(lead)),
+            &ctx,
+            &log,
+            1,
+            0,
+            &[],
+            &[],
+            ChatOptions::default(),
+            None,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .expect("a stopped repetition is an answer, not a failure");
+        assert_eq!(out.text, lead, "the repeats are not kept");
+        assert!(
+            !out.truncated,
+            "stopped before the output limit, so nothing asks to continue it"
+        );
+        assert!(log.events().iter().any(|event| matches!(&event.event,
+            SessionEvent::Notice { detail, .. } if detail.contains("重复"))));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_host_that_turned_the_loop_guard_off_gets_the_whole_reply() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let ctx = app.context();
+        let log = SessionLog::new("reply-loop-off");
+        let options = ChatOptions {
+            reasoning_loop_guard: Some(atomcode_kernel::reasoning_loop::ReasoningLoopConfig {
+                enabled: false,
+                ..Default::default()
+            }),
+            ..ChatOptions::default()
+        };
+        let out = stream_once(
+            &TimedProvider(cycling_reply("开始。")),
+            &ctx,
+            &log,
+            1,
+            0,
+            &[],
+            &[],
+            options,
+            None,
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(out.truncated, "nothing stopped it before the output limit");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn repetition_after_a_tool_call_began_is_left_to_the_output_limit() {
+        let mut events = vec![(
+            0,
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                id: Some("call-1".into()),
+                name: Some("bash".into()),
+                arguments: "{".into(),
+            },
+        )];
+        events.extend(cycling_reply("开始。"));
+        let out = run(&TimedProvider(events)).await.unwrap();
+        assert!(out.truncated, "a half-streamed call is not cut short here");
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
