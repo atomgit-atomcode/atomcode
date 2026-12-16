@@ -18,6 +18,15 @@ export interface ToolRow {
   args: string;
   /** Pre-resolved compact label for stateful tools such as todowrite. */
   detail?: string;
+  /**
+   * The one-line reason the model gave for this call, when it gave one.
+   *
+   * Rides in the call's own arguments (see `atomcode-coding`'s `tool_intent`);
+   * the row shows it as its heading, exactly as the TUI does. Absent on every
+   * call from a model that did not say, and then the row keeps its name+detail
+   * shape.
+   */
+  intent?: string;
   status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval';
   duration_ms?: number;
   output?: string;
@@ -28,6 +37,29 @@ export interface ToolRow {
   diffStats?: DiffStats;
   /** Ephemeral latest activity for a long-running tool. Replaced in place, never persisted. */
   progress?: string;
+}
+
+/** The reason a call's own arguments carry, if the model wrote one.
+ *
+ * `intent` is an argument like any other, which is what makes a per-call reason
+ * need no protocol and no stored field: the tool strips it before running, so
+ * the arguments a front end reads still hold it. Mirrors the TUI's
+ * `content.rs::reason`, including returning `undefined` for absent, blank and
+ * non-string values — the caller then draws the plain name+detail row.
+ */
+export function toolIntent(argsJson: string): string | undefined {
+  if (!argsJson) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(argsJson);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined;
+  const raw = (parsed as Record<string, unknown>).intent;
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.replace(/\s+/g, ' ').trim();
+  return text || undefined;
 }
 
 /** A card may read the display payload produced by its approved package revision. */

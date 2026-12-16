@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
-import { completedToolPatch, settlePendingToolParts, toolResultStatus, updateToolProgress, upsertToolPart, type MsgPart, type ToolRow } from './toolRows.ts';
+import { completedToolPatch, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type MsgPart, type ToolRow } from './toolRows.ts';
 
 const tool = (id: string, over: Partial<ToolRow> = {}): ToolRow => ({
   id,
@@ -108,4 +108,28 @@ test('an edit result carries its line counts only when it succeeded', () => {
   assert.equal(completedToolPatch(false, 'edit_file: old_string not found', undefined, 5, stats).diffStats, undefined);
   // A result from a daemon that does not count yet shows no numbers.
   assert.equal(completedToolPatch(true, 'Edited a.vue (1 replacement)').diffStats, undefined);
+});
+
+test('a call that states its reason hands it to the row as the heading', () => {
+  // The same argument the TUI reads: `intent` rides in the call's own args and
+  // is stripped only before the tool runs.
+  assert.equal(
+    toolIntent('{"command":"cargo test","intent":"跑一遍编译门"}'),
+    '跑一遍编译门',
+  );
+});
+
+test('a reason is flattened onto the single line the row has', () => {
+  assert.equal(toolIntent('{"intent":"第一行\\n第二行"}'), '第一行 第二行');
+});
+
+test('no reason keeps the plain name+detail row', () => {
+  // Absent, blank, non-string and not-JSON all mean the same thing: draw what
+  // the row drew before a reason existed (an older session, or a model that
+  // ignored the guide).
+  assert.equal(toolIntent('{"command":"ls"}'), undefined);
+  assert.equal(toolIntent('{"intent":"   "}'), undefined);
+  assert.equal(toolIntent('{"intent":{"why":"because"}}'), undefined);
+  assert.equal(toolIntent(''), undefined);
+  assert.equal(toolIntent('not json'), undefined);
 });

@@ -108,7 +108,7 @@ import {
   ensureActiveDescendantVisible,
   splitAtToken,
 } from '../lib/atMention';
-import { completedToolPatch, settlePendingToolParts, toolResultStatus, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
+import { completedToolPatch, settlePendingToolParts, toolIntent, toolResultStatus, updateToolProgress, upsertToolPart, type ToolRow, type MsgPart } from '../lib/toolRows';
 import { backgroundPresentation, groupEmptyPolls, type PollGroups } from '../lib/backgroundTools';
 import { commitTodoCall, todoToolDetail, type TodoTitles } from '../lib/todoToolDetail';
 import {
@@ -1917,6 +1917,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
               name: tc.name,
               args,
               detail: formatToolDetail(tc.name, args, todoTitles),
+              intent: toolIntent(args),
               status: 'done',
             },
           });
@@ -3099,6 +3100,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           name: event.name,
           args: argsStr,
           detail: formatToolDetail(event.name, argsStr, todoTitlesRef.current),
+          intent: toolIntent(argsStr),
           status: 'pending',
         });
         break;
@@ -6420,8 +6422,19 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
     <div class="tool-body">
       <button type="button" class="tool-header" aria-expanded={expanded} onClick={() => setExpanded((e) => !e)}>
         <ToolTypeIcon name={tool.name} />
-        <span class="tool-name">{background?.title ? t(background.title) : displayToolName(tool.name)}</span>
-        <span class="tool-name-secondary">{abbreviateArgs(background?.detail ?? tool.detail ?? formatToolDetail(tool.name, tool.args))}</span>
+        <span class="tool-name" title={tool.intent || undefined}>
+          {background?.title ? t(background.title) : tool.intent ?? displayToolName(tool.name)}
+        </span>
+        <span class="tool-name-secondary">
+          {abbreviateArgs(
+            background?.detail
+              // With a reason as the heading the row must still say what it acted
+              // on: the TUI puts the call itself on the line beneath the reason.
+              ?? (tool.intent
+                ? `${displayToolName(tool.name)} ${tool.detail ?? formatToolDetail(tool.name, tool.args)}`.trim()
+                : tool.detail ?? formatToolDetail(tool.name, tool.args)),
+          )}
+        </span>
         {calls.length > 1 && <span class="tool-poll-count">{t('tool.pollCount', { n: calls.length })}</span>}
         {imageCount > 0 && <span class="tool-poll-count">{t('tool.images', { n: imageCount })}</span>}
         {diffStats && (

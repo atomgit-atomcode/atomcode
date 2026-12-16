@@ -245,6 +245,31 @@ async fn the_tool_never_sees_the_reason_but_the_log_keeps_it() {
         logged["intent"], "creating the fixture this test reads back",
         "the log is what the transcript draws from; losing it here loses the line"
     );
+
+    // What a live screen reads: the driver's `ToolStarted` restores the model's
+    // own arguments (reason included) while the logged fact stays stripped, so
+    // a row drawn during the turn says the same thing as one rebuilt from the
+    // log after a reload.
+    let projected = atomcode_harness::plugins::handle::replay(
+        &events
+            .iter()
+            .map(|logged| logged.event.clone())
+            .collect::<Vec<_>>(),
+        0,
+    );
+    let live = projected
+        .iter()
+        .find_map(|event| match event {
+            atomcode_kernel::event::AgentEvent::ToolStarted { call } => Some(call.clone()),
+            _ => None,
+        })
+        .expect("the driver is told the call started");
+    let shown: serde_json::Value =
+        serde_json::from_str(&live.arguments).expect("shown arguments parse");
+    assert_eq!(
+        shown["intent"], "creating the fixture this test reads back",
+        "a live row must carry the reason the reloaded transcript carries"
+    );
 }
 
 /// The negative control for the strip: a call with no reason reaches the tool

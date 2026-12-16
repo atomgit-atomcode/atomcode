@@ -108,6 +108,16 @@ struct Projector {
     /// changed. The facts alone cannot say: a cut names a boundary, not a size.
     /// `None` for a replay, which reports no sizes.
     log: Option<Arc<crate::session::SessionLog>>,
+    /// The arguments the model asked for, by call id, from the assistant message
+    /// that proposed them.
+    ///
+    /// `SessionEvent::ToolStarted` records the call as the tool receives it; the
+    /// coding product strips its display-only `intent` argument before any gate
+    /// or the tool reads it. The transcript a person reads is built from
+    /// `AssistantMessage.tool_calls`, so a live row and a reloaded one must draw
+    /// the same call: the projection restores the model's own bytes onto the
+    /// driver-facing `ToolStarted` (the session log keeps its stripped fact).
+    asked_arguments: HashMap<String, String>,
 }
 
 struct TerminalMetadata {
@@ -235,6 +245,12 @@ impl Projector {
                 ..
             } => {
                 let mut out = Vec::new();
+                // What the model asked for is what a screen draws; a call whose
+                // tool receives a stripped copy still says its reason here.
+                self.asked_arguments = tool_calls
+                    .iter()
+                    .map(|call| (call.id.clone(), call.arguments.clone()))
+                    .collect();
                 // The provider said nothing about tokens this round. The round
                 // happened all the same: report it, with what is known — no
                 // counts, and the context as last measured.
@@ -286,7 +302,14 @@ impl Projector {
             }
 
             SessionEvent::ToolStarted { call, .. } => {
-                vec![AgentEvent::ToolStarted { call: call.clone() }]
+                // The call the screen shows is the one the model asked for: the
+                // log's fact stays stripped for gates and the tool, while the
+                // driver gets the bytes whose history a reload draws from.
+                let mut call = call.clone();
+                if let Some(arguments) = self.asked_arguments.remove(&call.id) {
+                    call.arguments = arguments;
+                }
+                vec![AgentEvent::ToolStarted { call }]
             }
 
             SessionEvent::ToolResultLogged {
@@ -2219,6 +2242,7 @@ fn attach(
         manual_compaction: manual_compaction.clone(),
         compacting: None,
         log: Some(agent.session()),
+        asked_arguments: HashMap::new(),
     }));
 
     let terminal_metadata =
@@ -2497,6 +2521,7 @@ pub fn replay(events: &[SessionEvent], ctx_window: u32) -> Vec<AgentEvent> {
         manual_compaction: Default::default(),
         compacting: None,
         log: None,
+        asked_arguments: HashMap::new(),
     };
     events
         .iter()
@@ -2625,6 +2650,7 @@ mod compaction_tests {
             manual_compaction: Default::default(),
             compacting: None,
             log: Some(log),
+            asked_arguments: HashMap::new(),
         };
         let projected = projector
             .project_at(fact.seq, &fact.event)
