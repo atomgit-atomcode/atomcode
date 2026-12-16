@@ -30,7 +30,12 @@ use serde_json::Value;
 /// the gate also covers PowerShell dialects, where a `bash` tool may not exist.
 /// Long commands are capped: a several-KB heredoc echoed into the refusal
 /// re-enters the context on every retry.
-fn refusal_with_invocation(reason: &str, tool: &str, command: &str) -> String {
+fn refusal_with_invocation(
+    reason: &str,
+    tool: &str,
+    command: &str,
+    scan_dialect: atomcode_capabilities::tools::git_index::ScanDialect,
+) -> String {
     const MAX_ECHO: usize = 180;
     let shown = if command.chars().count() > MAX_ECHO {
         let head: String = command.chars().take(MAX_ECHO).collect();
@@ -45,17 +50,22 @@ fn refusal_with_invocation(reason: &str, tool: &str, command: &str) -> String {
     // would assert the opposite of what the shape may actually be — it gets a
     // shape-independent hint instead.
     //
-    // The hints are deliberately NON-absolute. The raw-line scan cannot see a
-    // chain wrapped in a quoted string or `bash -lc "…"` (the separator is one
-    // argument to the scan, though the shell would re-parse and run it), and a
-    // trailing `2>&1 | tail` is allowed by the SPLIT reason itself — so neither
-    // "there is no chain to split" nor "nothing chained before or after" is a
-    // claim the scan can honestly make. Each hint points at the likely fix
-    // without asserting a shape fact the scan may have wrong.
+    // The hints are deliberately NON-absolute and NEVER contradict the SPLIT
+    // reason. The raw-line scan cannot see a chain wrapped in a quoted string or
+    // `bash -lc "…"` (the separator is one argument to the scan, though the
+    // shell would re-parse and run it), and a trailing `2>&1 | tail` is allowed
+    // by the SPLIT reason itself — so neither "there is no chain to split" nor
+    // "nothing chained before or after" is a claim the scan can honestly make.
+    // The split hint also stays general: a `cd repo && git …` chain must NOT be
+    // told to "run each git command as its own call", because splitting the `cd`
+    // into its own call is ineffective (the directory change is lost) and the
+    // SPLIT reason already names the real fix (`git -C <directory>`). Each hint
+    // points at the likely fix without asserting a shape fact the scan may have
+    // wrong or steering away from the reason's own guidance.
     let guidance = if reason == SPLIT {
-        match git_index::is_chain_command(command) {
+        match git_index::is_chain_command_in(command, scan_dialect) {
             git_index::ChainShape::Chain => {
-                format!("run each git command as its own `{tool}` call")
+                "run each git command as a separate standalone invocation".to_string()
             }
             git_index::ChainShape::Single => {
                 "re-issue it as a single reviewable git command".to_string()
@@ -131,16 +141,6 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
         let Some(command) = value.get("command").and_then(Value::as_str) else {
             return None;
         };
-        // Every refusal below echoes the invocation: the model must see WHICH
-        // call was refused without re-deriving it from the reason text.
-        let refuse = |reason: &str| {
-            Some(ToolResult {
-                call_id: exec.call.id.clone(),
-                content: refusal_with_invocation(reason, &exec.call.name, command),
-                is_error: true,
-                images: vec![],
-            })
-        };
         let world = self.ctx.service::<ShellSvc>();
         let dialect = if powershell {
             atomcode_capabilities::world::ShellDialect::PowerShell
@@ -149,6 +149,26 @@ impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
                 .as_ref()
                 .map(|shell| shell.dialect())
                 .unwrap_or(atomcode_capabilities::world::ShellDialect::Bash)
+        };
+        // The guidance-side shape scan is dialect-aware: a PowerShell call
+        // operator (`& git commit`) is one command, not a chain. The dialect is
+        // resolved here (before the refusal closure) so EVERY refusal branch —
+        // including the classify/inspect failures that precede any shell work —
+        // reads the shape under the same dialect the classifier used.
+        let scan_dialect = if dialect == atomcode_capabilities::world::ShellDialect::PowerShell {
+            atomcode_capabilities::tools::git_index::ScanDialect::PowerShell
+        } else {
+            atomcode_capabilities::tools::git_index::ScanDialect::Posix
+        };
+        // Every refusal below echoes the invocation: the model must see WHICH
+        // call was refused without re-deriving it from the reason text.
+        let refuse = |reason: &str| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: refusal_with_invocation(reason, &exec.call.name, command, scan_dialect),
+                is_error: true,
+                images: vec![],
+            })
         };
         let plan = match git_index::classify_in(command, dialect) {
             Ok(None) => return None,
@@ -510,8 +530,7 @@ mod tests {
             "actual: {}",
             result.content
         );
-        // A chained command keeps the split guidance: its chain is the fix,
-        // and the guidance names the actual tool, not a hardcoded dialect.
+        // A chained command keeps the split guidance: its chain is the fix.
         let chained = "git add user.txt && git commit -m fix";
         let result = run(root.path(), chained, Authorization::No, None).await;
         assert!(result.is_error);
@@ -520,13 +539,31 @@ mod tests {
             "refusal must echo the invocation: {}",
             result.content
         );
-        assert!(result.content.contains("its own `bash` call"));
+        assert!(result.content.contains("separate standalone invocation"));
         // The split hint is deliberately non-absolute: the raw-line scan cannot
         // vouch that nothing else is chained (a trailing `2>&1 | tail` is allowed
         // by the SPLIT reason itself), so it must not claim it.
         assert!(
             !result.content.contains("nothing chained before or after"),
             "the split hint must stay non-absolute: {}",
+            result.content
+        );
+        // A `cd repo && git …` chain must NOT be told to "run each git command as
+        // its own call" — splitting the `cd` into a separate call is ineffective
+        // (the directory change is lost) and the SPLIT reason already names the
+        // real fix (`git -C <directory>`). The hint stays general and never
+        // contradicts the reason's own guidance.
+        let cd_chain = "cd repo && git commit -m fix";
+        let result = run(root.path(), cd_chain, Authorization::No, None).await;
+        assert!(result.is_error);
+        assert!(
+            !result.content.contains("its own"),
+            "the split hint must not name a per-call tool for a cd chain: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("separate standalone invocation"),
+            "the cd chain still gets the general split hint: {}",
             result.content
         );
         // The guidance is keyed on the refusal REASON, not the command text:
@@ -593,6 +630,42 @@ mod tests {
             "an unreadable shape must not claim no chain: {}",
             result.content
         );
+        // The shape guidance is keyed ONLY on the chain-shape SPLIT reason: the
+        // environment / approval / index-change refusals carry shape-INDEPENDENT
+        // reasons and must never append a split or re-issue hint (pointing those
+        // at "split it" sends the model after a fix that is not the problem).
+        // Pin the absence across the two reachable non-SPLIT refusals — the
+        // missing approval policy and the index changing under review.
+        let no_policy = run(root.path(), "git add -A", Authorization::No, None).await;
+        assert!(no_policy.is_error);
+        assert!(
+            !no_policy.content.contains("standalone invocation")
+                && !no_policy.content.contains("single reviewable git command"),
+            "a non-SPLIT refusal must carry no shape guidance: {}",
+            no_policy.content
+        );
+        let change_policy = Arc::new(Policy {
+            seen: Mutex::new(vec![]),
+            change: Some(root.path().into()),
+            deny: false,
+        });
+        let drifted = run(root.path(), "git commit -m fix", Authorization::No, Some(change_policy)).await;
+        assert!(drifted.is_error);
+        assert!(
+            !drifted.content.contains("standalone invocation")
+                && !drifted.content.contains("single reviewable git command"),
+            "an index-change refusal must carry no shape guidance: {}",
+            drifted.content
+        );
+        // The guidance-side shape scan is dialect-aware: a PowerShell call
+        // operator (`& git commit`) is ONE command, not a chain — reading it as
+        // a separator would send the model after "split it" for a command with
+        // nothing to split. The POSIX scan still reads a bare `&` as a chain.
+        assert!(!git_index::is_chain_command_in("& git commit -m fix", git_index::ScanDialect::PowerShell).is_chain());
+        assert!(git_index::is_chain_command_in("& git commit -m fix", git_index::ScanDialect::Posix).is_chain());
+        // A `&&` after a PowerShell call operator is still a chain in both
+        // dialects (the operator only absorbs a SINGLE leading `&`).
+        assert!(git_index::is_chain_command_in("& git add a && git commit", git_index::ScanDialect::PowerShell).is_chain());
         // A several-KB command echo is capped, or every retry re-pays it.
         let long = format!("git add --patch {}", "x".repeat(400));
         let result = run(root.path(), &long, Authorization::No, None).await;

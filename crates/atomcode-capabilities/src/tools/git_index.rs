@@ -90,6 +90,16 @@ impl ChainShape {
 }
 
 pub fn is_chain_command(source: &str) -> ChainShape {
+    is_chain_command_in(source, ScanDialect::Posix)
+}
+
+/// The shape scan with an explicit dialect. A bare `&` is a POSIX chain
+/// separator (background work joins invocations), but PowerShell's leading `&`
+/// is the call operator — `& git commit` is one command, and reading it as a
+/// chain sends the model after "split it" for a command that has nothing to
+/// split. The guidance side declares the dialect because the refused command
+/// text alone does not carry it.
+pub fn is_chain_command_in(source: &str, dialect: ScanDialect) -> ChainShape {
     // Quote state carries across the WHOLE source, not reset per line: a quoted
     // string may span lines, and resetting would read a closing quote as an
     // opening one and swallow a real `&&` that follows it.
@@ -150,12 +160,16 @@ pub fn is_chain_command(source: &str) -> ChainShape {
                 '>' => line_has_content = true,
                 // A newline ends the current line; whether it separates two
                 // invocations is decided when the next line's content is seen.
+                // `last_outside` is NOT reset here: the loop tail assigns it to
+                // this same `\n` unconditionally, so a reset inside the arm would
+                // be a dead assignment suggesting an invariant that does not hold
+                // (the next word-start `#` check sees the `\n` as whitespace and
+                // still opens a comment — the behaviour is identical either way).
                 '\n' => {
                     if line_has_content {
                         pending_next = true;
                     }
                     line_has_content = false;
-                    last_outside = None;
                 }
                 // A lone `&` is a background job, not a chain — UNLESS it is
                 // `&&`. A `&` immediately followed by `>` or an fd number is
@@ -170,6 +184,13 @@ pub fn is_chain_command(source: &str) -> ChainShape {
                         .is_some_and(|next| *next == '>' || next.is_ascii_digit())
                     {
                         // `&>` redirection or `&1`-style fd target: not a separator.
+                        continue;
+                    }
+                    // A PowerShell call operator (`& git commit`) is one command,
+                    // not a chain — reading it as a separator sends the model after
+                    // "split it" for a command that has nothing to split.
+                    if dialect == ScanDialect::PowerShell && !line_has_content {
+                        line_has_content = true;
                         continue;
                     }
                     // A bare `&` (background) still joins work; treat it as
@@ -445,6 +466,18 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
             operation: Operation::Commit,
         }))
     }
+}
+
+/// The shell dialect a guidance-side shape scan should apply. The refusal
+/// guidance runs where the classification does not know the dialect (it only
+/// sees the refused command text), so the caller states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanDialect {
+    /// POSIX shell: a bare `&` backgrounds work and joins invocations.
+    Posix,
+    /// PowerShell: a leading `&` is the call operator (`& git commit`), NOT a
+    /// separator — reading it as one sends a single command after "split it".
+    PowerShell,
 }
 
 /// Inspect literal native-shell invocations without applying Bash escaping to
