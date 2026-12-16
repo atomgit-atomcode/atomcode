@@ -17,6 +17,7 @@ import {
   listMarket,
   removePackage,
   MarketIndex,
+  MarketHelper,
   MarketPlugin,
   MarketPluginVersion,
   setMarketBase,
@@ -54,13 +55,14 @@ function formatSize(bytes: number): string {
 interface PackageMarketProps {
   /** Installed packages, so a card can say "already have it" without a second fetch. */
   installed: PackageRecord[];
+  onProviders: (helpers: MarketHelper[]) => void;
   /** Called after an install or uninstall, so the package list refreshes too. */
   onChanged: () => void | Promise<void>;
   /** Something else is busy (another install/removal); market actions wait. */
   disabled?: boolean;
 }
 
-export function PackageMarket({ installed, onChanged, disabled = false }: PackageMarketProps) {
+export function PackageMarket({ installed, onChanged, onProviders, disabled = false }: PackageMarketProps) {
   const t = useT();
   const [market, setMarket] = useState<MarketIndex | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,6 +75,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
   const [baseInput, setBaseInput] = useState('');
   const [baseEditing, setBaseEditing] = useState(false);
   const [baseSaving, setBaseSaving] = useState(false);
+  const defaultBase = market?.default_base;
 
   /** 展开卡片里选了哪个版本去装；缺省是最新（清单顶层那个）。 */
   const [selectedVersion, setSelectedVersion] = useState<Record<string, string>>({});
@@ -94,8 +97,11 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
     try {
       const index = await listMarket(refresh);
       setMarket(index);
+      onProviders(index.helpers ?? []);
       if (!index.success) setError(index.error ?? t('market.unavailable'));
     } catch (failure) {
+      setMarket(null);
+      onProviders([]);
       setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
       setLoading(false);
@@ -150,7 +156,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
     plugin: MarketPlugin,
     target: MarketPlugin | MarketPluginVersion = plugin,
   ) {
-    if (disabled || busyName) return;
+    if (disabled || baseSaving || loading || busyName) return;
     setBusyName(plugin.name);
     setError(null);
     setNotice(null);
@@ -178,16 +184,24 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
   }
 
   /** 把市场源写进 config.toml，然后按新地址重新拉清单。 */
-  async function saveBase() {
+  async function saveBase(base = baseInput.trim()) {
     setBaseSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const result = await setMarketBase(baseInput.trim());
+      const result = await setMarketBase(base);
       if (!result.success) {
         setError(result.error ?? t('market.unavailable'));
         return;
       }
+      // Don't leave the previous source's install actions live during the fetch.
+      setMarket(null);
+      onProviders([]);
+      setBaseInput(base);
+      setCategory('all');
+      setQuery('');
+      setPage(0);
+      setSelectedVersion({});
       setBaseEditing(false);
       setNotice(t('market.baseSaved'));
       await load(true);
@@ -199,7 +213,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
   }
 
   async function uninstall(plugin: MarketPlugin) {
-    if (disabled || busyName) return;
+    if (disabled || baseSaving || loading || busyName) return;
     setBusyName(plugin.name);
     setError(null);
     setNotice(null);
@@ -233,14 +247,14 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
         </h2>
         <button
           class="btn pkg-section-action"
-          disabled={loading || disabled || busyName !== ''}
+          disabled={loading || baseSaving || disabled || busyName !== ''}
           onClick={() => void load(true)}
         >
           {loading ? t('market.loading') : t('market.refresh')}
         </button>
         <button
           class="btn pkg-section-action"
-          disabled={disabled}
+          disabled={disabled || loading || baseSaving}
           onClick={() => {
             setBaseInput(market?.base ?? '');
             setBaseEditing((open) => !open);
@@ -264,11 +278,20 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
           />
           <button
             class="btn btn-primary"
-            disabled={baseSaving}
+            disabled={baseSaving || loading || disabled || busyName !== ''}
             onClick={() => void saveBase()}
           >
             {t('market.save')}
           </button>
+          {defaultBase && (
+            <button
+              class="btn"
+              disabled={baseSaving || loading || disabled || busyName !== ''}
+              onClick={() => void saveBase(defaultBase)}
+            >
+              {t('market.reset')}
+            </button>
+          )}
           {market?.success && (
             <button class="btn" disabled={baseSaving} onClick={() => setBaseEditing(false)}>
               {t('market.cancel')}
@@ -416,7 +439,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
                                         ? 'pkg-chip pkg-chip-selected'
                                         : 'pkg-chip'
                                     }
-                                    disabled={disabled || busyName !== ''}
+                                    disabled={disabled || baseSaving || loading || busyName !== ''}
                                     onClick={() =>
                                       setSelectedVersion((current) => ({
                                         ...current,
@@ -447,7 +470,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
                                   {upgrade && (
                                     <button
                                       class="btn btn-primary"
-                                      disabled={disabled || busyName !== ''}
+                                      disabled={disabled || baseSaving || loading || busyName !== ''}
                                       onClick={() => void install(plugin, chosen)}
                                     >
                                       {busyName === plugin.name
@@ -457,7 +480,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
                                   )}
                                   <button
                                     class="btn pkg-danger"
-                                    disabled={disabled || busyName !== ''}
+                                    disabled={disabled || baseSaving || loading || busyName !== ''}
                                     onClick={() => void uninstall(plugin)}
                                   >
                                     {busyName === plugin.name ? t('pkg.removing') : t('pkg.remove')}
@@ -466,7 +489,7 @@ export function PackageMarket({ installed, onChanged, disabled = false }: Packag
                               ) : (
                                 <button
                                   class="btn btn-primary"
-                                  disabled={disabled || busyName !== ''}
+                                  disabled={disabled || baseSaving || loading || busyName !== ''}
                                   onClick={() => void install(plugin, chosen)}
                                 >
                                   {busyName === plugin.name

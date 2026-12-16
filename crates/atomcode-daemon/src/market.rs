@@ -48,6 +48,21 @@ impl Base {
         }
     }
 
+    fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Http(base) = self {
+            let url = reqwest::Url::parse(base).map_err(|_| "市场源地址无效")?;
+            if url
+                .path()
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+                .ends_with(".git")
+            {
+                return Err("这是 Git 克隆地址。请填写能直接读取 market.json 的目录地址。");
+            }
+        }
+        Ok(())
+    }
+
     fn describe(&self) -> String {
         match self {
             Base::Http(url) => url.clone(),
@@ -455,15 +470,18 @@ fn cache_slot() -> &'static Mutex<Option<Cached>> {
 }
 
 /// 缓存文件：拉不到网络时还能给出上一次的清单，总比空白页强。
-fn cache_file() -> PathBuf {
+fn cache_file(base: &str) -> PathBuf {
+    // 断网时也只能使用同一个源的清单。文件名不暴露源地址。
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(base.as_bytes());
     atomcode_coding::config::product_dirs_from_env()
         .user()
         .join("cache")
-        .join("market.json")
+        .join(format!("market-{key:x}.json"))
 }
 
-fn write_cache(raw: &str) {
-    let path = cache_file();
+fn write_cache(base: &str, raw: &str) {
+    let path = cache_file(base);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -478,8 +496,8 @@ fn write_cache(raw: &str) {
     let _ = std::fs::remove_file(&staging);
 }
 
-fn read_cache() -> Option<String> {
-    std::fs::read_to_string(cache_file()).ok()
+fn read_cache(base: &str) -> Option<String> {
+    std::fs::read_to_string(cache_file(base)).ok()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -501,6 +519,7 @@ async fn load_document(
     settings: &Settings,
     refresh: bool,
 ) -> Result<(MarketDoc, String, bool), String> {
+    settings.base.validate()?;
     let base_repr = settings.base.describe();
     let mut slot = cache_slot().lock().await;
 
@@ -517,7 +536,7 @@ async fn load_document(
             Ok(raw) => {
                 let doc: MarketDoc = serde_json::from_str(&raw)
                     .map_err(|error| format!("market.json 解析失败：{error}"))?;
-                write_cache(&raw);
+                write_cache(&base_repr, &raw);
                 *slot = Some(Cached {
                     raw: raw.clone(),
                     doc: doc.clone(),
@@ -526,7 +545,7 @@ async fn load_document(
                 });
                 Ok((doc, raw, false))
             }
-            Err(error) => match read_cache() {
+            Err(error) => match read_cache(&base_repr) {
                 Some(raw) => match serde_json::from_str::<MarketDoc>(&raw) {
                     Ok(doc) => Ok((doc, raw, true)),
                     // The cached copy is unreadable too: report why the fetch
@@ -545,6 +564,7 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
         // 没配置市场源不是错误：包管理页照常可用，只是没有“市场”这一段。
         return Json(serde_json::json!({
             "success": false,
+            "default_base": default_base(),
             "error": "market not configured",
             "hint": format!(
                 "在 {} 的 [market] base 里填插件仓库地址，或设置环境变量 {}",
@@ -564,6 +584,7 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
             return Json(serde_json::json!({
                 "success": false,
                 "error": error,
+                "default_base": default_base(),
                 "base": base_repr,
             }))
             .into_response()
@@ -667,6 +688,7 @@ pub(crate) async fn market_index(Query(query): Query<MarketQuery>) -> Response {
     Json(serde_json::json!({
         "success": true,
         "base": base_repr,
+        "default_base": default_base(),
         "storage": doc.storage,
         "schema": doc.schema,
         "generated_at": doc.generated_at,
@@ -800,6 +822,16 @@ fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+// The host supplies the reset target even when an existing choice prevents seeding.
+static DEFAULT_BASE: OnceLock<String> = OnceLock::new();
+
+fn default_base() -> Option<&'static str> {
+    if std::env::var(BASE_ENV).is_ok_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+    DEFAULT_BASE.get().map(String::as_str)
+}
+
 /// First-run seeding for builds that ship a known market (the Android app).
 ///
 /// Writes `[market] base` only when the key is **absent**, and leaves every other
@@ -811,6 +843,9 @@ fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
 ///
 /// Returns the base it wrote, or `None` when nothing changed.
 pub fn seed_base_if_absent(base: &str) -> Option<String> {
+    if !base.trim().is_empty() {
+        DEFAULT_BASE.get_or_init(|| base.trim().to_owned());
+    }
     seed_base_at(&atomcode_config::config::Config::default_path(), base)
 }
 
@@ -820,29 +855,48 @@ fn seed_base_at(path: &std::path::Path, base: &str) -> Option<String> {
     if base.is_empty() {
         return None;
     }
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    match save_base_at(path, base, true) {
+        Ok(true) => Some(base.to_string()),
+        Ok(false) => None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot seed the default market base");
+            None
+        }
+    }
+}
+
+fn save_base_at(path: &Path, base: &str, only_if_absent: bool) -> Result<bool, String> {
+    Base::parse(base).validate()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
     // Presence, not value: an explicitly empty `base = ""` (what the panel writes
     // when it is cleared) is a decision, and refilling it would make "clear"
     // undoable. Parsed from the same text about to be rewritten, so a caller
     // pointing this at another file cannot be misled by the default one.
-    if market_key_present(&text, "base") {
-        return None;
+    if only_if_absent && market_key_present(&text, "base") {
+        return Ok(false);
     }
     let updated = with_market_base(&text, base);
+    // Never replace a config with invalid TOML or an edit to the wrong table.
+    let parsed = toml::from_str::<toml::Value>(&updated).ok();
+    if parsed
+        .as_ref()
+        .and_then(|doc| doc.get("market"))
+        .and_then(|market| market.get("base"))
+        .and_then(|value| value.as_str())
+        != Some(base)
+    {
+        return Err("无法安全更新 config.toml 中的 [market] base，请检查配置文件。".into());
+    }
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    match write_atomically(path, &updated) {
-        Ok(()) => Some(base.to_string()),
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "cannot seed the default market base"
-            );
-            None
-        }
-    }
+    write_atomically(path, &updated)
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+    Ok(true)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1059,19 +1113,10 @@ fn verify_sha256(bytes: &[u8], expected: &str) -> Result<(), String> {
 /// 为什么是写文件而不是只存内存：这正是重启后还想生效的东西，而且设备上没有别的
 /// 稳定配置面。空字符串表示清掉（回到未配置状态）。
 pub(crate) async fn set_market_base(Json(body): Json<MarketBaseBody>) -> Response {
-    let base = body.base.trim().to_string();
+    let base = body.base.trim();
     let path = atomcode_config::config::Config::default_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let updated = with_market_base(&text, &base);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(error) = write_atomically(&path, &updated) {
-        return Json(serde_json::json!({
-            "success": false,
-            "error": format!("cannot write {}: {error}", path.display()),
-        }))
-        .into_response();
+    if let Err(error) = save_base_at(&path, base, false) {
+        return Json(serde_json::json!({ "success": false, "error": error })).into_response();
     }
     // 下一次请求必须去新地址取清单，不能拿旧缓存。
     *cache_slot().lock().await = None;
@@ -1081,6 +1126,64 @@ pub(crate) async fn set_market_base(Json(body): Json<MarketBaseBody>) -> Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn clone_urls_are_rejected_before_saving_or_using_a_cached_catalog() {
+        let base = "https://gitcode.com/atomgit_atomcode/atomcode-plugins-official.git";
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let original = "[market]\nbase = '/old'\n";
+        std::fs::write(&path, original).unwrap();
+        let rejection = save_base_at(&path, base, false).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let settings = Settings {
+            base: Base::parse(base),
+            media: None,
+            ttl: DEFAULT_TTL,
+            allow_http: false,
+        };
+        let error = load_document(&settings, false).await.unwrap_err();
+        assert!(error.contains("Git"));
+        assert_eq!(rejection, error);
+    }
+
+    #[test]
+    fn restoring_the_market_preserves_unreadable_or_invalid_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        for bytes in [b"\xff".as_slice(), b"[broken"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(save_base_at(&path, "https://example.org/raw", false).is_err());
+            assert_eq!(seed_base_at(&path, "https://example.org/raw"), None);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::write(&path, "[market]\nbase = 'https://example.org/bad.git'\n").unwrap();
+        assert!(save_base_at(&path, "https://example.org/raw", false).unwrap());
+        let written = std::fs::read_to_string(path).unwrap();
+        assert_eq!(
+            market_key_in(&written, "base").as_deref(),
+            Some("https://example.org/raw")
+        );
+    }
+
+    #[test]
+    fn market_validation_distinguishes_clone_urls_from_raw_and_local_sources() {
+        assert!(Base::parse("https://example.org/repo.GIT/?ref=main")
+            .validate()
+            .is_err());
+        for base in [
+            "",
+            "/tmp/local.git",
+            "/tmp/market.json",
+            "https://example.org/repo.git/raw",
+        ] {
+            assert!(Base::parse(base).validate().is_ok());
+        }
+        assert_ne!(
+            cache_file("https://example.org/a"),
+            cache_file("https://example.org/b")
+        );
+    }
 
     /// A helper artifact with **no** digest is refused.
     ///

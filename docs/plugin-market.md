@@ -241,8 +241,13 @@ base = "https://raw.githubusercontent.com/<owner>/<repo>/main"   # 或本地目�
 调试用）。基址可以是 `http(s)://…`，也可以是本地目录或 `market.json` 文件路径——断网时
 把整个仓库推到 `/sdcard/Download/atomcode-plugins` 就能照常用。
 
-缓存：内存 + `<product>/cache/market.json`，TTL 10 分钟；`refresh=1` 跳过缓存；拉取失败时
-退回磁盘缓存（断网仍能看到上次的清单）。
+远程基址应指向可直接读取 `market.json` 的目录。保存和加载时都会拒绝以 `.git` 结尾的
+HTTP(S) 克隆地址。Android 上可在「更改源」中点「恢复默认源」，保存宿主提供的默认地址并
+重新加载插件与辅助程序。清单加载失败时也能操作。环境变量覆盖基址时不显示恢复按钮。
+
+内存缓存有效期为 10 分钟。`refresh=1` 跳过内存缓存，拉取失败时只读取同一基址的
+`<product>/cache/market-<基址的 SHA-256>.json`。升级后首次使用需重新获取清单，
+旧的 `cache/market.json` 无法确认来源，不再读取。
 
 ## 界面
 

@@ -17,7 +17,6 @@ import {
   cleanLeftovers,
   discoverLocalPackages,
   downloadHelperApk,
-  listMarket,
   installPackage,
   installPackageStreaming,
   removePackage,
@@ -277,24 +276,6 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
   }
 
   /**
-   * Ask the market which provider APKs it publishes, and the host which of them
-   * are installed.
-   *
-   * Both halves are best-effort: an offline market leaves `providers` empty (the
-   * single-helper button is still correct there), and a desktop page has no bridge,
-   * so the per-provider state reads "unknown" rather than "missing".
-   */
-  async function reloadProviders() {
-    setInstalledPackages(installedProviders());
-    try {
-      const market = await listMarket();
-      setProviders(market.helpers ?? []);
-    } catch {
-      setProviders([]);
-    }
-  }
-
-  /**
    * Download one provider APK and hand it to the system installer.
    *
    * Same shape as the helper install, but per provider: the market publishes one
@@ -434,7 +415,7 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
     void reload();
     void reloadHealth();
     void reloadHelper();
-    void reloadProviders();
+    setInstalledPackages(installedProviders());
     void reloadLeftovers();
     startDiscovery();
     return () => discoveryAbort.current?.abort();
@@ -815,6 +796,7 @@ export function PackageBrowser({ onClose }: PackageBrowserProps) {
 
         {/* 市场：清单来自独立仓库，卡片只依赖索引，不必先下载包体。 */}
         <PackageMarket
+          onProviders={setProviders}
           installed={packages}
           disabled={disabled}
           onChanged={async () => {

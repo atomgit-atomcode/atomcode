@@ -2307,6 +2307,7 @@ export interface MarketIndex {
   error?: string;
   hint?: string;
   base?: string;
+  default_base?: string | null;
   storage?: string;
   generated_at?: string;
   from_cache?: boolean;
@@ -2330,6 +2331,7 @@ export async function listMarket(refresh = false): Promise<MarketIndex> {
     error: body.error,
     hint: body.hint,
     base: body.base,
+    default_base: body.default_base,
     storage: body.storage,
     generated_at: body.generated_at,
     from_cache: body.from_cache,
