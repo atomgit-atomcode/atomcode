@@ -643,34 +643,95 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // one fact, and this is the row holding both. The transcript draws the
         // card from that fact, the way it draws every other block — see
         // [`SessionEvent::Answered`].
-        match crate::agent::ask_person(&self.ctx, question)
-            .await
-            .as_deref()
-        {
-            Some(crate::seams::ANSWER_ALLOW) => Decision::Allow,
-            Some(crate::seams::ANSWER_ALWAYS) => {
-                if grantable {
-                    self.granted.lock().expect("grants poisoned").insert(grant);
+        match crate::agent::ask_person_outcome(&self.ctx, question).await {
+            crate::seams::AnswerOutcome::Answered(answer) => {
+                match consent(&answer, group.as_deref()) {
+                    Consent::Once => Decision::Allow,
+                    Consent::Always => {
+                        if grantable {
+                            self.granted.lock().expect("grants poisoned").insert(grant);
+                        }
+                        Decision::Allow
+                    }
+                    // The session-wide blanket. Only reachable when the option was
+                    // offered (`group` is `Some`), so a driver echoing it for a call
+                    // that never offered it grants nothing and is treated as any
+                    // other unoffered word.
+                    Consent::AlwaysAll(scope) => {
+                        self.allow_all
+                            .lock()
+                            .expect("grants poisoned")
+                            .insert(scope);
+                        Decision::Allow
+                    }
+                    // An answer nobody offered: consent is only ever the words that
+                    // were offered for it.
+                    Consent::Unoffered => Decision::Deny(format!("{UNOFFERED} (`{answer}`)")),
+                    // A refusal the person made with an offered word. It has to read
+                    // as a refusal, not as an answer outside the vocabulary — `deny`
+                    // is exactly what the card offered.
+                    Consent::Declined => Decision::Deny(DECLINED.into()),
                 }
-                Decision::Allow
             }
-            // The session-wide blanket. Only reachable when the option was offered
-            // (`group` is `Some`), so a driver echoing it for a call that never
-            // offered it grants nothing and is treated as any other unoffered word.
-            Some(crate::seams::ANSWER_ALWAYS_ALL) => match &group {
-                Some(g) => {
-                    self.allow_all
-                        .lock()
-                        .expect("grants poisoned")
-                        .insert(g.clone());
-                    Decision::Allow
-                }
-                None => Decision::Deny("the user declined".into()),
-            },
-            // Anything else is a refusal, including an answer nobody offered:
-            // consent is only ever the words that were offered for it.
-            _ => Decision::Deny("the user declined".into()),
+            // A question that was never answered is not a person saying no, and
+            // the sentence the model reads has to say which one it was.
+            outcome => refusal(&outcome),
         }
+    }
+}
+
+const DECLINED: &str = "the user declined";
+const EXPIRED: &str =
+    "the approval question expired: no decision came back from the front end in time";
+const UNOFFERED: &str = "the answer was not one of the values this approval offered";
+
+/// What a refusal says, given why there was no consent.
+///
+/// `None` from the asking seam used to mean one thing — "the user declined" —
+/// which turned a front end that never delivered an answer into a decision the
+/// person never made. Each way of not being answered now says so, and only a
+/// refusal the person actually made still reads as a refusal.
+fn refusal(outcome: &crate::seams::AnswerOutcome) -> Decision {
+    use crate::seams::AnswerOutcome;
+    match outcome {
+        AnswerOutcome::Expired => Decision::Deny(EXPIRED.into()),
+        AnswerOutcome::Undelivered(why) => Decision::Deny(format!(
+            "the approval question could not be delivered to anyone who could answer it ({why})"
+        )),
+        AnswerOutcome::Answered(_) | AnswerOutcome::Declined => Decision::Deny(DECLINED.into()),
+    }
+}
+
+/// What a word in the answer vocabulary stands for.
+#[derive(Debug, PartialEq, Eq)]
+enum Consent {
+    Once,
+    Always,
+    AlwaysAll(String),
+    /// The person refused with an offered word (`deny`).
+    Declined,
+    Unoffered,
+}
+
+/// Read one of a question's values as consent.
+///
+/// A pure function of the answer and the group the question offered, so what a
+/// word means can be read — and tested — without a tree to ask through.
+fn consent(answer: &str, group: Option<&str>) -> Consent {
+    use crate::seams::{ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY};
+    if answer == ANSWER_ALLOW {
+        Consent::Once
+    } else if answer == ANSWER_ALWAYS {
+        Consent::Always
+    } else if answer == ANSWER_ALWAYS_ALL {
+        match group {
+            Some(g) => Consent::AlwaysAll(g.to_string()),
+            None => Consent::Unoffered,
+        }
+    } else if answer == ANSWER_DENY {
+        Consent::Declined
+    } else {
+        Consent::Unoffered
     }
 }
 
@@ -827,5 +888,57 @@ impl Plugin for TokenBudgetPlugin {
             max_prompt_tokens: row.max_prompt_tokens,
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{
+        AnswerOutcome, ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY,
+    };
+
+    fn reason(outcome: &AnswerOutcome) -> String {
+        match refusal(outcome) {
+            Decision::Deny(reason) => reason,
+            Decision::Allow => panic!("no answer is never consent"),
+        }
+    }
+
+    #[test]
+    fn an_unanswered_question_does_not_refuse_in_the_words_of_a_person_who_said_no() {
+        let expired = reason(&AnswerOutcome::Expired);
+        let undelivered = reason(&AnswerOutcome::Undelivered("no client is connected".into()));
+        let declined = reason(&AnswerOutcome::Declined);
+
+        assert_eq!(declined, "the user declined");
+        assert_ne!(expired, declined);
+        assert_ne!(undelivered, declined);
+        assert!(expired.contains("expired"), "{expired}");
+        assert!(!expired.contains("user declined"), "{expired}");
+        assert!(
+            undelivered.contains("could not be delivered"),
+            "{undelivered}"
+        );
+    }
+
+    #[test]
+    fn only_the_values_a_question_offered_are_consent() {
+        // The three approval words, and the blanket only where a group was offered.
+        assert_eq!(consent(ANSWER_ALLOW, None), Consent::Once);
+        assert_eq!(consent(ANSWER_ALLOW, Some("bash")), Consent::Once);
+        assert_eq!(consent(ANSWER_ALWAYS, None), Consent::Always);
+        assert_eq!(
+            consent(ANSWER_ALWAYS_ALL, Some("bash")),
+            Consent::AlwaysAll("bash".into())
+        );
+
+        // A refusal reads as the person's refusal, not as an unoffered word:
+        // `deny` is one of the values the approval card offers.
+        assert_eq!(consent(ANSWER_DENY, Some("bash")), Consent::Declined);
+        assert_eq!(consent(ANSWER_DENY, None), Consent::Declined);
+        // A blanket nobody offered, and a label instead of a value.
+        assert_eq!(consent(ANSWER_ALWAYS_ALL, None), Consent::Unoffered);
+        assert_eq!(consent("allow once", Some("bash")), Consent::Unoffered);
     }
 }

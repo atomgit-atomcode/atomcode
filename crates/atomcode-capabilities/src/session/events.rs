@@ -10808,6 +10808,7 @@ mod tests {
                 turn: 1,
                 answer: Some("yes".into()),
                 by: "the person at the terminal".into(),
+                reason: None,
             },
         );
         assert_eq!(activity(), Some(SessionActivity::Running));
@@ -10921,6 +10922,7 @@ mod tests {
                             turn: 1,
                             answer: Some("yes".into()),
                             by: "test".into(),
+                            reason: None,
                         },
                     ),
                 ],
@@ -10940,6 +10942,7 @@ mod tests {
                         turn: 1,
                         answer: None,
                         by: "test".into(),
+                        reason: None,
                     },
                 )],
             )
