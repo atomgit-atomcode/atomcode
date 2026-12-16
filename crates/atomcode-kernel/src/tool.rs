@@ -382,20 +382,47 @@ fn coerce_target(declared: &serde_json::Value) -> Option<&'static str> {
             "boolean" => "boolean",
             _ => return None,
         }),
-        serde_json::Value::Array(items) => items.iter().find_map(|item| {
-            item.as_str()
-                .filter(|t| coercible(t))
-                .map(|t| match t {
-                    "integer" => "integer",
-                    "number" => "number",
-                    "boolean" => "boolean",
-                    _ => unreachable!("filtered by coercible"),
-                })
-        }),
+        serde_json::Value::Array(items) => {
+            // A union that ALSO permits `string` (`["integer","string"]`) is left
+            // untouched: the schema explicitly allows the string value, so
+            // coercing `"100"` to `100` rewrites a value the tool accepts as-is —
+            // the coercion may only fix a value the schema would REJECT as a
+            // string, never one it accepts. Only a union WITHOUT `string`
+            // (`["integer","null"]`, an optional numeric) is safe to coerce.
+            if items.iter().any(|item| item.as_str() == Some("string")) {
+                return None;
+            }
+            items.iter().find_map(|item| {
+                item.as_str()
+                    .filter(|t| coercible(t))
+                    .map(|t| match t {
+                        "integer" => "integer",
+                        "number" => "number",
+                        "boolean" => "boolean",
+                        _ => unreachable!("filtered by coercible"),
+                    })
+            })
+        }
         _ => None,
     }
 }
 
+/// Models occasionally quote scalar values the schema declares as a number or
+/// boolean — `"limit": "100"`, `"force": "true"`. The strict parse inside the
+/// tool then rejects the whole call for a typo a reader resolves without
+/// thinking. The schema is the tool's own declaration of what it accepts, so a
+/// value that arrives as a string but is DECLARED `integer`, `number` or
+/// `boolean` (and whose declaration does not also permit `string`) and parses
+/// as one is converted; anything else passes through untouched. Passing through
+/// is byte-for-byte only while NO field is coerced: once any field is coerced
+/// the whole object is re-serialized (`Value`'s canonical form — key order and
+/// numeric/escape normalization follow the active `serde_json` map
+/// implementation), so the string a tool receives may differ textually from
+/// `call.arguments` while meaning the same. A field the schema declares as a
+/// string (or permits `string` in a union) is never touched, malformed JSON is
+/// never touched, and an unparsable value keeps failing the tool's own
+/// validation — the coercion can only narrow the error surface, never widen
+/// what a tool accepts.
 pub fn coerce_tool_arguments<'a>(arguments: &'a str, schema: &serde_json::Value) -> std::borrow::Cow<'a, str> {
     // Defense-in-depth bound, matching `repair_tool_args`: a multi-hundred-KB
     // argument is either already-valid (the tool parses it directly) or
@@ -960,5 +987,30 @@ mod tests {
         assert_eq!(coerced["optional_count"], serde_json::json!(7));
         assert_eq!(coerced["optional_flag"], serde_json::json!(false));
         assert_eq!(coerced["plain"], serde_json::json!("8"), "a string-only array stays a string");
+        // A union that ALSO permits `string` (`["integer","string"]`) is left
+        // untouched: the schema explicitly allows the string value, so coercing
+        // it rewrites a value the tool accepts as-is — the coercion may only fix
+        // a value the schema would REJECT as a string.
+        let union_schema = serde_json::json!({
+            "properties": {
+                "flexible": {"type": ["integer", "string"]},
+                "strict": {"type": ["integer", "null"]}
+            }
+        });
+        let union_coerced = serde_json::from_str::<serde_json::Value>(&coerce_tool_arguments(
+            r#"{"flexible":"100","strict":"200"}"#,
+            &union_schema,
+        ))
+        .unwrap();
+        assert_eq!(
+            union_coerced["flexible"],
+            serde_json::json!("100"),
+            "a string-permitting union keeps the string value: {union_coerced:?}"
+        );
+        assert_eq!(
+            union_coerced["strict"],
+            serde_json::json!(200),
+            "a string-free union still coerces: {union_coerced:?}"
+        );
     }
 }

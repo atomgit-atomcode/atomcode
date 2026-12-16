@@ -236,6 +236,21 @@ async fn the_coercion_runs_after_approval_and_preparation_see_the_original_argum
         prepared, original,
         "the preparation stage must judge the model's ORIGINAL arguments: {prepared:?}"
     );
+    // The dispatch observation point also sees the ORIGINAL arguments: coercion
+    // happens INSIDE the body (after `wrapper.dispatch` hands it the call), so
+    // the call object around the body is still the model's text. This pins the
+    // invariant from the dispatch side too — a future refactor that coerces
+    // `exec.call.arguments` in place before the waterfall would fail here.
+    let dispatched = recorder
+        .dispatched_args
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("dispatch ran");
+    assert_eq!(
+        dispatched, original,
+        "the dispatch observation point must still see the ORIGINAL arguments: {dispatched:?}"
+    );
     let received = seen.lock().unwrap().clone().expect("the tool ran");
     let parsed: serde_json::Value = serde_json::from_str(&received).unwrap();
     assert_eq!(
