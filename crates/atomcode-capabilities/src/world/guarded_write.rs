@@ -49,16 +49,180 @@ fn check_target(
     Ok(())
 }
 
-async fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, FsError> {
-    let staging = tempfile::NamedTempFile::new_in(dir).map_err(FsError::io)?;
-    let mut writer = tokio::fs::File::from_std(staging.as_file().try_clone().map_err(FsError::io)?);
+/// A fully written staging entry that becomes the published file.
+///
+/// On Windows the staged handle must share delete: publication renames the
+/// staged entry while that handle is still open, and `tempfile`'s default
+/// `share_mode(0)` makes both the rename and `ReplaceFileW` fail with
+/// `ERROR_SHARING_VIOLATION` (`os error 32`).
+struct Staged {
+    #[cfg(unix)]
+    inner: tempfile::NamedTempFile,
+    #[cfg(windows)]
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    handle: Option<std::fs::File>,
+    #[cfg(windows)]
+    published: bool,
+}
+
+#[cfg(unix)]
+impl Staged {
+    fn create(dir: &Path) -> io::Result<Self> {
+        tempfile::NamedTempFile::new_in(dir).map(|inner| Self { inner })
+    }
+
+    fn writer(&self) -> io::Result<std::fs::File> {
+        self.inner.as_file().try_clone()
+    }
+
+    fn lock(&self) -> Result<(), std::fs::TryLockError> {
+        self.inner.as_file().try_lock()
+    }
+
+    fn set_permissions(&self, permissions: std::fs::Permissions) -> io::Result<()> {
+        self.inner.as_file().set_permissions(permissions)
+    }
+
+    fn publish_new(self, target: &Path) -> io::Result<std::fs::File> {
+        self.inner.persist_noclobber(target).map_err(|e| e.error)
+    }
+
+    fn replace(self, target: &Path) -> io::Result<std::fs::File> {
+        self.inner.persist(target).map_err(|e| e.error)
+    }
+}
+
+#[cfg(windows)]
+impl Staged {
+    fn create(dir: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        loop {
+            let name = format!(
+                ".atomcode-stage-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let path = dir.join(name);
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .open(&path)
+            {
+                Ok(handle) => {
+                    return Ok(Self {
+                        path,
+                        handle: Some(handle),
+                        published: false,
+                    })
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn writer(&self) -> io::Result<std::fs::File> {
+        self.handle
+            .as_ref()
+            .ok_or_else(|| io::Error::other("staged handle closed before writing"))?
+            .try_clone()
+    }
+
+    fn lock(&self) -> Result<(), std::fs::TryLockError> {
+        match self.handle.as_ref() {
+            Some(handle) => handle.try_lock(),
+            None => Err(std::fs::TryLockError::Error(io::Error::other(
+                "staged handle closed before locking",
+            ))),
+        }
+    }
+
+    fn publish_new(mut self, target: &Path) -> io::Result<std::fs::File> {
+        // The staged handle shares delete, so the rename leaves it open; it
+        // follows the entry to its new name and keeps the lock taken by
+        // `stage` while the caller reads the returned version.
+        move_file_noclobber(&self.path, target)?;
+        self.published = true;
+        self.handle
+            .take()
+            .ok_or_else(|| io::Error::other("staged handle missing at publication"))
+    }
+
+    fn replace(mut self, target: &Path) -> io::Result<std::fs::File> {
+        use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+        // ReplaceFileW refuses a source with any open handle, even one that
+        // shares delete, so the staged handle is closed first; the lock taken
+        // in `stage` cannot cross the replacement. Version readback reopens the
+        // published entry, and publication is not separated from it by an await.
+        drop(self.handle.take());
+        let destination = wide_path(target);
+        let source = wide_path(&self.path);
+        // ReplaceFileW preserves the destination security descriptor and
+        // requires an existing destination. Both NUL-terminated names live
+        // through the call.
+        if unsafe {
+            ReplaceFileW(
+                destination.as_ptr(),
+                source.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.published = true;
+        std::fs::File::open(target)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(windows)]
+fn move_file_noclobber(source: &Path, target: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let source = wide_path(source);
+    let target = wide_path(target);
+    // Flags of zero mean "fail if the destination exists" — unlike `rename`,
+    // which replaces. The occupied case must stay distinguishable from `publish`.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+async fn stage(dir: &Path, bytes: &[u8]) -> Result<Staged, FsError> {
+    let staging = Staged::create(dir).map_err(FsError::io)?;
+    let mut writer = tokio::fs::File::from_std(staging.writer().map_err(FsError::io)?);
     writer.write_all(bytes).await.map_err(FsError::io)?;
     writer.sync_all().await.map_err(FsError::io)?;
     drop(writer);
     // Keep the successor locked across publication and receipt generation. A
     // cooperating publisher must not unlink it (changing ctime) before we read
     // the version returned to this caller. The lock follows the staged handle.
-    staging.as_file().try_lock().map_err(FsError::io)?;
+    staging.lock().map_err(FsError::io)?;
     Ok(staging)
 }
 
@@ -82,13 +246,13 @@ pub(super) async fn publish(
     check_target(world, path, approved, cancel)?;
     // No await separates the final check and publication. Dropping the future
     // while staging only removes the temporary name.
-    let file = match staging.persist_noclobber(approved) {
+    let file = match staging.publish_new(approved) {
         Ok(file) => file,
         Err(error) => {
-            if occupied(approved)? || error.error.kind() == io::ErrorKind::AlreadyExists {
+            if occupied(approved)? || error.kind() == io::ErrorKind::AlreadyExists {
                 return Ok(None);
             }
-            return Err(FsError::io(error.error));
+            return Err(FsError::io(error));
         }
     };
     versioned::from_open_file(&file).map(Some).map_err(|e| {
@@ -103,41 +267,6 @@ fn stale() -> FsError {
         kind: FsErrorKind::StaleVersion,
         message: "file changed since it was observed".into(),
     }
-}
-
-#[cfg(unix)]
-fn replace_entry(staging: tempfile::NamedTempFile, target: &Path) -> io::Result<std::fs::File> {
-    staging.persist(target).map_err(|e| e.error)
-}
-
-#[cfg(windows)]
-fn replace_entry(staging: tempfile::NamedTempFile, target: &Path) -> io::Result<std::fs::File> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    let wide = |path: &Path| {
-        path.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    };
-    let destination = wide(target);
-    let source = wide(staging.path());
-    // ReplaceFileW preserves the destination security descriptor and requires
-    // an existing destination. Both NUL-terminated names live through the call.
-    if unsafe {
-        ReplaceFileW(
-            destination.as_ptr(),
-            source.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(staging.into_file())
 }
 
 fn open_original(approved: &Path) -> Result<std::fs::File, FsError> {
@@ -281,13 +410,12 @@ pub(super) async fn replace(
             .mode()
             & 0o777;
         staging
-            .as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))
             .map_err(FsError::io)?;
     }
     expected().await?;
     check_target(world, path, approved, cancel)?;
-    let file = replace_entry(staging, approved).map_err(FsError::io)?;
+    let file = staging.replace(approved).map_err(FsError::io)?;
     versioned::from_open_file(&file)
         .map_err(|e| FsError::io(format!("file replaced but its version is unconfirmed: {e}")))
 }
@@ -426,7 +554,6 @@ pub(super) async fn move_file(
                 .mode()
                 & 0o777;
             staging
-                .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))
                 .map_err(FsError::io)?;
         }
@@ -442,12 +569,14 @@ pub(super) async fn move_file(
         }
         check_paths()?;
         let file = if prior.is_some() {
-            replace_entry(staging, destination.canonical).map_err(FsError::io)?
+            staging
+                .replace(destination.canonical)
+                .map_err(FsError::io)?
         } else {
-            match staging.persist_noclobber(destination.canonical) {
+            match staging.publish_new(destination.canonical) {
                 Ok(file) => file,
-                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(FsError::io(e.error)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(FsError::io(e)),
             }
         };
         // No await or cancellation point after destination publication.
