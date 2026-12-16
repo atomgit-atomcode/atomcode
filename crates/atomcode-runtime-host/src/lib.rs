@@ -2250,6 +2250,7 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
 fn source_groups(
     working_dir: &std::path::Path,
     assets: &atomcode_coding::runtime::RuntimeAssetSources,
+    dirs: &atomcode_capabilities::ProductDirs,
 ) -> Vec<atomcode_host_api::SourceGroup> {
     use atomcode_capabilities::instructions::InstructionState;
     use atomcode_capabilities::memory::MemoryStore;
@@ -2325,25 +2326,19 @@ fn source_groups(
             files: vec![
                 file(
                     &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeGlobal),
-                    MemoryStore::global(atomcode_coding::config::product_dirs_from_env().user())
+                    MemoryStore::global(dirs.user()).path().to_path_buf(),
+                ),
+                file(
+                    &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeProject),
+                    MemoryStore::project(&dirs.project(working_dir))
                         .path()
                         .to_path_buf(),
                 ),
                 file(
-                    &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeProject),
-                    MemoryStore::project(
-                        &atomcode_coding::config::product_dirs_from_env().project(working_dir),
-                    )
-                    .path()
-                    .to_path_buf(),
-                ),
-                file(
                     &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeLocal),
-                    MemoryStore::local(
-                        &atomcode_coding::config::product_dirs_from_env().project(working_dir),
-                    )
-                    .path()
-                    .to_path_buf(),
+                    MemoryStore::local(&dirs.project(working_dir))
+                        .path()
+                        .to_path_buf(),
                 ),
             ],
         },
@@ -2467,7 +2462,11 @@ impl HostControl for RuntimeControl {
                     .await
                     .map_err(refused)?;
                 Ok(HostReply::Sources {
-                    groups: source_groups(&now.working_dir, &now.assets.unwrap_or_default()),
+                    groups: source_groups(
+                        &now.working_dir,
+                        &now.assets.unwrap_or_default(),
+                        &atomcode_coding::config::product_dirs_from_env(),
+                    ),
                 })
             }
             HostCommand::ListSessions { working_dir } => {
@@ -3744,6 +3743,18 @@ mod source_tests {
     use super::source_groups;
     use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 
+    /// The product dirs a test hands in: a tree of its own, so the memory tiers
+    /// it reports belong to the temp project. Reading the process environment
+    /// here made the panel answer for this machine instead of the project under
+    /// test — the reason a clean CI passed while any checkout with a memory file
+    /// failed.
+    fn temp_product_dirs(project: &std::path::Path) -> atomcode_capabilities::ProductDirs {
+        atomcode_capabilities::ProductDirs::new(
+            project.join("product-tree"),
+            atomcode_config::distribution::PROJECT_DIR_NAME,
+        )
+    }
+
     #[test]
     fn skill_sources_keep_details_but_provide_a_bounded_status_summary() {
         let project = tempfile::tempdir().unwrap();
@@ -3769,7 +3780,7 @@ mod source_tests {
             ],
             ..Default::default()
         };
-        let groups = source_groups(project.path(), &assets);
+        let groups = source_groups(project.path(), &assets, &temp_product_dirs(project.path()));
         let skills = groups.iter().find(|group| group.label == "Skills").unwrap();
         assert_eq!(skills.files.len(), 4, "detailed sources remain available");
         let summary = skills.summary.as_ref().unwrap();
@@ -3808,7 +3819,7 @@ mod source_tests {
             instructions: loaded.sources_on_disk(),
             ..Default::default()
         };
-        let groups = source_groups(project.path(), &assets);
+        let groups = source_groups(project.path(), &assets, &temp_product_dirs(project.path()));
         let files: Vec<_> = groups.iter().flat_map(|g| &g.files).collect();
         let original = files
             .iter()
@@ -3853,6 +3864,7 @@ mod source_tests {
                 instructions: instructions.sources_on_disk(),
                 ..Default::default()
             },
+            &temp_product_dirs(project.path()),
         );
         // Read from the table rather than spelled out, so this asserts *which
         // three groups* there are and not one language's words for them.
@@ -3905,6 +3917,47 @@ mod source_tests {
         assert!(
             all.iter().any(|file| file.path.ends_with("AGENTS.md")),
             "the project's own instructions are among them: {all:#?}"
+        );
+    }
+
+    /// The other half of the pair above: a project memory file that **is** there
+    /// is reported as present — and it is the project tier that answers, not the
+    /// global one.
+    ///
+    /// Pinned because the fix for the criterion above moved both tiers onto the
+    /// dirs the host hands in. A list that answered "absent" for everything
+    /// would satisfy the missing half and still tell a person nothing.
+    #[test]
+    fn a_project_memory_file_that_is_there_is_reported() {
+        let project = tempfile::tempdir().unwrap();
+        let dirs = temp_product_dirs(project.path());
+        let memory = dirs.project(project.path()).join("memory.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "- 记住这一条\n").unwrap();
+
+        let groups = source_groups(
+            project.path(),
+            &atomcode_coding::runtime::RuntimeAssetSources::default(),
+            &dirs,
+        );
+        let files: Vec<_> = groups.iter().flat_map(|group| &group.files).collect();
+        let project_memory = files
+            .iter()
+            .find(|file| file.path == memory.display().to_string())
+            .expect("the project tier is listed even when it is the one that exists");
+        assert!(
+            project_memory.present,
+            "the project's memory file is reported as present: {files:#?}"
+        );
+
+        let global = dirs.user().join("memory.md");
+        let global_memory = files
+            .iter()
+            .find(|file| file.path == global.display().to_string())
+            .expect("the global tier carries its path whether or not it is there");
+        assert!(
+            !global_memory.present,
+            "the tree handed in has no global memory file: {files:#?}"
         );
     }
 }

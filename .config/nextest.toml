@@ -33,6 +33,18 @@ failure-output = "immediate-final"
 # 收尾时连 slow 测试一起列出来,让 real-sleep 债务持续可见。
 final-status-level = "slow"
 
+# TUI 端到端夹具(`tui_bg`)单独放宽。
+#
+# 它起的是真进程 + 真 PTY + 脚本化的「模型」,单个用例还带 `serial(atomcode_home)`:
+# `goal_can_start_after_a_history_session_is_resumed` 单跑 0.57s,但和同一 binary
+# 里其它 60 多个夹具在 6 个测试线程上并行时,120s(30s × 4)还没等到第一次模型
+# 调用就被判挂死。这不是产品挂起,是预算不够 —— 单跑复现不出来。
+#
+# 只放宽这一个 binary:别的判据仍然是 30s × 4,真挂起照样会被抓到。
+[[profile.default.overrides]]
+filter = 'binary(tui_bg)'
+slow-timeout = { period = "60s", terminate-after = 6 }
+
 [profile.ci]
 # CI 要看全貌,不要一红就停。
 fail-fast = false
@@ -47,3 +59,8 @@ test-threads = "num-cpus"
 # 也放宽 default 的 30s/120s:CI runner 比开发机慢,而且这道门还没在 Linux 上
 # 绿过一次。首跑因超时判红,最可能的结果是有人把门关掉,而不是去修测试。
 slow-timeout = { period = "60s", terminate-after = 4 }
+
+# runner 比开发机慢、并行度是 num-cpus,这组重夹具需要更长的窗口才不误报。
+[[profile.ci.overrides]]
+filter = 'binary(tui_bg)'
+slow-timeout = { period = "120s", terminate-after = 6 }
