@@ -13,6 +13,13 @@ if [[ "$(node --version)" != v24.22.3 ]]; then
   echo "Put Node 24.22.3 first on PATH to build the pinned DSH runtime." >&2
   exit 1
 fi
+# Upstream's postinstall installs worktree-local hooks and fails midway on older Git.
+git_version="$(git --version | awk '{print $3}')"
+IFS=. read -r git_major git_minor _ <<< "$git_version"
+if (( git_major < 2 || (git_major == 2 && git_minor < 26) )); then
+  echo "Put Git 2.26 or newer first on PATH to build the pinned DSH runtime (found $git_version at $(command -v git))." >&2
+  exit 1
+fi
 mkdir -p "$1"
 output="$(cd "$1" && pwd)"
 scratch="$(mktemp -d)"
