@@ -3029,7 +3029,11 @@ fn todo_sources_view(
     let header = manager
         .read_event_header(id)
         .map_err(|_| (StatusCode::NOT_FOUND, "native session not found".into()))?;
-    if header.parent.is_some() {
+    // `parent` is the fork origin too (`SessionHeader.parent` = "the session
+    // this one was forked from"), and a forked session is a normal session
+    // whose todo sources must stay readable. Team members and delegated
+    // children carry `member` / `label`; only those are refused.
+    if header.member.is_some() || header.label.is_some() {
         return Err((
             StatusCode::FORBIDDEN,
             "member sessions are not independently readable".into(),
@@ -10897,6 +10901,67 @@ mod tests {
             manager.load_events(id).unwrap().len(),
             5,
             "source reads append no facts"
+        );
+    }
+
+    /// A fork carries `parent` (its origin) and is still a normal session. The
+    /// member check must key on `member`/`label`: keying on `parent` refused
+    /// every forked session with 403 "member sessions are not independently
+    /// readable", so its webui todo panel showed that error instead of sources.
+    #[test]
+    fn todo_sources_view_reads_a_forked_session_and_refuses_a_member() {
+        use atomcode_kernel::session::{MemberHeader, SessionHeader};
+        let _home = ScopedChatHome::new();
+        let project = tempfile::tempdir().unwrap();
+        let dirs = atomcode_coding::config::product_dirs_from_env();
+        let manager = NativeSessionManager::for_project(project.path(), &dirs);
+        let hash = NativeSessionManager::project_hash(project.path(), &dirs);
+        let create = |id: &str, header: &SessionHeader| {
+            let lease = manager.acquire_lease(id).unwrap();
+            let mut meta = atomcode_capabilities::session::SessionMeta::new(
+                id,
+                project.path().to_string_lossy(),
+                0,
+            );
+            meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+            manager.create_event_session(&lease, header, &meta).unwrap();
+            lease
+        };
+
+        let mut fork = SessionHeader::new("forked-session");
+        fork.parent = Some("lead-session".into());
+        fork.inherited = 1;
+        let _fork_lease = create("forked-session", &fork);
+        assert!(
+            todo_sources_view(&hash, "forked-session", TodoSourcesQuery::default()).is_ok(),
+            "a forked session is not a member session"
+        );
+
+        let mut member = SessionHeader::new("member-session");
+        member.parent = Some("lead-session".into());
+        member.member = Some(MemberHeader {
+            name: "scout".into(),
+            role: "explorer".into(),
+            task: "look around".into(),
+            ..Default::default()
+        });
+        let _member_lease = create("member-session", &member);
+        assert_eq!(
+            todo_sources_view(&hash, "member-session", TodoSourcesQuery::default())
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let mut child = SessionHeader::new("child-session");
+        child.parent = Some("lead-session".into());
+        child.label = Some("delegated task".into());
+        let _child_lease = create("child-session", &child);
+        assert_eq!(
+            todo_sources_view(&hash, "child-session", TodoSourcesQuery::default())
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
         );
     }
 
