@@ -22,7 +22,7 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
-## v5.3.0 (2026-12-15)
+## v5.3.0 (2026-12-16)
 
 ### 概览
 
@@ -74,8 +74,10 @@
 - [#1882 Code Review: auth/ssh/oauth crate](https://atomgit.com/atomgit_atomcode/atomcode/issues/1882)
 - [#1888 ACP：available_commands_update 广播的本地命令（/compact 等）在 v2 wire 下不生效](https://atomgit.com/atomgit_atomcode/atomcode/issues/1888)
 - [#1889 ACP：session/new 的 mcpServers 字段被静默丢弃（无错误无告警），客户端无法按协议注入工具](https://atomgit.com/atomgit_atomcode/atomcode/issues/1889)
-- [#1892 ACP：压缩生命周期事件（CompactionStarted/Compacted）未转发到 wire，客户端对压缩零感知](https://atomgit.com/atomgit_atomcode/atomcode/issues/1892)
+- [#1892 ACP：压缩生命周期事件（CompactionStarted/Compacted）未转发到 wire，客户端对压缩零感知【自 #1890 拆出·缺陷】](https://atomgit.com/atomgit_atomcode/atomcode/issues/1892)
 - [#1893 [性能] WebUI 流式回复按分片重复解析整段 Markdown](https://atomgit.com/atomgit_atomcode/atomcode/issues/1893)
+- [#1895 [讨论] 重复熔断的签名不含结果，编译-改-再编译的合法迭代可能被 RepeatLoop 误停](https://atomgit.com/atomgit_atomcode/atomcode/issues/1895)
+- [#1898 审批弹窗的决策在 GitCode 前端送不回会话：300s 超时后静默判负，且不可投递的应答被静默丢弃](https://atomgit.com/atomgit_atomcode/atomcode/issues/1898)
 
 ## v5.2.10 (2026-11-30)
 
