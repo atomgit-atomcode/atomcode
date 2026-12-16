@@ -648,6 +648,21 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       };
     }
 
+    case 'UPDATE_QUEUED_MESSAGE': {
+      return {
+        ...state,
+        queuedMessages: state.queuedMessages.map((msg) =>
+          msg.id === action.id ? { ...msg, text: action.text } : msg,
+        ),
+      };
+    }
+
+    case 'REMOVE_QUEUED_MESSAGE':
+      return {
+        ...state,
+        queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
+      };
+
     case 'CLEAR_QUEUED_MESSAGES':
       return {
         ...state,

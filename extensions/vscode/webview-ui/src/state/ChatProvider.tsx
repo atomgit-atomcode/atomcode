@@ -12,6 +12,8 @@ interface ChatContextValue {
   state: ChatState;
   dispatch: React.Dispatch<ChatAction>;
   send: (text: string, images?: ImageData[]) => void;
+  editQueuedMessage: (id: string, text: string) => void;
+  removeQueuedMessage: (id: string) => void;
   stop: () => void;
   newConversation: () => void;
   selectModel: (provider: string, model?: string) => void;
@@ -448,6 +450,16 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     postMessage({ type: 'stop', sessionId: stateRef.current.activeSessionId });
   }, []);
 
+  const editQueuedMessage = useCallback((id: string, text: string) => {
+    dispatch({ type: 'UPDATE_QUEUED_MESSAGE', id, text });
+    postMessage({ type: 'editQueuedMessage', id, text, sessionId: stateRef.current.activeSessionId });
+  }, []);
+
+  const removeQueuedMessage = useCallback((id: string) => {
+    dispatch({ type: 'REMOVE_QUEUED_MESSAGE', id });
+    postMessage({ type: 'removeQueuedMessage', id, sessionId: stateRef.current.activeSessionId });
+  }, []);
+
   const newConversation = useCallback(() => {
     postMessage({ type: 'newConversation' });
   }, []);
@@ -532,6 +544,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     state,
     dispatch,
     send,
+    editQueuedMessage,
+    removeQueuedMessage,
     stop,
     openSidebar,
     newConversation,

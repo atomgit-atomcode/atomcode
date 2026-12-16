@@ -248,6 +248,8 @@ export type ChatAction =
   | { type: 'ADD_USER_MESSAGE'; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
   | { type: 'ADD_QUEUED_MESSAGE'; id: string; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
   | { type: 'SEND_QUEUED_MESSAGE'; id: string }
+  | { type: 'UPDATE_QUEUED_MESSAGE'; id: string; text: string }
+  | { type: 'REMOVE_QUEUED_MESSAGE'; id: string }
   | { type: 'CLEAR_QUEUED_MESSAGES' }
   | { type: 'ADD_ASSISTANT_MESSAGE'; text: string }
   | { type: 'START_GENERATION' }

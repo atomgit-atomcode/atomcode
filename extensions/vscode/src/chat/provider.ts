@@ -698,6 +698,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId,
           );
           break;
+        case 'editQueuedMessage': {
+          const sid = mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId;
+          const entry = sid
+            ? this._sessionRuntimes.get(sid)?.queuedMessages.find((q) => q.clientMessageId === msg.id)
+            : undefined;
+          if (entry) entry.text = msg.text;
+          break;
+        }
+        case 'removeQueuedMessage': {
+          const sid = mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId;
+          const rt = sid ? this._sessionRuntimes.get(sid) : undefined;
+          if (rt) rt.queuedMessages = rt.queuedMessages.filter((q) => q.clientMessageId !== msg.id);
+          break;
+        }
         case 'newConversation':
           await this.newConversation();
           break;
