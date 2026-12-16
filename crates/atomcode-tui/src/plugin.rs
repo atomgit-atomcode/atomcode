@@ -259,11 +259,25 @@ struct Views {
     /// Retain the compact line until the reply, so failures can still echo it.
     turn_invocations: std::collections::HashMap<CommandId, String>,
     memory_invocations: std::collections::HashMap<CommandId, String>,
+    policy_invocations: std::collections::HashMap<CommandId, PolicyInvocation>,
+}
+
+// A session switch discards Views. A late receipt must still be identifiable
+// so it cannot fall through to ordinary command output on the new screen.
+const POLICY_RECEIPT: &str = "tui-policy-";
+
+struct PolicyInvocation {
+    session: String,
+    intervention: u64,
+    instructions: bool,
 }
 
 /// One followed session, as its facts and events have described it.
 #[derive(Default)]
 struct SessionView {
+    /// Presentation only. The runtime still checks every choice.
+    policy_panel: Option<(atomcode_kernel::event::PolicyIntervention, u64)>,
+    policy_instructions_shown: bool,
     /// The last fact folded.
     high: Option<SeqNo>,
     events: Vec<LoggedEvent>,
@@ -691,12 +705,55 @@ impl AgentClient {
         self.invoke_with_images(name, args, Vec::new());
     }
 
+    /// Capture the destination and panel together. A queued reply to a
+    /// replaced question must never be addressed to the new selection.
+    fn invoke_policy(&self, word: &str, panel: Option<u64>) -> bool {
+        let mut views = self.view.lock().expect("client poisoned");
+        let Some((intervention, current)) = views.screen().and_then(|v| v.policy_panel.as_ref())
+        else {
+            return false;
+        };
+        if panel.is_some_and(|id| id != *current) {
+            return false;
+        }
+        let intervention = intervention.id;
+        let session = views.on_screen.clone();
+        let id = format!(
+            "{POLICY_RECEIPT}{}",
+            self.receipts.fetch_add(1, Ordering::SeqCst)
+        );
+        views.policy_invocations.insert(
+            id.clone(),
+            PolicyInvocation {
+                session: session.clone(),
+                intervention,
+                instructions: word == "how",
+            },
+        );
+        drop(views);
+        self.command(AgentCommand::Invoke {
+            id,
+            session,
+            name: "policy".into(),
+            args: word.into(),
+            images: Vec::new(),
+        });
+        true
+    }
+
     pub fn invoke_with_images(
         &self,
         name: &str,
         args: &str,
         images: Vec<atomcode_kernel::message::ImageContent>,
     ) {
+        if name == "policy"
+            && images.is_empty()
+            && matches!(args.trim(), "how" | "done" | "skip" | "end")
+            && self.invoke_policy(args.trim(), None)
+        {
+            return;
+        }
         let id = format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst));
         let session = self.session();
         if crate::commands::catalog_command_starts_turn(
@@ -8162,21 +8219,35 @@ impl Tui {
     /// catalog (M5.5), which is where the two judgements about it live: whether
     /// anything is waiting, and whether this is one of its ways out
     /// (`docs/adr/0021` §8). The screen asks; the row decides.
-    fn ask_about_policy(&self, intervention: atomcode_kernel::event::PolicyIntervention) {
+    fn ask_about_policy(
+        &self,
+        intervention: atomcode_kernel::event::PolicyIntervention,
+        instructions: Option<String>,
+    ) {
+        let mut views = self.client.view.lock().expect("client poisoned");
+        let session = views.on_screen.clone();
+        let view = views.sessions.entry(session).or_default();
+        let previous = view.policy_panel.take();
+        if let Some((_, panel)) = previous {
+            self.host.asks.withdraw(panel);
+        }
         let options = policy_options(&intervention);
         if options.is_empty() {
             // Nothing to offer is not a question. Say what happened instead, so
             // the turn ending has a reason on screen.
+            drop(views);
             self.say(&t(Msg::PolicyBlockedNoWayOut));
             return;
         }
         let question = atomcode_harness::seams::Question {
-            prompt: t(Msg::PolicyQuestion).into_owned(),
+            prompt: instructions.unwrap_or_else(|| t(Msg::PolicyQuestion).into_owned()),
             options,
             asker: Some(t(Msg::PolicyAsker).into_owned()),
             about: None,
         };
-        let answer = self.host.asks.push(question);
+        let (panel, answer) = self.host.asks.push_with_id(question);
+        view.policy_panel = Some((intervention, panel));
+        drop(views);
         let client = self.client.clone();
         tokio::spawn(async move {
             // A refusal — esc — leaves the intervention waiting rather than
@@ -8188,9 +8259,59 @@ impl Tui {
                 .flatten()
                 .and_then(crate::ask::Reply::into_value)
             {
-                client.invoke("policy", &chosen);
+                client.invoke_policy(&chosen, Some(panel));
             }
         });
+    }
+
+    fn policy_reply(
+        &self,
+        request: PolicyInvocation,
+        output: String,
+        failed: Option<bool>,
+    ) -> bool {
+        let mut views = self.client.view.lock().expect("client poisoned");
+        let visible = views.on_screen == request.session;
+        let Some(view) = views.sessions.get_mut(&request.session) else {
+            return false;
+        };
+        let Some((intervention, panel)) = view.policy_panel.as_ref() else {
+            return false;
+        };
+        if intervention.id != request.intervention {
+            return false;
+        }
+        if failed == Some(false) {
+            if request.instructions {
+                if !visible {
+                    return false;
+                }
+                let repeat = std::mem::replace(&mut view.policy_instructions_shown, true);
+                let intervention = intervention.clone();
+                drop(views);
+                // Keep one copy in scrollback. Reopen later reads in the
+                // question itself, with the same allowed choices.
+                if !repeat {
+                    self.say(&output);
+                }
+                self.ask_about_policy(intervention, repeat.then_some(output));
+                return true;
+            }
+            self.host.asks.withdraw(*panel);
+            view.policy_panel = None;
+        }
+        drop(views);
+        if !visible {
+            return false;
+        }
+        if !output.is_empty() {
+            if failed == Some(true) {
+                self.say_refused(&output);
+            } else {
+                self.say(&output);
+            }
+        }
+        true
     }
 
     /// Put a line of the UI's own into the conversation.
@@ -8446,6 +8567,15 @@ impl Tui {
                 self.host.claimed(&command)
             }
             AgentEvent::Rejected { command, error } => {
+                if command.starts_with(POLICY_RECEIPT) {
+                    let mut views = self.client.view.lock().expect("client poisoned");
+                    let Some(request) = views.policy_invocations.remove(&command) else {
+                        return false;
+                    };
+                    if request.session != views.on_screen {
+                        return false;
+                    }
+                }
                 if let Some(line) = self
                     .client
                     .view
@@ -8531,7 +8661,7 @@ impl Tui {
             // It used to arrive and vanish: the turn ended, the screen said
             // nothing, and the only way on was to know that `/policy` existed.
             AgentEvent::PolicyIntervention { intervention } => {
-                self.ask_about_policy(intervention);
+                self.ask_about_policy(intervention, None);
                 true
             }
             AgentEvent::ToolCallStreaming {
@@ -8578,6 +8708,17 @@ impl Tui {
             AgentEvent::Invoked {
                 id, output, failed, ..
             } => {
+                if id.starts_with(POLICY_RECEIPT) {
+                    let policy = self
+                        .client
+                        .view
+                        .lock()
+                        .expect("client poisoned")
+                        .policy_invocations
+                        .remove(&id);
+                    return policy
+                        .is_some_and(|request| self.policy_reply(request, output, failed));
+                }
                 let memory_session = self
                     .client
                     .view
@@ -20491,7 +20632,7 @@ mod tool_generation_tests {
 }
 
 #[cfg(test)]
-mod memory_transport_tests {
+mod command_transport_tests {
     use super::*;
     struct NoopHost;
     #[async_trait]
@@ -20503,6 +20644,152 @@ mod memory_transport_tests {
             mpsc::unbounded_channel().1
         }
     }
+    async fn policy_command(
+        rx: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        expected: &str,
+    ) -> CommandId {
+        let AgentCommand::Invoke { id, name, args, .. } = rx.recv().await.unwrap() else {
+            panic!("expected policy command");
+        };
+        assert_eq!(name, "policy");
+        assert_eq!(args, expected);
+        id
+    }
+
+    #[tokio::test]
+    async fn policy_seven_reads_keep_one_copy_and_a_working_choice() {
+        use atomcode_kernel::event::PolicyIntervention;
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tui.client.connect(tx, Arc::new(NoopHost));
+        let before = host.stream.read().unwrap().len();
+        let intervention = PolicyIntervention::credential_shell_blocked();
+        tui.on_event(AgentEvent::PolicyIntervention {
+            intervention: intervention.clone(),
+        });
+        let output = pt(PMsg::PolicyRecoverySafeInstructions).into_owned();
+        for n in 0..7 {
+            host.asks.take().unwrap().answer(Some("how".into()));
+            let id = policy_command(&mut rx, "how").await;
+            assert!(tui.on_event(AgentEvent::Invoked {
+                id,
+                output: output.clone(),
+                queued: false,
+                failed: Some(false)
+            }));
+            assert_eq!(host.stream.read().unwrap().len(), before + 1);
+            let question = host.asks.current().unwrap().question;
+            assert_eq!(question.options, policy_options(&intervention));
+            assert_eq!(question.prompt == output, n > 0);
+        }
+        host.asks.take().unwrap().answer(Some("done".into()));
+        let id = policy_command(&mut rx, "done").await;
+        tui.on_event(AgentEvent::Invoked {
+            id,
+            output: "ok".into(),
+            queued: false,
+            failed: Some(false),
+        });
+        assert!(!host.asks.is_waiting());
+        assert!(tui
+            .client
+            .view
+            .lock()
+            .unwrap()
+            .screen()
+            .unwrap()
+            .policy_panel
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn policy_late_read_cannot_replace_the_next_question() {
+        use atomcode_kernel::event::{PolicyIntervention, PolicyRecoveryAction};
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tui.client.connect(tx, Arc::new(NoopHost));
+        tui.on_event(AgentEvent::PolicyIntervention {
+            intervention: PolicyIntervention::credential_shell_blocked(),
+        });
+        host.asks.take().unwrap().answer(None);
+        tui.client.invoke("policy", "how");
+        let id = policy_command(&mut rx, "how").await;
+        let next = PolicyIntervention {
+            actions: vec![PolicyRecoveryAction::EndTask],
+            ..PolicyIntervention::credential_shell_blocked()
+        };
+        tui.on_event(AgentEvent::PolicyIntervention {
+            intervention: next.clone(),
+        });
+        let before = host.stream.read().unwrap().len();
+        tui.on_event(AgentEvent::Invoked {
+            id,
+            output: "stale".into(),
+            queued: false,
+            failed: Some(false),
+        });
+        assert_eq!(host.stream.read().unwrap().len(), before);
+        assert_eq!(
+            host.asks.current().unwrap().question.options,
+            policy_options(&next)
+        );
+        host.asks.take().unwrap().answer(None);
+        assert!(!host.asks.is_waiting());
+    }
+
+    #[tokio::test]
+    async fn policy_failed_read_does_not_consume_the_first_copy() {
+        use atomcode_kernel::event::PolicyIntervention;
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tui.client.connect(tx, Arc::new(NoopHost));
+        let before = host.stream.read().unwrap().len();
+        for (n, failed) in [true, false, false].into_iter().enumerate() {
+            tui.on_event(AgentEvent::PolicyIntervention {
+                intervention: PolicyIntervention::credential_shell_blocked(),
+            });
+            host.asks.take().unwrap().answer(None);
+            assert!(!host.asks.is_waiting());
+            tui.client.invoke("policy", "how");
+            let id = policy_command(&mut rx, "how").await;
+            tui.on_event(AgentEvent::Invoked {
+                id,
+                output: if failed {
+                    "refused".into()
+                } else {
+                    "instructions".into()
+                },
+                queued: false,
+                failed: Some(failed),
+            });
+            assert_eq!(host.asks.is_waiting(), !failed);
+            assert_eq!(host.stream.read().unwrap().len(), before + (n + 1).min(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_reply_does_not_follow_a_session_switch() {
+        use atomcode_kernel::event::PolicyIntervention;
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tui.client.connect(tx, Arc::new(NoopHost));
+        tui.on_event(AgentEvent::PolicyIntervention {
+            intervention: PolicyIntervention::credential_shell_blocked(),
+        });
+        host.asks.take().unwrap().answer(Some("how".into()));
+        let id = policy_command(&mut rx, "how").await;
+        tui.client.follow_switched("new-session");
+        let before = host.stream.read().unwrap().len();
+        tui.on_event(AgentEvent::Invoked {
+            id,
+            output: "previous session".into(),
+            queued: false,
+            failed: Some(false),
+        });
+        assert_eq!(host.stream.read().unwrap().len(), before);
+        assert!(!host.asks.is_waiting());
+    }
+
     #[test]
     fn only_memory_listings_request_json_and_open_the_viewer() {
         for (args, listing, expected) in [
