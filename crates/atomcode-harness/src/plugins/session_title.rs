@@ -43,6 +43,23 @@ fn first_prompt(log: &SessionLog) -> Option<String> {
     })
 }
 
+/// The LAST thing the person said — what `/retitle` names a session by.
+///
+/// The automatic title fires once, off the first prompt, while the session
+/// still looked like that prompt. A conversation drifts; asking again should
+/// read where it ended up, so the newest real prompt wins and the first one
+/// is the floor (a one-message session titles the same way either way).
+fn recent_prompt(log: &SessionLog) -> Option<String> {
+    log.events()
+        .into_iter()
+        .rev()
+        .find_map(|e| match e.event {
+            SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
+            _ => None,
+        })
+        .or_else(|| first_prompt(log))
+}
+
 /// Cut a candidate down to a title: one line, no quotes, bounded.
 fn tidy(text: &str, max_words: usize, max_bytes: usize) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -85,6 +102,10 @@ impl SessionTitle for FirstPromptTitle {
 
     async fn title(&self, log: &crate::session::SessionLog) -> Option<String> {
         tidy(&first_prompt(log)?, self.max_words, self.max_bytes)
+    }
+
+    async fn retitle(&self, log: &crate::session::SessionLog) -> Option<String> {
+        tidy(&recent_prompt(log)?, self.max_words, self.max_bytes)
     }
 }
 
@@ -297,6 +318,15 @@ impl SessionTitle for ModelTitle {
             .await
             .and_then(|raw| tidy(&raw, self.max_words, self.max_bytes));
         named.or_else(|| tidy(&first, self.max_words, self.max_bytes))
+    }
+
+    async fn retitle(&self, log: &SessionLog) -> Option<String> {
+        let latest = recent_prompt(log)?;
+        let named = self
+            .ask(&latest)
+            .await
+            .and_then(|raw| tidy(&raw, self.max_words, self.max_bytes));
+        named.or_else(|| tidy(&latest, self.max_words, self.max_bytes))
     }
 }
 
@@ -737,6 +767,101 @@ config = {{ max_bytes = {max_bytes} }}
             title_from(provider, first, 80).await.as_deref(),
             Some(first)
         );
+    }
+
+    /// `/retitle` on the no-model namer reads the NEWEST prompt, not the first:
+    /// a conversation that drifted should be named for where it ended up. A
+    /// single-message session titles the same either way; an empty log still
+    /// yields nothing.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn first_prompt_namer_retitles_from_the_newest_prompt() {
+        let titler = FirstPromptTitle {
+            max_words: 8,
+            max_bytes: 80,
+        };
+        let log = SessionLog::new("retitle-first");
+        log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "先修个登录 bug".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::UserMessage {
+            turn: 2,
+            text: "现在改成优化算子性能".into(),
+            images: vec![],
+        });
+        // Automatic title still reads the FIRST prompt ...
+        assert_eq!(titler.title(&log).await.as_deref(), Some("先修个登录 bug"));
+        // ... but a retitle reads the newest.
+        assert_eq!(
+            titler.retitle(&log).await.as_deref(),
+            Some("现在改成优化算子性能")
+        );
+        // An empty log has nothing to name, either way.
+        let empty = SessionLog::new("retitle-empty");
+        assert_eq!(titler.title(&empty).await, None);
+        assert_eq!(titler.retitle(&empty).await, None);
+    }
+
+    /// The model namer asks about the NEWEST prompt on a retitle (not the first),
+    /// and still falls back to a truncated version of that same prompt when the
+    /// model call fails — mirroring `title`, so a retitle never regresses to the
+    /// stale first-prompt name.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn model_namer_retitles_from_the_newest_prompt() {
+        let recording = Arc::new(RecordingProvider::new(vec![vec![
+            StreamEvent::TextDelta("算子性能优化冲刺".into()),
+            StreamEvent::Done { truncated: false },
+        ]]));
+        let mut registry = PluginRegistry::new();
+        registry
+            .register(Arc::new(Utility(recording.clone())))
+            .register(Arc::new(ModelTitlePlugin));
+        let layer = Layer::from_toml(
+            r#"
+[[insert]]
+name = "title-test-utility"
+[[insert]]
+name = "session-title-model"
+config = { max_bytes = 80 }
+"#,
+        )
+        .unwrap();
+        let mut app = App::new(registry, ConfigTree::from_layers([layer]).unwrap());
+        app.start().await.unwrap();
+        let log = SessionLog::new("retitle-model");
+        log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "先修个登录 bug".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::UserMessage {
+            turn: 2,
+            text: "现在改成优化算子性能".into(),
+            images: vec![],
+        });
+        let namer = app.context().service::<SessionTitleSvc>().unwrap();
+        assert_eq!(
+            namer.retitle(&log).await.as_deref(),
+            Some("算子性能优化冲刺")
+        );
+        // The model was asked about the NEWEST prompt, not the first.
+        let (messages, _, _) = recording.recorded().first().cloned().unwrap();
+        let user = messages
+            .iter()
+            .find(|m| m.role == atomcode_kernel::message::Role::User)
+            .expect("a user message was sent");
+        assert!(
+            user.text.contains("现在改成优化算子性能"),
+            "retitle must ask about the newest prompt: {}",
+            user.text
+        );
+        assert!(
+            !user.text.contains("先修个登录 bug"),
+            "retitle must not ask about the stale first prompt: {}",
+            user.text
+        );
+        app.stop();
     }
 
     #[test]

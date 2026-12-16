@@ -1231,6 +1231,7 @@ fn session_catalogue() -> Vec<Command> {
         Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel)),
         Command::said("autonomy", t(Msg::CmdAboutAutonomy)),
         Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename)).requiring(),
+        Command::said("retitle", t(Msg::CmdAboutRetitle)),
         Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff)),
         Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode)),
         Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd)),
@@ -3157,6 +3158,21 @@ impl CommandSet for SessionCommands {
                     .await
                 {
                     Ok(_) => Outcome::Said(t(Msg::RenamedTo { title }).into_owned()),
+                    Err(error) => Outcome::Refused(refusal(error)),
+                }
+            }
+            // `/retitle` takes no name: it asks the namer again, from the
+            // conversation's newest prompt. A failed name (no model mounted,
+            // a first ask that timed out) is invisible until someone asks for
+            // it — this is the ask.
+            "retitle" => {
+                let control = match host(control) {
+                    Ok(control) => control,
+                    Err(refused) => return refused,
+                };
+                match control.call(HostCommand::Retitle { session: root }).await {
+                    Ok(HostReply::DoneWithNote { note }) => Outcome::Said(note),
+                    Ok(_) => Outcome::Quiet,
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }

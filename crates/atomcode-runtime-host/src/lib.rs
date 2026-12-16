@@ -3076,6 +3076,55 @@ impl HostControl for RuntimeControl {
                 );
                 Ok(HostReply::Done)
             }
+            // `/retitle` re-derives the name instead of taking one. The first
+            // automatic ask happens once, off the first prompt, and a headless
+            // tree or a failed model call leaves the name as a placeholder —
+            // with no way to ask again. This is that way, on demand, and it
+            // reads the conversation's newest prompt rather than the first one
+            // (a drifted conversation should be named for where it ended up).
+            //
+            // Synchronous on purpose: a background retry would land after the
+            // person moved on, and the answer ("renamed" or "could not") is
+            // only useful while they are still looking at the command. The
+            // namer's own timeout bounds the wait.
+            HostCommand::Retitle { session } => {
+                self.addressed(&session)?;
+                let app = self.front_end.app().ok_or(HostError::Unavailable)?;
+                let agent = app
+                    .service::<atomcode_harness::seams::AgentsSvc>()
+                    .and_then(|agents| agents.by_session(&session))
+                    .ok_or(HostError::NotFound)?;
+                let namer = app
+                    .service::<atomcode_harness::seams::SessionTitleSvc>()
+                    .ok_or(HostError::Unavailable)?;
+                let log = agent.session();
+                let turn = log.current_turn();
+                match namer.retitle(&log).await {
+                    Some(title) => {
+                        // Borrow before the commit moves `title` into the fact.
+                        let note = tr(SMsg::Retitled { title: &title }).into_owned();
+                        atomcode_harness::session::commit(
+                            agent.ctx(),
+                            &log,
+                            // Generated, not chosen: `user_set: false` keeps a
+                            // person's own `/rename` ahead of it and the driver
+                            // chrome honest about where the name came from.
+                            atomcode_harness::session::SessionEvent::Titled {
+                                turn,
+                                title,
+                                user_set: false,
+                            },
+                        );
+                        Ok(HostReply::DoneWithNote { note })
+                    }
+                    // The namer returned nothing usable (no prompt yet, a model
+                    // call that failed or timed out). Say so instead of a bare
+                    // Done — silence here is what let a failed name go unnoticed.
+                    None => Err(HostError::Failed {
+                        message: tr(SMsg::RetitleFailed).into_owned(),
+                    }),
+                }
+            }
             HostCommand::Reload { session } => {
                 self.addressed(&session)?;
                 // The configuration first: with it where it was, what follows is

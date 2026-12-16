@@ -178,6 +178,13 @@ pub enum HostCommand {
     /// Name `session`. What a person calls a conversation when the title it
     /// took from its first message is not what it turned out to be about (A4).
     Rename { session: String, title: String },
+    /// Re-derive `session`'s name from what the conversation turned out to be
+    /// about. `/rename` hands the namer a name a person typed; this asks the
+    /// namer again — for a session whose automatic title never ran (no model
+    /// mounted, first ask failed) or ran on a first prompt that no longer fits.
+    /// The new name is committed as an auto (`user_set: false`) `Titled` fact:
+    /// it is generated, not chosen, and a person's own `/rename` still wins.
+    Retitle { session: String },
     /// The MCP servers `session` was given, and how each one is.
     McpStatus { session: String },
     /// The tools one MCP server put on `session`'s model (A11).
@@ -444,6 +451,7 @@ impl HostCommand {
             | Self::Models { session }
             | Self::Cost { session }
             | Self::Rename { session, .. }
+            | Self::Retitle { session }
             | Self::McpStatus { session }
             | Self::McpTools { session, .. }
             | Self::McpManage { session }
@@ -1976,6 +1984,9 @@ mod tests {
                 session: "a".into(),
                 title: "配置重构".into(),
             },
+            HostCommand::Retitle {
+                session: "a".into(),
+            },
             HostCommand::McpStatus {
                 session: "a".into(),
             },
@@ -2111,6 +2122,7 @@ mod tests {
                 | HostCommand::Usage { .. }
                 | HostCommand::Context { .. }
                 | HostCommand::Rename { .. }
+                | HostCommand::Retitle { .. }
                 | HostCommand::McpStatus { .. }
                 | HostCommand::McpTools { .. }
                 | HostCommand::McpManage { .. }

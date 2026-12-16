@@ -470,6 +470,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutModel => "which model this session uses from now on; pick one from a list with no id".into(),
         Msg::CmdAboutAutonomy => "whether it is running on its own (goal / loop), which round it is on and how long it has taken".into(),
         Msg::CmdAboutRename => "give this session another name".into(),
+        Msg::CmdAboutRetitle => "name this session from what the conversation turned out to be about (retry a missing or failed automatic name)".into(),
         Msg::CmdAboutDiff => "what this session did to the workspace; with no file it lists the changed ones to pick from".into(),
         Msg::CmdAboutMode => "change what gets asked: plan looks without touching, ask asks before sensitive files, changes outside the workspace and temp dir, and risky commands, edits asks only before sensitive files and risky commands, auto asks only before scheduled-task changes; with no argument it says which one is on".into(),
         Msg::CmdAboutCd => "work in another directory (starts a new session); pin / unpin marks the ones you come back to".into(),
@@ -841,6 +842,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ThinkingSet { value } => format!("thinking: {value}").into(),
         Msg::RenameNeedsName => "it needs a name: /rename <name>".into(),
         Msg::RenamedTo { title } => format!("this session is now called “{title}”").into(),
+        Msg::Retitled { title } => format!("named this session “{title}” from what it turned out to be about").into(),
+        Msg::RetitleFailed => "could not name this session (no prompt yet, or the naming call failed) — /rename <name> still works".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "no MCP server is configured".into(),

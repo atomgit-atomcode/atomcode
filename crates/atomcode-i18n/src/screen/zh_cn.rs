@@ -435,6 +435,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::CmdAboutModel => "这个会话从现在起用哪个模型;不带 id 则挑一个".into(),
         Msg::CmdAboutAutonomy => "现在有没有在自己干(goal / loop),跑到第几轮、用了多久".into(),
         Msg::CmdAboutRename => "给这个会话改个名字".into(),
+        Msg::CmdAboutRetitle => "按会话实际内容重新起名(补上缺失或失败的自动名字)".into(),
         Msg::CmdAboutDiff => "这个会话把工作区改成了什么样;不带文件则列出改过的文件,选一个看它的改动".into(),
         Msg::CmdAboutMode => "改要不要问:plan 只看不动、ask 敏感文件、工作区和临时目录外的修改、有风险的命令先问、edits 只问敏感文件和有风险的命令、auto 除定时任务的变更外都不问;不带参数则说现在是哪个".into(),
         Msg::CmdAboutCd => "换到另一个目录干活(会开一条新会话);pin / unpin 标记常去的地方".into(),
@@ -785,6 +786,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ThinkingSet { value } => format!("思考:{value}").into(),
         Msg::RenameNeedsName => "要一个名字:/rename <名字>".into(),
         Msg::RenamedTo { title } => format!("这个会话现在叫「{title}」").into(),
+        Msg::Retitled { title } => format!("已按会话实际内容改名为「{title}」").into(),
+        Msg::RetitleFailed => "没能给这个会话起名(还没有消息,或起名调用失败)——仍可用 /rename <名字>".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "没有配置 MCP 服务器".into(),
