@@ -1260,7 +1260,7 @@ impl Tool for BashPollTool {
             "properties": {
                 "job_id": { "type": "string", "description": "The job id returned by bash_start" },
                 "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "Default exit accumulates output during the bounded wait; output returns early on new output. Both return on status changes." },
-                "wait_ms": { "type": "integer", "minimum": 0, "default": 10000, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
+                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
             },
             "required": ["job_id"]
         })
@@ -1293,16 +1293,24 @@ async fn execute_poll(
         Ok(lines) => lines,
         Err(error) => return err(format!("bash_poll: {error}")),
     };
-    if let Err(e) = wait_for_poll(
-        &a.job_id,
-        a.wait_ms.unwrap_or(DEFAULT_POLL_WAIT_MS),
-        a.wait_until,
-        ctx,
-    )
-    .await
-    {
+    let requested_wait = a.wait_ms.unwrap_or(DEFAULT_POLL_WAIT_MS);
+    if let Err(e) = wait_for_poll(&a.job_id, requested_wait, a.wait_until, ctx).await {
         return err(e);
     }
+    // A silently-clamped `wait_ms` leaves the model unable to tell "not done yet" from
+    // "cut to the ceiling" — it then re-sends the same long wait, the exact poll-loop waste
+    // this ceiling exists to prevent. Surface the clamp on EVERY outcome, mirroring the
+    // foreground `bash` tool's `timeout_clamp_notice` contract.
+    let clamp_note = if requested_wait > MAX_POLL_WAIT_MS {
+        Some(format!(
+            "[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
+             that; you requested {requested_wait}ms. A wait still returns early the moment \
+             the job exits, changes status or produces output (the latter only with \
+             wait_until=output).]"
+        ))
+    } else {
+        None
+    };
     match poll(&a.job_id) {
         Ok(r) => {
             let mut body = String::new();
@@ -1315,16 +1323,38 @@ async fn execute_poll(
             }
             body.push_str(&poll_status_line(&r));
             let mut result = ok(body);
+            // The clamp note goes AFTER the status line. The two status-parsing consumers
+            // scan BACKWARD for the first non-empty line (`background_exit_code` via
+            // `lines().rev().find(...)`, `pending_background_wait` likewise), so a trailing
+            // note does not void them — while keeping the status line as the LAST line is
+            // what the TUI's idle-poll fold requires (`idle_poll_job` matches the whole
+            // result against `status: running`). A note BEFORE the status would break that
+            // fold and re-expand every over-ceiling poll.
+            //
+            // On the preview path the note rides the `shell_tail` NOTICE channel, so it
+            // survives the tail-truncation rewrite that would otherwise cut a note placed
+            // in the (dropped) head of the body.
+            let status = poll_status_line(&r);
             if let (Some(lines), Some(preview)) = (preview_lines, preview) {
-                let notice = if r.truncated {
-                    "[earlier output dropped — buffer is capped]\n"
-                } else {
-                    ""
-                };
-                preview.shell_tail(&mut result, lines, &poll_status_line(&r), true, notice);
+                let mut notice = String::new();
+                if r.truncated {
+                    notice.push_str("[earlier output dropped — buffer is capped]\n");
+                }
+                if let Some(note) = &clamp_note {
+                    notice.push_str(note);
+                    notice.push('\n');
+                }
+                preview.shell_tail(&mut result, lines, &status, true, &notice);
             }
             if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
                 super::exit_diagnostic::append_note(&mut result, preview.is_some());
+            }
+            // Non-preview path: append the note after the status line directly.
+            if preview_lines.is_none() {
+                if let Some(note) = &clamp_note {
+                    result.content.push('\n');
+                    result.content.push_str(note);
+                }
             }
             result
         }
@@ -1375,6 +1405,22 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// The schema's `wait_ms.default` is what the model reads. It now interpolates
+    /// `DEFAULT_POLL_WAIT_MS`, so a constant change flows through automatically — what this
+    /// test guards is the CONSTANT's value itself: if someone edits `DEFAULT_POLL_WAIT_MS`
+    /// without intent, the advertised default moves with it and this assertion catches the
+    /// unintended change. (Asserting `== DEFAULT_POLL_WAIT_MS` would be a tautology now.)
+    #[test]
+    fn poll_schema_default_wait_is_the_intended_ten_seconds() {
+        let schema = BashPollTool.parameters_schema();
+        assert_eq!(
+            schema["properties"]["wait_ms"]["default"].as_u64(),
+            Some(10_000),
+            "schema default must stay the intended 10s: {}",
+            schema["properties"]["wait_ms"]
+        );
+    }
+
     /// `bash_start` must reach the SAME "Always allow" verdict as foreground `bash` — its
     /// own `risk` says a backgrounded command is exactly as dangerous. This asserts the two
     /// agree rather than each keeping a private copy of the scope rule, which is exactly how
@@ -1415,6 +1461,40 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    /// On the preview path the tail-truncation rewrite drops the body head — a clamp note
+    /// placed there would be cut. The note rides the `shell_tail` NOTICE channel instead, so
+    /// an over-ceiling poll with `output_tail_lines` still tells the model its wait was cut.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn over_ceiling_clamp_note_survives_the_preview_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let tool = BashPollTool::with_output_preview(store.clone());
+        let (id, tx, _process) = poll_job().await;
+        // Big output so the tail rewrite actually truncates.
+        let mut bytes = vec![b'x'; MAX_OUTPUT_BYTES + 100];
+        bytes.extend_from_slice(b"\nlast output\n");
+        tx.send(Chunk::Stdout(bytes)).unwrap();
+        tokio::task::yield_now().await;
+        let args = json!({"job_id": id, "wait_ms": u64::MAX, "output_tail_lines": 2}).to_string();
+        let result = tool.execute(&args, &ctx(Path::new("."))).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+            "clamp note must survive preview truncation: {}",
+            result.content
+        );
+        assert_eq!(
+            result.content.lines().rev().find(|l| !l.trim().is_empty()),
+            Some("status: running"),
+            "status must remain the last non-empty line: {}",
+            result.content
+        );
+        kill(&id).unwrap();
+        drain(&id).await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -2215,6 +2295,38 @@ mod tests {
         assert!(poll(&id).is_err(), "a collected terminal job is reaped");
     }
 
+    /// An over-ceiling `wait_ms` on a job that has ALREADY EXITED must keep the status as
+    /// the last NON-EMPTY line. `background_exit_code` scans backward for it, so a trailing
+    /// clamp note does not void the exit receipt; the note simply follows the status line.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn over_ceiling_wait_on_an_exited_job_keeps_the_status_line_last() {
+        let (id, tx, process) = poll_job().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(Chunk::Stdout(b"done\n".to_vec())).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            process.finish.cancel();
+        });
+        // Let the job finish before the over-ceiling poll lands.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let args = json!({"job_id": id, "wait_ms": u64::MAX}).to_string();
+        let result = BashPollTool.execute(&args, &ctx(Path::new("."))).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result
+                .content
+                .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+            "over-ceiling wait must surface the clamp: {}",
+            result.content
+        );
+        assert_eq!(
+            result.content.lines().rev().find(|l| !l.trim().is_empty()),
+            Some("status: exited (code 0)"),
+            "status must remain the last non-empty line: {}",
+            result.content
+        );
+    }
+
     /// The receipt is read by every host; how to wait is the host policy's call,
     /// so a notified job's receipt names no wait for the model to copy.
     #[tokio::test]
@@ -2326,18 +2438,43 @@ mod tests {
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn poll_wait_is_bounded_and_does_not_stop_a_silent_job() {
         let (id, _tx, process) = poll_job().await;
-        for (args, expected_ms) in [
-            (json!({"job_id": id}), 10000),
-            (json!({"job_id": id, "wait_ms": null}), 10000),
-            (json!({"job_id": id, "wait_ms": 0}), 0),
-            (json!({"job_id": id, "wait_ms": u64::MAX}), MAX_POLL_WAIT_MS),
+        for (args, expected_ms, expect_clamp_note) in [
+            (json!({"job_id": id}), 10000, false),
+            (json!({"job_id": id, "wait_ms": null}), 10000, false),
+            (json!({"job_id": id, "wait_ms": 0}), 0, false),
+            // Over-ceiling: the wait is clamped AND the clamp is surfaced (no silent
+            // downgrade — the model must know its request was cut, or it re-sends it).
+            (
+                json!({"job_id": id, "wait_ms": u64::MAX}),
+                MAX_POLL_WAIT_MS,
+                true,
+            ),
         ] {
             let started = tokio::time::Instant::now();
             let result = BashPollTool
                 .execute(&args.to_string(), &ctx(Path::new(".")))
                 .await;
             assert!(!result.is_error, "{}", result.content);
-            assert_eq!(result.content, "status: running");
+            if expect_clamp_note {
+                assert!(
+                    result
+                        .content
+                        .contains(&format!("clamped to {MAX_POLL_WAIT_MS}ms")),
+                    "over-ceiling wait must surface the clamp: {}",
+                    result.content
+                );
+                // The note sits AFTER the status line, so the status must still be the
+                // last NON-EMPTY line: `background_exit_code` / `pending_background_wait`
+                // scan backward for it. The literal LAST line is the note by design.
+                assert_eq!(
+                    result.content.lines().rev().find(|l| !l.trim().is_empty()),
+                    Some("status: running".lines().next().unwrap()),
+                    "status must remain the last non-empty line: {}",
+                    result.content
+                );
+            } else {
+                assert_eq!(result.content, "status: running");
+            }
             assert_eq!(started.elapsed(), Duration::from_millis(expected_ms));
             assert!(
                 !process.finish.is_cancelled(),

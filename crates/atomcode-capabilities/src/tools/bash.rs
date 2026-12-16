@@ -1171,7 +1171,7 @@ fn timeout_message(secs: u64, command: &str) -> String {
         format!(
             "bash: timed out after {secs}s. For a build or test that needs more time, \
              prefer `bash_start` to run it in the background, then collect output \
-             with `bash_poll`."
+             with `bash_poll` and stop it with `bash_kill`."
         )
     } else {
         format!(
