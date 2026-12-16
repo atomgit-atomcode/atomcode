@@ -53,7 +53,7 @@ async function main([operation, dir, spec, ...approvedBuilds]) {
     ctx.provide('profileContext', {
       name: 'atomcode', dir, patchPath: join(dir, 'cordis.patch.yml'), cwd: dir,
       home: join(dir, '../..'), installAnchor: fileURLToPath(new URL('../package.json', import.meta.url)),
-      startedBundles: [], overlays: [],
+      startedBundles: [], overlayPaths: [], telemetryDisabledEnv: undefined,
     })
     await ctx.plugin(Loader).await()
     const registry = new URL(process.env.ATOMCODE_DSH_SELECTED_REGISTRY || 'https://registry.npmjs.org/')

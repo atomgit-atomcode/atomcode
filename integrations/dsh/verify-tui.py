@@ -38,7 +38,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='dsh-tui-') as directory:
         root = Path(directory)
         home = root / 'product'
-        shutil.copytree(os.environ['DSH_P0_DIST'], home / 'dsh/runtime/0.2.2-rc.3' / Path(__file__).with_name("runtime-tar.sha256").read_text().strip())
+        shutil.copytree(os.environ['DSH_P0_DIST'], home / 'dsh/runtime/0.3.0-rc.2' / Path(__file__).with_name("runtime-tar.sha256").read_text().strip())
         (home / 'config.toml').write_text('default_provider="fixture"\n[providers.fixture]\ntype="openai"\n'
             'api_key="fixture"\nmodel="fixture"\nbase_url="http://127.0.0.1:1/v1"\ncontext_window=16000\n')
         index = root / 'market.json'

@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 
 const protectedIds = new Set([
   'workingDirectory', 'fs', 'shell', 'userQuestions', 'approval', 'storage', 'storage-domain',
-  'agentDefaultModel', 'agent-factory', 'session', 'session-projection', 'tools', 'tool-executor-native',
+  'agentDefaultModel', 'agent-factory', 'session', 'session-projection', 'tools', 'tool-registry-native', 'session-data',
 ])
 
 function visit(entries, callback, ancestors = []) {
@@ -40,9 +40,11 @@ export function composeProfile(hostRows, layers) {
           if (protectedIds.has(entry.id)) throw new Error('protected row: ' + entry.id)
         })
       }
-      const candidate = applyEntryPatches(entries, patches, (message, ...args) => {
+      const patched = applyEntryPatches(entries, patches, (message, ...args) => {
         throw new Error(message + ' ' + JSON.stringify(args))
       })
+      // Cordis Include 1.2 returns { data, index }; earlier releases return the entries.
+      const candidate = Array.isArray(patched) ? patched : patched.data
       const ids = new Set()
       visit(candidate, entry => {
         if (entry.id && ids.has(entry.id)) throw new Error('duplicate row: ' + entry.id)

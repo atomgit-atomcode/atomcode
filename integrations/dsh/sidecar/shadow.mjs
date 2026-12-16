@@ -11,7 +11,8 @@ import {installApproval} from './approval.mjs'
 import {installQuestions} from './questions.mjs'
 import Commands, {parseCommand} from '@deepseek-ai/dsh-commands'
 import Agents, { agentEvents } from '@deepseek-ai/dsh-agent'
-import Sessions from '@deepseek-ai/dsh-session'
+import Sessions from '@deepseek-ai/dsh-session-store'
+import {ShadowSessionData} from './session-data.mjs'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import { createScope } from '@deepseek-ai/dsh-scope'
 
@@ -34,6 +35,7 @@ export async function shadowFactory(local, leadId, request, publishCommands = fa
   }
   const origin = new AsyncLocalStorage()
   const closing = new AsyncLocalStorage()
+  await local.plugin(ShadowSessionData).await()
   await local.plugin(Sessions).await()
   await local.plugin(Projections).await()
   await local.plugin(Agents).await()
@@ -78,10 +80,18 @@ export async function shadowFactory(local, leadId, request, publishCommands = fa
         if (record.extension?.type === 'atomcode/plugin-inbox-edited' || isClaim(record)) inboxSeed.push(...events)
         return events
       })).map((event, seq) => ({...event, seq}))
-      const session = local.sessions.prepare(sessionId, {
-        ...(resume || history.length ? {seed:history} : {}),
-        meta:{...(parentSession ? {parentSession} : {}), ...(originalDirectory ? {cwd:originalDirectory} : {})},
-      })
+      const data = await local.sessionData.create(sessionId,
+        {...(parentSession ? {parentSession} : {}), ...(originalDirectory ? {cwd:originalDirectory} : {})},
+        resume || history.length ? {seed:history} : {})
+      let session
+      try {
+        session = local.sessions.prepare(data, {mode:'create'})
+        await data.flush()
+        lifetime.signal.throwIfAborted()
+      } catch (error) {
+        await data.close()
+        throw error
+      }
       binding.session = session
       binding.cwd = workingDirectory
       let mirroring = false
@@ -237,7 +247,10 @@ export async function shadowFactory(local, leadId, request, publishCommands = fa
         stopObserving()
         stopCommands?.()
         detachAgent?.()
-        try { await scope.dispose() } finally { detachSession?.() }
+        try { await scope.dispose() } finally {
+          detachSession?.()
+          await data.close()
+        }
       })()
       binding.dispose = dispose
       try {

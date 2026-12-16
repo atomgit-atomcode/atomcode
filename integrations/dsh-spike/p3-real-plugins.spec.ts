@@ -5,12 +5,14 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import LlmRuntime, { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentRegistry, { agentEvents, type AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 
 import * as TimeContext from '@deepseek-ai/dsh-time-context'
@@ -24,7 +26,7 @@ const STATE = ['PENDING', 'LOADING', 'ACTIVE', 'FAILED', 'DISPOSED', 'UNLOADING'
 
 async function compose() {
   const ctx = new Context()
-  for (const p of [SystemPrompt, LlmRuntime, SessionStore, SessionProjectionRegistry, AgentRegistry, ToolRuntime, NativeToolExecutor, AgentLoop, CommandRuntime]) {
+  for (const p of [ShadowSessionData, SystemPrompt, LlmRuntime, SessionStore, SessionProjectionRegistry, AgentRegistry, ToolRuntime, NativeToolRegistry, AgentLoop, CommandRuntime]) {
     await ctx.plugin(p as never)
   }
   return ctx
@@ -61,7 +63,7 @@ describe('real dsh plugins on the shadow composition', () => {
     }, { inject: ['agents'] }))
     const agent = handle!.agent
 
-    console.log('tools:', ctx.tools.schemas(agent).map((s: { name: string }) => s.name))
+    console.log('tools:', ctx.tools.getAll(agent).map((s: { name: string }) => s.name))
     console.log('commands:', ctx.commands.list(agent).map((c: { name: string }) => c.name))
     const prompt = await ctx.systemPrompt.assemble({ agent, scope: agent })
     console.log('prompt sections:', prompt.sections.map((s: { name: string }) => s.name))
@@ -77,12 +79,13 @@ describe('real dsh plugins on the shadow composition', () => {
     console.log('pre-step messages:', JSON.stringify(decision).slice(0, 600))
 
     // Execute the real todo tool through the shadow agent.
-    const todoName = ctx.tools.schemas(agent).map((s: { name: string }) => s.name).find((n: string) => n.includes('todo'))
+    const todoName = ctx.tools.getAll(agent).map((s: { name: string }) => s.name).find((n: string) => n.includes('todo'))
     expect(states).toEqual({
       'time-context': 'ACTIVE', 'tool-call-timeout-policy': 'ACTIVE', 'tool-todo': 'ACTIVE',
       'plan-mode': 'ACTIVE', 'repeat-tool-reminder': 'ACTIVE', 'agent-instructions': 'PENDING',
     })
-    expect(ctx.tools.schemas(agent).map((s: { name: string }) => s.name).sort()).toEqual(['exit_plan_mode', 'todo_write'])
+    // Plan mode offers exit_plan_mode to an agent only while that agent is planning.
+    expect(ctx.tools.getAll(agent).map((s: { name: string }) => s.name).sort()).toEqual(['todo_write'])
     expect(ctx.commands.list(agent).map((c: { name: string }) => c.name)).toEqual(['plan'])
     expect(JSON.stringify(decision)).toContain('Time sampled while preparing turn 1, step 1')
     expect(todoName).toBe('todo_write')

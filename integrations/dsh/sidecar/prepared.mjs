@@ -27,7 +27,7 @@ export function preparedCalls(ctx, policies) {
       }
       const review = preparing.getStore()
       const exec = args[0]
-      if (event !== 'tools/pre-execute' || !review || review.callId !== exec.callId || review.selection !== exec.toolSet) {
+      if (event !== 'tools/pre-execute' || !review || review.callId !== exec.callId || review.step !== exec.toolStep) {
         return ctx.waterfall(subject, event, ...args)
       }
       review.entered = true
@@ -42,7 +42,13 @@ export function preparedCalls(ctx, policies) {
       return { kind: 'allow' }
     },
   })
-  const standalone = new ToolExecutionPipeline(boundary)
+  // Calls resolve against the step their selection declared, like ctx.tools.execute().
+  const standalone = new ToolExecutionPipeline(boundary, {
+    get(name, scope, step) {
+      const entry = ctx.tools.get(name, scope)
+      return entry !== undefined && (step?.declares(entry) ?? true) ? entry : undefined
+    },
+  })
 
   function discard(id) {
     const entry = pending.get(id)
@@ -75,15 +81,15 @@ export function preparedCalls(ctx, policies) {
         }
         pipeline = new ToolExecutionPipeline(boundary, { get: candidate => candidate === name ? tool : undefined })
       }
-      const review = { callId: params.callId, selection: selected.selection }
+      const review = { callId: params.callId, step: selected.selection.step }
       const controller = new AbortController()
-      const definition = !native && selected.selection.view(selected.agent).get(name)
+      const definition = !native && selected.selection.get(name)
       // These callbacks can independently rewrite content before or after the
       // post decision, without recomputing metadata for that content.
       const supportsPresentation = definition && !definition.projectContent && !definition.finalizeContent
       const prepared = await preparing.run(review, () => pipeline.prepare({
         name, callId: params.callId, arguments: params.arguments,
-        toolSet: selected.selection, agent: selected.agent, signal: AbortSignal.any([signal, controller.signal]),
+        toolStep: selected.selection.step, agent: selected.agent, signal: AbortSignal.any([signal, controller.signal]),
       }))
       if (prepared.kind !== 'dispatch') {
         const result = await pipeline.complete(prepared.exec, prepared)
@@ -92,7 +98,7 @@ export function preparedCalls(ctx, policies) {
       signal.throwIfAborted()
       checkVersion()
       if (!review.entered) throw new Error('DSH pre-execute bridge did not observe this call')
-      if (selected.released || (!native && !selected.selection.view(selected.agent).has(name))) throw new Error('Expired DSH tool instance')
+      if (selected.released || (!native && !selected.selection.has(name))) throw new Error('Expired DSH tool instance')
       const id = randomUUID()
       pending.set(id, { selected, name, native, definition, supportsPresentation, pipeline, exec: prepared.exec, controller, checkVersion })
       return { preparedId: id, decision: review.ask ?? { kind: 'allow' } }
@@ -111,7 +117,7 @@ export function preparedCalls(ctx, policies) {
       signal.throwIfAborted()
       entry.checkVersion()
       if (entry.native && (!host?.grantId || typeof host.request !== 'function')) throw new Error('Missing native execution grant')
-      if (entry.selected.released || (!entry.native && !entry.selected.selection.view(entry.selected.agent).has(entry.name))) throw new Error('Expired DSH tool instance')
+      if (entry.selected.released || (!entry.native && !entry.selected.selection.has(entry.name))) throw new Error('Expired DSH tool instance')
       const abort = () => entry.controller.abort(signal.reason)
       signal.addEventListener('abort', abort, { once: true })
       try {

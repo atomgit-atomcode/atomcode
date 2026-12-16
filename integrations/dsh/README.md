@@ -1,13 +1,13 @@
 # DSH plugin integration
 
-Each coding runtime mounts one DSH host. It stays dormant while both the pinned entry and the required-policy ledger are absent. On startup, at a model step, or on browser discovery, it checks for the pinned entry under the user's product directory at `dsh/runtime/0.2.2-rc.3/<payload-sha256>/lib/main.mjs`. When activated, the host launches `node` from PATH and negotiates protocol 1. The built-in profile provides the stateless `dsh_greet` tool. Selected bundles with current content approval add their admitted Cordis rows.
+Each coding runtime mounts one DSH host. It stays dormant while both the pinned entry and the required-policy ledger are absent. On startup, at a model step, or on browser discovery, it checks for the pinned entry under the user's product directory at `dsh/runtime/0.3.0-rc.2/<payload-sha256>/lib/main.mjs`. When activated, the host launches `node` from PATH and negotiates protocol 1. The built-in profile provides the stateless `dsh_greet` tool. Selected bundles with current content approval add their admitted Cordis rows.
 
 ## Build and run the acceptance test
 
-Use a disposable checkout of deepseek-harness at commit `39163dd30f`, with its frozen pnpm dependencies installed. Put Node 24.22.3 first in PATH. From the AtomCode worktree, set `DSH_SRC` to the absolute path of that checkout and run:
+Use a disposable checkout of deepseek-harness at commit `3c8592f541`, with its frozen pnpm dependencies installed. Put Node 24.22.3 first in PATH. From the AtomCode worktree, set `DSH_SRC` to the absolute path of that checkout and run:
 
 ```sh
-test "$(git -C "$DSH_SRC" rev-parse --short=10 HEAD)" = 39163dd30f
+test "$(git -C "$DSH_SRC" rev-parse --short=10 HEAD)" = 3c8592f541
 bash integrations/dsh/verify-remote-commands.sh "$DSH_SRC"
 mkdir -p "$DSH_SRC/tmp/atomcode-spike"
 cp integrations/dsh-spike/*.ts "$DSH_SRC/tmp/atomcode-spike/"
@@ -45,7 +45,7 @@ After an AtomCode upgrade, select **Install DSH runtime** in WebUI plugin settin
 For the internal release, put Git 2.26 or newer, Node 24.22.3 and the upstream-pinned pnpm on PATH, then run `scripts/build-dsh-runtime.sh "$output_dir"`. It checks out the locked commit in a temporary directory, installs frozen dependencies, and runs the sidecar RPC and upstream source compatibility tests before building either sidecar entry point or the browser assets. A failed assertion stops packaging. The source suite skips cases whose fixtures are absent, including installed plugins, the native storage socket and the AtomCode executable. Run those integration checks with their fixtures for release acceptance. The packager verifies the resulting tar payload against the pinned digest. Set `DSH_SOURCE_REPO` to the absolute path or URL of a trusted Git mirror to source the same commit internally.
 
 To reproduce the packaging step after building the pinned checkout, run
-`python3 integrations/dsh/package-runtime.py "$DSH_SRC" 39163dd30f703a79079e2d2446545cff3c453738 "$output_dir"`.
+`python3 integrations/dsh/package-runtime.py "$DSH_SRC" 3c8592f5417a5cb74e52832ac656260f3a3b58ee "$output_dir"`.
 To include the certified artifact in a local release directory, run
 `DSH_RUNTIME_ARCHIVE=/absolute/path/to/dsh-runtime.tar.gz bash scripts/release.sh`.
 The macOS, Linux-native and macOS-to-Linux/Windows binary release scripts all verify the same archive and version before building. Each can reuse an archive already staged under `dist/v<version>/`.
@@ -790,5 +790,5 @@ review of the pinned combination and product-level tests.
 To compare upgrade guides in a local DSH checkout containing both commits:
 
 ```sh
-node integrations/dsh/upgrade-guides.mjs "$DSH_SRC" 39163dd30f703a79079e2d2446545cff3c453738 HEAD
+node integrations/dsh/upgrade-guides.mjs "$DSH_SRC" 3c8592f5417a5cb74e52832ac656260f3a3b58ee HEAD
 ```

@@ -8,7 +8,9 @@ import * as FilesystemTools from '@deepseek-ai/dsh-tool-fs'
 import * as Editor from '@deepseek-ai/dsh-tool-str-replace-editor'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 import {executeToolFixture} from '@deepseek-ai/dsh-tool-testkit'
 import {installFilesystem} from './sidecar/fs.mjs'
 
@@ -161,9 +163,11 @@ it('lets the original str_replace_editor traverse two directory levels through b
         {type:dirs.has(params.path) ? 'directory' : 'file',size:4,version:'v1'}
       return {base64:Buffer.from(JSON.stringify(value)).toString('base64')}
     })
+    await ctx.plugin(ShadowSessionData)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     await ctx.plugin(Editor,{})
     const result = await executeToolFixture(ctx,{signal,callId:'directory-view',name:'str_replace_editor',
       arguments:{command:'view',path:project}})
@@ -192,7 +196,7 @@ it('lets original present reject a link and journal only the regular file',async
   try {
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     const factory = await shadowFactory(ctx,'lead',host,false,false,false,project,true)
     await ctx.plugin(Present,{maxFiles:2})
     await factory.attach('lead')
@@ -223,9 +227,11 @@ it('runs original str_replace_editor create through the negotiated host operatio
       if (creates.length > 1) return {error:'occupied',code:'FS_NOT_OBSERVED'}
       return {operation:'create',version:'one',before:null,after:p.content}
     },true)
+    await ctx.plugin(ShadowSessionData)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     await ctx.plugin(Editor,{})
     const run = id => executeToolFixture(ctx,{signal,callId:id,name:'str_replace_editor',
       arguments:{command:'create',path:join(project,'note'),file_text:'Hello'}})
@@ -258,9 +264,11 @@ it('runs the original editor replacement with its observed version and normalize
       const value = p.read.kind === 'stat' ? JSON.stringify({type:'file',size:Buffer.byteLength(stored),version}) : stored
       return {base64:Buffer.from(value).toString('base64')}
     },true,true)
+    await ctx.plugin(ShadowSessionData)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     await ctx.plugin(Editor,{})
     const result = await executeToolFixture(ctx,{signal,callId:'edit',name:'str_replace_editor',
       arguments:{command:'str_replace',path:join(project,'note'),old_str:'second',new_str:'changed'}})
@@ -333,9 +341,11 @@ it('edits and patches one observed version with native result policies and DSH l
     expect(await patch('end')).toEqual({version:'2',before:'$&\n$&\nend\n',after:'$&\n$&\nok\n'})
     expect(bytes.toString()).toBe('$&\r\n$&\r\nok\r\n')
     ctx.provide('workingDirectory',{defaultDirectory:project})
+    await ctx.plugin(ShadowSessionData)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     await ctx.plugin(FilesystemTools,{read:false,write:false,readImage:false,edit:true,applyPatch:true})
     const call = (name,args) => executeToolFixture(ctx,{name,callId:name,signal,arguments:args})
     const literal = await call('edit',{file_path:note,old_string:'ok',new_string:'updated'})
@@ -380,9 +390,11 @@ it('runs the original write tool without an observation and returns create and o
         before:p.before,after:stored.replaceAll('\r\n','\n')}
     },false,false,true)
     ctx.provide('workingDirectory',{defaultDirectory:project})
+    await ctx.plugin(ShadowSessionData)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt)
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeExecutor)
+    await ctx.plugin(NativeRegistry)
     await ctx.plugin(FilesystemTools,{read:false,readImage:false,edit:false,write:true})
     for (const content of ['first\r\n','second']) {
       const result = await executeToolFixture(ctx,{name:'write',callId:'write-'+writes,signal,

@@ -2,7 +2,8 @@
 // carrier is in-process here; the test does not grant an iframe history access.
 import { expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Sessions from '@deepseek-ai/dsh-session'
+import Sessions from '@deepseek-ai/dsh-session-store'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import { RemoteStream } from '@deepseek-ai/dsh-api-gateway/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -18,11 +19,11 @@ it('opens a decorated command against projected history and retires its exact cl
   const id = 'atomcode-lead'
   const selected = []
   try {
-    for (const plugin of [Sessions, Projections]) await host.plugin(plugin)
-    const headless = host.sessions.prepare('without-cwd')
+    for (const plugin of [ShadowSessionData, Sessions, Projections]) await host.plugin(plugin)
+    const headless = host.sessions.prepare(await host.sessionData.create('without-cwd'), {mode:'create'})
     const removeHeadless = host.sessions.enter(headless)
     host.effect(() => removeHeadless)
-    const shadow = host.sessions.prepare(id,{meta:{cwd:'/fixture'}})
+    const shadow = host.sessions.prepare(await host.sessionData.create(id,{cwd:'/fixture'}), {mode:'create'})
     const detach = host.sessions.enter(shadow)
     host.sessions.announce(shadow)
     host.effect(() => detach)
@@ -71,8 +72,11 @@ it('opens a decorated command against projected history and retires its exact cl
     client.provide('locale',new LocaleRuntime(client,undefined,{languages:['en'],preference:'en'}))
     const sessions = new ClientSessions(client,remote)
     const view = sessions.retainAgentScope(id)
+    // A gateway scope does not open history; the browser bridge also retains a connected view.
+    const opened = sessions.retain(id,{source:'commandCatalog'})
     try {
       const binding = view.binding
+      await opened.ready
       await client.plugin(InputTriggerService)
       await client.plugin(CommandUiRuntime)
       client.commandUi.decorate({name:'choose',available:() => true,ui:{kind:'popupSelect',
@@ -95,10 +99,14 @@ it('opens a decorated command against projected history and retires its exact cl
       expect(selected).toEqual([[id,'first']])
       expect(consumed).toEqual([{kind:'bare-token',token:'/choose'}])
       expect(popup.state.getSnapshot().open).toBe(false)
+      opened.release()
       view.release()
       expect(sessions.binding(id)).toBeUndefined()
       expect(() => client.commandUi.popupFor(binding.ctx)).toThrow(/retained Session scope/)
-    } finally { view.release() }
+    } finally {
+      opened.release()
+      view.release()
+    }
   } finally {
     await client.fiber.dispose()
     await host.fiber.dispose()

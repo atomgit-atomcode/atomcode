@@ -17,7 +17,7 @@ const dir = await mkdtemp(join(tmpdir(), 'atomcode-dsh-management-'));
 let daemon, browser, index;
 try {
   const home = join(dir, 'product');
-  const runtime = join(home, 'dsh/runtime/0.2.2-rc.3', (await readFile(new URL('../../integrations/dsh/runtime-tar.sha256',import.meta.url),'utf8')).trim());
+  const runtime = join(home, 'dsh/runtime/0.3.0-rc.2', (await readFile(new URL('../../integrations/dsh/runtime-tar.sha256',import.meta.url),'utf8')).trim());
   await mkdir(runtime, { recursive: true });
   await cp(dist, runtime, { recursive: true });
   const portProbe = createServer();

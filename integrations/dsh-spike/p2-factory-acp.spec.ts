@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline'
 import { createServer } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
 import Agents, { agentEvents } from '@deepseek-ai/dsh-agent'
-import Sessions from '@deepseek-ai/dsh-session'
+import Sessions from '@deepseek-ai/dsh-session-store'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 import Projections from '@deepseek-ai/dsh-session-projection'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -79,6 +80,7 @@ it.skipIf(!process.env.ATOMCODE_BIN).each(['approve', 'deny', 'cancel'])(
       const acp = connect(child)
       await acp.request('initialize', {protocolVersion:1})
       const {sessionId} = await acp.request('session/new', {cwd:dir, mcpServers:[]})
+      await ctx.plugin(ShadowSessionData)
       await ctx.plugin(Sessions)
       await ctx.plugin(Projections)
       await ctx.plugin(Agents)
@@ -99,7 +101,9 @@ it.skipIf(!process.env.ATOMCODE_BIN).each(['approve', 'deny', 'cancel'])(
       ctx.provide('agentDefaultModel', { currentSelection: () => ({provider:'probe',model:'probe'}) })
       ctx.agents.setFactory({
         async createAgent(owner, options) {
-          const session = ctx.sessions.create(options.sessionId, {meta: options.meta})
+          const data = await ctx.sessionData.create(options.sessionId, options.meta)
+          const session = ctx.sessions.prepare(data, {mode:'create'})
+          await data.flush()
           const agent = {
             id:session.id, session,
             get status() { return active ? 'running' : 'idle' },
@@ -127,12 +131,14 @@ it.skipIf(!process.env.ATOMCODE_BIN).each(['approve', 'deny', 'cancel'])(
           }
           const scope = createScope(owner, agent)
           agent.ctx = scope.ctx
+          const detachSession = agent.ctx.sessions.enter(session)
+          agent.ctx.sessions.announce(session)
           agent.inbox = new ReactLoopInbox(() => projection.stateOf(session), session, agentEvents(owner, agent))
           await options.setup?.(scope.ctx, agent)
           const detach = ctx.agents.enter(agent)
           await ctx.agents.announce(agent, 'startup')
           shadow = agent
-          return {agent, dispose:async () => { detach(); await scope.dispose() }}
+          return {agent, dispose:async () => { detach(); await scope.dispose(); detachSession(); await data.close() }}
         },
         async resume() { throw new Error('resume outside this probe') },
       })

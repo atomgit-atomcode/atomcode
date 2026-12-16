@@ -3,8 +3,10 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 
 // A third-party plugin written exactly the way dsh's tutorial says.
 const greetPlugin = {
@@ -45,9 +47,11 @@ const needsLlm = {
 
 async function compose() {
   const ctx = new Context()
+  await ctx.plugin(ShadowSessionData)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   return ctx
 }
 
@@ -62,7 +66,7 @@ describe('premise 1: registry-only composition', () => {
     ctx.on('tools/change', () => { changes++ })
     const fiber = await ctx.plugin(greetPlugin)
 
-    const schemas = ctx.tools.schemas()
+    const schemas = ctx.tools.getAll()
     console.log('schemas:', JSON.stringify(schemas))
     expect(schemas.map((s: { name: string }) => s.name)).toContain('greet')
     expect(changes).toBeGreaterThan(0)
@@ -73,7 +77,7 @@ describe('premise 1: registry-only composition', () => {
 
     // Unloading withdraws the tool (what a sidecar crash / plugin removal must do).
     await fiber.dispose()
-    expect(ctx.tools.schemas().map((s: { name: string }) => s.name)).not.toContain('greet')
+    expect(ctx.tools.getAll().map((s: { name: string }) => s.name)).not.toContain('greet')
   })
 
   it('executes a tool standalone, with no agent, and a guard can deny', async () => {

@@ -22,7 +22,7 @@ jobs:
       matrix:
         channel: ${{ fromJSON(inputs.pinned_only && '["pinned"]' || '["pinned","latest","preview"]') }}
     env:
-      DSH_PIN: 39163dd30f703a79079e2d2446545cff3c453738
+      DSH_PIN: 3c8592f5417a5cb74e52832ac656260f3a3b58ee
       DSH_CHANNEL: ${{ matrix.channel }}
     steps:
       - uses: actions/checkout@v4

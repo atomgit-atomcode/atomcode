@@ -5,16 +5,18 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentRegistry, { type AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 
 async function compose() {
   const ctx = new Context()
-  for (const p of [SystemPrompt, LlmRuntime, SessionStore, SessionProjectionRegistry, AgentRegistry, ToolRuntime, NativeToolExecutor, AgentLoop]) {
+  for (const p of [ShadowSessionData, SystemPrompt, LlmRuntime, SessionStore, SessionProjectionRegistry, AgentRegistry, ToolRuntime, NativeToolRegistry, AgentLoop]) {
     await ctx.plugin(p as never)
   }
   return ctx

@@ -27,7 +27,7 @@ try {
       ? Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH' : 'PATH'
     env[key] = bin + delimiter + (env[key] ?? '')
   }
-  await cp(dist,join(home,'dsh/runtime/0.2.2-rc.3',pin),{recursive:true})
+  await cp(dist,join(home,'dsh/runtime/0.3.0-rc.2',pin),{recursive:true})
   await plugin('install',pkg+'@0.3.1')
   assert.ok((await plugin('list')).includes(pkg+'  requires trust'))
   await plugin('trust',pkg)

@@ -54,7 +54,7 @@ if [[ -n "${ATOMCODE_BIN:-}" ]]; then
   export ATOMCODE_HOME="$root/product"
   profile="$ATOMCODE_HOME/dsh/profiles/atomcode"
   pin=$(cat "$(dirname "$0")/runtime-tar.sha256")
-  runtime="$ATOMCODE_HOME/dsh/runtime/0.2.2-rc.3/$pin"
+  runtime="$ATOMCODE_HOME/dsh/runtime/0.3.0-rc.2/$pin"
   mkdir -p "$runtime"
   for item in lib browser licenses package.json runtime-manifest.json; do cp -R "$DSH_P0_DIST/$item" "$runtime/"; done
 fi

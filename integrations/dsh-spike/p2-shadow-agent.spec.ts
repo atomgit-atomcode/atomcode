@@ -6,13 +6,15 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import LlmRuntime, { createMessage, createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import AgentRegistry, { agentEvents, type Agent, type AgentHandle } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
+import { ShadowSessionData } from './sidecar/session-data.mjs'
 
 const seen: string[] = []
 
@@ -41,13 +43,14 @@ const observer = {
 
 async function compose() {
   const ctx = new Context()
+  await ctx.plugin(ShadowSessionData)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(LlmRuntime) // registry only: no adapter is registered
   await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(ToolRuntime)
-  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(AgentLoop)
   await ctx.plugin(CommandRuntime)
   return ctx
@@ -115,7 +118,7 @@ describe('premise 2: shadow agent over the real AgentLoop factory', () => {
     console.log('scoped tool:', JSON.stringify(scoped.results[0]))
     expect(JSON.stringify(scoped)).toContain('scoped:x')
     // ...and invisible without the agent.
-    expect(ctx.tools.schemas().map((s: { name: string }) => s.name)).not.toContain('scoped_echo')
+    expect(ctx.tools.getAll().map((s: { name: string }) => s.name)).not.toContain('scoped_echo')
 
     // A dsh slash command through the shadow agent.
     const listed = ctx.commands.list(agent).map((c: { name: string }) => c.name)

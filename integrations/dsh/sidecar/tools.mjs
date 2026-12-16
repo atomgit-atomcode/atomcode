@@ -15,8 +15,11 @@ import { shadowFactory } from './shadow.mjs'
 import { preparedCalls } from './prepared.mjs'
 import { composeProfile } from './profile.mjs'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import Tools, { defineTool } from '@deepseek-ai/dsh-tools'
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import Projections from '@deepseek-ai/dsh-session-projection'
+import { ShadowSessionData } from './session-data.mjs'
+import Tools, { defineTool, projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
+import * as NativeRegistry from '@deepseek-ai/dsh-tool-registry-native'
 
 const greet = {
   name: 'atomcode-greet',
@@ -35,16 +38,24 @@ const greet = {
 const hostPlugins = {
   'system-prompt': SystemPrompt,
   'tools': Tools,
-  'tool-executor-native': NativeExecutor,
+  'tool-registry-native': NativeRegistry,
   'atomcode-greet': greet,
 }
 
 // Third-party layers can only come from a host that has verified trust.
-export async function mountProfile(ctx, layers = [], owners = new Map(), onComposed, toolOwners = new WeakMap(), bindServices) {
+export async function mountProfile(ctx, layers = [], owners = new Map(), onComposed, toolOwners = new WeakMap(), bindServices, registrations = new WeakMap()) {
+  // The system prompt records section admissions as session state. A shadow
+  // host already provides both services; a standalone host keeps them in memory.
+  if (!ctx.get('sessionProjections', false)) {
+    if (!ctx.get('sessionData', false)) await ctx.plugin(ShadowSessionData).await()
+    await ctx.plugin(Projections).await()
+  }
   await ctx.plugin(Loader).await()
   class ProfileTools extends Tools {
-    register(definition, options) {
-      const dispose = super.register(definition, options)
+    register(definition) {
+      const dispose = super.register(definition)
+      // Registering the same definition again replaces the registration a selection captured.
+      registrations.set(definition, {})
       const pkg = owners.get(this.ctx.fiber.entry?.options.id)
       // A shared definition cannot establish which package produced this call.
       if (!toolOwners.has(definition)) toolOwners.set(definition, pkg)
@@ -116,7 +127,7 @@ export async function createToolHost(ctx = new Context(), { profileDir, credenti
   if (hasDomainStorage) ctx = await installDomainStorage(ctx, requestHost)
   let attachShadow
   if (shadowSession && requestHost && trustedBundles.length) {
-    ctx = ctx.isolate('sessions').isolate('sessionProjections').isolate('agents').isolate('commands')
+    ctx = ctx.isolate('sessionData').isolate('sessions').isolate('sessionProjections').isolate('agents').isolate('commands')
     if (defaultModel) {
       ctx = ctx.isolate('agentDefaultModel')
       await ctx.plugin(AgentDefaultModel,defaultModel).await()
@@ -152,10 +163,11 @@ export async function createToolHost(ctx = new Context(), { profileDir, credenti
     if (mounted) void reconcile().catch(() => {}) // RPC callers also await the barrier.
   }
   const toolOwners = new WeakMap()
+  const registrations = new WeakMap()
   let layerRejections = await mountProfile(ctx, layers, owners, applyLayers => {
     recompose = applyLayers
     policies = observePolicies(ctx, owners, requirePolicy, rejectAdmission, unsupported, admitSteps)
-  }, toolOwners, (entries, owners) => services.bind(ctx,entries,owners))
+  }, toolOwners, (entries, owners) => services.bind(ctx,entries,owners), registrations)
   async function reconcile() {
     if (settled === unsupported.size) return
     if (!reconciling) {
@@ -235,16 +247,33 @@ export async function createToolHost(ctx = new Context(), { profileDir, credenti
   ctx.on('tools/change', () => { catalogRevision++ })
   // The Rust toolbox mounts one dispatcher per name. The request's resolved
   // selection supplies the schema and implementation for its particular agent.
+  const schemasOf = agent => ctx.tools.getAll(agent).map(definition => projectToolSchema(definition, false))
   function catalogSchemas() {
-    const global = ctx.tools.schemas()
+    const global = schemasOf()
     if (!attachShadow) return global
     const schemas = new Map(global.map(tool => [tool.name, tool]))
     for (const agent of attachShadow.agents()) {
-      for (const tool of ctx.tools.schemas(agent)) {
+      for (const tool of schemasOf(agent)) {
         if (!schemas.has(tool.name)) schemas.set(tool.name, tool)
       }
     }
     return [...schemas.values()]
+  }
+  // One model step declares the entries it captured. A declared entry stays
+  // callable only while the agent's root still offers that exact definition.
+  function toolSelection(step, agent) {
+    const declared = name => step.declarations.find(definition => definition.name === name)
+    const captured = new Map(step.declarations.map(definition => [definition, registrations.get(definition)]))
+    return {
+      step,
+      get: declared,
+      has(name) {
+        const definition = declared(name)
+        return definition !== undefined && ctx.tools.get(name, agent) === definition &&
+          registrations.get(definition) === captured.get(definition)
+      },
+      dispose() {},
+    }
   }
   let browserRegistry
   let nextInstance = 0
@@ -374,19 +403,11 @@ export async function createToolHost(ctx = new Context(), { profileDir, credenti
         return params.revision === catalogRevision ? null : { revision: catalogRevision, tools: catalogSchemas() }
       case 'tools/resolve': {
         const agent = params.session ? attachShadow?.agentFor(params.session) : undefined
-        const before = unsupported.size
-        const selection = await ctx.tools.resolve({ agent, modelSelection: params.modelSelection, signal })
-        if (agent && attachShadow.agentFor(params.session) !== agent) {
-          selection.dispose()
-          throw new Error('DSH tool scope was retired')
-        }
-        if (before !== unsupported.size) {
-          selection.dispose()
-          return dispatch(method, params, signal, request)
-        }
+        signal.throwIfAborted()
+        const selection = toolSelection(ToolStep.capture(ctx.tools, agent), agent)
         const toolSetId = ++nextSet
         const instances = new Map()
-        const tools = ctx.tools.schemas(agent, selection).map(schema => {
+        const tools = selection.step.declarations.map(definition => projectToolSchema(definition, false)).map(schema => {
           const toolInstanceId = ++nextInstance
           instances.set(toolInstanceId, schema.name)
           return { ...schema, toolInstanceId }
@@ -419,7 +440,7 @@ export async function createToolHost(ctx = new Context(), { profileDir, credenti
         const name = native ? params.name : instances.get(params.toolInstanceId)
         // DSH's selection rechecks the exact registration even when the same
         // definition object is unregistered and mounted a second time.
-        if (typeof name !== 'string' || !name || (!native && !toolSet.view(selected.agent).has(name))) throw new Error('Expired DSH tool instance')
+        if (typeof name !== 'string' || !name || (!native && !toolSet.has(name))) throw new Error('Expired DSH tool instance')
         if (typeof params.callId !== 'string' || !params.callId) throw new Error('Missing DSH call identity')
         if (selected.usedCalls.has(params.callId)) throw new Error('DSH call already executed')
         signal.throwIfAborted()

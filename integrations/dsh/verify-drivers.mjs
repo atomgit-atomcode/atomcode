@@ -53,7 +53,7 @@ try {
     assert.deepEqual(downloads,['/v' + version + '/dsh-runtime.tar.gz'])
   } else {
     const pin = (await readFile(new URL('./runtime-tar.sha256',import.meta.url),'utf8')).trim()
-    await cp(process.env.DSH_P0_DIST,join(home,'dsh/runtime/0.2.2-rc.3',pin),{recursive:true})
+    await cp(process.env.DSH_P0_DIST,join(home,'dsh/runtime/0.3.0-rc.2',pin),{recursive:true})
   }
   await writeFile(join(profile,'package.json'), JSON.stringify({dsh:{profile:{bundles:['driver-probe']}}}))
   await writeFile(join(profile,'pnpm-lock.yaml'), "lockfileVersion: '9.0'")

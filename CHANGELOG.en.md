@@ -32,7 +32,7 @@ The theme of this release is long-session stability, the plugin ecosystem, and m
 
 ### Changes
 
-- **DSH plugins join the runtime**: standalone DSH tools run through CodingRuntime, trusted plugins are bridged into native drivers, and the WebUI hosts plugin views, commands, and workbench panels with guided installation and configuration.
+- **DSH plugins join the runtime**: standalone DSH tools run through CodingRuntime, trusted plugins are bridged into native drivers, and the WebUI hosts plugin views, commands, and workbench panels with guided installation and configuration. The bundled DSH runtime tracks upstream 0.3.0-rc.2.
 - **Background task management**: new `/work` to inspect and discard background jobs, and a status-bar indicator on the right for running tasks; the daemon's live view is sharded per session, so multiple sessions can be alive at once.
 - **Jujutsu recognition**: session context and status bars recognize jj (Jujutsu) repositories, fewer repeated probes, and the model no longer treats a jj repository as a non-git one.
 - **Sessions and performance**: session metadata is cached by (path, mtime, len); meta-cache pruning borrows paths; session facts are read by borrow instead of deep-copying the whole conversation; explicit windows of large files are streamed, with a new `read_at` bounded windowed read; cores are shared per instance, so workers no longer let one instance fill the machine.

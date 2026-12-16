@@ -13,6 +13,8 @@ export function installWorkingDirectory(ctx, defaultDirectory, bindings, request
   ctx.provide('workingDirectory', {
     defaultDirectory,
     get(session) { return bindingFor(session).cwd },
+    // AtomCode runs tools only on the local machine.
+    host() { return undefined },
     async ensure(agent, signal) {
       const binding = bindingFor(agent.session)
       if (agent !== ctx.agents.get(agent.session.id)) throw unavailable('Obsolete AtomCode agent')

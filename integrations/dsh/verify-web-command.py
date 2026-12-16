@@ -24,7 +24,7 @@ helper.loader.exec_module(probe)
 
 
 def install(home, permission_mode):
-    shutil.copytree(os.environ["DSH_P0_DIST"], home / "dsh/runtime/0.2.2-rc.3" / Path(__file__).with_name("runtime-tar.sha256").read_text().strip())
+    shutil.copytree(os.environ["DSH_P0_DIST"], home / "dsh/runtime/0.3.0-rc.2" / Path(__file__).with_name("runtime-tar.sha256").read_text().strip())
     profile = home / "dsh/profiles/atomcode"
     package = profile / "node_modules/web-clock"
     bundles = ["web-clock"]

@@ -63,7 +63,7 @@ def main():
             assert run('list').returncode == 0 and not mirror.requests
             refused = browse()
             assert refused.returncode and 'pinned SHA-256' in refused.stderr, refused.stderr
-            target = home / 'dsh/runtime/0.2.2-rc.3' / pin
+            target = home / 'dsh/runtime/0.3.0-rc.2' / pin
             assert not target.exists()
             mirror.asset = payload
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -116,7 +116,7 @@ exports.apply = ctx => {ctx.tools.register({
             # trusted, but only a previous runtime is present in the cache.
             fixture = 'dsh:dsh-first-use-fixture'
             assert run('trust',fixture).returncode == 0
-            current = root/'install-home'/'dsh/runtime/0.2.2-rc.3'/pin
+            current = root/'install-home'/'dsh/runtime/0.3.0-rc.2'/pin
             previous = current.with_name('previous-pin')
             current.rename(previous)
             inventory = run('list')

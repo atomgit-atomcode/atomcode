@@ -7,7 +7,7 @@ if [[ $# != 1 || -z "$1" ]]; then
 fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-pin=39163dd30f703a79079e2d2446545cff3c453738
+pin=3c8592f5417a5cb74e52832ac656260f3a3b58ee
 source_repo="${DSH_SOURCE_REPO:-https://github.com/deepseek-ai/deepseek-harness.git}"
 if [[ "$(node --version)" != v24.22.3 ]]; then
   echo "Put Node 24.22.3 first on PATH to build the pinned DSH runtime." >&2
