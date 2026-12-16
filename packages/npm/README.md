@@ -17,7 +17,11 @@ npm install -g "@atomgit.com/atomcode"
 atomcode
 ```
 
-> 安装时 npm 会自动下载匹配当前平台的预编译二进制（darwin/linux arm64+x64, windows x64, ohos arm64）。
+npm 会按操作系统和 CPU 架构选择预编译包。支持 macOS 和 Linux（arm64、x64）、Windows（x64）、鸿蒙 PC（arm64）及 Android Termux（arm64）。
+
+在鸿蒙 PC 上，HiShell 中通过 Harmonybrew 安装的 Node.js 可能将平台标识为 `openharmony`。启动器同时兼容 `ohos`，两者共用 `@atomgit.com/atomcode-ohos-arm64`。Android Termux 使用独立的 `@atomgit.com/atomcode-android-arm64`。
+
+如果提示平台包缺失，可运行 `node -p "process.platform + ' ' + process.arch"` 检查当前环境，再运行 `npm install -g --include=optional "@atomgit.com/atomcode"` 重新安装。
 
 ## 使用
 
