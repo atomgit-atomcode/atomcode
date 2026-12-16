@@ -106,6 +106,7 @@ impl Profile {
 pub struct DshPackageStatus {
     pub name: String,
     pub trusted: bool,
+    pub installed_digest: Option<String>,
     pub trusted_digest: Option<String>,
     pub model_allowed: bool,
     pub has_web_client: bool,
@@ -115,7 +116,7 @@ pub struct DshPackageStatus {
 }
 
 pub fn dsh_packages(dirs: &ProductDirs) -> Result<Vec<DshPackageStatus>, String> {
-    let bundles = dsh_trust::selected_digests(dirs).map_err(|e| e.to_string())?;
+    let bundles = dsh_trust::bundle_digests(dirs).map_err(|e| e.to_string())?;
     let grants = atomcode_capabilities::plugin::hook_trust::load_trust(dirs.user());
     let missing_runtime = !bundles.is_empty() && !super::entry(dirs).is_file();
     let hosts: Vec<_> = supervisors(dirs)
@@ -146,23 +147,24 @@ pub fn dsh_packages(dirs: &ProductDirs) -> Result<Vec<DshPackageStatus>, String>
                     }
                 }
             }
+            let installed_digest = trust.as_ref().ok().map(|bundle| bundle.digest.clone());
+            let trusted_digest = installed_digest
+                .clone()
+                .filter(|_| trust.as_ref().is_ok_and(|bundle| bundle.trusted));
             DshPackageStatus {
                 missing_runtime,
                 has_web_client: trust.is_ok()
                     && dsh_trust::has_web_client(dirs, &name).unwrap_or(false),
-                model_allowed: trust
-                    .as_ref()
-                    .ok()
-                    .and_then(Option::as_ref)
-                    .is_some_and(|digest| {
-                        atomcode_capabilities::plugin::hook_trust::is_trusted(
-                            &grants,
-                            &format!("dsh-model:{name}"),
-                            digest,
-                        )
-                    }),
-                trusted: matches!(trust, Ok(Some(_))),
-                trusted_digest: trust.as_ref().ok().cloned().flatten(),
+                model_allowed: trusted_digest.as_ref().is_some_and(|digest| {
+                    atomcode_capabilities::plugin::hook_trust::is_trusted(
+                        &grants,
+                        &format!("dsh-model:{name}"),
+                        digest,
+                    )
+                }),
+                trusted: trusted_digest.is_some(),
+                installed_digest,
+                trusted_digest,
                 name,
                 error: trust.err().map(|e| e.to_string()),
                 runtime,

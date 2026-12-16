@@ -7,7 +7,7 @@ import { ModalOverlay } from './ModalOverlay';
 import { ComponentChildren } from 'preact';
 import DOMPurify from 'dompurify';
 import { useEffect, useId, useState, useRef } from 'preact/hooks';
-import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
+import { readDshIndex, type DshMarketTarget, listDshPackages, installDshRuntime, trustDshPackage, changeDshModelAccess, changeDshPackage, type DshPackage, getTunnelStatus, startTunnelRelay, TunnelStatus } from '../api';
 import { useSettings, Theme, FontScale } from '../settings';
 import { Lang } from '../i18n';
 import {
@@ -405,58 +405,85 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
   const [targets, setTargets] = useState<DshMarketTarget[]>([]);
   const [registry, setRegistry] = useState<string>();
   const [buildKey, setBuildKey] = useState('');
-  const [busy, setBusy] = useState(false);
+  // All profile writes share change.lock. Queue them in click order, but only
+  // lock controls for the affected package (including while it waits).
+  const tail = useRef(Promise.resolve());
+  const pending = useRef(new Set<string>());
+  const [jobs, setJobs] = useState<string[]>([]);
   const [error, setError] = useState('');
-  const [installing, setInstalling] = useState(false);
   const [installed, setInstalled] = useState(false);
   const [openSettings, setOpenSettings] = useState<string | null>(null);
   const mounted = useRef(true);
-  async function refresh(action?: () => Promise<void>) {
-    setBusy(true);
-    setError('');
-    try {
-      if (action) await action();
-      const result = await listDshPackages();
-      if (mounted.current) setRows(result);
-    } catch (e) {
-      if (mounted.current) setError(String(e));
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
+  const revision = useRef(0);
+  const installing = jobs.includes('install');
+  const installLabel = jobs[0] === 'install' ? 'plugins.installing' : 'plugins.queued';
+  const [browsing, setBrowsing] = useState(false);
+
+  async function readRows() {
+    const id = ++revision.current;
+    const result = await listDshPackages();
+    if (mounted.current && id === revision.current) setRows(result);
   }
+
+  function enqueue(key: string, action?: () => Promise<void>) {
+    if (pending.current.has(key)) return;
+    pending.current.add(key);
+    setJobs([...pending.current]);
+    setError('');
+    tail.current = tail.current.then(async () => {
+      try {
+        if (!mounted.current) return;
+        revision.current++;
+        if (action) await action();
+        if (mounted.current) await readRows();
+        if (mounted.current && key === 'install') {
+          setSpec('');
+          setBuildKey('');
+          setRegistry(undefined);
+        }
+      } catch (e) {
+        // A preceding install may have replaced this version. Refresh the
+        // affected inventory without hiding the reason the approval failed.
+        if (mounted.current && key.startsWith('package:')) await readRows().catch(() => {});
+        if (mounted.current) setError(previous => [previous, String(e)].filter(Boolean).join('\n'));
+      } finally {
+        pending.current.delete(key);
+        if (mounted.current) setJobs([...pending.current]);
+      }
+    });
+  }
+
   useEffect(() => {
     mounted.current = true;
-    void refresh();
+    enqueue('refresh');
     return () => { mounted.current = false; };
   }, []);
   const generation = browserEntries?.[0]?.assets.generation;
+  const idle = jobs.length === 0;
   useEffect(() => {
-    if (!generation || busy) return;
+    if (!generation || !idle || pending.current.size) return;
     // Discovery can start the new sidecar after the mutation's inventory read.
-    let current = true;
-    void listDshPackages().then(result => { if (current) setRows(result); }, () => {});
-    return () => { current = false; };
-  }, [generation, busy]);
+    void readRows().catch(() => {});
+  }, [generation, idle]);
   const setupError = error.includes('DSH requires Node >=24.9') || error.includes('fetch the pinned DSH runtime with Node 24.9')
     ? t('plugins.nodeRequired')
     : error.includes('Runtime download returned HTTP 404') ? t('plugins.runtimeUnavailable') : null;
   return <SettingsModal title={t('plugins.title')} wide movable cardClass="dsh-plugin-dialog" onClose={onClose}>
     <form class="field-group" onSubmit={e => {
       e.preventDefault();
-      if (!spec.trim() || busy) return;
-      setInstalling(true);
+      if (!spec.trim() || installing) return;
       setInstalled(false);
-      void refresh(async () => {
+      enqueue('install', async () => {
         await changeDshPackage('install', spec.trim(), buildKey ? [buildKey.trim()] : [], registry);
-        if (mounted.current) { setSpec(''); setBuildKey(''); setRegistry(undefined); setInstalled(true); }
-      }).finally(() => { if (mounted.current) setInstalling(false); });
+        if (mounted.current) setInstalled(true);
+      });
     }}>
       <label class="modal-label" htmlFor={packageInput}>{t('plugins.package')}</label>
       <div class="field-row">
         <input id={packageInput} class="menu-input" aria-describedby={packageHint} value={spec}
           disabled={installing} onInput={e => {setSpec(e.currentTarget.value); setRegistry(undefined); setBuildKey(''); setInstalled(false);}}
           placeholder={t('plugins.packagePlaceholder')} spellcheck={false} />
-        <button class="btn btn-primary" disabled={busy || !spec.trim()}>{t(installing ? 'plugins.installing' : 'plugins.install')}</button>
+        <button class="btn btn-primary" disabled={installing || !spec.trim()}>{t(installing ? installLabel : 'plugins.install')}</button>
       </div>
       <p class="field-hint" id={packageHint}>{t('plugins.packageHint')}</p>
       <p class="field-hint">{t('plugins.installGuide')}</p>
@@ -464,7 +491,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
       {error.includes('Pending build approvals:') && <label class="field-group">{t('plugins.build')} <input class="menu-input" value={buildKey} onInput={e => setBuildKey(e.currentTarget.value)} /></label>}
     </form>
     <div class={installed ? 'field-hint' : 'sr-only'} role="status">
-      {installing ? t('plugins.installing') : installed && t('plugins.installedNext')}
+      {installing ? t(installLabel) : installed && t('plugins.installedNext')}
     </div>
     {error && <div class="field-group">
       <p class="modal-error" role="alert">{setupError ?? error}</p>
@@ -477,28 +504,34 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
       <summary>{t('plugins.indexOptions')}</summary>
       <form class="field-group" onSubmit={e => {
         e.preventDefault();
-        void refresh(async () => {
-          const found = await readDshIndex(indexUrl.trim());
+        if (browsing || !indexUrl.trim()) return;
+        setBrowsing(true);
+        void readDshIndex(indexUrl.trim()).then(found => {
           if (mounted.current) setTargets(found);
-        });
+        }).catch(e => {
+          if (mounted.current) setError(String(e));
+        }).finally(() => { if (mounted.current) setBrowsing(false); });
       }}>
         <label class="modal-label" htmlFor={indexInput}>{t('plugins.index')}</label>
         <div class="field-row">
-          <input id={indexInput} class="menu-input" type="url" required value={indexUrl}
+          <input id={indexInput} class="menu-input" type="url" required disabled={browsing} value={indexUrl}
             onInput={e => { setIndexUrl(e.currentTarget.value); setTargets([]); }} />
-          <button class="btn" disabled={busy || !indexUrl.trim()}>{t('plugins.browse')}</button>
+          <button class="btn" disabled={browsing || !indexUrl.trim()}>{t('plugins.browse')}</button>
         </div>
       </form>
-      {targets.map(target => <button type="button" class="btn" disabled={busy} key={target.name+'@'+target.version}
+      {targets.map(target => <button type="button" class="btn" disabled={installing || browsing} key={target.name+'@'+target.version}
         onClick={() => { setSpec(target.spec); setRegistry(target.registry ?? undefined); setBuildKey(''); setError(''); }}>
         {target.name}@{target.version} · {target.registry ?? (target.spec.startsWith('git+') ? target.spec : 'https://registry.npmjs.org/')}
       </button>)}
     </details>
     {rows?.some(row => row.missing_runtime) && <div>
       <p>{t('plugins.runtimeMissing')}</p>
-      <button class="btn" disabled={busy} onClick={() => void refresh(installDshRuntime)}>{t('plugins.installRuntime')}</button>
+      <button class="btn" disabled={jobs.includes('runtime')} onClick={() => enqueue('runtime', installDshRuntime)}>{t('plugins.installRuntime')}</button>
     </div>}
     {rows?.map(row => {
+      const key = 'package:' + row.name;
+      const busy = jobs.includes(key) || (installing &&
+        (spec.trim() === row.name || spec.trim().startsWith(row.name + '@')));
       const entries = browserEntries?.filter(entry => entry.assets.name === row.name && entry.assets.digest === row.trusted_digest) ?? [];
       const waitingForModel = !row.model_allowed && row.runtime.some(state =>
         state.match(/: pending \(([^)]*)\)$/)?.[1].split(', ').includes('llm'));
@@ -509,14 +542,17 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
       return <section class="dsh-package-card field-group" key={row.name}>
         <header class="dsh-package-heading">
           <strong>{row.name}</strong>
+          {jobs.includes(key) && <span class="field-hint" role="status">
+            {t(jobs[0] === key ? 'plugins.processing' : 'plugins.queued')}
+          </span>}
           <span class="field-hint">{t(row.trusted ? 'plugins.trusted' : 'plugins.untrusted')}</span>
           {row.model_allowed && <span class="field-hint">{t('plugins.modelGranted')}</span>}
         </header>
         {!row.trusted && !row.error && <>
           <p class="field-hint">{t('plugins.reviewTrust')}</p>
           <div class="dsh-package-actions"><button class="btn btn-primary" disabled={busy || row.missing_runtime}
-            onClick={() => void refresh(async () => {
-              await changeDshPackage('trust', row.name);
+            onClick={() => enqueue(key, async () => {
+              await trustDshPackage(row);
               if (mounted.current) setInstalled(false);
             })}>{t('plugins.trust')}</button></div>
         </>}
@@ -525,7 +561,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
           <p class="field-hint">{t('plugins.modelNotice')}</p>
           <div class="dsh-package-actions">
             <button class={waitingForModel ? 'btn btn-primary' : 'btn'} disabled={busy || row.missing_runtime}
-              onClick={() => void refresh(() => changeDshModelAccess(row))}>{t('plugins.allowModel')}</button>
+              onClick={() => enqueue(key, () => changeDshModelAccess(row))}>{t('plugins.allowModel')}</button>
           </div>
         </div>}
         {!!settings.length && !waitingForModel && !row.missing_runtime && <>
@@ -558,16 +594,16 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
           <div class="dsh-package-actions">
             {row.model_allowed && <button class="btn" disabled={busy} onClick={() => {
               if (settingsOpen) setOpenSettings(null);
-              void refresh(() => changeDshModelAccess(row));
+              enqueue(key, () => changeDshModelAccess(row));
             }}>{t('plugins.denyModel')}</button>}
             {row.trusted && <button class="btn" disabled={busy || !!row.error} onClick={() => {
               if (settingsOpen) setOpenSettings(null);
-              void refresh(() => changeDshPackage('untrust', row.name));
+              enqueue(key, () => changeDshPackage('untrust', row.name));
             }}>{t('plugins.untrust')}</button>}
             <button class="btn" disabled={busy} onClick={() => {
               if (settingsOpen) setOpenSettings(null);
               setInstalled(false);
-              void refresh(() => changeDshPackage('uninstall', row.name));
+              enqueue(key, () => changeDshPackage('uninstall', row.name));
             }}>{t('plugins.uninstall')}</button>
           </div>
         </details>
@@ -575,7 +611,7 @@ export function DshPluginsDialog({ onClose }: { onClose: () => void }) {
     })}
     <div class="field-row dsh-plugin-list-status">
       {rows?.length === 0 && <p class="field-hint">{t('plugins.empty')}</p>}
-      <button class="btn" disabled={busy} onClick={() => void refresh()}>{t('plugins.refresh')}</button>
+      <button class="btn" disabled={jobs.includes('refresh')} onClick={() => enqueue('refresh')}>{t('plugins.refresh')}</button>
     </div>
   </SettingsModal>;
 }

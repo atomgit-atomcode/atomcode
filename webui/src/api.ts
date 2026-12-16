@@ -2576,7 +2576,7 @@ export async function testHook(id: string): Promise<{ item: HookEntry; result: H
   return readJson(await apiFetch('/hooks/test', { method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({id}) }));
 }
 
-export interface DshPackage { name: string; trusted_digest: string | null; model_allowed: boolean; has_web_client: boolean; missing_runtime: boolean; trusted: boolean; error: string | null; runtime: string[] }
+export interface DshPackage { name: string; installed_digest: string | null; trusted_digest: string | null; model_allowed: boolean; has_web_client: boolean; missing_runtime: boolean; trusted: boolean; error: string | null; runtime: string[] }
 
 export interface DshMarketTarget { name: string; version: string; spec: string; registry: string | null }
 export async function readDshIndex(url: string): Promise<DshMarketTarget[]> {
@@ -2639,7 +2639,12 @@ export async function changeDshModelAccess(row: DshPackage): Promise<void> {
   return postDshChange({operation:row.model_allowed ? 'deny-model' : 'allow-model', package:row.name, digest:row.trusted_digest});
 }
 
-export async function changeDshPackage(operation: 'install' | 'uninstall' | 'trust' | 'untrust', name: string, approvedBuilds: string[] = [], registry?: string): Promise<void> {
+export async function trustDshPackage(row: DshPackage): Promise<void> {
+  if (!row.installed_digest) throw new Error('Missing installed package digest');
+  return postDshChange({ operation: 'trust', package: row.name, digest: row.installed_digest });
+}
+
+export async function changeDshPackage(operation: 'install' | 'uninstall' | 'untrust', name: string, approvedBuilds: string[] = [], registry?: string): Promise<void> {
   return postDshChange({ operation, package: name, approved_builds: approvedBuilds, registry });
 }
 

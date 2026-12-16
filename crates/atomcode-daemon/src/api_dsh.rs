@@ -75,7 +75,11 @@ pub(crate) async fn change(Json(change): Json<Change>) -> impl IntoResponse {
             ),
             Operation::DenyModel => dsh_trust::set_model_access(&dirs, name, false),
             Operation::Uninstall => dsh_trust::manage(&dirs, "uninstall", name).map(drop),
-            Operation::Trust => dsh_trust::trust(&dirs, name).map(drop),
+            Operation::Trust => match change.digest.as_deref() {
+                Some(expected) => dsh_trust::trust_for_digest(&dirs, name, expected).map(drop),
+                // Older clients send an immediate trust request by name.
+                None => dsh_trust::trust(&dirs, name).map(drop),
+            },
             Operation::Untrust => dsh_trust::untrust(&dirs, name),
         }
     })

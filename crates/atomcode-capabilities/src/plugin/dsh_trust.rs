@@ -377,6 +377,24 @@ pub fn selected(dirs: &ProductDirs) -> Result<Vec<(String, Result<bool>)>> {
 }
 
 pub fn selected_digests(dirs: &ProductDirs) -> Result<Vec<(String, Result<Option<String>>)>> {
+    Ok(bundle_digests(dirs)?
+        .into_iter()
+        .map(|(name, result)| {
+            (
+                name,
+                result.map(|bundle| bundle.trusted.then_some(bundle.digest)),
+            )
+        })
+        .collect())
+}
+
+/// The inventory can show an untrusted digest, but activation must only use selected_digests.
+pub struct BundleDigest {
+    pub digest: String,
+    pub trusted: bool,
+}
+
+pub fn bundle_digests(dirs: &ProductDirs) -> Result<Vec<(String, Result<BundleDigest>)>> {
     let names = profile_names(dirs)?;
     if names.is_empty() {
         return Ok(Vec::new());
@@ -385,8 +403,9 @@ pub fn selected_digests(dirs: &ProductDirs) -> Result<Vec<(String, Result<Option
     Ok(names
         .into_iter()
         .map(|name| {
-            let decision = content_hash(dirs, &name).map(|digest| {
-                hook_trust::is_trusted(&grants, &format!("dsh:{name}"), &digest).then_some(digest)
+            let decision = content_hash(dirs, &name).map(|digest| BundleDigest {
+                trusted: hook_trust::is_trusted(&grants, &format!("dsh:{name}"), &digest),
+                digest,
             });
             (name, decision)
         })
@@ -394,8 +413,21 @@ pub fn selected_digests(dirs: &ProductDirs) -> Result<Vec<(String, Result<Option
 }
 
 pub fn trust(dirs: &ProductDirs, name: &str) -> Result<String> {
+    trust_version(dirs, name, None)
+}
+
+/// A queued approval must still refer to the contents the user reviewed.
+pub fn trust_for_digest(dirs: &ProductDirs, name: &str, expected: &str) -> Result<String> {
+    trust_version(dirs, name, Some(expected))
+}
+
+fn trust_version(dirs: &ProductDirs, name: &str, expected: Option<&str>) -> Result<String> {
     let _lease = lock_for_change(dirs)?;
     let digest = content_hash(dirs, name)?;
+    ensure!(
+        expected.is_none_or(|expected| expected == digest),
+        "The installed package changed. Refresh the plugin list."
+    );
     hook_trust::trust(dirs.user(), &format!("dsh:{name}"), &digest)?;
     Ok(digest)
 }
@@ -687,7 +719,8 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Trust the installed"));
-        let digest = trust(&dirs, name).unwrap();
+        let displayed = content_hash(&dirs, name).unwrap();
+        let digest = trust_for_digest(&dirs, name, &displayed).unwrap();
         assert!(allow_model_for_digest(&dirs, name, "previously displayed digest").is_err());
         let model_key = format!("dsh-model:{name}");
         assert!(!hook_trust::load_trust(dirs.user()).contains_key(&model_key));
@@ -711,6 +744,12 @@ mod tests {
         std::fs::write(helper.join("index.js"), "export default 2").unwrap();
         assert!(!hook_trust::is_trusted(
             &grants,
+            id,
+            &content_hash(&dirs, name).unwrap()
+        ));
+        assert!(trust_for_digest(&dirs, name, &displayed).is_err());
+        assert!(!hook_trust::is_trusted(
+            &hook_trust::load_trust(dirs.user()),
             id,
             &content_hash(&dirs, name).unwrap()
         ));
