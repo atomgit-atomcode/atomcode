@@ -32,7 +32,8 @@ fn validate_name(name: &str) -> Result<()> {
 /// Both host entry points ship in the same certified runtime directory.
 pub fn runtime_lib(dirs: &ProductDirs) -> PathBuf {
     dirs.user()
-        .join("dsh/runtime/0.3.0-rc.2")
+        .join("dsh/runtime")
+        .join(super::dsh_distribution::UPSTREAM.trim())
         .join(super::dsh_distribution::PIN.trim())
         .join("lib")
 }

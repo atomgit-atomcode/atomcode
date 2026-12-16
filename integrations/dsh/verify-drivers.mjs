@@ -16,6 +16,8 @@ const env = {...process.env, ATOMCODE_HOME:home}
 const requests = []
 const archive = process.env.DSH_RUNTIME_ARCHIVE && await readFile(process.env.DSH_RUNTIME_ARCHIVE)
 const downloads = []
+const pin = (await readFile(new URL('./runtime-tar.sha256',import.meta.url),'utf8')).trim()
+const upstream = (await readFile(new URL('./runtime-version',import.meta.url),'utf8')).trim()
 const server = createServer(async (req, res) => {
   if (archive && req.method === 'GET') {
     downloads.push(req.url)
@@ -47,13 +49,11 @@ try {
   await writeFile(join(home, 'integrations/huaweicloud-attempt'), '')
   const options = {env, cwd:dir, timeout:30000}
   if (archive) {
-    env.ATOMCODE_UPDATE_DOWNLOAD_BASE = 'http://127.0.0.1:' + server.address().port
-    const version = (await run(binary,['--version'],options)).stdout.trim().split(/\s+/)[1]
+    env.ATOMCODE_DSH_RUNTIME_BASE = 'http://127.0.0.1:' + server.address().port
     await run(binary,['--no-telemetry','plugin','install-dsh-runtime'],options)
-    assert.deepEqual(downloads,['/v' + version + '/dsh-runtime.tar.gz'])
+    assert.deepEqual(downloads,['/' + upstream + '-' + pin.slice(0,12) + '/dsh-runtime.tar.gz'])
   } else {
-    const pin = (await readFile(new URL('./runtime-tar.sha256',import.meta.url),'utf8')).trim()
-    await cp(process.env.DSH_P0_DIST,join(home,'dsh/runtime/0.3.0-rc.2',pin),{recursive:true})
+    await cp(process.env.DSH_P0_DIST,join(home,'dsh/runtime',upstream,pin),{recursive:true})
   }
   await writeFile(join(profile,'package.json'), JSON.stringify({dsh:{profile:{bundles:['driver-probe']}}}))
   await writeFile(join(profile,'pnpm-lock.yaml'), "lockfileVersion: '9.0'")

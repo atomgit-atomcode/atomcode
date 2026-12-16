@@ -131,13 +131,7 @@ jobs:
           cargo build --locked -p atomcode --bin atomcode
           if [[ "$DSH_CHANNEL" == pinned ]]; then
             export DSH_P0_DIST="$RUNNER_TEMP/dsh-unpacked"
-            version="v$(target/debug/atomcode --version | awk '{print $2}')"
-            if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$version" ]]; then
-              echo "Tag $GITHUB_REF_NAME differs from the runtime download version $version" >&2
-              exit 1
-            fi
-            python3 integrations/dsh/package-runtime.py --from-archive "$RUNNER_TEMP/dsh-distribution/dsh-runtime.tar.gz" "$RUNNER_TEMP/dist/$version"
-            export DSH_RUNTIME_ARCHIVE="$RUNNER_TEMP/dist/$version/dsh-runtime.tar.gz"
+            export DSH_RUNTIME_ARCHIVE="$RUNNER_TEMP/dsh-distribution/dsh-runtime.tar.gz"
             python3 integrations/dsh/verify-first-use.py
             cargo build --locked -p atomcode-daemon --bin atomcode-daemon
             DSH_DAEMON_BIN="$GITHUB_WORKSPACE/target/debug/atomcode-daemon" node webui/scripts/dsh-management-e2e.mjs

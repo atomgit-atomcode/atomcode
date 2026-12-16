@@ -622,8 +622,9 @@ def main():
         server.release_requests = []
         configure_model(home, server.server_port)
         if pet_first_use:
-            version = subprocess.check_output([binary, "--version"], text=True).split()[1]
-            server.release_path = f"/v{version}/dsh-runtime.tar.gz"
+            upstream = Path(__file__).with_name("runtime-version").read_text().strip()
+            pin = Path(__file__).with_name("runtime-tar.sha256").read_text().strip()
+            server.release_path = f"/{upstream}-{pin[:12]}/dsh-runtime.tar.gz"
             server.archive = Path(os.environ["DSH_RUNTIME_ARCHIVE"]).resolve(strict=True)
         else:
             install(home, permission_mode)
@@ -631,7 +632,7 @@ def main():
         if permission_mode:
             env["ATOMCODE_DSH_NODE_PERMISSION"] = "1"
         if pet_first_use:
-            env["ATOMCODE_UPDATE_DOWNLOAD_BASE"] = f"http://127.0.0.1:{server.server_port}"
+            env["ATOMCODE_DSH_RUNTIME_BASE"] = f"http://127.0.0.1:{server.server_port}"
         else:
             subprocess.run([binary, "--no-telemetry", "plugin", "trust", "dsh:web-clock"],
                            env=env, cwd=root, check=True)

@@ -29,8 +29,8 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-source scripts/stage-dsh-release.sh
-stage_dsh_release "${ATOMCODE_VERSION:-}"
+source scripts/release-version.sh
+release_version "${ATOMCODE_VERSION:-}"
 
 
 
@@ -203,4 +203,4 @@ shasum -a 256 atomcode-*linux-* 2>/dev/null | tee checksums-linux.txt
 
 echo ""
 echo "Done. Linux artifacts:"
-ls -lh atomcode-*linux-* checksums-linux.txt dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256 2>/dev/null
+ls -lh atomcode-*linux-* checksums-linux.txt 2>/dev/null

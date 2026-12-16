@@ -40,8 +40,8 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-source scripts/stage-dsh-release.sh
-stage_dsh_release "${ATOMCODE_VERSION:-}"
+source scripts/release-version.sh
+release_version "${ATOMCODE_VERSION:-}"
 
 # --- China mirror (rsproxy.cn by ByteDance) ---
 # When ATOMCODE_USE_MIRROR=1, set rustup + cargo to use the fast domestic mirror.
@@ -194,4 +194,4 @@ shasum -a 256 atomcode-*windows-*.exe | tee checksums-windows.txt
 
 echo ""
 echo "Done. Windows artifacts:"
-ls -lh atomcode-*windows-*.exe checksums-windows.txt dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256
+ls -lh atomcode-*windows-*.exe checksums-windows.txt

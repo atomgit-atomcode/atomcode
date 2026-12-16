@@ -12,8 +12,8 @@ if [ -x "$HOME/.cargo/bin/rustc" ]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-source scripts/stage-dsh-release.sh
-stage_dsh_release "${ATOMCODE_VERSION:-}"
+source scripts/release-version.sh
+release_version "${ATOMCODE_VERSION:-}"
 
 echo "=== AtomCode Release ${VERSION} ==="
 echo ""
@@ -235,4 +235,4 @@ cat "$MANIFEST"
 echo ""
 echo "Done. Release artifacts in ${DIST}/"
 echo "  * Copy ${MANIFEST} to the docs repo root (next to latest.txt) so /upgrade can find it."
-ls -lh atomcode-* dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256 2>/dev/null
+ls -lh atomcode-* 2>/dev/null

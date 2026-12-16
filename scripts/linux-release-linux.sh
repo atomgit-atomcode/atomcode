@@ -12,8 +12,8 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
-source scripts/stage-dsh-release.sh
-stage_dsh_release "$VERSION"
+source scripts/release-version.sh
+release_version "$VERSION"
 
 # Detect architecture
 ARCH="$(uname -m)"
@@ -92,4 +92,4 @@ echo "=== SHA256 ==="
 sha256sum *${SUFFIX}*.tar.gz | tee -a checksums.txt
 echo ""
 echo "Done. Release artifacts:"
-ls -lh *${SUFFIX}*.tar.gz dsh-runtime.tar.gz dsh-runtime.tar.gz.sha256
+ls -lh *${SUFFIX}*.tar.gz

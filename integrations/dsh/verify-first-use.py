@@ -52,8 +52,8 @@ def main():
         index = root / 'market.json'
         index.write_text(json.dumps({'format':1, 'title':{'en':'First use'}, 'plugins':[]}))
         env = dict(os.environ, ATOMCODE_HOME=str(home),
-                   ATOMCODE_UPDATE_DOWNLOAD_BASE=f'http://127.0.0.1:{mirror.server_port}')
-        version = subprocess.check_output([binary, '--version'], text=True).split()[1]
+                   ATOMCODE_DSH_RUNTIME_BASE=f'http://127.0.0.1:{mirror.server_port}')
+        upstream = Path(__file__).with_name('runtime-version').read_text().strip()
         def run(*args):
             return subprocess.run([binary, '--no-telemetry', 'plugin', *args], env=env,
                                   capture_output=True, text=True, timeout=60)
@@ -63,7 +63,7 @@ def main():
             assert run('list').returncode == 0 and not mirror.requests
             refused = browse()
             assert refused.returncode and 'pinned SHA-256' in refused.stderr, refused.stderr
-            target = home / 'dsh/runtime/0.3.0-rc.2' / pin
+            target = home / 'dsh/runtime' / upstream / pin
             assert not target.exists()
             mirror.asset = payload
             with ThreadPoolExecutor(max_workers=2) as executor:
@@ -73,7 +73,7 @@ def main():
                 assert result.returncode == 0, result.stderr
                 assert json.loads(result.stdout)['title']['en'] == 'First use'
             assert len(mirror.requests) == 2 and len(set(mirror.requests)) == 1, mirror.requests
-            assert mirror.requests[0] == f'/v{version}/dsh-runtime.tar.gz'
+            assert mirror.requests[0] == f'/{upstream}-{pin[:12]}/dsh-runtime.tar.gz'
             assert (target / 'lib/main.mjs').is_file() and (target / 'browser/tool-card.js').is_file()
             mirror.asset = b''
             assert browse().returncode == 0 and len(mirror.requests) == 2
@@ -116,7 +116,7 @@ exports.apply = ctx => {ctx.tools.register({
             # trusted, but only a previous runtime is present in the cache.
             fixture = 'dsh:dsh-first-use-fixture'
             assert run('trust',fixture).returncode == 0
-            current = root/'install-home'/'dsh/runtime/0.3.0-rc.2'/pin
+            current = root/'install-home'/'dsh/runtime'/upstream/pin
             previous = current.with_name('previous-pin')
             current.rename(previous)
             inventory = run('list')

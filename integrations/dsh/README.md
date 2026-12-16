@@ -46,18 +46,27 @@ For the internal release, put Git 2.26 or newer, Node 24.22.3 and the upstream-p
 
 To reproduce the packaging step after building the pinned checkout, run
 `python3 integrations/dsh/package-runtime.py "$DSH_SRC" 3c8592f5417a5cb74e52832ac656260f3a3b58ee "$output_dir"`.
-To include the certified artifact in a local release directory, run
-`DSH_RUNTIME_ARCHIVE=/absolute/path/to/dsh-runtime.tar.gz bash scripts/release.sh`.
-The macOS, Linux-native and macOS-to-Linux/Windows binary release scripts all verify the same archive and version before building. Each can reuse an archive already staged under `dist/v<version>/`.
 The archive must satisfy the CLI’s compressed and decoded size limits and its built-in digest.
-Release assembly must publish `dsh-runtime.tar.gz` alongside the AtomCode binaries in the
-matching AtomCode version tag. The first explicit DSH install or marketplace lookup downloads
-that asset from the product release mirror and verifies the compiled-in tar digest before
-extracting. The per-digest directory is published by rename under a cross-process lock. Existing
-profiles and approvals stay in the product home across payload changes. Plain plugin inventory
-and native-only startup do not download the asset. To run the release mirror acceptance test,
-set `DSH_RUNTIME_ARCHIVE` to the built archive and run `python3 integrations/dsh/verify-first-use.py`.
-For each official version, upload `dsh-runtime.tar.gz` alongside the binaries. After upload, run the official binary with Node 24 on PATH and a fresh product home: `ATOMCODE_HOME="$(mktemp -d)" "$ATOMCODE_BIN" --no-telemetry plugin install-dsh-runtime`. Use the actual update mirror for this check.
+
+The runtime is not uploaded with each AtomCode release. It is published once per pin to the
+`atomgit_atomcode/dsh-runtime` repository, as the `dsh-runtime.tar.gz` asset of the release tagged
+`<runtime-version>-<first 12 hex digits of runtime-tar.sha256>` (for example `0.3.0-rc.2-2c36a9ccd7e5`).
+Every build carrying that pin, development builds included, downloads the same asset; set
+`ATOMCODE_DSH_RUNTIME_BASE` to point the CLI at another mirror with the same `<tag>/dsh-runtime.tar.gz`
+layout. This variable is separate from `ATOMCODE_UPDATE_DOWNLOAD_BASE`, so self-update is unaffected.
+The first explicit DSH install or marketplace lookup downloads that asset and verifies the
+compiled-in tar digest before extracting. The per-digest directory is published by rename under a
+cross-process lock. Existing profiles and approvals stay in the product home across payload changes.
+Plain plugin inventory and native-only startup do not download the asset. To run the mirror
+acceptance test, set `DSH_RUNTIME_ARCHIVE` to the built archive and run
+`python3 integrations/dsh/verify-first-use.py`.
+
+When `runtime-tar.sha256` or `runtime-version` changes, publish the new archive before releasing a
+binary that carries it. `bash scripts/check-dsh-runtime-published.sh` downloads the asset exactly as
+the CLI does and checks it against the pin; it prints the tag to publish when the asset is missing.
+The macOS, Linux-native and macOS-to-Linux/Windows binary release scripts run this check before
+building and stop when it fails. Releases made before the runtime moved still download from
+`v<version>/dsh-runtime.tar.gz` under the AtomCode releases; keep those assets.
 
 A plugin can delete a regular file through `ctx.fs.deleteFile(target, expected, signal)`.
 The native approval names the target and the delete intent. Each deletion needs an explicit
@@ -726,7 +735,7 @@ split and displays the model’s reply.
 Run `DSH_TEST_PET_UI=1` with `verify-web-command.py` to install the published
 pet, allow model access, decode its video in the authenticated WebUI, send a
 chat request through the native provider, and check the session usage index.
-With `DSH_RUNTIME_ARCHIVE` pointing to the matching release archive, this test starts with a fresh product home. The first plugin installation downloads the archive from a temporary versioned release mirror. The test checks the requested path and download count. With only `DSH_P0_DIST`, it starts with the built runtime already installed.
+With `DSH_RUNTIME_ARCHIVE` pointing to the matching release archive, this test starts with a fresh product home. The first plugin installation downloads the archive from a temporary runtime mirror. The test checks the requested path and download count. With only `DSH_P0_DIST`, it starts with the built runtime already installed.
 The provider in this test is a local HTTP fixture. Add `DSH_TEST_PLAIN_HTTP=1`
 to exercise the published pet on a non-secure browser origin mapped to loopback.
 The test starts with an empty pet home, installs and trusts the package from
@@ -738,14 +747,14 @@ For an isolated sidecar protocol check, set `DSH_PET_PROFILE` and run
 
 ## Internal Windows acceptance
 
-To prepare the x64 candidate on macOS, put MinGW-w64 or the standalone LLVM-MinGW toolchain on PATH and run `ATOMCODE_WINDOWS_TARGETS=x64 bash scripts/macos-release-windows.sh` after staging the runtime archive. Transfer the versioned Windows executable and `dsh-runtime.tar.gz` from the same `dist/v<version>/` directory to the Windows machine.
+To prepare the x64 candidate on macOS, put MinGW-w64 or the standalone LLVM-MinGW toolchain on PATH and run `ATOMCODE_WINDOWS_TARGETS=x64 bash scripts/macos-release-windows.sh`. Transfer the versioned Windows executable from `dist/v<version>/` and the pinned `dsh-runtime.tar.gz` to the Windows machine.
 
-For a Windows test machine without a Rust checkout, package the staged x64 release on the build host. With the standalone LLVM-MinGW toolchain on PATH, run `python3 integrations/dsh/package-windows-qa.py x86_64-pc-windows-gnullvm`. For GCC MinGW use `x86_64-pc-windows-gnu`. Transfer and extract the generated `dist/qa/atomcode-<version>-dsh-windows-x64.zip`. With Node 24.22.3, pnpm 11.28.5, Git Bash, Windows tar and npm registry access available, run `node run.mjs` in the extracted directory. It verifies the pinned archive, installs and trusts a real plugin, checks headless and ACP tool calls, then runs the bundled Windows cancellation and shell approval tests.
+For a Windows test machine without a Rust checkout, package the staged x64 release on the build host. Set `DSH_RUNTIME_ARCHIVE` to the pinned `dsh-runtime.tar.gz`. With the standalone LLVM-MinGW toolchain on PATH, run `python3 integrations/dsh/package-windows-qa.py x86_64-pc-windows-gnullvm`. For GCC MinGW use `x86_64-pc-windows-gnu`. Transfer and extract the generated `dist/qa/atomcode-<version>-dsh-windows-x64.zip`. With Node 24.22.3, pnpm 11.28.5, Git Bash, Windows tar and npm registry access available, run `node run.mjs` in the extracted directory. It verifies the pinned archive, installs and trusts a real plugin, checks headless and ACP tool calls, then runs the bundled Windows cancellation and shell approval tests.
 
 On a native Windows build machine, use the source revision that produced the
 candidate executable. Put Node 24.22.3, pnpm 11.28.5, Git Bash, Rust and cargo-nextest
 on PATH. From the checkout, set `ATOMCODE_BIN` to the candidate executable and
-`DSH_RUNTIME_ARCHIVE` to the matching release archive. From the matching checkout run:
+`DSH_RUNTIME_ARCHIVE` to the pinned runtime archive. From the matching checkout run:
 
 ```powershell
 node integrations/dsh/verify-release.mjs

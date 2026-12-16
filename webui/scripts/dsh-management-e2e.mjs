@@ -51,7 +51,7 @@ try {
   const token = randomUUID();
   const headers = { Authorization: 'Bearer ' + token };
   daemon = spawn(binary, ['--host', '127.0.0.1', '--port', String(port), '--no-telemetry'], {
-    cwd: dir, stdio: 'ignore', env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, ATOMCODE_HOME: home, ATOMCODE_DAEMON_TOKEN: token, ATOMCODE_UPDATE_DOWNLOAD_BASE: `https://127.0.0.1:${index.address().port}` },
+    cwd: dir, stdio: 'ignore', env: { ...process.env, NODE_EXTRA_CA_CERTS: cert, ATOMCODE_HOME: home, ATOMCODE_DAEMON_TOKEN: token, ATOMCODE_DSH_RUNTIME_BASE: `https://127.0.0.1:${index.address().port}` },
   });
   const base = 'http://127.0.0.1:' + port;
   for (let i = 0; i < 100; ++i) {
