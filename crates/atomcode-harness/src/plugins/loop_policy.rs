@@ -1247,8 +1247,7 @@ fn default_stop() -> u32 {
 /// that is not keyed by session lets one agent's calls stop another's turn.
 #[derive(Default)]
 struct LoopState {
-    /// Hash of the (call signature, result) repeated consecutively — a hash,
-    /// so a session that ends keeps a few bytes here rather than the output.
+    /// Hash of the (call signature, result) repeated consecutively this turn.
     last: u64,
     count: u32,
     tripped: bool,
@@ -1393,12 +1392,11 @@ impl Waterfall<ToolsExecute> for ToolLoopGuard {
 impl Listener<TurnStopping> for ToolLoopGuard {
     async fn call(&self, _progress: &TurnProgress) -> Option<StopReason> {
         let session = guarded_session(&self.ctx);
-        let mut states = self.state.lock().expect("loop guard poisoned");
-        if states.get(&session).is_some_and(|state| state.tripped) {
-            states.remove(&session);
-            return Some(StopReason::ToolLoopDetected);
-        }
-        None
+        let states = self.state.lock().expect("loop guard poisoned");
+        states
+            .get(&session)
+            .is_some_and(|state| state.tripped)
+            .then_some(StopReason::ToolLoopDetected)
     }
 }
 
@@ -1443,7 +1441,7 @@ struct MalformedRound {
 
 #[derive(Default)]
 struct RepeatState {
-    /// Hash of the round's signature: a session that ends keeps a few bytes.
+    /// Hash of the round's signature, retained only for this turn.
     signature: u64,
     rounds: u32,
     nudged: bool,
@@ -1559,17 +1557,20 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
 impl RepeatFuse {
     /// Say the owed nudge, once the round that earned it has logged its results.
     fn on_committed(&self, committed: &crate::session::Committed) {
-        // A backstop: the loop logs `StepEnd` after every batch, a cancelled one
-        // included, so the nudge is normally said by then. Should a turn end
-        // without it, the nudge goes with the turn rather than into the next.
-        let ends_turn = matches!(committed.event, SessionEvent::TurnEnd { .. });
-        if ends_turn {
+        // Another guard can end the turn before this one reaches its limit.
+        // Neither the count nor an outstanding nudge belongs to the next turn.
+        if matches!(committed.event, SessionEvent::TurnEnd { .. }) {
+            self.state
+                .lock()
+                .expect("repeat fuse poisoned")
+                .remove(&committed.session);
             self.malformed
                 .lock()
                 .expect("repeat fuse poisoned")
                 .remove(&committed.session);
+            return;
         }
-        if !ends_turn && !matches!(committed.event, SessionEvent::StepEnd { .. }) {
+        if !matches!(committed.event, SessionEvent::StepEnd { .. }) {
             return;
         }
         // Taken under the lock, said outside it: committing re-enters this
@@ -1580,7 +1581,6 @@ impl RepeatFuse {
                 .get_mut(&committed.session)
                 .and_then(|state| state.owed.take())
         };
-        let session = session.filter(|_| !ends_turn);
         let Some(session) = session else {
             return;
         };
@@ -1602,24 +1602,19 @@ impl RepeatFuse {
 impl Listener<TurnStopping> for RepeatFuse {
     async fn call(&self, progress: &TurnProgress) -> Option<StopReason> {
         if let Some(session) = crate::agent::scoped(&self.ctx).service::<SessionSvc>() {
-            let mut malformed = self.malformed.lock().expect("repeat fuse poisoned");
+            let malformed = self.malformed.lock().expect("repeat fuse poisoned");
             if malformed.get(session.id()).is_some_and(|round| {
                 round.turn == progress.turn && round.step == progress.rounds && round.repeated
             }) {
-                malformed.remove(session.id());
                 return Some(StopReason::ToolLoopDetected);
             }
         }
         let session = guarded_session(&self.ctx);
-        let mut states = self.state.lock().expect("repeat fuse poisoned");
-        if states
+        let states = self.state.lock().expect("repeat fuse poisoned");
+        states
             .get(&session)
             .is_some_and(|state| state.rounds >= self.stop_at)
-        {
-            states.remove(&session);
-            return Some(StopReason::ToolLoopDetected);
-        }
-        None
+            .then_some(StopReason::ToolLoopDetected)
     }
 }
 
@@ -1714,10 +1709,18 @@ impl Plugin for ToolLoopGuardPlugin {
             warn_after: row.warn_after,
             stop_after: row.stop_after,
         });
-        // The same object on two seams: it observes executions and it answers
-        // the stopping question. One owner, one piece of state.
         let _ = ctx.on_waterfall::<ToolsExecute>(guard.clone(), false);
-        let _ = ctx.on_serial::<TurnStopping>(guard);
+        let _ = ctx.on_serial::<TurnStopping>(guard.clone());
+        // TurnStopping short-circuits when another policy stops the turn.
+        let _ = ctx.on_emit::<crate::events::SessionEventCommitted>(move |committed| {
+            if matches!(committed.event, SessionEvent::TurnEnd { .. }) {
+                guard
+                    .state
+                    .lock()
+                    .expect("loop guard poisoned")
+                    .remove(&committed.session);
+            }
+        });
         Ok(())
     }
 }
