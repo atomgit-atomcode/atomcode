@@ -1,8 +1,16 @@
 import ShortcutsService from 'dsh-browser-shortcuts'
 
+// The pinned Host delivers this timing through a synced plugin Config field;
+// the isolated card document has no Host config channel, so it falls back to
+// the upstream default (`undefined` => 500 ms).
+const stopSequenceMs = {get: () => undefined, getSnapshot: () => undefined, subscribe: () => () => {}}
+
 // The upstream adapter handles events originating inside this document. Export
 // effective bindings for keyboard input owned by the surrounding conversation.
 export class BrowserShortcuts extends ShortcutsService {
+  constructor(ctx, config) {
+    super(ctx, config ?? {stopSequenceMs})
+  }
   commands = new Map()
   fixedObservers = new Set()
   observeFixedInput(listener) {
