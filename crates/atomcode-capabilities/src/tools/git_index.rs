@@ -6,7 +6,16 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
+/// The standalone-literal refusal's reason text. Exported because a downstream
+/// gate (coding's GitIndexGate) classifies refusals by this reason to pick the
+/// retry guidance: ONLY a refusal whose reason is THIS marker is a chain-shape
+/// verdict that may carry shape-dependent guidance (a chain to split, or a
+/// single-command hint); environment/approval/human-denial refusals carry OTHER
+/// reasons and are shape-independent, so they must not be pointed at a chain
+/// split. Note SPLIT is also returned for some NON-chain standalone-literal
+/// refusals (e.g. abbreviated options), so the downstream gate re-checks the
+/// command shape rather than trusting the reason alone.
+pub const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +58,180 @@ fn literal(word: &str) -> Option<String> {
         }
     }
     quote.is_none().then_some(out)
+}
+
+/// Whether a command carries a real chain (two invocations joined by `&&`,
+/// `||`, `;`, `|`, `&`, or a newline), or whether the shape is too unsafe to
+/// call either way. A separator sitting inside a quoted string is one argument,
+/// not a chain, so the scan tracks quote state on the RAW line — splitting into
+/// words first loses the quote pairing (`"a;b"` decodes as three words whose
+/// quotes never close, and the `;` looks like a chain). A `$` or backtick makes
+/// the form unsafe (dynamic expansion) rather than a plain chain: it stops the
+/// scan with an [`ChainShape::Unsafe`] verdict rather than a false "no chain",
+/// so the caller falls back to a neutral retry hint instead of telling the model
+/// to split a chain that is actually there.
+pub enum ChainShape {
+    /// Two invocations are joined by a chain separator.
+    Chain,
+    /// A single command with no chain separator between invocations.
+    Single,
+    /// The shape is unsafe (a `$`/backtick expansion, or a form the scan cannot
+    /// read); the caller must not claim "no chain" from it.
+    Unsafe,
+}
+
+impl ChainShape {
+    /// True only when the shape is a definite chain. `Unsafe` and `Single` are
+    /// both false, so a caller reading this as "chain vs not" never treats an
+    /// unsafe form as a plain single command.
+    pub fn is_chain(self) -> bool {
+        matches!(self, ChainShape::Chain)
+    }
+}
+
+pub fn is_chain_command(source: &str) -> ChainShape {
+    is_chain_command_in(source, ScanDialect::Posix)
+}
+
+/// The shape scan with an explicit dialect. A bare `&` is a POSIX chain
+/// separator (background work joins invocations), but PowerShell's leading `&`
+/// is the call operator — `& git commit` is one command, and reading it as a
+/// chain sends the model after "split it" for a command that has nothing to
+/// split. The guidance side declares the dialect because the refused command
+/// text alone does not carry it.
+pub fn is_chain_command_in(source: &str, dialect: ScanDialect) -> ChainShape {
+    // Quote state carries across the WHOLE source, not reset per line: a quoted
+    // string may span lines, and resetting would read a closing quote as an
+    // opening one and swallow a real `&&` that follows it.
+    //
+    // A newline separates invocations only when the NEXT non-blank, non-comment
+    // line carries real content. A trailing newline has no next line, so
+    // `git add a\n` stays Single; `git add a\ngit commit` and `# c\ngit add a`
+    // are read correctly (the comment line is not an invocation). A `;`/`|`/`&&`
+    // /bare `&` outside quotes is an immediate chain; a `&` before `>` or an fd
+    // number is redirection (`2>&1`), not a separator. A `$`/backtick is unsafe.
+    let mut quote: Option<char> = None;
+    let mut last_outside: Option<char> = None;
+    // Lines split on '\n'; `line_has_content` is whether the current line (so
+    // far) carries a real invocation. `pending_next` is whether a newline has
+    // been seen and we are waiting to see if the next line is a real invocation.
+    let mut line_has_content = false;
+    let mut pending_next = false;
+    let mut chars = source.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // Outside quotes, a `#` at the START OF A WORD starts a comment that runs
+        // to the newline. Mid-word (`a#b`) the `#` is a literal character, not a
+        // comment — treating it as one would skip the rest of the word and miss a
+        // real chain that follows it (`git add a#b && git commit`).
+        if quote.is_none()
+            && ch == '#'
+            && (last_outside.is_none() || last_outside.is_some_and(|c| c.is_whitespace()))
+        {
+            while let Some(&next) = chars.peek() {
+                if next == '\n' {
+                    break;
+                }
+                chars.next();
+            }
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            // A `$`/backtick inside a double quote is still a dynamic expansion
+            // the scan cannot read as a plain chain; `Unsafe` says so instead of
+            // a false "no chain".
+            Some('"') if matches!(ch, '$' | '`') => return ChainShape::Unsafe,
+            // Inside a double quote, `\` escapes the next character: `\"` is a
+            // literal quote, not a close. Without this an escaped quote closes the
+            // string early and the rest of the line is mis-scanned. (Single quotes
+            // are fully literal in shell — no escape — so only `"` is handled.)
+            Some('"') if ch == '\\' => {
+                chars.next();
+            }
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    line_has_content = true;
+                }
+                '$' | '`' => return ChainShape::Unsafe,
+                ';' | '|' => return ChainShape::Chain,
+                // `>` is a redirection, never a chain separator.
+                '>' => line_has_content = true,
+                // A newline ends the current line; whether it separates two
+                // invocations is decided when the next line's content is seen.
+                // `last_outside` is NOT reset here: the loop tail assigns it to
+                // this same `\n` unconditionally, so a reset inside the arm would
+                // be a dead assignment suggesting an invariant that does not hold
+                // (the next word-start `#` check sees the `\n` as whitespace and
+                // still opens a comment — the behaviour is identical either way).
+                '\n' => {
+                    if line_has_content {
+                        pending_next = true;
+                    }
+                    line_has_content = false;
+                }
+                // A lone `&` is a background job, not a chain — UNLESS it is
+                // `&&`. A `&` immediately followed by `>` or an fd number is
+                // redirection syntax (`2>&1`): a no-op, so neither the `&` nor
+                // the digit after it trips a chain verdict.
+                '&' => {
+                    if chars.peek() == Some(&'&') {
+                        return ChainShape::Chain;
+                    }
+                    if chars
+                        .peek()
+                        .is_some_and(|next| *next == '>' || next.is_ascii_digit())
+                    {
+                        // `&>` redirection or `&1`-style fd target: not a separator.
+                        continue;
+                    }
+                    // A PowerShell call operator (`& git commit`) is one command,
+                    // not a chain — reading it as a separator sends the model after
+                    // "split it" for a command that has nothing to split.
+                    if dialect == ScanDialect::PowerShell && !line_has_content {
+                        line_has_content = true;
+                        continue;
+                    }
+                    // A bare `&` (background) still joins work; treat it as
+                    // a chain separator like the reviewer's `git add x & git commit`.
+                    return ChainShape::Chain;
+                }
+                // The fd number of `2>&1`: redirection syntax, not content —
+                // only when it directly follows a `>`. The `&` arm above always
+                // consumes or short-circuits before `last_outside` is updated
+                // (a bare `&` returns Chain, a `&>`/`&digit` redirection
+                // `continue`s), so `last_outside` is never `'&'` — matching it
+                // here would be a dead branch that hides that invariant.
+                c if c.is_ascii_digit() && last_outside == Some('>') => {}
+                c if !c.is_whitespace() => {
+                    line_has_content = true;
+                    // A real invocation after a newline is a chain: two
+                    // invocations joined by the newline between them.
+                    //
+                    // Known heuristic limits (accepted, P3): a heredoc body or a
+                    // line-continuation (`\` at end of line) is not tracked, so
+                    // its lines read as separate invocations and a single command
+                    // can be judged Chain. Both are rare inside a git-index guard
+                    // (the SPLIT reason already steers heredocs to `-F <file>`),
+                    // and a wrong Chain verdict costs one extra round, not a
+                    // wrong execution.
+                    if pending_next {
+                        return ChainShape::Chain;
+                    }
+                }
+                _ => {}
+            },
+        }
+        if quote.is_none() {
+            last_outside = Some(ch);
+        }
+    }
+    // Unterminated quote at EOF: the shape is unreadable, not "no chain".
+    if quote.is_some() {
+        return ChainShape::Unsafe;
+    }
+    ChainShape::Single
 }
 fn base(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
@@ -283,6 +466,18 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
             operation: Operation::Commit,
         }))
     }
+}
+
+/// The shell dialect a guidance-side shape scan should apply. The refusal
+/// guidance runs where the classification does not know the dialect (it only
+/// sees the refused command text), so the caller states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanDialect {
+    /// POSIX shell: a bare `&` backgrounds work and joins invocations.
+    Posix,
+    /// PowerShell: a leading `&` is the call operator (`& git commit`), NOT a
+    /// separator — reading it as one sends a single command after "split it".
+    PowerShell,
 }
 
 /// Inspect literal native-shell invocations without applying Bash escaping to
