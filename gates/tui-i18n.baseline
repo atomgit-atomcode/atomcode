@@ -12,4 +12,4 @@
 #
 # 于是实测回到 87（比合并前的 89 还低，因为那两条夹具不再计入）。棘轮继续只允许往下。
 said_twice=0
-hardcoded_cjk=87
+hardcoded_cjk=86
