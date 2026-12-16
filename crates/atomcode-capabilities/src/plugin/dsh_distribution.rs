@@ -56,7 +56,11 @@ pub(super) fn ensure_installed(dirs: &ProductDirs) -> Result<PathBuf> {
 /// its address follows the pin, so every build carrying the same pin,
 /// development builds included, downloads the same asset.
 fn runtime_url(base: &str) -> String {
-    format!("{}/{}/dsh-runtime.tar.gz", base.trim_end_matches('/'), release_tag())
+    format!(
+        "{}/{}/dsh-runtime.tar.gz",
+        base.trim_end_matches('/'),
+        release_tag()
+    )
 }
 
 /// `<upstream version>-<first 12 hex digits of the pin>`; the full pin is
