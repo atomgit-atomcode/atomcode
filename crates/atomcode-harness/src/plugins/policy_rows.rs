@@ -645,12 +645,10 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // [`SessionEvent::Answered`].
         match crate::agent::ask_person_outcome(&self.ctx, question).await {
             crate::seams::AnswerOutcome::Answered(answer) => {
-                match consent(&answer, group.as_deref()) {
+                match consent(&answer, grantable, group.as_deref()) {
                     Consent::Once => Decision::Allow,
                     Consent::Always => {
-                        if grantable {
-                            self.granted.lock().expect("grants poisoned").insert(grant);
-                        }
+                        self.granted.lock().expect("grants poisoned").insert(grant);
                         Decision::Allow
                     }
                     // The session-wide blanket. Only reachable when the option was
@@ -715,13 +713,13 @@ enum Consent {
 
 /// Read one of a question's values as consent.
 ///
-/// A pure function of the answer and the group the question offered, so what a
+/// A pure function of the answer and the permissions the question offered, so what a
 /// word means can be read — and tested — without a tree to ask through.
-fn consent(answer: &str, group: Option<&str>) -> Consent {
+fn consent(answer: &str, grantable: bool, group: Option<&str>) -> Consent {
     use crate::seams::{ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY};
     if answer == ANSWER_ALLOW {
         Consent::Once
-    } else if answer == ANSWER_ALWAYS {
+    } else if answer == ANSWER_ALWAYS && grantable {
         Consent::Always
     } else if answer == ANSWER_ALWAYS_ALL {
         match group {
@@ -925,20 +923,24 @@ mod tests {
     #[test]
     fn only_the_values_a_question_offered_are_consent() {
         // The three approval words, and the blanket only where a group was offered.
-        assert_eq!(consent(ANSWER_ALLOW, None), Consent::Once);
-        assert_eq!(consent(ANSWER_ALLOW, Some("bash")), Consent::Once);
-        assert_eq!(consent(ANSWER_ALWAYS, None), Consent::Always);
+        assert_eq!(consent(ANSWER_ALLOW, true, None), Consent::Once);
+        assert_eq!(consent(ANSWER_ALLOW, true, Some("bash")), Consent::Once);
+        assert_eq!(consent(ANSWER_ALWAYS, true, None), Consent::Always);
         assert_eq!(
-            consent(ANSWER_ALWAYS_ALL, Some("bash")),
+            consent(ANSWER_ALWAYS_ALL, true, Some("bash")),
             Consent::AlwaysAll("bash".into())
         );
 
+        assert_eq!(consent(ANSWER_ALWAYS, false, None), Consent::Unoffered);
         // A refusal reads as the person's refusal, not as an unoffered word:
         // `deny` is one of the values the approval card offers.
-        assert_eq!(consent(ANSWER_DENY, Some("bash")), Consent::Declined);
-        assert_eq!(consent(ANSWER_DENY, None), Consent::Declined);
+        assert_eq!(consent(ANSWER_DENY, true, Some("bash")), Consent::Declined);
+        assert_eq!(consent(ANSWER_DENY, true, None), Consent::Declined);
         // A blanket nobody offered, and a label instead of a value.
-        assert_eq!(consent(ANSWER_ALWAYS_ALL, None), Consent::Unoffered);
-        assert_eq!(consent("allow once", Some("bash")), Consent::Unoffered);
+        assert_eq!(consent(ANSWER_ALWAYS_ALL, true, None), Consent::Unoffered);
+        assert_eq!(
+            consent("allow once", true, Some("bash")),
+            Consent::Unoffered
+        );
     }
 }

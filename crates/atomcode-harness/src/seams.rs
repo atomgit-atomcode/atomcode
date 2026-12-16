@@ -1323,9 +1323,11 @@ pub trait UserQuestions: Send + Sync {
     /// Ordinary questions may finish their foreground wait while remaining
     /// answerable. Approval callers continue to use their own decision path.
     async fn ask_reply(&self, question: &Question, _call_id: Option<&str>) -> QuestionReply {
-        match self.ask(question).await {
-            Some(answer) => QuestionReply::Answered(answer),
-            None => QuestionReply::Unanswered,
+        match self.ask_outcome(question).await {
+            AnswerOutcome::Answered(answer) => QuestionReply::Answered(answer),
+            AnswerOutcome::Declined => QuestionReply::Unanswered,
+            AnswerOutcome::Expired => QuestionReply::Expired,
+            AnswerOutcome::Undelivered(why) => QuestionReply::Undelivered(why),
         }
     }
 }
@@ -1333,6 +1335,8 @@ pub trait UserQuestions: Send + Sync {
 pub enum QuestionReply {
     Answered(String),
     Unanswered,
+    Expired,
+    Undelivered(String),
     Failed(String),
     Pending(atomcode_capabilities::tools::request_user_input::PendingUserQuestion),
 }

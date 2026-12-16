@@ -27,7 +27,7 @@
 //!   (`{ id, reason: "timeout", seconds }`), so a card that can no longer be
 //!   answered can be greyed out instead of staying clickable forever.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -44,6 +44,11 @@ use crate::seams::{
 };
 use crate::session::Committed;
 
+// Keep diagnostics and pipelined work bounded even if the client never
+// replies. Older expired IDs still report "closed".
+const MAX_EXPIRED: usize = 256;
+const MAX_QUEUED: usize = 128;
+
 /// Asking, over the same socket.
 ///
 /// A program driving an agent can approve things — it just needs to be asked in
@@ -56,7 +61,8 @@ struct RpcQuestions {
     /// Questions that ran out of time. Kept so a late answer can be told apart
     /// from an id that was never issued: one says "you were too slow", the
     /// other says "you are answering something that does not exist".
-    expired: Mutex<HashSet<u64>>,
+    expired: Mutex<VecDeque<u64>>,
+    disconnected: tokio_util::sync::CancellationToken,
     next_id: AtomicU64,
     timeout: std::time::Duration,
 }
@@ -70,6 +76,23 @@ struct Pending {
     options: Vec<String>,
 }
 
+// A tool future can be dropped directly by cancellation. Do not leave its
+// question in the map until a client happens to send a late answer.
+struct PendingGuard<'a> {
+    questions: &'a RpcQuestions,
+    id: u64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.questions
+            .pending
+            .lock()
+            .expect("questions poisoned")
+            .remove(&self.id);
+    }
+}
+
 impl RpcQuestions {
     fn new(outgoing: mpsc::UnboundedSender<Value>) -> Self {
         Self::with_timeout(outgoing, std::time::Duration::from_secs(300))
@@ -79,7 +102,8 @@ impl RpcQuestions {
         Self {
             outgoing,
             pending: Mutex::new(HashMap::new()),
-            expired: Mutex::new(HashSet::new()),
+            expired: Mutex::new(VecDeque::new()),
+            disconnected: Default::default(),
             next_id: AtomicU64::new(1),
             timeout,
         }
@@ -138,8 +162,16 @@ impl RpcQuestions {
 
     /// Forget a question and tell the client it can no longer be answered.
     fn expire(&self, id: u64) {
-        self.pending.lock().expect("questions poisoned").remove(&id);
-        self.expired.lock().expect("expired poisoned").insert(id);
+        // Use the same lock order as deliver so a late reply sees the reason.
+        {
+            let mut pending = self.pending.lock().expect("questions poisoned");
+            pending.remove(&id);
+            let mut expired = self.expired.lock().expect("expired poisoned");
+            if expired.len() == MAX_EXPIRED {
+                expired.pop_front();
+            }
+            expired.push_back(id);
+        }
         let seconds = self.timeout.as_secs();
         let _ = self.outgoing.send(json!({
             "jsonrpc": "2.0",
@@ -170,6 +202,10 @@ impl UserQuestions for RpcQuestions {
                 options: question.values(),
             },
         );
+        let _guard = PendingGuard {
+            questions: self,
+            id,
+        };
         let sent = self.outgoing.send(json!({
             "jsonrpc": "2.0",
             "method": "user/question",
@@ -187,21 +223,38 @@ impl UserQuestions for RpcQuestions {
                 })),
             },
         }));
-        // The socket is gone: nobody to ask, which is a refusal, not a wait.
         if sent.is_err() {
-            self.pending.lock().expect("questions poisoned").remove(&id);
             tracing::warn!(
                 id,
                 "user/question could not be sent: no client is connected"
             );
             return AnswerOutcome::Undelivered("no client is connected to answer".into());
         }
-        match tokio::time::timeout(self.timeout, rx).await {
+        let cancel = crate::agent::current()
+            .and_then(|ctx| {
+                let log = ctx.service::<crate::seams::SessionSvc>()?;
+                Some(
+                    ctx.service::<AgentsSvc>()?
+                        .by_session(log.id())?
+                        .cancel_token(),
+                )
+            })
+            .unwrap_or_default();
+        let result = tokio::select! {
+            biased;
+            result = tokio::time::timeout(self.timeout, rx) => result,
+            _ = self.disconnected.cancelled() => {
+                    return AnswerOutcome::Undelivered("client disconnected".into());
+            }
+            _ = cancel.cancelled() => {
+                    return AnswerOutcome::Undelivered("turn cancelled".into());
+            }
+        };
+        match result {
             Ok(Ok(outcome)) => outcome,
             // The sender was dropped without an answer — the tree went away
             // under the question rather than the person declining it.
             Ok(Err(_)) => {
-                self.pending.lock().expect("questions poisoned").remove(&id);
                 AnswerOutcome::Undelivered("the question was dropped before an answer came".into())
             }
             Err(_) => {
@@ -278,43 +331,122 @@ impl UserInterface for JsonRpc {
             }));
         });
 
+        let (stop, mut stopped) = oneshot::channel();
+        let disconnected = self.questions.disconnected.clone();
         let writer = tokio::spawn(async move {
             let mut stdout = tokio::io::stdout();
-            while let Some(message) = out_rx.recv().await {
+            let mut draining = false;
+            loop {
+                let message = tokio::select! {
+                    _ = &mut stopped, if !draining => {
+                        out_rx.close();
+                        draining = true;
+                        continue;
+                    }
+                    value = out_rx.recv() => match value {
+                        Some(value) => value,
+                        None => break,
+                    }
+                };
                 let mut line = message.to_string();
                 line.push('\n');
-                if stdout.write_all(line.as_bytes()).await.is_err() {
+                if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err()
+                {
+                    disconnected.cancel();
                     break;
                 }
-                let _ = stdout.flush().await;
             }
         });
 
+        // Keep exactly one drive future. Poll stdin alongside it, including
+        // during the initial prompt, so the same pipe can answer its questions.
+        let drive = |agent: Arc<crate::agent::Agent>, id: Option<Value>| {
+            let driver = driver.clone();
+            let out = out_tx.clone();
+            async move {
+                let result = outcome_json(&driver.drive(&agent).await, agent.id());
+                let message = match id {
+                    Some(id) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+                    None => json!({"jsonrpc":"2.0","method":"turn/complete","params":result}),
+                };
+                let _ = out.send(message);
+            }
+        };
+        let mut active = None;
         if let Some(text) = initial {
             let agent = agents
                 .create(ctx, crate::agent::CreateAgent::root(ctx))
                 .await?;
             agent.send(text);
-            let outcome = driver.drive(&agent).await;
-            let _ = out_tx.send(json!({
-                "jsonrpc": "2.0",
-                "method": "turn/complete",
-                "params": outcome_json(&outcome, agent.id()),
-            }));
+            active = Some(Box::pin(drive(agent, None)));
         }
 
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let call = match parse_call(&line) {
-                Ok(call) => call,
-                Err(message) => {
-                    let _ = out_tx.send(error_response(Value::Null, -32700, &message));
+        let mut queued = VecDeque::new();
+        let mut eof = false;
+        loop {
+            let call = if active.is_none() && !queued.is_empty() {
+                queued.pop_front().unwrap()
+            } else {
+                let line = tokio::select! {
+                    biased;
+                    _ = async { active.as_mut().unwrap().await }, if active.is_some() => {
+                        active = None;
+                        continue;
+                    }
+                    line = lines.next_line(), if !eof => match line {
+                        Ok(Some(line)) => line,
+                        _ => {
+                            eof = true;
+                            self.questions.disconnected.cancel();
+                            continue;
+                        }
+                    },
+                    else => break,
+                };
+                if line.trim().is_empty() {
                     continue;
                 }
+                match parse_call(&line) {
+                    Ok(call) => call,
+                    Err(message) => {
+                        let _ = out_tx.send(error_response(Value::Null, -32700, &message));
+                        continue;
+                    }
+                }
             };
+            // Preserve serial dispatch for pipelined work and configuration.
+            // Control messages must be able to bypass that queue.
+            if active.is_some() && !matches!(call.method.as_str(), "user/answer" | "agent/cancel") {
+                if call.method == "shutdown" {
+                    // End input now, but acknowledge shutdown only after work
+                    // already accepted on this connection has replied.
+                    eof = true;
+                    self.questions.disconnected.cancel();
+                    queued.push_back(call);
+                } else if queued.len() >= MAX_QUEUED {
+                    let _ = out_tx.send(error_response(call.id, -32000, "request queue full"));
+                } else {
+                    queued.push_back(call);
+                }
+                continue;
+            }
+            if call.method == "agent/send" {
+                match self.resolve(ctx, &call.params).await {
+                    Ok(agent) => {
+                        if let Some(text) = call.params.get("text").and_then(Value::as_str) {
+                            agent.send(text);
+                            active = Some(Box::pin(drive(agent, Some(call.id))));
+                        } else {
+                            let _ = out_tx.send(error_response(call.id, -32000, "missing `text`"));
+                        }
+                    }
+                    Err(message) => {
+                        let _ = out_tx.send(error_response(call.id, -32000, &message));
+                    }
+                }
+                continue;
+            }
             match self.dispatch(ctx, &call).await {
                 Ok(Some(result)) => {
                     let _ = out_tx.send(json!({
@@ -337,11 +469,11 @@ impl UserInterface for JsonRpc {
                 }
             }
         }
-        // Order matters on the way out: the listener holds a clone of the
-        // sender, so revoking it is what lets the channel close and the writer
-        // finish. Dropping only the local handle would hang forever.
+        // The UI and question service retain senders. Close the receiver
+        // explicitly and drain accepted responses before joining the writer.
+        self.questions.disconnected.cancel();
         stream.dispose();
-        drop(out_tx);
+        let _ = stop.send(());
         let _ = writer.await;
         Ok(())
     }
@@ -365,21 +497,6 @@ impl JsonRpc {
                     .map(|a| json!({ "id": a.id(), "status": format!("{:?}", a.status()) }))
                     .collect::<Vec<_>>(),
             }))),
-            // Queue work and drive it. Synchronous by design: a client that
-            // wants to interleave sends its next `agent/send` from another
-            // connection, and the inbox folds it into the running turn.
-            "agent/send" => {
-                let agent = self.resolve(ctx, &call.params).await?;
-                let text = call
-                    .params
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or("missing `text`")?;
-                agent.send(text);
-                let driver = ctx.require::<AgentLoopSvc>().map_err(|e| e.to_string())?;
-                let outcome = driver.drive(&agent).await;
-                Ok(Some(outcome_json(&outcome, agent.id())))
-            }
             "agent/inject" => {
                 let agent = self.resolve(ctx, &call.params).await?;
                 let text = call
@@ -762,5 +879,43 @@ mod tests {
             asker.await.expect("the asking task"),
             AnswerOutcome::Answered(ANSWER_DENY.into())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_questions_preserve_timeout_and_disconnect() {
+        use crate::seams::QuestionReply;
+        let (questions, out) = questions(Duration::from_secs(1));
+        let mut question = approval();
+        question.about = None;
+        assert!(matches!(
+            questions.ask_reply(&question, None).await,
+            QuestionReply::Expired
+        ));
+        drop(out);
+        assert!(matches!(
+            questions.ask_reply(&question, None).await,
+            QuestionReply::Undelivered(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropped_asker_closes_its_question() {
+        let (questions, mut out) = questions(Duration::from_secs(30));
+        let (id, asker) = asked(&questions, &mut out).await;
+        asker.abort();
+        assert!(asker.await.unwrap_err().is_cancelled());
+        assert!(!questions.pending.lock().unwrap().contains_key(&id));
+    }
+
+    #[test]
+    fn expired_history_evicts_oldest_ids() {
+        let (questions, _out) = questions(Duration::from_secs(1));
+        for id in 1..=MAX_EXPIRED as u64 + 1 {
+            questions.expire(id);
+        }
+        let expired = questions.expired.lock().unwrap();
+        assert_eq!(expired.len(), MAX_EXPIRED);
+        assert_eq!(expired.front(), Some(&2));
+        assert_eq!(expired.back(), Some(&(MAX_EXPIRED as u64 + 1)));
     }
 }

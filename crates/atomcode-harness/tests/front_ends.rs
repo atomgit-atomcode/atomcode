@@ -242,3 +242,150 @@ async fn the_offline_overlay_composes_with_every_front_end() {
         assert!(app.context().service::<UiSvc>().is_some());
     }
 }
+
+// Exercise the actual stdin loop: calling RpcQuestions directly would bypass
+// the very reader that has to keep running during a tool approval.
+#[tokio::test]
+async fn sdk_approval_over_stdio() {
+    use serde_json::{json, Value};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{timeout, Duration};
+
+    const ROOT: &str = "ATOMCODE_TEST_RPC_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = PathBuf::from(root);
+        let script = format!(
+            r#"
+[[patch]]
+id = "approval"
+disabled = true
+[[patch]]
+id = "approval-interactive"
+disabled = false
+[[patch]]
+id = "llm"
+config = {{ script = [
+  {{ calls = [ {{ name = "write_file", args = {{ file_path = {:?}, content = "written" }} }} ] }},
+  {{ text = "done" }}
+] }}
+"#,
+            root.join("out.txt").to_string_lossy()
+        );
+        let app = start(tree("sdk", &root, &[&script])).await;
+        let ui = app.context().require::<UiSvc>().unwrap();
+        let initial = std::env::var("ATOMCODE_TEST_INITIAL").ok();
+        ui.run(&app.context(), initial).await.unwrap();
+        return;
+    }
+
+    for action in ["allow", "deny", "cancel"] {
+        let root = scratch(action);
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "sdk_approval_over_stdio", "--nocapture"])
+            .env(ROOT, &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        if action == "deny" {
+            cmd.env("ATOMCODE_TEST_INITIAL", "write");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        async fn send(
+            input: &mut tokio::process::ChildStdin,
+            id: u64,
+            method: &str,
+            params: Value,
+        ) {
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            input
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        if action != "deny" {
+            send(&mut input, 1, "agent/send", json!({"text":"write"})).await;
+        }
+        let mut asked = false;
+        let mut replied = false;
+        let mut done = false;
+        let mut listed = false;
+        let mut shutdown = false;
+        let mut invalid = false;
+        timeout(Duration::from_secs(10), async {
+            while !shutdown {
+                let line = output.next_line().await.unwrap().expect("SDK exited");
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if msg["method"] == "user/question" {
+                    asked = true;
+                    send(&mut input, 5, "agent/list", json!({})).await;
+                    let id = &msg["params"]["id"];
+                    if action == "cancel" {
+                        send(&mut input, 3, "agent/cancel", json!({})).await;
+                    } else {
+                        send(
+                            &mut input,
+                            2,
+                            "user/answer",
+                            json!({"id":id,"answer":"invalid"}),
+                        )
+                        .await;
+                        send(
+                            &mut input,
+                            3,
+                            "user/answer",
+                            json!({"id":id,"answer":action}),
+                        )
+                        .await;
+                    }
+                    if action != "cancel" {
+                        send(&mut input, 4, "shutdown", json!({})).await;
+                    }
+                } else if msg["id"] == 5 {
+                    assert!(done && msg["result"].is_object(), "{msg}");
+                    listed = true;
+                    // Cancellation must release the waiter without shutdown
+                    // or EOF doing it on the client's behalf.
+                    if action == "cancel" {
+                        send(&mut input, 4, "shutdown", json!({})).await;
+                    }
+                } else if msg["id"] == 4 {
+                    assert!(listed && replied && msg["result"]["ok"] == true, "{msg}");
+                    shutdown = true;
+                } else if msg["id"] == 2 {
+                    invalid = msg["error"].is_object();
+                } else if msg["id"] == 3 {
+                    assert_eq!(
+                        msg["result"][if action == "cancel" {
+                            "cancelled"
+                        } else {
+                            "delivered"
+                        }],
+                        true,
+                        "{msg}"
+                    );
+                    replied = true;
+                } else if msg["id"] == 1 || msg["method"] == "turn/complete" {
+                    assert!(asked, "turn ended without approval: {msg}");
+                    done = true;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{action} stalled: asked={asked}, replied={replied}, done={done}")
+        });
+        assert!(invalid || action == "cancel");
+        assert_eq!(root.join("out.txt").exists(), action == "allow");
+        drop(input);
+        assert!(timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
+    }
+}

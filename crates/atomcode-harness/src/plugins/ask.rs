@@ -145,6 +145,12 @@ impl Tool for AskTool {
                 ok(format!("The person answered: {answer}"))
             }
             crate::seams::QuestionReply::Unanswered => ok(NOBODY),
+            crate::seams::QuestionReply::Expired => {
+                ok("The question timed out without an answer. This is not consent.")
+            }
+            crate::seams::QuestionReply::Undelivered(why) => ok(format!(
+                "The question could not be delivered ({why}). This is not consent."
+            )),
             crate::seams::QuestionReply::Failed(error) => fail(error),
             crate::seams::QuestionReply::Pending(pending) => pending.result(),
         }

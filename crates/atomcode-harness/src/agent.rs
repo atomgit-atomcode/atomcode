@@ -263,6 +263,12 @@ pub async fn ask_person_reply(
     match &reply {
         QuestionReply::Answered(answer) => record_answered(ctx, Some(answer.clone())),
         QuestionReply::Unanswered | QuestionReply::Failed(_) => record_answered(ctx, None),
+        QuestionReply::Expired => {
+            record_answered_outcome(ctx, &crate::seams::AnswerOutcome::Expired)
+        }
+        QuestionReply::Undelivered(why) => {
+            record_answered_outcome(ctx, &crate::seams::AnswerOutcome::Undelivered(why.clone()))
+        }
         QuestionReply::Pending(_) => {
             if let Some(log) = person_session(ctx) {
                 crate::session::commit(
