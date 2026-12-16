@@ -104,7 +104,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           dispatch({ type: 'ADD_USER_MESSAGE', text: msg.text, images: msg.images });
           break;
         case 'queuedMessageSent':
-          dispatch({ type: 'SEND_QUEUED_MESSAGE', id: msg.id });
+        case 'queuedMessageEdited':
+        case 'queuedMessageRemoved':
+          dispatch(msg);
           break;
         case 'clearQueuedMessages':
           dispatch({ type: 'CLEAR_QUEUED_MESSAGES' });
@@ -451,12 +453,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const editQueuedMessage = useCallback((id: string, text: string) => {
-    dispatch({ type: 'UPDATE_QUEUED_MESSAGE', id, text });
     postMessage({ type: 'editQueuedMessage', id, text, sessionId: stateRef.current.activeSessionId });
   }, []);
 
   const removeQueuedMessage = useCallback((id: string) => {
-    dispatch({ type: 'REMOVE_QUEUED_MESSAGE', id });
     postMessage({ type: 'removeQueuedMessage', id, sessionId: stateRef.current.activeSessionId });
   }, []);
 

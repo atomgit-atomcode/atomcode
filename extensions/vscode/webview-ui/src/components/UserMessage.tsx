@@ -18,6 +18,12 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
   const [draft, setDraft] = useState(message.text);
   const t = useT();
   const { dispatch, editQueuedMessage, removeQueuedMessage } = useChatContext();
+  const saveDraft = () => {
+    const next = draft.trim();
+    if (!next) return;
+    if (next !== message.text) editQueuedMessage(message.id, next);
+    setEditing(false);
+  };
   const textRef = useRef<HTMLDivElement>(null);
   const shouldCollapse = useMemo(() => {
     const lineCount = message.text.split('\n').length;
@@ -99,11 +105,10 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
-                  const next = draft.trim();
-                  if (next && next !== message.text) editQueuedMessage(message.id, next);
-                  setEditing(false);
+                  saveDraft();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
                   setEditing(false);
@@ -115,11 +120,8 @@ export function UserMessage({ message, className = '', searchQuery, isCurrentMat
               <button
                 type="button"
                 className="user-message-queued-editor-btn"
-                onClick={() => {
-                  const next = draft.trim();
-                  if (next && next !== message.text) editQueuedMessage(message.id, next);
-                  setEditing(false);
-                }}
+                disabled={!draft.trim()}
+                onClick={saveDraft}
               >
                 {t('user.queuedSave')}
               </button>

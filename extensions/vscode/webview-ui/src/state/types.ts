@@ -247,9 +247,7 @@ export type SessionTerminalState =
 export type ChatAction =
   | { type: 'ADD_USER_MESSAGE'; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
   | { type: 'ADD_QUEUED_MESSAGE'; id: string; text: string; contextFiles?: ContextFile[]; images?: ImageData[] }
-  | { type: 'SEND_QUEUED_MESSAGE'; id: string }
-  | { type: 'UPDATE_QUEUED_MESSAGE'; id: string; text: string }
-  | { type: 'REMOVE_QUEUED_MESSAGE'; id: string }
+  | Extract<ExtensionMessage, { type: 'queuedMessageSent' | 'queuedMessageEdited' | 'queuedMessageRemoved' }>
   | { type: 'CLEAR_QUEUED_MESSAGES' }
   | { type: 'ADD_ASSISTANT_MESSAGE'; text: string }
   | { type: 'START_GENERATION' }
@@ -312,7 +310,9 @@ export type ChatAction =
 export type ExtensionMessage =
   | { type: 'init'; generating: boolean; recoveryLocked?: boolean; currentModel?: string; viewMode?: 'sidebar' | 'tab'; activeSessionId?: string; projectHash?: string; isSessionList?: boolean; locale?: string; approvalMode?: ApprovalMode; approvalModePending?: boolean }
   | { type: 'userMessage'; text: string; images?: ImageData[] }
-  | { type: 'queuedMessageSent'; id: string }
+  | { type: 'queuedMessageSent'; id: string; text: string }
+  | { type: 'queuedMessageEdited'; id: string; text: string }
+  | { type: 'queuedMessageRemoved'; id: string }
   | { type: 'clearQueuedMessages' }
   | { type: 'assistantMessage'; text: string }
   | { type: 'generationStarted' }

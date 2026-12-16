@@ -638,17 +638,17 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       return { ...state, queuedMessages: [...state.queuedMessages, msg] };
     }
 
-    case 'SEND_QUEUED_MESSAGE': {
+    case 'queuedMessageSent': {
       const queued = state.queuedMessages.find((msg) => msg.id === action.id);
       if (!queued) return state;
       return {
         ...state,
-        messages: [...state.messages, { ...queued, queued: false }],
+        messages: [...state.messages, { ...queued, text: action.text, queued: false }],
         queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
       };
     }
 
-    case 'UPDATE_QUEUED_MESSAGE': {
+    case 'queuedMessageEdited': {
       return {
         ...state,
         queuedMessages: state.queuedMessages.map((msg) =>
@@ -657,7 +657,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       };
     }
 
-    case 'REMOVE_QUEUED_MESSAGE':
+    case 'queuedMessageRemoved':
       return {
         ...state,
         queuedMessages: state.queuedMessages.filter((msg) => msg.id !== action.id),
