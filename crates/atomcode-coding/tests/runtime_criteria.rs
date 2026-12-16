@@ -2833,6 +2833,54 @@ async fn a_model_switch_is_told_to_the_model_where_it_happened() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A model switch can take the same conversation from below the trigger to
+/// over the window. Fold it before sending the next turn to the smaller model.
+async fn a_smaller_model_gets_a_compacted_first_request() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.agent.context_window = 1_000_000;
+    recorder
+        .window
+        .store(config.agent.context_window, Ordering::SeqCst);
+    let mut smaller = config.agent.clone();
+    smaller.model = "recorder-small".into();
+    smaller.context_window = 512_000;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+
+    turn(&mut runtime, "search needle").await;
+    recorder.prompt_tokens.store(634_853, Ordering::SeqCst);
+    turn(&mut runtime, "noted").await;
+    assert!(recorder
+        .last_turn_request()
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("needle number 1")));
+    recorder
+        .window
+        .store(smaller.context_window, Ordering::SeqCst);
+    recorder.prompt_tokens.store(0, Ordering::SeqCst);
+    runtime.handle.reassemble_provider(smaller).await.unwrap();
+    let before = recorder.requests.lock().unwrap().len();
+    let outcomes = turn_reporting_compactions(&mut runtime, "carry on").await;
+    assert!(outcomes.iter().any(|outcome| outcome.committed));
+    let seen = recorder.requests.lock().unwrap()[before..]
+        .iter()
+        .find(|request| !is_summary_request(request))
+        .expect("first conversation request after the switch")
+        .clone();
+    assert!(seen
+        .iter()
+        .any(|m| m.role == Role::User && m.text == "carry on"));
+    assert!(!seen
+        .iter()
+        .any(|m| m.role == Role::Tool && m.text.contains("needle number 1")));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// The notes the model was given about what the person did, containing `needle`.
 fn told<'a>(seen: &'a [Message], needle: &str) -> Vec<&'a Message> {
     seen.iter()
@@ -7498,6 +7546,12 @@ macro_rules! criteria {
 }
 
 mod criteria {
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(engine)]
+    async fn a_smaller_model_gets_a_compacted_first_request() {
+        super::a_smaller_model_gets_a_compacted_first_request().await;
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     #[serial_test::serial(engine)]
     async fn the_retry_budget_follows_a_model_switch() {
