@@ -10,6 +10,7 @@ async function main() {
   const tests = [
     'chat-font-size.test.ts',
     'chat-font-host.test.ts',
+    'chat-input-focus.test.ts',
     'language-bridge.test.ts',
     'language-bridge-lifecycle.test.ts',
     'rendering-regression.test.ts',

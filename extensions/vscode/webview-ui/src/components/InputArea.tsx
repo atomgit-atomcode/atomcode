@@ -6,6 +6,7 @@ import { SlashPicker } from './SlashPicker';
 import { ModelSelector } from './ModelSelector';
 import { ModeSelector } from './ModeSelector';
 import { TodoPanel } from './TodoPanel';
+import { mountChatInputFocus, restoreChatInput } from '../utils/chatInputFocus';
 import { postMessage } from '../vscode';
 import { ImageData, SkillInfo } from '../state/types';
 import { useT } from '../i18n';
@@ -97,10 +98,7 @@ export function InputArea() {
   useEffect(() => {
     function handleMessage(e: MessageEvent) {
       if (e.data?.type === 'focusInput') textareaRef.current?.focus();
-      if (e.data?.type === 'restoreChatInput'
-          && (document.activeElement === document.body || document.activeElement === textareaRef.current)) {
-        textareaRef.current?.focus();
-      }
+      if (e.data?.type === 'restoreChatInput') restoreChatInput(document, textareaRef.current);
       if (e.data?.type === 'workspaceFiles') {
         setWorkspaceFiles(e.data.files || []);
       }
@@ -157,65 +155,7 @@ export function InputArea() {
     };
   }, []);
 
-  // A Windows webview can lose focus before the workbench reports its window
-  // blur. Remember a bare Alt held by the textarea to correlate that ordering.
-  useEffect(() => {
-    const windowsClient = /Windows/i.test(navigator.userAgent);
-    if (!windowsClient) return;
-    let altHeld = false;
-    let inputHeldFocusAtBlur = false;
-    const isInputAlt = (event: KeyboardEvent) =>
-      event.target === textareaRef.current
-      && !event.ctrlKey && !event.shiftKey && !event.metaKey
-      && !event.getModifierState('AltGraph');
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Alt') {
-        altHeld = isInputAlt(event);
-        if (altHeld) event.preventDefault();
-      } else if (event.key !== 'Tab') {
-        altHeld = false;
-      }
-    };
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.key === 'Alt') {
-        if (isInputAlt(event)) event.preventDefault();
-        altHeld = false;
-      }
-    };
-    const reportBlur = () => {
-      const focused = document.activeElement === textareaRef.current;
-      inputHeldFocusAtBlur = focused;
-      postMessage({
-        type: 'chatInputFocusState',
-        focused,
-        windowsClient,
-        altHeld,
-      });
-      // altHeld survives the blur: the matching keyup is usually delivered
-      // after the window refocuses, and onWindowFocus still needs it.
-    };
-    // Alt+Tab back into VS Code delivers the pending Alt keyup to the
-    // workbench, which opens the menu bar and steals focus — the host's
-    // round-trip restore (window state → postMessage) loses that race. Take
-    // the focus back locally the moment this page refocuses, so the keyup
-    // lands here and is swallowed instead of reaching the menu bar. Require a
-    // held Alt to keep in-app focus moves from being converted into recovery.
-    const onWindowFocus = () => {
-      if (!inputHeldFocusAtBlur || !altHeld) return;
-      inputHeldFocusAtBlur = false;
-      textareaRef.current?.focus();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', reportBlur);
-    window.addEventListener('focus', onWindowFocus);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', reportBlur);
-      window.removeEventListener('focus', onWindowFocus);
-    };
-  }, []);
+  useEffect(() => mountChatInputFocus(window, textareaRef, postMessage), []);
 
   // Close pickers when clicking outside their relevant areas
   // Capture phase so no child handler can stop this from firing
