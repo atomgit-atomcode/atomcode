@@ -544,6 +544,32 @@ impl LiveViewHub {
             state.mode = mode;
             state.model = view.model;
         }
+        // A person can open WebUI while a turn is already running. The committed
+        // snapshot stops at the previous turn and `view.events` only carries what
+        // the runtime emitted since it — so without the input that opened the
+        // running turn, a fresh browser would see the work but not the prompt,
+        // and every event would render under the previous assistant message.
+        // Seed it first: replay starts with the turn's own input.
+        if let Some(input) = view.pending_input.clone() {
+            if matches!(
+                status.phase,
+                RuntimePhase::InTurn | RuntimePhase::WaitingApproval
+            ) {
+                let mut state = staged
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                staged.publish_view_locked(
+                    &mut state,
+                    LiveViewEvent::InputAccepted {
+                        input,
+                        client_input_id: None,
+                        turn_id: None,
+                    },
+                    true,
+                );
+            }
+        }
         for event in view.events {
             staged.publish(&binding, event)?;
         }
@@ -5049,5 +5075,70 @@ mod tests {
             &event.event,
             LiveViewEvent::Runtime(CodingRuntimeEvent::LoopChanged(_))
         )));
+    }
+
+    /// A person opens WebUI while a turn is already running. The committed
+    /// snapshot ends at the previous turn, so the prompt that started this one
+    /// only lives in the live view — and it must replay *before* the work it
+    /// caused. Without it the browser shows no prompt and files every later
+    /// event under the previous assistant message.
+    #[test]
+    fn attaching_mid_turn_replays_the_input_that_opened_it() {
+        let hub = LiveViewHub::new();
+        let (control, _commands) = control();
+        *control.status.lock().unwrap() = RuntimeStatus {
+            generation: 1,
+            phase: RuntimePhase::InTurn,
+        };
+        let mut view = atomcode_coding::runtime::RuntimeLiveView::from_snapshot(
+            1,
+            "session-1".into(),
+            PathBuf::from("/one"),
+            snapshot("previous turn"),
+        );
+        view.pending_input = Some(UserInput::from("/skills atomcode-smoke-test"));
+
+        let binding = hub
+            .bind_live_view(view, "provider-a".into(), "fingerprint".into(), control)
+            .unwrap();
+
+        let join = hub.join().unwrap();
+        assert_eq!(
+            join.replay.len(),
+            1,
+            "only the running turn's input is seeded into replay"
+        );
+        match &join.replay[0].event {
+            LiveViewEvent::InputAccepted { input, .. } => {
+                assert_eq!(input.text, "/skills atomcode-smoke-test");
+            }
+            other => panic!("replay starts with the input that opened the turn, got {other:?}"),
+        }
+        hub.detach(&binding).unwrap();
+    }
+
+    /// The other side of the same rule: an idle runtime keeps a finished turn's
+    /// input in its live view, and attaching then must not replay it as a prompt.
+    #[test]
+    fn an_idle_attach_does_not_replay_a_finished_prompt() {
+        let hub = LiveViewHub::new();
+        let (control, _commands) = control();
+        let mut view = atomcode_coding::runtime::RuntimeLiveView::from_snapshot(
+            1,
+            "session-1".into(),
+            PathBuf::from("/one"),
+            snapshot("done"),
+        );
+        view.pending_input = Some(UserInput::from("an older prompt"));
+
+        let binding = hub
+            .bind_live_view(view, "provider-a".into(), "fingerprint".into(), control)
+            .unwrap();
+
+        assert!(
+            hub.join().unwrap().replay.is_empty(),
+            "an idle turn has nothing to replay"
+        );
+        hub.detach(&binding).unwrap();
     }
 }

@@ -2672,6 +2672,9 @@ impl CodingRuntimeHandle {
         extra_context: Option<String>,
     ) -> Result<SubmitReceipt, RuntimeError> {
         let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("runtime_deliver");
+        // Kept for the live view: whoever attaches mid-turn must be told which
+        // prompt started the work, and the command below consumes the original.
+        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
@@ -2688,6 +2691,12 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
         timing.returned();
+        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
+            let mut view = self.live_view.lock().expect("live view poisoned");
+            if let Some(view) = view.as_mut() {
+                view.record_turn_input(echo);
+            }
+        }
         result
     }
 

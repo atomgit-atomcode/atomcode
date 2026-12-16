@@ -22,6 +22,14 @@ pub struct RuntimeLiveView {
     policy: Option<SequencedRuntimeEvent>,
     turn: Option<SequencedRuntimeEvent>,
     provider_pending: Option<SequencedRuntimeEvent>,
+    /// The input that opened the turn currently running, if any.
+    ///
+    /// A browser can attach while a turn is already in flight — the person opens
+    /// WebUI mid-task. The committed snapshot stops at the previous turn and
+    /// [`Self::events`] only carries what the runtime emitted since, so without
+    /// this the prompt that caused the work would be missing from the view and
+    /// every later event would render under the previous assistant message.
+    pub pending_input: Option<UserInput>,
 }
 
 fn sample_controller(
@@ -79,7 +87,17 @@ impl RuntimeLiveView {
             policy: None,
             turn: None,
             provider_pending: None,
+            pending_input: None,
         }
+    }
+
+    /// Remember the input that opened a turn.
+    ///
+    /// Called from the submit path the moment a receipt says the send opened a
+    /// turn. A steer keeps the turn's original input: the prompt the person is
+    /// waiting on is the one that started the work, not the aside they added.
+    pub(super) fn record_turn_input(&mut self, input: UserInput) {
+        self.pending_input = Some(input);
     }
 
     /// A presentation read ages controller countdowns without changing the
@@ -142,6 +160,7 @@ impl RuntimeLiveView {
             self.policy = None;
             self.turn = None;
             self.provider_pending = None;
+            self.pending_input = None;
             self.valid = seed.is_some();
             if let Some((snapshot, mode, model)) = seed {
                 self.model = model;
