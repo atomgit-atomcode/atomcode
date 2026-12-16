@@ -108,7 +108,6 @@ Connect to any LLM that supports OpenAI's function-calling API:
 ### Sessions & Login
 
 - **Persistent sessions** — every conversation is saved; continue the last session with `atomcode --continue` / `-c`, or resume/switch inside the TUI with `/resume`
-- **Session storage cleanup** — sessions live under `~/.atomcode/sessions/<project>/`. A hidden `task` child log is reclaimed when its one turn ends (a team member's log is kept so a resumed lead can bring it back), deleting a session removes its lock files too, and `/gc` previews idle sessions — including hidden delegated children — older than 30 days, with `/gc --apply` to delete them.
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied
@@ -510,7 +509,6 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 | `/resume`            | Resume or switch session                                                                   |
 | `/session`           | Start a new session                                                                        |
 | `/rename <name>`     | Rename the current session                                                                 |
-| `/gc`                | Preview cleanup of idle sessions older than 30 days; `/gc --apply` deletes them             |
 | `/clear`             | Start a new conversation (clears context + screen)                                         |
 | `/bg`                | Background current session; subcommands: `/bg list`, `/bg <N>`, `/bg drop <N>`, `/bg help` |
 | `/background <task>` | Compatibility alias: start a one-shot task in a `/bg` slot                                 |

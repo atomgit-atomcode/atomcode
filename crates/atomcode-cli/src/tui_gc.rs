@@ -1,6 +1,6 @@
 //! TUI entry point for previewing and explicitly cleaning up old sessions.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -147,9 +147,7 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
     });
     let mut per_project = HashMap::new();
     let mut eligible = std::collections::BTreeMap::<_, Vec<_>>::new();
-    let mut buckets = BTreeSet::new();
     for (index, entry) in entries.into_iter().enumerate() {
-        buckets.insert(entry.project_bucket.clone());
         let kept = per_project.entry(entry.project_bucket.clone()).or_insert(0);
         *kept += 1;
         if index < KEEP_GLOBAL
@@ -177,26 +175,6 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
                 Ok(None) => report.skipped += 1,
                 Err(error) => {
                     tracing::warn!(%error, "could not inspect session for gc");
-                    report.skipped += 1;
-                }
-            }
-        }
-    }
-    // Delegated sessions (a `task` child or a team member) are kept under their
-    // parent and never appear in the catalog, so the loop above cannot see
-    // them. They are reclaimed on their own age: a long-lived, heavily used
-    // session would otherwise accumulate every child it ever delegated.
-    for bucket in buckets {
-        let bucket = root.join(bucket);
-        for candidate in SessionManager::with_root(&bucket).preview_delegated_gc(cutoff) {
-            match candidate {
-                Ok(Some(candidate)) => {
-                    report.estimated = report.estimated.saturating_add(candidate.bytes);
-                    report.candidates.push((bucket.clone(), candidate));
-                }
-                Ok(None) => report.skipped += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "could not inspect delegated session for gc");
                     report.skipped += 1;
                 }
             }

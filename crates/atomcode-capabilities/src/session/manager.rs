@@ -4180,10 +4180,8 @@ impl SessionManager {
     }
 
     /// Remove native data plus the corresponding historical core JSON. The caller
-    /// must already hold this exact bucket's active-session lease. The lease and
-    /// meta-lock files go too: the session is gone, so there is no longer state
-    /// for them to protect, and keeping them would leak two inodes per deleted
-    /// session.
+    /// must already hold this exact bucket's active-session lease. Lock files remain
+    /// persistent so no second inode can be locked while an old descriptor exists.
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
@@ -4207,7 +4205,7 @@ impl SessionManager {
         Ok(())
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 18]> {
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 16]> {
         Ok([
             self.path_for(id, "snapshot")?,
             self.inflight_path(id)?,
@@ -4228,11 +4226,6 @@ impl SessionManager {
             self.path_for(id, "replay")?,
             self.path_for(id, "controller")?,
             self.path_for(id, "index")?,
-            // The locks are not session content, but a session that is gone
-            // has nothing left to protect: leaving them behind costs two inodes
-            // for every session ever deleted.
-            self.meta_lock_path(id)?,
-            self.lease_path(id)?,
         ])
     }
 
@@ -4247,12 +4240,6 @@ impl SessionManager {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                // A lock still held open cannot be unlinked on every platform
-                // (Windows). Its session is gone either way; losing the inode is
-                // worse than leaving one lock behind, so this is not fatal.
-                Err(e) if is_session_lock_path(&p) => {
-                    tracing::debug!(path = %p.display(), error = %e, "could not remove a session lock file")
-                }
                 Err(e) => return Err(io_at(&p, e)),
             }
         }
@@ -4287,7 +4274,6 @@ impl SessionManager {
         &self,
         id: &str,
         children: &BTreeMap<String, Vec<String>>,
-        allow_delegated_root: bool,
     ) -> SessionResult<Option<Vec<GcMember>>> {
         let mut ids = vec![id.to_owned()];
         let mut seen = BTreeSet::from([id.to_owned()]);
@@ -4298,13 +4284,9 @@ impl SessionManager {
                 return Ok(None);
             }
             let meta = self.read_meta(id)?;
-            let eligible_root = index != 0
-                || meta.parent.is_none()
-                || (allow_delegated_root && meta.origin == SessionOrigin::Delegated);
             if meta.owner != StorageOwner::Native
                 || meta.needs_newer_version()
-                || !eligible_root
-                || (index == 0 && meta.origin != SessionOrigin::Manual && !allow_delegated_root)
+                || (index == 0 && (meta.parent.is_some() || meta.origin != SessionOrigin::Manual))
             {
                 return Ok(None);
             }
@@ -4345,39 +4327,7 @@ impl SessionManager {
         let children = self.gc_children();
         sessions
             .iter()
-            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
-            .collect()
-    }
-
-    /// Preview delegated sessions (`parent` set: a `task` child or a team
-    /// member) whose own tree is idle and untouched since `cutoff`. They never
-    /// appear in the catalog, so a catalog-driven cleanup cannot see them.
-    /// Only roots whose parent is not itself delegated in this bucket are
-    /// returned; a nested child comes with its root's tree.
-    pub fn preview_delegated_gc(
-        &self,
-        cutoff: std::time::SystemTime,
-    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
-        let metas = self.every_meta();
-        let delegated: BTreeSet<_> = metas
-            .iter()
-            .filter(|meta| meta.parent.is_some())
-            .map(|meta| meta.id.clone())
-            .collect();
-        let roots: Vec<_> = metas
-            .into_iter()
-            .filter(|meta| meta.parent.is_some())
-            .filter(|meta| {
-                meta.parent
-                    .as_ref()
-                    .is_none_or(|parent| !delegated.contains(parent))
-            })
-            .map(|meta| (meta.id, meta.updated_at))
-            .collect();
-        let children = self.gc_children();
-        roots
-            .iter()
-            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, true))
+            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children))
             .collect()
     }
 
@@ -4387,12 +4337,11 @@ impl SessionManager {
         updated_at: i64,
         cutoff: std::time::SystemTime,
         children: &BTreeMap<String, Vec<String>>,
-        allow_delegated_root: bool,
     ) -> SessionResult<Option<SessionGcCandidate>> {
         if self.lease_is_held(id)? {
             return Ok(None);
         }
-        let Some(members) = self.gc_tree(id, children, allow_delegated_root)? else {
+        let Some(members) = self.gc_tree(id, children)? else {
             return Ok(None);
         };
         if members[0].updated_at != updated_at
@@ -4445,12 +4394,7 @@ impl SessionManager {
             }
         }
         let id = leases[0].id();
-        let allow_delegated_root = self.read_meta(id).is_ok_and(|meta| meta.parent.is_some());
-        if self
-            .gc_tree(id, &self.gc_children(), allow_delegated_root)?
-            .as_ref()
-            != Some(&candidate.members)
-        {
+        if self.gc_tree(id, &self.gc_children())?.as_ref() != Some(&candidate.members) {
             return Ok(None);
         }
         for lease in &leases {
@@ -5326,12 +5270,6 @@ fn io_catalog_diagnostic(
         kind: CatalogDiagnosticKind::Io,
         message: error.to_string(),
     }
-}
-
-fn is_session_lock_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".lease") || name.ends_with(".meta.lock"))
 }
 
 fn validate_delete_target(path: &Path) -> SessionResult<()> {
@@ -7303,8 +7241,8 @@ mod tests {
 
         assert!(!mgr.meta_path("unused").unwrap().exists());
         assert!(!mgr.snapshot_path("unused").unwrap().exists());
-        assert!(!mgr.lease_path("unused").unwrap().exists());
-        assert!(!mgr.meta_lock_path("unused").unwrap().exists());
+        assert!(mgr.lease_path("unused").unwrap().exists());
+        assert!(mgr.meta_lock_path("unused").unwrap().exists());
         assert!(mgr.meta_path("used").unwrap().exists());
     }
 
@@ -8667,7 +8605,7 @@ mod tests {
     }
 
     #[test]
-    fn logical_delete_requires_the_same_bucket_lease_and_removes_lock_files() {
+    fn logical_delete_requires_the_same_bucket_lease_and_keeps_lock_files() {
         let root = tempfile::tempdir().unwrap();
         let bucket_a = root.path().join("aaaaaaaaaaaaaaaa");
         let bucket_b = root.path().join("bbbbbbbbbbbbbbbb");
@@ -8695,8 +8633,8 @@ mod tests {
         assert!(!mgr_b.jsonl_path("s1").unwrap().exists());
         assert!(!mgr_b.presentation_path("s1").unwrap().exists());
         assert!(!bucket_b.join("s1.json").exists());
-        assert!(!bucket_b.join("s1.lease").exists());
-        assert!(!bucket_b.join("s1.meta.lock").exists());
+        assert!(bucket_b.join("s1.lease").exists());
+        assert!(bucket_b.join("s1.meta.lock").exists());
 
         mgr_b.delete(&lease).unwrap();
         let scan = SessionManager::scan_catalog(root.path());
@@ -8791,61 +8729,6 @@ mod tests {
         assert!(!mgr.rewind_transaction_path("s1").unwrap().exists());
         // Idempotent: deleting again is fine.
         mgr.delete(&lease).unwrap();
-    }
-
-    #[test]
-    fn delegated_gc_reclaims_an_old_child_and_spares_its_parent_and_a_busy_sibling() {
-        use std::fs::{File, FileTimes};
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = SessionManager::with_root(dir.path());
-        let now = SystemTime::now();
-        let old = now - Duration::from_secs(31 * 24 * 60 * 60);
-        let old_ms = i64::try_from(old.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
-        let create = |id: &str, header_id: &str, parent: Option<&str>, updated_at: i64| {
-            let lease = mgr.acquire_lease(id).unwrap();
-            let mut meta = SessionMeta::new(id, "/workspace", updated_at);
-            meta.owner = StorageOwner::Native;
-            meta.parent = parent.map(str::to_string);
-            if parent.is_some() {
-                meta.origin = SessionOrigin::Delegated;
-            }
-            let mut header = atomcode_kernel::session::SessionHeader::new(header_id);
-            header.parent = parent.map(str::to_string);
-            mgr.create_event_session(&lease, &header, &meta).unwrap();
-            File::options()
-                .write(true)
-                .open(mgr.events_path(id).unwrap())
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(old))
-                .unwrap();
-            lease
-        };
-        let lead = create("lead", "lead", None, old_ms);
-        drop(create("lead~scout", "lead/scout", Some("lead"), old_ms - 1));
-        let busy = create("lead~busy", "lead/busy", Some("lead"), old_ms - 2);
-
-        let cutoff = now - Duration::from_secs(30 * 24 * 60 * 60);
-        let preview = mgr.preview_delegated_gc(cutoff);
-        let candidates: Vec<_> = preview
-            .into_iter()
-            .filter_map(Result::ok)
-            .flatten()
-            .collect();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].members[0].id, "lead~scout");
-
-        let removed = mgr.apply_gc(&candidates[0]).unwrap();
-        assert!(removed.is_some());
-        assert!(!mgr.is_event_session("lead~scout"));
-        assert!(!mgr.root().join("lead~scout.lease").exists());
-        assert!(!mgr.root().join("lead~scout.meta.lock").exists());
-        assert!(mgr.is_event_session("lead"));
-        assert!(mgr.is_event_session("lead~busy"));
-        assert!(mgr.is_event_session(&lead.id()));
-        drop(busy);
-        drop(lead);
     }
 
     #[test]
