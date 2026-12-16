@@ -3665,6 +3665,58 @@ impl PolicyCommand {
             _ => "?",
         }
     }
+
+    /// The command body, apart from the agent it is reached through: `how`
+    /// reads the pending intervention and must not resolve it.
+    async fn execute(&self, word: &str) -> Result<String, String> {
+        let pending = self
+            .0
+            .pending_policy()
+            .await
+            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
+        match policy_step(&pending, word)? {
+            PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
+            PolicyStep::Choices(text) => Ok(text),
+            PolicyStep::Resolve(action) => {
+                self.0.resolve_policy(pending.id, action).await?;
+                Ok(format!("按 `{word}` 往下走。"))
+            }
+        }
+    }
+}
+
+/// What a typed policy word does without touching the pending intervention.
+#[derive(Debug, PartialEq, Eq)]
+enum PolicyStep {
+    /// Show the fixed safe path; the intervention stays pending.
+    Instructions,
+    /// No word was typed: list the intervention's ways out.
+    Choices(String),
+    /// Resolve the intervention with this action.
+    Resolve(atomcode_kernel::event::PolicyRecoveryAction),
+}
+
+fn policy_step(
+    pending: &atomcode_kernel::event::PolicyIntervention,
+    word: &str,
+) -> Result<PolicyStep, String> {
+    let choices = pending
+        .actions
+        .iter()
+        .map(PolicyCommand::word)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if word.is_empty() {
+        return Ok(PolicyStep::Choices(format!("可以怎么走:{choices}")));
+    }
+    let action = PolicyCommand::action(word)
+        .filter(|action| pending.actions.contains(action))
+        .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
+    if action == atomcode_kernel::event::PolicyRecoveryAction::ViewSafeInstructions {
+        Ok(PolicyStep::Instructions)
+    } else {
+        Ok(PolicyStep::Resolve(action))
+    }
 }
 
 #[async_trait]
@@ -3686,28 +3738,7 @@ impl atomcode_harness::commands::CatalogCommand for PolicyCommand {
         _agent: Arc<atomcode_harness::agent::Agent>,
         args: &str,
     ) -> Result<String, String> {
-        // Both judgements are this row's (`docs/adr/0021` §8): whether anything
-        // is waiting, and whether this is one of its ways out.
-        let pending = self
-            .0
-            .pending_policy()
-            .await
-            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
-        let choices = pending
-            .actions
-            .iter()
-            .map(Self::word)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let word = args.trim();
-        if word.is_empty() {
-            return Ok(format!("可以怎么走:{choices}"));
-        }
-        let action = Self::action(word)
-            .filter(|action| pending.actions.contains(action))
-            .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
-        self.0.resolve_policy(pending.id, action).await?;
-        Ok(format!("按 `{word}` 往下走。"))
+        self.execute(args.trim()).await
     }
 }
 
@@ -5051,5 +5082,103 @@ impl atomcode_harness::commands::CatalogCommand for QualityCommand {
         self.0
             .quality_for_session(agent.session_id().into(), args.into())
             .await
+    }
+}
+
+#[cfg(test)]
+mod policy_step_tests {
+    use super::{policy_step, t, Msg, PolicyCommand, PolicyStep};
+    use async_trait::async_trait;
+    use atomcode_kernel::event::{PolicyIntervention, PolicyRecoveryAction as A};
+    use std::sync::Arc;
+
+    /// Only answers what is pending; resolving is the bug this test guards.
+    struct PendingOnly(Option<PolicyIntervention>);
+
+    #[async_trait]
+    impl crate::runtime::RuntimeCommands for PendingOnly {
+        async fn start_goal(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pause_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn start_loop(&self, _: String, _: Option<u32>) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_loop(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn queue_local_context(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pending_policy(&self) -> Option<PolicyIntervention> {
+            self.0.clone()
+        }
+        async fn resolve_policy(&self, _: u64, _: A) -> Result<(), String> {
+            unreachable!("how must not resolve the intervention")
+        }
+        async fn change_directory(&self, _: std::path::PathBuf) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+    }
+
+    #[tokio::test]
+    async fn how_returns_the_safe_path_without_resolving() {
+        let command = PolicyCommand(Arc::new(PendingOnly(Some(
+            PolicyIntervention::credential_shell_blocked(),
+        ))));
+        let text = command.execute("how").await.unwrap();
+        assert_eq!(text, t(Msg::PolicyRecoverySafeInstructions));
+    }
+
+    #[test]
+    fn policy_step_returns_instructions_for_how() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(policy_step(&pending, "how"), Ok(PolicyStep::Instructions));
+    }
+
+    #[test]
+    fn other_words_resolve_with_their_action() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(
+            policy_step(&pending, "done"),
+            Ok(PolicyStep::Resolve(A::CompleteExternally))
+        );
+        assert_eq!(
+            policy_step(&pending, "skip"),
+            Ok(PolicyStep::Resolve(A::SkipStep))
+        );
+        assert_eq!(
+            policy_step(&pending, "end"),
+            Ok(PolicyStep::Resolve(A::EndTask))
+        );
+    }
+
+    #[test]
+    fn a_word_outside_the_intervention_is_refused() {
+        let mut pending = PolicyIntervention::credential_shell_blocked();
+        pending.actions.retain(|action| *action != A::EndTask);
+        assert!(policy_step(&pending, "end").is_err());
+    }
+
+    #[test]
+    fn empty_word_lists_the_choices() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        match policy_step(&pending, "") {
+            Ok(PolicyStep::Choices(text)) => assert!(text.contains("done")),
+            other => panic!("expected choices, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_words_map_to_their_actions() {
+        assert_eq!(PolicyCommand::action("done"), Some(A::CompleteExternally));
+        assert_eq!(PolicyCommand::action("skip"), Some(A::SkipStep));
+        assert_eq!(PolicyCommand::action("how"), Some(A::ViewSafeInstructions));
+        assert_eq!(PolicyCommand::action("end"), Some(A::EndTask));
     }
 }
