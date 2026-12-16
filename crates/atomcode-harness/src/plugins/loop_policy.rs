@@ -1814,9 +1814,13 @@ mod focused_policy_tests {
 
     #[test]
     fn only_successful_bounded_waits_on_live_jobs_are_polling() {
+        let note =
+            atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(u64::MAX).unwrap();
+        let clamped = format!("{note}status: running");
         for (name, args, content, is_error, pending) in [
             ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: running", false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":null}"#, "status: running", false, true),
+            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":18446744073709551615}"#, clamped.as_str(), false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":60000}"#, "status: running", false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":0}"#, "status: running", false, false),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":1}"#, "status: running", false, false),

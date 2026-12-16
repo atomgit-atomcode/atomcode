@@ -1175,6 +1175,19 @@ impl Tool for BashStartTool {
 pub struct BashPollTool;
 
 impl BashPollTool {
+    /// Exact prefix for an over-limit wait, including its trailing newline.
+    /// The TUI uses the same text to distinguish an idle poll from job output.
+    pub fn wait_clamp_notice(requested_wait: u64) -> Option<String> {
+        (requested_wait > MAX_POLL_WAIT_MS).then(|| {
+            format!(
+                "[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
+             that; you requested {requested_wait}ms. A wait still returns early the moment \
+             the job exits, changes status or produces output (the latter only with \
+             wait_until=output).]\n"
+            )
+        })
+    }
+
     pub fn with_output_preview(store: Arc<crate::tools::ArtifactStore>) -> impl Tool {
         Self::with_output_preview_provider(Arc::new(move || Some(store.clone())))
     }
@@ -1297,64 +1310,31 @@ async fn execute_poll(
     if let Err(e) = wait_for_poll(&a.job_id, requested_wait, a.wait_until, ctx).await {
         return err(e);
     }
-    // A silently-clamped `wait_ms` leaves the model unable to tell "not done yet" from
-    // "cut to the ceiling" — it then re-sends the same long wait, the exact poll-loop waste
-    // this ceiling exists to prevent. Surface the clamp on EVERY outcome, mirroring the
-    // foreground `bash` tool's `timeout_clamp_notice` contract.
-    let clamp_note = if requested_wait > MAX_POLL_WAIT_MS {
-        Some(format!(
-            "[note: `wait_ms` clamped to {MAX_POLL_WAIT_MS}ms — this tool allows at most \
-             that; you requested {requested_wait}ms. A wait still returns early the moment \
-             the job exits, changes status or produces output (the latter only with \
-             wait_until=output).]"
-        ))
-    } else {
-        None
-    };
     match poll(&a.job_id) {
         Ok(r) => {
-            let mut body = String::new();
-            if r.truncated {
-                body.push_str("[earlier output dropped — buffer is capped]\n");
-            }
+            let notice = if r.truncated {
+                "[earlier output dropped — buffer is capped]\n"
+            } else {
+                ""
+            };
+            let mut body = String::from(notice);
             body.push_str(&r.text);
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
             }
-            body.push_str(&poll_status_line(&r));
-            let mut result = ok(body);
-            // The clamp note goes AFTER the status line. The two status-parsing consumers
-            // scan BACKWARD for the first non-empty line (`background_exit_code` via
-            // `lines().rev().find(...)`, `pending_background_wait` likewise), so a trailing
-            // note does not void them — while keeping the status line as the LAST line is
-            // what the TUI's idle-poll fold requires (`idle_poll_job` matches the whole
-            // result against `status: running`). A note BEFORE the status would break that
-            // fold and re-expand every over-ceiling poll.
-            //
-            // On the preview path the note rides the `shell_tail` NOTICE channel, so it
-            // survives the tail-truncation rewrite that would otherwise cut a note placed
-            // in the (dropped) head of the body.
             let status = poll_status_line(&r);
+            body.push_str(&status);
+            let mut result = ok(body);
             if let (Some(lines), Some(preview)) = (preview_lines, preview) {
-                let mut notice = String::new();
-                if r.truncated {
-                    notice.push_str("[earlier output dropped — buffer is capped]\n");
-                }
-                if let Some(note) = &clamp_note {
-                    notice.push_str(note);
-                    notice.push('\n');
-                }
-                preview.shell_tail(&mut result, lines, &status, true, &notice);
+                preview.shell_tail(&mut result, lines, &status, true, notice);
+            }
+            // shell_tail only emits its notice when it truncates. Prefix the
+            // final preview instead, leaving the terminal status line intact.
+            if let Some(note) = BashPollTool::wait_clamp_notice(requested_wait) {
+                result.content.insert_str(0, &note);
             }
             if r.exit_status_note && matches!(r.status, Status::Running | Status::Exited(0)) {
                 super::exit_diagnostic::append_note(&mut result, preview.is_some());
-            }
-            // Non-preview path: append the note after the status line directly.
-            if preview_lines.is_none() {
-                if let Some(note) = &clamp_note {
-                    result.content.push('\n');
-                    result.content.push_str(note);
-                }
             }
             result
         }
@@ -1463,9 +1443,25 @@ mod tests {
         }
     }
 
-    /// On the preview path the tail-truncation rewrite drops the body head — a clamp note
-    /// placed there would be cut. The note rides the `shell_tail` NOTICE channel instead, so
-    /// an over-ceiling poll with `output_tail_lines` still tells the model its wait was cut.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn over_ceiling_short_preview_keeps_notice_output_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::tools::ArtifactStore::new(dir.path()));
+        let tool = BashPollTool::with_output_preview(store);
+        let (id, tx, _process) = poll_job().await;
+        tx.send(Chunk::Stdout(b"short output\n".to_vec())).unwrap();
+        let wait = MAX_POLL_WAIT_MS + 1;
+        let args = json!({"job_id": id, "wait_ms": wait, "output_tail_lines": 2});
+        let result = tool.execute(&args.to_string(), &ctx(Path::new("."))).await;
+        let note = BashPollTool::wait_clamp_notice(wait).unwrap();
+        assert_eq!(
+            result.content,
+            format!("{note}short output\nstatus: running")
+        );
+        kill(&id).unwrap();
+        drain(&id).await;
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn over_ceiling_clamp_note_survives_the_preview_truncation() {
         let dir = tempfile::tempdir().unwrap();
@@ -2442,6 +2438,11 @@ mod tests {
             (json!({"job_id": id}), 10000, false),
             (json!({"job_id": id, "wait_ms": null}), 10000, false),
             (json!({"job_id": id, "wait_ms": 0}), 0, false),
+            (
+                json!({"job_id": id, "wait_ms": MAX_POLL_WAIT_MS}),
+                MAX_POLL_WAIT_MS,
+                false,
+            ),
             // Over-ceiling: the wait is clamped AND the clamp is surfaced (no silent
             // downgrade — the model must know its request was cut, or it re-sends it).
             (
@@ -2463,12 +2464,9 @@ mod tests {
                     "over-ceiling wait must surface the clamp: {}",
                     result.content
                 );
-                // The note sits AFTER the status line, so the status must still be the
-                // last NON-EMPTY line: `background_exit_code` / `pending_background_wait`
-                // scan backward for it. The literal LAST line is the note by design.
                 assert_eq!(
-                    result.content.lines().rev().find(|l| !l.trim().is_empty()),
-                    Some("status: running".lines().next().unwrap()),
+                    result.content.lines().last(),
+                    Some("status: running"),
                     "status must remain the last non-empty line: {}",
                     result.content
                 );
@@ -2957,6 +2955,7 @@ mod store_tests {
         assert_eq!(job.command, "cargo build");
         assert_eq!(job.state, JobState::Running);
         assert!(job.started_at_ms > 0, "a job says when it started");
+        drop_job(&id).await.unwrap();
     }
 
     /// The list is in the order the ids were handed out — the table behind it
@@ -2972,6 +2971,8 @@ mod store_tests {
                 .expect("the job is on the list")
         };
         assert!(at(&first) < at(&second), "the older id comes first");
+        drop_job(&first).await.unwrap();
+        drop_job(&second).await.unwrap();
     }
 
     /// A drop stops the tree and takes the job out of the list — both halves,
@@ -3112,6 +3113,7 @@ mod store_tests {
             "the original process handle was released"
         );
         assert_eq!(job_detail(&id).unwrap().command, "quick");
+        poll(&id).unwrap();
     }
 
     /// A job that left a child running still has something to stop.
@@ -3191,6 +3193,7 @@ mod store_tests {
             "and they are the job's own words, not escape sequences: {:?}",
             detail.output_tail.chars().take(3).collect::<String>()
         );
+        drop_job(&id).await.unwrap();
     }
 
     /// Wait until the reader has taken the output the test sent.
@@ -3266,5 +3269,6 @@ mod store_tests {
             "写".repeat(DETAIL_TAIL_CHARS),
             "and it is the tail of what landed"
         );
+        drop_job(&id).await.unwrap();
     }
 }
