@@ -50,7 +50,7 @@ The archive must satisfy the CLI’s compressed and decoded size limits and its 
 
 The runtime is not uploaded with each AtomCode release. It is published once per pin to the
 `atomgit_atomcode/dsh-runtime` repository, as the `dsh-runtime.tar.gz` asset of the release tagged
-`<runtime-version>-<first 12 hex digits of runtime-tar.sha256>` (for example `0.3.0-rc.2-2c36a9ccd7e5`).
+`<runtime-version>-<first 12 hex digits of runtime-tar.sha256>` (for example `0.3.0-rc.2-7fba63f9cadd`).
 Every build carrying that pin, development builds included, downloads the same asset; set
 `ATOMCODE_DSH_RUNTIME_BASE` to point the CLI at another mirror with the same `<tag>/dsh-runtime.tar.gz`
 layout. This variable is separate from `ATOMCODE_UPDATE_DOWNLOAD_BASE`, so self-update is unaffected.
