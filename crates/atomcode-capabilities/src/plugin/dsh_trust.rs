@@ -588,7 +588,7 @@ fn run_manager(
         .then(|| lock_for_change(dirs))
         .transpose()?;
     let mut command = std::process::Command::new("node");
-    command.env_remove("ATOMCODE_DSH_SELECTED_REGISTRY");
+    command.env_clear().envs(package_env());
     if let Some(registry) = registry {
         command.env("ATOMCODE_DSH_SELECTED_REGISTRY", registry);
     }
@@ -612,8 +612,70 @@ fn run_manager(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Environment for the processes that install or run DSH package code: the
+/// caller's, minus anything that would hand a package the user's credentials.
+/// Credential-shaped names follow the rule the upstream package manager already
+/// applies to pnpm (KEY, PASSWORD, SECRET, TOKEN), widened to agent sockets and
+/// askpass helpers. The host's own `ATOMCODE_*` settings are not the package's
+/// business either; anything a child needs from them is set explicitly after.
+/// Node's permission mode limits files, not `process.env`, so this is the only
+/// barrier between a trusted package and an exported API key.
+pub fn package_env() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().filter(|(name, _)| !withheld_from_packages(name))
+}
+
+fn withheld_from_packages(name: &std::ffi::OsStr) -> bool {
+    // Windows names are case-insensitive, so `api_key` and `API_KEY` are one variable.
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    name.starts_with("ATOMCODE_")
+        || [
+            "KEY",
+            "PASSWORD",
+            "SECRET",
+            "TOKEN",
+            "CREDENTIAL",
+            "ASKPASS",
+            "AUTH_SOCK",
+        ]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packages_do_not_inherit_credentials_or_host_settings() {
+        for name in [
+            "OPENAI_API_KEY",
+            "anthropic_auth_token",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "PGPASSWORD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "SSH_AUTH_SOCK",
+            "GIT_ASKPASS",
+            "ATOMCODE_ASKPASS_SOCK",
+            "ATOMCODE_HOME",
+        ] {
+            assert!(super::withheld_from_packages(name.as_ref()), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SystemRoot",
+            "TMPDIR",
+            "LANG",
+            "HTTPS_PROXY",
+            "no_proxy",
+            "NODE_EXTRA_CA_CERTS",
+            "XDG_DATA_HOME",
+            "DSH_HOME",
+        ] {
+            assert!(!super::withheld_from_packages(name.as_ref()), "{name}");
+        }
+    }
+
     use super::*;
 
     #[test]

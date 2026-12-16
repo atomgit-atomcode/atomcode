@@ -349,6 +349,9 @@ async fn start(
         }
     }
     let mut command = tokio::process::Command::new("node");
+    // Trusted packages run in this process; they get the host's environment
+    // without the user's credentials.
+    command.env_clear().envs(dsh_trust::package_env());
     let storage_dir = |name: &str| -> Result<Option<std::path::PathBuf>, String> {
         if trusted.is_empty() {
             return Ok(None);

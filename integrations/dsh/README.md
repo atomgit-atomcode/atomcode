@@ -546,6 +546,8 @@ session’s command instance, and that the instance expires when the turn ends.
 
 Set `ATOMCODE_DSH_NODE_PERMISSION=1` in the environment of the AtomCode process to enable Node permissions for the plugin sidecar. Use `0` to disable it. The mode currently defaults to off. Trusted plugins can use the host RPCs for working-directory operations. Plugins that rely on direct Node project access or child processes can fail in this mode.
 
+The sidecar and the package manager do not inherit the user's credentials from the AtomCode environment. Variables whose names contain `KEY`, `PASSWORD`, `SECRET`, `TOKEN`, `CREDENTIAL`, `ASKPASS` or `AUTH_SOCK` (in any case) are removed, as are AtomCode's own `ATOMCODE_*` settings. Paths, home, temporary, locale, proxy and CA variables pass through. Node permissions restrict files, not `process.env`, so this filter applies in both modes. A plugin that needs a secret stores it through its `credentials` provider.
+
 Trusted Node plugins resolve `DSH_HOME` to the product's `dsh/plugin-home/` directory.
 They can keep their own files there across restarts. The Node permission mode allows
 reading and writing this directory and the plugin credential store.
