@@ -788,6 +788,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RenamedTo { title } => format!("这个会话现在叫「{title}」").into(),
         Msg::Retitled { title } => format!("已按会话实际内容改名为「{title}」").into(),
         Msg::RetitleFailed => "没能给这个会话起名(还没有消息,或起名调用失败)——仍可用 /rename <名字>".into(),
+        Msg::RetitleTakesNoArgs => "/retitle 不带名字:它按会话内容自动起名——要自己输入名字用 /rename <名字>".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "没有配置 MCP 服务器".into(),

@@ -844,6 +844,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RenamedTo { title } => format!("this session is now called “{title}”").into(),
         Msg::Retitled { title } => format!("named this session “{title}” from what it turned out to be about").into(),
         Msg::RetitleFailed => "could not name this session (no prompt yet, or the naming call failed) — /rename <name> still works".into(),
+        Msg::RetitleTakesNoArgs => "/retitle takes no name: it derives one from the conversation — use /rename <name> to type your own".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──
         Msg::McpNoneConfigured => "no MCP server is configured".into(),

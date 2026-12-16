@@ -47,17 +47,18 @@ fn first_prompt(log: &SessionLog) -> Option<String> {
 ///
 /// The automatic title fires once, off the first prompt, while the session
 /// still looked like that prompt. A conversation drifts; asking again should
-/// read where it ended up, so the newest real prompt wins and the first one
-/// is the floor (a one-message session titles the same way either way).
+/// read where it ended up, so the newest real prompt wins. `read_events`
+/// inspects the log in place — `/retitle` runs synchronously on the command
+/// path and must not clone every message and tool payload to scan one fact.
+/// No first-prompt fallback: the same `user_prompt` test drives both scans,
+/// so a reverse scan finding nothing means the forward one would too.
 fn recent_prompt(log: &SessionLog) -> Option<String> {
-    log.events()
-        .into_iter()
-        .rev()
-        .find_map(|e| match e.event {
-            SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
+    log.read_events(|events| {
+        events.iter().rev().find_map(|e| match &e.event {
+            SessionEvent::UserMessage { text, .. } => user_prompt(text).map(str::to_owned),
             _ => None,
         })
-        .or_else(|| first_prompt(log))
+    })
 }
 
 /// Cut a candidate down to a title: one line, no quotes, bounded.

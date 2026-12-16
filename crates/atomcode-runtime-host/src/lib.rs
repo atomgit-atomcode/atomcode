@@ -12,7 +12,7 @@
 //! [`atomcode_host_api::HostConnection`] and never learns whose runtime is
 //! behind it.
 
-use atomcode_i18n::screen::{t as tr, Msg as SMsg};
+use atomcode_i18n::screen::{t as tr, t_verbatim as tr_verbatim, Msg as SMsg};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -3101,18 +3101,25 @@ impl HostControl for RuntimeControl {
                 let turn = log.current_turn();
                 match namer.retitle(&log).await {
                     Some(title) => {
-                        // Borrow before the commit moves `title` into the fact.
-                        let note = tr(SMsg::Retitled { title: &title }).into_owned();
+                        // The title itself is quoted text the machine did not
+                        // write — render it without placeholder substitution so
+                        // a title containing `{user_dir}` et al. stays verbatim.
+                        let note = tr_verbatim(SMsg::Retitled { title: &title }).into_owned();
                         atomcode_harness::session::commit(
                             agent.ctx(),
                             &log,
-                            // Generated, not chosen: `user_set: false` keeps a
-                            // person's own `/rename` ahead of it and the driver
-                            // chrome honest about where the name came from.
+                            // `user_set: true` because the PERSON asked for this
+                            // rename, exactly as `/rename` does. The generated
+                            // text is not the point: every consumer of a chosen
+                            // name (`index_session_title`'s `max_by_key(user_set)`,
+                            // the reopen path's `missing_chosen_name` backfill)
+                            // protects user-set names, and a `false` here would
+                            // let the catalog and a reopened session silently
+                            // roll the result back while the screen said otherwise.
                             atomcode_harness::session::SessionEvent::Titled {
                                 turn,
                                 title,
-                                user_set: false,
+                                user_set: true,
                             },
                         );
                         Ok(HostReply::DoneWithNote { note })
