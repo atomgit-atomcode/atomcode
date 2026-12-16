@@ -864,6 +864,117 @@ async fn a_nonshrinking_proposal_is_distinct_from_nothing_to_compact() {
     assert!(result.diagnostic.is_none());
 }
 
+/// The real strategy's summary outgrowing the span it replaces is refused, and
+/// what the person is told neither asks them to fix a cause nor to retry: the
+/// same history gets the same verdict, and nothing they can do changes it.
+#[tokio::test]
+async fn a_summary_that_would_not_shrink_is_reported_without_a_retry_to_make() {
+    use atomcode_harness::plugins::compaction::attempt_with_strategy;
+    use atomcode_kernel::message::CompactionDiagnostic;
+    let mut w = Writer::new();
+    w.ask("the first request");
+    w.answer(&bulk("one", 3_000));
+    w.ask("the second request");
+    w.answer(&bulk("two", 3_000));
+    w.ask("the third request");
+    w.answer(&bulk("three", 20_000));
+    w.ask("the fourth request");
+    let before = w.log.events();
+    let bytes: usize = w.seen().iter().map(Message::compaction_size).sum();
+
+    let verbose = strategy(Some(Summarizer::answering("x".repeat(60_000))));
+    let manual = ask(CompactTrigger::Manual { focus: None }, 16_000, 13_000);
+    for _ in 0..2 {
+        let result = attempt_with_strategy(&verbose, &w.log, &manual).await;
+        assert!(result.decision.is_none());
+        assert_eq!(result.diagnostic, Some(CompactionDiagnostic::NotSmaller));
+        assert_eq!(w.log.events(), before, "nothing is committed");
+    }
+
+    let shown = atomcode_config::i18n::format_compaction_diagnostic(
+        CompactionDiagnostic::NotSmaller.code(),
+        bytes,
+        bytes,
+        false,
+    );
+    assert!(!shown.contains(&bytes.to_string()), "{shown}");
+    assert!(!shown.contains("/compact"), "{shown}");
+}
+
+/// The session in the report: 29% of a 1M window, about 364 KB of history, and
+/// a short first exchange. Everything after the first turn fits the quarter of
+/// the window a manual `/compact` keeps verbatim, so the only span it could fold
+/// is the first turn's short answer — which a summary would outgrow. It used to
+/// ask the model anyway and report "did not shrink" on every try; now it does not
+/// ask, and there is simply nothing to compact.
+#[tokio::test]
+async fn at_29_percent_of_a_million_token_window_a_short_first_answer_is_not_summarized() {
+    use atomcode_harness::plugins::compaction::attempt_with_strategy;
+    let mut w = Writer::new();
+    w.ask("你好");
+    w.answer("你好！有什么可以帮你？");
+    for turn in 0..12 {
+        w.ask(&format!("request {turn}"));
+        w.call("read_file", &bulk("file", 15_000));
+        w.answer(&bulk("answer", 15_000));
+    }
+    w.ask("the last request");
+    let before = w.log.events();
+    let bytes: usize = w.seen().iter().map(Message::compaction_size).sum();
+    assert!((350_000..380_000).contains(&bytes), "{bytes}");
+
+    let summarizer = Summarizer::answering(bulk("summary", 4_000));
+    let real = strategy(Some(summarizer.clone()));
+    let manual = ask(CompactTrigger::Manual { focus: None }, 1_000_000, 291_000);
+    assert!(!strategy_would_summarize(&real, &w.log, &manual));
+    let result = attempt_with_strategy(&real, &w.log, &manual).await;
+    assert!(result.decision.is_none());
+    assert_eq!(result.diagnostic, None, "nothing to compact, not a refusal");
+    assert!(summarizer.prompts().is_empty(), "no summary was asked for");
+    assert_eq!(w.log.events(), before);
+}
+
+#[tokio::test]
+async fn an_image_heavy_log_can_shrink_even_when_its_summary_adds_text() {
+    struct SummarizeImage;
+    #[async_trait]
+    impl CompactionStrategy for SummarizeImage {
+        async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
+            CompactionPlan {
+                drain_from: view.sacred_floor,
+                drain_to: view.messages.len() - 1,
+                summary: Some("The image shows a settings page.".into()),
+                ..Default::default()
+            }
+        }
+    }
+
+    let mut writer = Writer::new();
+    writer.ask("keep this task");
+    let image_turn = writer.log.next_turn();
+    writer
+        .log
+        .append(SessionEvent::TurnStart { turn: image_turn });
+    writer.log.append(SessionEvent::UserMessage {
+        turn: image_turn,
+        text: String::new(),
+        images: vec![atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        }],
+    });
+    writer.ask("continue");
+
+    let decision = decide_with_strategy(&SummarizeImage, &writer.log, &pressure(16_000, 15_000))
+        .await
+        .expect("replacing an image with a short summary relieves context pressure");
+    writer.apply(decision);
+
+    let visible = writer.seen();
+    assert!(visible.iter().all(|message| message.images.is_empty()));
+    assert!(visible.iter().any(|message| message.text == "continue"));
+}
+
 /// A team member is only ever spoken to by its lead, so its log has no request
 /// from the person. Its first delegation is its request: kept, and everything
 /// after it compacts like any other conversation — before, every compaction

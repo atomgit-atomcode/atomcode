@@ -8,7 +8,7 @@ use atomcode_capabilities::mcp::{McpConfigSource, McpStorage, McpTransportConfig
 use atomcode_capabilities::setup::recommendations::{
     recommendations_for, Capability, Recommendation, CONTEXT7_URL,
 };
-use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock::SetupLock, scan};
+use atomcode_capabilities::setup::{fs_atomic::atomic_write, lock, scan};
 use atomcode_capabilities::ProductDirs;
 use atomcode_tui::setup::{CapabilityEntry, CapabilityPlan, CapabilityReport};
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,7 @@ impl CapabilityHint {
 }
 
 fn remember(project_dir: &Path, recommendations: &[Recommendation]) -> Result<()> {
-    let _lock = SetupLock::acquire(project_dir, false)?;
+    let _lock = lock::acquire_local(project_dir, false)?;
     let mut notices = read_notices(project_dir)?;
     for rec in recommendations {
         notices.seen.insert(rec.id.into(), rec.revision);
@@ -96,7 +96,7 @@ pub fn startup_hint(root: &Path, dirs: &ProductDirs) -> Option<CapabilityHint> {
     if signals.stacks.is_empty() {
         return None;
     }
-    let project_dir = dirs.project(root);
+    let project_dir = dirs.project(root).join("local");
     // Unreadable/future state is preserved rather than reset on every startup.
     let state = read_notices(&project_dir).ok()?;
     let recommendations: Vec<_> = recommendations_for(&signals.stacks)
@@ -119,7 +119,10 @@ impl ProjectSetup {
     }
 
     pub fn dismiss(&self) -> Result<String> {
-        remember(&self.dirs.project(&self.root), &self.catalog())?;
+        remember(
+            &self.dirs.project(&self.root).join("local"),
+            &self.catalog(),
+        )?;
         Ok(words(
             "These recommendations were acknowledged. /setup can check again at any time.",
             "已记录这些推荐；随时可用 /setup 重新检查。",
@@ -225,7 +228,7 @@ impl ProjectSetup {
         }
         // Explicit inspection acknowledges the current catalog, independent of seed state.
         // Force always recomputes; no stale capability cache is used.
-        if let Err(error) = remember(&self.dirs.project(&self.root), &catalog) {
+        if let Err(error) = remember(&self.dirs.project(&self.root).join("local"), &catalog) {
             // A read-only project or newer notice format must not prevent inspection.
             // Preserve the notice document and allow an explicit skip to report failure.
             tracing::warn!(%error, "could not remember capability inspection");
@@ -300,7 +303,7 @@ impl ProjectSetup {
     }
 
     pub async fn apply(&self, id: &str, token: &str) -> Result<String> {
-        let _lock = SetupLock::acquire(&self.dirs.project(&self.root), false)?;
+        let _lock = lock::acquire_project_change(&self.dirs.project(&self.root), false)?;
         let (plan, action) = self.prepare(id).await?;
         if plan.token != token {
             bail!("Setup plan changed. Review the new plan before confirming.");
@@ -622,7 +625,11 @@ mod tests {
         assert!(startup_hint(&setup.root, &setup.dirs).is_none());
         std::fs::write(root.path().join("package.json"), "{}").unwrap();
         assert!(startup_hint(&setup.root, &setup.dirs).is_some());
-        let path = setup.dirs.project(&setup.root).join(NOTICE_FILE);
+        let path = setup
+            .dirs
+            .project(&setup.root)
+            .join("local")
+            .join(NOTICE_FILE);
         std::fs::write(&path, r#"{"version":99,"seen":{}}"#).unwrap();
         assert!(setup.dismiss().is_err());
         assert!(startup_hint(&setup.root, &setup.dirs).is_none());

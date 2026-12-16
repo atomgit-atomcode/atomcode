@@ -41,12 +41,14 @@
 //! comes back at the bottom — which is where it is read from anyway, because that
 //! is where the turn's output arrives.
 
+use std::collections::HashMap;
+
 use crate::i18n::{t, Msg};
 use atomcode_harness::session::SessionEvent;
 
 use crate::caps::Glyph;
 use crate::el::El;
-use crate::frame::{Line, Style};
+use crate::frame::{Line, Placed, Rect, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Moment, Viewport};
 use crate::text::compact_duration;
@@ -82,7 +84,7 @@ pub struct State {
     turn: Option<u64>,
     phase: Phase,
     /// Calls issued and not yet answered.
-    running: u32,
+    pending: HashMap<String, u32>,
     /// Output tokens this turn's own readings reported.
     ///
     /// Summed over provider receipts, as with the input and cache counters below.
@@ -130,15 +132,35 @@ impl View for Live {
                     Phase::Writing
                 };
             }
-            SessionEvent::AssistantMessage { tool_calls, .. } => {
+            SessionEvent::AssistantMessage {
+                turn,
+                round,
+                tool_calls,
+                ..
+            } if state.turn == Some(*turn) => {
                 if !tool_calls.is_empty() {
-                    state.running = state.running.saturating_add(tool_calls.len() as u32);
+                    state
+                        .pending
+                        .extend(tool_calls.iter().map(|call| (call.id.clone(), *round)));
                     state.phase = Phase::Tools;
                 }
             }
-            SessionEvent::ToolResultLogged { .. } => {
-                state.running = state.running.saturating_sub(1);
-                if state.running == 0 {
+            SessionEvent::ToolExecutionFinished {
+                turn,
+                round,
+                call_id,
+                ..
+            }
+            | SessionEvent::ToolResultLogged {
+                turn,
+                round,
+                call_id,
+                ..
+            } if state.turn == Some(*turn) => {
+                if state.pending.get(call_id) == Some(round) {
+                    state.pending.remove(call_id);
+                }
+                if state.pending.is_empty() && state.phase == Phase::Tools {
                     state.phase = Phase::Waiting;
                 }
             }
@@ -200,7 +222,10 @@ impl View for Live {
         let frame = vp.moment.caps.spinner(vp.moment.tick);
         let sep = format!(" {} ", vp.moment.caps.g(Glyph::Separator));
 
-        let head = format!("{frame} {words}");
+        let mut head = format!("{frame} {words}");
+        if words == reasoning_status(vp.moment) && width::str_width(&head) > w as usize {
+            head = format!("{frame} {}", t(Msg::LiveThinking));
+        }
         let mut used = width::str_width(&head);
         let mut row: Vec<El> = vec![El::styled(head, style_of(vp.moment))];
 
@@ -210,7 +235,7 @@ impl View for Live {
         // measured, so which figure fits is decided before drawing rather than
         // by the last cell of the row.
         // The figures ride in one parenthesised group after the words:
-        // `正在运行 1 个工具 （耗时 8m54s · ↑ 78.2k · ↓ 8.0k …）`. The open comes
+        // `待完成 1 个工具 （耗时 8m54s · ↑ 78.2k · ↓ 8.0k …）`. The open comes
         // before the first figure that fits, the close after the last — and the
         // close's width is reserved on every step, so a figure is never taken in
         // and then left with no room to close the group behind it.
@@ -357,6 +382,34 @@ fn showing(state: &State, moment: &Moment) -> Option<String> {
     doing(state, moment)
 }
 
+fn reasoning_status(moment: &Moment) -> std::borrow::Cow<'static, str> {
+    t(if moment.reasoning_open {
+        Msg::LiveThinkingExpanded
+    } else {
+        Msg::LiveThinkingReceiving
+    })
+}
+
+/// The status text only, excluding its margin, figures and any blank cells.
+pub(crate) fn reasoning_toggle_rect(part: &Placed, moment: &Moment) -> Option<Rect> {
+    let spinner = moment.caps.spinner(moment.tick);
+    let head = format!("{spinner} {}", reasoning_status(moment));
+    let width = width::str_width(&head);
+    if width > part.rect.w as usize {
+        return None;
+    }
+    let row = part
+        .lines
+        .iter()
+        .position(|line| line.plain().starts_with(&head))?;
+    Some(Rect::new(
+        part.rect.x,
+        part.rect.y + row as u16,
+        width as u16,
+        1,
+    ))
+}
+
 /// Whether the turn the person stopped is closed with the dim
 /// `✻ 已中断 · 接下来做什么？` line: they stopped it themselves (Escape — not a
 /// cancel the runtime made, such as a model switch), and it is idle now, so the
@@ -441,20 +494,35 @@ fn doing(state: &State, moment: &Moment) -> Option<String> {
         Activity::Stopping => Some(t(Msg::LiveStopping).into_owned()),
         Activity::Working => {
             let verb = match state.phase {
+                // Retries stay unsaid (`docs/plans/2026-11-16-response-header-timeout.md`);
+                // only the way out is added once nothing has come for a while.
+                Phase::Waiting if quiet_for(moment) >= WAIT_HINT_AFTER_MS => {
+                    t(Msg::LiveWaitingLong)
+                }
                 Phase::Waiting => t(Msg::LiveWaiting),
-                Phase::Thinking => t(Msg::LiveThinkingReceiving),
+                Phase::Thinking => reasoning_status(moment),
                 Phase::Writing => t(Msg::LiveWriting),
                 // `max(1)`: `Tools` is only set with calls outstanding, so a
                 // zero here would be a fold that lost one — and "running 0
                 // tools" is a sentence with no meaning.
-                Phase::Tools => t(Msg::LiveRunningTools {
-                    n: state.running.max(1),
+                Phase::Tools => t(Msg::LivePendingTools {
+                    n: (state.pending.len() as u32).max(1),
                 }),
             }
             .into_owned();
             Some(verb)
         }
     }
+}
+
+/// How long nothing has arrived before the waiting line says Esc stops it.
+const WAIT_HINT_AFTER_MS: u64 = 8_000;
+
+/// Time since the turn in flight last showed a sign of life; 0 when unknown.
+fn quiet_for(moment: &Moment) -> u64 {
+    moment.quiet_since.map_or(0, |since| {
+        moment.now.as_millis().saturating_sub(since.as_millis())
+    })
 }
 
 /// The figures, most important first.
@@ -994,13 +1062,21 @@ mod tests {
         Live::absorb(&mut state, &notice(1, 3));
         let mut moment = Moment::default().working().at_tick(0);
         moment.provider_retry_started = Some(Timestamp::millis(10_000));
-        for ms in [10_500, 12_001, 13_000, 50_000, 300_000] {
+        // The retry itself is never said; a long silence only adds the way out.
+        // The silence runs from the last real fact, not from the retry (the
+        // host leaves `quiet_since` alone on one: `a_retry_does_not_restart_the_silence`).
+        moment.quiet_since = Some(Timestamp::millis(4_000));
+        for (ms, expected) in [
+            (10_500, Msg::LiveWaiting),
+            (11_999, Msg::LiveWaiting),
+            (12_000, Msg::LiveWaitingLong),
+            (300_000, Msg::LiveWaitingLong),
+        ] {
             moment.now = Timestamp::millis(ms);
-            moment.quiet_since = moment.provider_retry_started;
-            assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaiting));
+            assert_eq!(doing(&state, &moment).unwrap(), t(expected), "at {ms}ms");
         }
         Live::absorb(&mut state, &notice(2, 6));
-        assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaiting));
+        assert_eq!(doing(&state, &moment).unwrap(), t(Msg::LiveWaitingLong));
         Live::absorb(&mut state, &a_turn()[3]);
         assert_eq!(
             doing(&state, &moment).unwrap(),
@@ -1042,10 +1118,17 @@ mod tests {
         assert!(busy.contains("正在等待模型"), "{busy}");
         assert!(!busy.contains("没有新内容"), "not yet worth saying: {busy}");
 
+        let brief = quiet(7_999);
+        assert!(!brief.contains("Esc"), "a short wait adds nothing: {brief}");
+
         let stalled = quiet(95_000);
         assert!(
             !stalled.contains("没有新内容") && stalled.contains("正在等待模型"),
             "waiting should stay quiet: {stalled}"
+        );
+        assert!(
+            stalled.contains("Esc 停止"),
+            "a long silence says how to stop: {stalled}"
         );
 
         // Something arriving resets it: 95s into the turn, 2s since the last
@@ -1056,6 +1139,10 @@ mod tests {
         moving.quiet_since = Some(Timestamp::millis(93_000));
         let line = line_at(&state, &moving, 80);
         assert!(!line.contains("没有新内容"), "{line}");
+        assert!(
+            !line.contains("Esc"),
+            "a sign of life takes the hint away: {line}"
+        );
     }
 
     #[test]
@@ -1199,10 +1286,20 @@ mod tests {
         Live::absorb(&mut state, &turn[4]); // prose
         assert!(working(&state, 0)[0].contains("正在回复"));
         Live::absorb(&mut state, &turn[5]); // two calls out
-        assert!(working(&state, 0)[0].contains("正在运行 2 个工具"));
-        Live::absorb(&mut state, &turn[7]); // one result back
-        assert!(working(&state, 0)[0].contains("正在运行 1 个工具"));
-        Live::absorb(&mut state, &turn[8]); // the last one back
+        assert!(working(&state, 0)[0].contains("待完成 2 个工具"));
+        Live::absorb(
+            &mut state,
+            &SessionEvent::ToolExecutionFinished {
+                turn: 1,
+                round: 1,
+                call_id: "c2".into(),
+                is_error: true,
+            },
+        );
+        assert!(working(&state, 0)[0].contains("待完成 1 个工具"));
+        Live::absorb(&mut state, &turn[8]); // the same call's durable result
+        assert!(working(&state, 0)[0].contains("待完成 1 个工具"));
+        Live::absorb(&mut state, &turn[7]); // the last one back
         assert!(
             working(&state, 0)[0].contains("正在等待模型"),
             "with the results in, what it waits on is the model"

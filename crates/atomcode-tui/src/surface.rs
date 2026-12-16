@@ -190,8 +190,14 @@ pub trait Surface: Send + Sync {
         None
     }
 
-    /// Observe input without requiring a repaint, for terminal-owned link feedback.
+    /// Observe input for surface-owned feedback.
     fn observe_input(&self, _input: &Input) {}
+
+    /// Observe input and report whether the surface needs the frame repainted.
+    fn observe_input_with_repaint(&self, input: &Input) -> bool {
+        self.observe_input(input);
+        false
+    }
 
     /// What the terminal on the other end can render.
     ///
@@ -362,6 +368,15 @@ pub trait Surface: Send + Sync {
         false
     }
 
+    /// The clipboard's owner just failed to answer a read, so reads give
+    /// `None` without asking it for a short while.
+    ///
+    /// Lets a paste that came back empty say *why*: "the clipboard holds no
+    /// picture" is false when what happened is that nobody answered.
+    fn clipboard_unresponsive(&self) -> bool {
+        false
+    }
+
     /// Take an image off the system clipboard, as the value the model sees.
     ///
     /// The same seam as [`Surface::copy`], for the same reason and in the other
@@ -444,6 +459,8 @@ pub struct Headless {
     /// because they are separate clipboard flavours, and a test that says "the
     /// clipboard holds text" must not also be saying "it holds a picture".
     clipboard_text: Mutex<Option<String>>,
+    /// Whether the scripted clipboard plays an owner that does not answer.
+    clipboard_unresponsive: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
@@ -484,6 +501,7 @@ impl Headless {
             incoming: Mutex::new(Some(incoming)),
             clipboard: Mutex::new(None),
             clipboard_text: Mutex::new(None),
+            clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
@@ -510,6 +528,13 @@ impl Headless {
     /// Empty it again, so the "nothing to paste" path is reachable too.
     pub fn clear_clipboard(&self) {
         *self.clipboard.lock().expect("headless poisoned") = None;
+    }
+
+    /// Play a clipboard whose owner does not answer: reads come back empty and
+    /// [`Surface::clipboard_unresponsive`] says so, as after a timed-out read.
+    pub fn set_clipboard_unresponsive(&self, on: bool) {
+        self.clipboard_unresponsive
+            .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Put text on the scripted clipboard, as a test would after copying from
@@ -733,16 +758,29 @@ impl Surface for Headless {
         Copied::Here
     }
     fn clipboard_text(&self) -> Option<String> {
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         self.clipboard_text
             .lock()
             .expect("headless poisoned")
             .clone()
     }
+    fn clipboard_unresponsive(&self) -> bool {
+        self.clipboard_unresponsive
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         self.clipboard.lock().expect("headless poisoned").clone()
     }
     fn clipboard_image_mark(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
+        if self.clipboard_unresponsive() {
+            return None;
+        }
         let image = self.clipboard.lock().expect("headless poisoned").clone()?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         image.data.hash(&mut hasher);
@@ -844,7 +882,7 @@ pub struct Terminal {
     // X11 owns clipboard data in the writing process. Keep its event loop alive
     // until this terminal is dropped rather than losing the selection on return.
     #[cfg(target_os = "linux")]
-    clipboard: Mutex<Option<arboard::Clipboard>>,
+    clipboard: Mutex<Option<system_clipboard::Clipboard>>,
     /// Whether `/raw` has stepped out onto the terminal's own screen
     /// ([`Surface::show_transcript`]): while it has, nothing is written.
     away: std::sync::atomic::AtomicBool,
@@ -1261,12 +1299,12 @@ impl Terminal {
             screen: false,
         };
         crossterm::terminal::enable_raw_mode()?;
-        // Arm before the first fallible screen write, not after palette probing.
-        arm_panic_restore(None);
+        // Keep ownership through the palette probe and stderr redirect so a
+        // worker cannot restore a half-entered screen.
+        let mut out = arm_panic_restore();
         setup.screen = true;
         #[cfg(unix)]
         arm_signal_restore();
-        let mut out = std::io::stdout();
         out.write_all(ansi::enter().as_bytes())?;
         if crate::caps::wants_keyboard_protocol() {
             out.write_all(ansi::KEYS_ON.as_bytes())?;
@@ -1317,12 +1355,10 @@ impl Terminal {
             None => measure_palette(),
         };
         let stderr = take_stderr();
-        // Armed once the screen is actually taken, so a panic between here and
-        // `restore` gives it back before it prints.
         #[cfg(unix)]
-        arm_panic_restore(stderr.as_ref().map(|held| held.original));
-        #[cfg(not(unix))]
-        arm_panic_restore(None);
+        if let Some(held) = &stderr {
+            STDERR_ORIGINAL.store(held.original, std::sync::atomic::Ordering::SeqCst);
+        }
         link_pointer::POINTER.configure(link_terminal);
         setup.armed = false;
         Ok(Self {
@@ -1370,7 +1406,9 @@ impl Terminal {
             self.state.store(pointer_state(want), Ordering::SeqCst);
             return;
         }
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         if configure_pointer(&mut out, want).is_ok() {
             self.state.store(pointer_state(want), Ordering::SeqCst);
         }
@@ -1400,19 +1438,24 @@ static AWAY_FROM_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 #[cfg(unix)]
 static STDERR_ORIGINAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// Arm the emergency restore, and install the hook the first time.
-///
-/// The descriptor travels as a plain `i32` (`RawFd` is a transparent alias for
-/// `i32` on Unix) so the signature compiles on non-Unix targets too — only the
-/// `#[cfg(unix)]` body actually uses it.
-fn arm_panic_restore(#[allow(unused_variables)] original: Option<i32>) {
-    use std::sync::atomic::Ordering;
-    #[cfg(unix)]
-    STDERR_ORIGINAL.store(original.unwrap_or(-1), Ordering::SeqCst);
-    SCREEN_HELD.store(true, Ordering::SeqCst);
+/// Hold stdout from the ownership check through the last write and flush.
+/// A worker can panic while the UI keeps ticking. Restoration takes the same
+/// lock, so an in-flight write finishes before the handoff and a later one
+/// sees the screen is gone. Stdout is reentrant if its owner panics. The Unix
+/// signal handler must stay lock-free.
+fn screen_output() -> Option<std::io::StdoutLock<'static>> {
+    let out = std::io::stdout().lock();
+    SCREEN_HELD
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then_some(out)
+}
 
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+static PANIC_RESTORE: std::sync::Once = std::sync::Once::new();
+
+/// Install the hook before taking stdout. Replacing a hook can wait for an
+/// in-progress panic whose hook itself needs stdout.
+fn arm_panic_restore() -> std::io::StdoutLock<'static> {
+    PANIC_RESTORE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             emergency_restore();
@@ -1420,6 +1463,9 @@ fn arm_panic_restore(#[allow(unused_variables)] original: Option<i32>) {
             previous(info);
         }));
     });
+    let out = std::io::stdout().lock();
+    SCREEN_HELD.store(true, std::sync::atomic::Ordering::SeqCst);
+    out
 }
 
 /// Give the screen back, from anywhere, at most once.
@@ -1522,10 +1568,14 @@ impl Drop for TerminalSetup {
 /// in step for no gain.
 pub fn emergency_restore() {
     use std::sync::atomic::Ordering;
+    // The CLI also calls this on failures before a terminal has ever opened.
+    if !PANIC_RESTORE.is_completed() {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
     if !SCREEN_HELD.swap(false, Ordering::SeqCst) {
         return;
     }
-    let mut out = std::io::stdout();
     let _ = link_pointer::POINTER.restore(&mut out);
     let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
     let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
@@ -1867,7 +1917,7 @@ fn clipboard_diagnostic<T>(stage: &str, operation: impl FnOnce() -> T) -> T {
 fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(windows)]
     let _guard = windows_clipboard_guard();
-    let from_arboard = clipboard_diagnostic("arboard_open", arboard::Clipboard::new)
+    let from_arboard = clipboard_diagnostic("arboard_open", system_clipboard::Clipboard::new)
         .ok()
         .and_then(|mut clipboard| {
             let image = clipboard_diagnostic("arboard_get_image", || clipboard.get_image()).ok();
@@ -1891,6 +1941,39 @@ fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+use arboard as system_clipboard;
+
+/// `arboard` has no Android backend. Termux reaches its clipboard only through
+/// `termux-clipboard-get`/`-set` (the Termux:API add-on), so here the platform
+/// clipboard is always unavailable: copying falls through to the helper
+/// commands below, and pasting is the terminal's own.
+#[cfg(target_os = "android")]
+mod system_clipboard {
+    #[derive(Debug)]
+    pub struct Error;
+
+    pub struct ImageData {
+        pub width: usize,
+        pub height: usize,
+        pub bytes: std::borrow::Cow<'static, [u8]>,
+    }
+
+    pub struct Clipboard;
+
+    impl Clipboard {
+        pub fn new() -> Result<Self, Error> {
+            Err(Error)
+        }
+        pub fn get_text(&mut self) -> Result<String, Error> {
+            Err(Error)
+        }
+        pub fn get_image(&mut self) -> Result<ImageData, Error> {
+            Err(Error)
+        }
+    }
+}
+
 /// macOS AppKit clipboard calls have crashed inside `NSPasteboard` when made
 /// from Tokio/blocking workers (EXC_BAD_ACCESS, before Rust can unwind). Keep
 /// them in a tiny re-exec child: its `main` is the real OS main thread, and a
@@ -1898,15 +1981,138 @@ fn clipboard_rgba_direct() -> Option<(usize, usize, Vec<u8>)> {
 #[cfg(target_os = "macos")]
 const CLIPBOARD_HELPER_ENV: &str = "ATOMCODE_INTERNAL_CLIPBOARD_HELPER";
 
+/// How long a clipboard read may take before its owner is taken as not
+/// answering.
+///
+/// A promised pasteboard type is produced by the app that owns the clipboard
+/// when someone reads it, and `NSPasteboard` waits for that app with no limit
+/// of its own. An owner that is busy (a voice input app mid-recognition, a hung
+/// app) held the helper — and with it the screen's loop, which reads on Ctrl+V
+/// and paste — until the whole program was killed: no key, no click, not even
+/// Ctrl+C got through. A healthy read, a large screenshot included, finishes
+/// well inside these.
 #[cfg(target_os = "macos")]
-fn macos_clipboard_helper(kind: &str) -> Option<Vec<u8>> {
-    let output = std::process::Command::new(std::env::current_exe().ok()?)
-        .env(CLIPBOARD_HELPER_ENV, kind)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+const CLIPBOARD_TEXT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const CLIPBOARD_IMAGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// After a read ran out of time the clipboard is left alone for this long.
+///
+/// The owner that did not answer one read will not answer the next either:
+/// Ctrl+V's text fallback right after its picture read, a second Ctrl+V, the
+/// background look on every few keystrokes. Without the pause each of those
+/// waited out its own limit, and the looks left a stuck child behind every time.
+#[cfg(any(target_os = "macos", test))]
+const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
+#[cfg(any(target_os = "macos", test))]
+struct StallGate(Mutex<Option<std::time::Instant>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl StallGate {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    fn trip(&self, now: std::time::Instant) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(now);
+    }
+    fn holding(&self, now: std::time::Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| now.saturating_duration_since(at) < CLIPBOARD_STALL_PAUSE)
+    }
+}
+
+#[cfg(target_os = "macos")]
+static CLIPBOARD_STALL: StallGate = StallGate::new();
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Debug, PartialEq, Eq)]
+enum ChildRead {
+    Done(Vec<u8>),
+    Failed,
+    TimedOut,
+}
+
+/// Run `command` for its stdout, giving up — and killing it — after `limit`.
+///
+/// Stdout is drained on its own thread so a large picture cannot fill the pipe
+/// and stall the child against a reader that is only watching the clock.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn read_child_with_limit(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> ChildRead {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let deadline = std::time::Instant::now() + limit;
+    let Ok(mut child) = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ChildRead::Failed;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return ChildRead::Failed;
+    };
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = sent.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let give_up = |mut child: std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+        ChildRead::TimedOut
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let bytes = match received.recv_timeout(left) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return ChildRead::Failed;
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return give_up(child),
+    };
+    // Stdout closed; the exit follows at once from a well-behaved child, and
+    // one that lingers past the deadline is not waited for either.
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return ChildRead::Done(bytes),
+            Ok(Some(_)) | Err(_) => return ChildRead::Failed,
+            Ok(None) if std::time::Instant::now() >= deadline => return give_up(child),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clipboard_helper(kind: &str, limit: std::time::Duration) -> Option<Vec<u8>> {
+    if CLIPBOARD_STALL.holding(std::time::Instant::now()) {
+        return None;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().ok()?);
+    command.env(CLIPBOARD_HELPER_ENV, kind);
+    match read_child_with_limit(command, limit) {
+        ChildRead::Done(bytes) => Some(bytes),
+        ChildRead::Failed => None,
+        ChildRead::TimedOut => {
+            tracing::warn!(
+                kind,
+                ?limit,
+                "clipboard owner did not answer; read abandoned"
+            );
+            CLIPBOARD_STALL.trip(std::time::Instant::now());
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1922,12 +2128,69 @@ fn decode_clipboard_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 fn clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
     #[cfg(target_os = "macos")]
     {
-        return decode_clipboard_rgba(&macos_clipboard_helper("image")?);
+        return decode_clipboard_rgba(&macos_clipboard_helper("image", CLIPBOARD_IMAGE_LIMIT)?);
     }
     #[cfg(not(target_os = "macos"))]
     {
         clipboard_rgba_direct()
     }
+}
+
+/// A PNG or JPEG the pasteboard already holds, decoded, or `None` to let
+/// `arboard` read it.
+///
+/// `arboard` always asks for TIFF, even when the owner has the original PNG or
+/// JPEG on offer, and a lazy owner then renders a large TIFF just for this read
+/// — the slow read that runs into [`CLIPBOARD_IMAGE_LIMIT`]. PNG is taken from
+/// any item, lossless being worth reaching past the owner's order for; JPEG only
+/// where the owner lists it before TIFF. Runs in the clipboard child only.
+#[cfg(target_os = "macos")]
+fn native_clipboard_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
+    use objc2_foundation::{ns_string, NSString};
+
+    fn decode(
+        item: &NSPasteboardItem,
+        ty: &NSString,
+        format: image::ImageFormat,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let bytes = item.dataForType(ty)?.to_vec();
+        let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+            .into_decoder()
+            .ok()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+        let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            picture.apply_orientation(orientation);
+        }
+        let rgba = picture.into_rgba8();
+        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+        Some((width, height, rgba.into_raw()))
+    }
+
+    objc2::rc::autoreleasepool(|_| {
+        let items = NSPasteboard::generalPasteboard().pasteboardItems()?;
+        let png = ns_string!("public.png");
+        for item in &items {
+            let types = item.types();
+            if types.containsObject(png) {
+                if let Some(found) = decode(&item, png, image::ImageFormat::Png) {
+                    return Some(found);
+                }
+            }
+            for ty in &types {
+                if *ty == *ns_string!("public.tiff") {
+                    return None;
+                }
+                if *ty == *ns_string!("public.jpeg") {
+                    if let Some(found) = decode(&item, &ty, image::ImageFormat::Jpeg) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    })
 }
 
 /// Run the private macOS clipboard child before the CLI creates its helper
@@ -1941,16 +2204,18 @@ pub fn run_clipboard_helper_if_requested() -> bool {
         return false;
     };
     let result = match kind.as_str() {
-        "image" => clipboard_rgba_direct().and_then(|(width, height, rgba)| {
-            let width = u64::try_from(width).ok()?;
-            let height = u64::try_from(height).ok()?;
-            let mut out = std::io::stdout().lock();
-            out.write_all(&width.to_le_bytes()).ok()?;
-            out.write_all(&height.to_le_bytes()).ok()?;
-            out.write_all(&rgba).ok()?;
-            Some(())
-        }),
-        "text" => arboard::Clipboard::new()
+        "image" => clipboard_diagnostic("native_image", native_clipboard_rgba)
+            .or_else(clipboard_rgba_direct)
+            .and_then(|(width, height, rgba)| {
+                let width = u64::try_from(width).ok()?;
+                let height = u64::try_from(height).ok()?;
+                let mut out = std::io::stdout().lock();
+                out.write_all(&width.to_le_bytes()).ok()?;
+                out.write_all(&height.to_le_bytes()).ok()?;
+                out.write_all(&rgba).ok()?;
+                Some(())
+            }),
+        "text" => system_clipboard::Clipboard::new()
             .ok()
             .and_then(|mut clipboard| clipboard.get_text().ok())
             .and_then(|text| std::io::stdout().lock().write_all(text.as_bytes()).ok()),
@@ -2045,13 +2310,13 @@ fn read_clipboard_text() -> Option<String> {
     let _guard = windows_clipboard_guard();
     #[cfg(target_os = "macos")]
     {
-        let bytes = macos_clipboard_helper("text")?;
+        let bytes = macos_clipboard_helper("text", CLIPBOARD_TEXT_LIMIT)?;
         let text = String::from_utf8(bytes).ok()?;
         return (!text.is_empty()).then_some(text);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let mut clipboard = arboard::Clipboard::new().ok()?;
+        let mut clipboard = system_clipboard::Clipboard::new().ok()?;
         let text = clipboard.get_text().ok()?;
         (!text.is_empty()).then_some(text)
     }
@@ -2071,7 +2336,7 @@ fn local_clipboard(text: &str) -> bool {
     // in the system's ANSI code page, so Chinese piped to it as UTF-8 arrived
     // garbled; it stays as the fallback.
     #[cfg(windows)]
-    if arboard::Clipboard::new()
+    if system_clipboard::Clipboard::new()
         .and_then(|mut board| board.set_text(text.to_string()))
         .is_ok()
     {
@@ -2081,6 +2346,9 @@ fn local_clipboard(text: &str) -> bool {
         &[("pbcopy", &[])]
     } else if cfg!(windows) {
         &[("clip", &[])]
+    } else if cfg!(target_os = "android") {
+        // Termux, with the Termux:API add-on installed.
+        &[("termux-clipboard-set", &[])]
     } else {
         &[
             ("wl-copy", &["--type", "text/plain;charset=utf-8"]),
@@ -2482,9 +2750,30 @@ impl Surface for Terminal {
         if ensure_console_utf8() {
             self.painted.forget();
         }
-        let patch = self.patch(frame);
-        let mut out = std::io::stdout();
-        match write_frame_patch(&mut out, &patch, &self.startup) {
+        let link_feedback = link_pointer::POINTER.enabled() && self.mouse();
+        let underlined = link_feedback
+            .then(|| {
+                let mut hover = self.link_hover.lock().expect("link hover poisoned");
+                hover.paint(frame);
+                hover.underline(frame)
+            })
+            .flatten();
+        let patch = self.patch(underlined.as_ref().unwrap_or(frame));
+        let Some(mut out) = screen_output() else {
+            return;
+        };
+        let written = write_frame_patch(&mut out, &patch, &self.startup);
+        if link_feedback {
+            let hover = self.link_hover.lock().expect("link hover poisoned");
+            if !patch.is_empty() {
+                let _ =
+                    link_pointer::POINTER.update_after_terminal_write(&mut out, hover.over_link());
+            } else {
+                let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
+            }
+        }
+        drop(out);
+        match written {
             Ok(Some((total, ui))) => {
                 tracing::info!(target: "atomcode_tui::startup", stage = "first_frame",
                     total_ms = total.as_millis() as u64, ui_ms = ui.as_millis() as u64,
@@ -2495,30 +2784,25 @@ impl Surface for Terminal {
             Err(_) => self.painted.forget(),
             Ok(None) => {}
         }
-        if link_pointer::POINTER.enabled() && self.mouse() {
-            let mut hover = self.link_hover.lock().expect("link hover poisoned");
-            hover.paint(frame);
-            if !patch.is_empty() {
-                let _ =
-                    link_pointer::POINTER.update_after_terminal_write(&mut out, hover.over_link());
-            } else {
-                let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
-            }
-        }
     }
     fn observe_input(&self, input: &Input) {
+        self.observe_input_with_repaint(input);
+    }
+    fn observe_input_with_repaint(&self, input: &Input) -> bool {
         if !link_pointer::POINTER.enabled() || !self.mouse() || self.showing_transcript() {
-            return;
+            return false;
         }
         if !matches!(
             input,
             Input::Mouse(..) | Input::Focus(false) | Input::Resize(..)
         ) {
-            return;
+            return false;
         }
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         let mut hover = self.link_hover.lock().expect("link hover poisoned");
-        hover.observe(input);
-        let mut out = std::io::stdout();
+        let changed = hover.observe(input);
         if matches!(input, Input::Focus(false) | Input::Resize(..)) {
             let _ = link_pointer::POINTER.restore(&mut out);
         } else if matches!(input, Input::Mouse(Click::Hover, ..)) {
@@ -2526,6 +2810,7 @@ impl Surface for Terminal {
         } else {
             let _ = link_pointer::POINTER.update(&mut out, hover.over_link());
         }
+        changed
     }
     fn caps(&self) -> crate::caps::Caps {
         self.caps
@@ -2545,7 +2830,9 @@ impl Surface for Terminal {
         if !on {
             self.hover.store(false, Ordering::SeqCst);
             self.link_hover.lock().expect("link hover poisoned").clear();
-            let _ = link_pointer::POINTER.restore(&mut std::io::stdout());
+            if let Some(mut out) = screen_output() {
+                let _ = link_pointer::POINTER.restore(&mut out);
+            }
         }
         self.refresh_pointer();
     }
@@ -2590,7 +2877,9 @@ impl Surface for Terminal {
         if !self.grab.load(Ordering::SeqCst) || self.showing_transcript() {
             return;
         }
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         let _ = configure_pointer(&mut out, self.pointer_mode());
         if link_pointer::POINTER.enabled() {
             let hover = self.link_hover.lock().expect("link hover poisoned");
@@ -2600,20 +2889,24 @@ impl Surface for Terminal {
     fn forget(&self) {
         self.painted.forget();
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let _ = link_pointer::POINTER.restore(&mut std::io::stdout());
+        if let Some(mut out) = screen_output() {
+            let _ = link_pointer::POINTER.restore(&mut out);
+        }
     }
     /// Off the alternate screen, with the pointer and line wrap the
     /// terminal's again, and the text printed where the shell left off — so it
     /// lands in the terminal's own scrollback.
     fn show_transcript(&self, text: &str) -> bool {
         use std::sync::atomic::Ordering;
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         ensure_console_utf8();
         if self.away.swap(true, Ordering::SeqCst) {
             return true;
         }
         AWAY_FROM_SCREEN.store(true, Ordering::SeqCst);
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let mut out = std::io::stdout();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = configure_pointer(&mut out, ansi::Pointer::Terminal);
         let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
@@ -2629,11 +2922,13 @@ impl Surface for Terminal {
     }
     fn back_from_transcript(&self) {
         use std::sync::atomic::Ordering;
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         ensure_console_utf8();
         if !self.away.swap(false, Ordering::SeqCst) {
             return;
         }
-        let mut out = std::io::stdout();
         let _ = out.write_all(ansi::transcript_back().as_bytes());
         let _ = out.flush();
         console_wrap(false);
@@ -2665,8 +2960,12 @@ impl Surface for Terminal {
         let Some(signal) = stop_signal() else {
             return false;
         };
+        // Keep the handoff serialized through SIGCONT. A concurrent panic
+        // must not restore just before we re-enable the terminal modes.
+        let Some(mut out) = screen_output() else {
+            return false;
+        };
         self.link_hover.lock().expect("link hover poisoned").clear();
-        let mut out = std::io::stdout();
         let _ = link_pointer::POINTER.restore(&mut out);
         let _ = out.write_all(ansi::MOUSE_OFF.as_bytes());
         let _ = out.write_all(ansi::RESTORE_TITLE.as_bytes());
@@ -2702,7 +3001,9 @@ impl Surface for Terminal {
         true
     }
     fn set_title(&self, title: &str) {
-        let mut out = std::io::stdout();
+        let Some(mut out) = screen_output() else {
+            return;
+        };
         let _ = out.write_all(crate::ansi::set_title(title).as_bytes());
         let _ = out.flush();
     }
@@ -2733,7 +3034,7 @@ impl Surface for Terminal {
             }
             let mut owner = self.clipboard.lock().expect("clipboard poisoned");
             if owner.is_none() {
-                *owner = arboard::Clipboard::new().ok();
+                *owner = system_clipboard::Clipboard::new().ok();
             }
             if owner
                 .as_mut()
@@ -2758,6 +3059,16 @@ impl Surface for Terminal {
     }
     fn remote_clipboard(&self) -> bool {
         crate::caps::remote_session()
+    }
+    fn clipboard_unresponsive(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            CLIPBOARD_STALL.holding(std::time::Instant::now())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
     fn clipboard_image(&self) -> Option<atomcode_kernel::message::ImageContent> {
         if self.remote_clipboard() {
@@ -2788,9 +3099,8 @@ impl Surface for Terminal {
         clipboard_diagnostic("paste_text", read_clipboard_text)
     }
     fn restore(&self) {
-        if SCREEN_HELD.load(std::sync::atomic::Ordering::SeqCst) && !self.showing_transcript() {
-            let _ = std::io::stdout()
-                .write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
+        if let Some(mut out) = screen_output().filter(|_| !self.showing_transcript()) {
+            let _ = out.write_all(crate::terminal_image::delete(self.caps.graphics).as_bytes());
         }
         self.painted.forget();
         // The same path a panic takes, so an ordinary exit and a crash cannot
@@ -2878,7 +3188,7 @@ fn send_to_terminal(text: &str) -> Result<(), Copied> {
     if forwarded {
         return Ok(());
     }
-    send_clipboard(std::io::stdout().lock(), text)
+    send_clipboard(screen_output().ok_or(Copied::SendFailed)?, text)
 }
 
 fn send_clipboard(mut out: impl std::io::Write, text: &str) -> Result<(), Copied> {
@@ -3291,7 +3601,17 @@ mod tests {
             assert!(status.success());
             return;
         }
-        let terminal = Terminal {
+        let terminal = test_terminal(true);
+        terminal.set_mouse(true);
+        assert!(
+            !terminal.mouse(),
+            "settings bypassed the effective mouse gate"
+        );
+        assert_eq!(terminal.pointer_mode(), ansi::Pointer::Terminal);
+    }
+
+    fn test_terminal(away: bool) -> Terminal {
+        Terminal {
             raw: false,
             state: std::sync::atomic::AtomicU8::new(pointer_state(ansi::Pointer::Terminal)),
             grab: std::sync::atomic::AtomicBool::new(false),
@@ -3302,17 +3622,61 @@ mod tests {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
-            // Exercise the actual terminal setter without writing to a real tty.
-            away: std::sync::atomic::AtomicBool::new(true),
+            away: std::sync::atomic::AtomicBool::new(away),
             stderr: None,
             margin: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_worker_panic_ends_all_screen_output() {
+        // Isolate the global hook and capture the real terminal's writes.
+        const CHILD: &str = "ATOMCODE_TEST_SCREEN_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "surface::tests::a_worker_panic_ends_all_screen_output",
+                    "--nocapture",
+                    "--color",
+                    "never",
+                ])
+                .env(CHILD, "1")
+                .env("ATOMCODE_MOUSE", "1")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let bytes = String::from_utf8_lossy(&output.stdout);
+            let (before, after) = bytes
+                .split_once(ansi::ALT_SCREEN_OFF)
+                .expect("restored screen");
+            assert!(
+                before.contains(ansi::MOUSE_ON) && before.contains(ansi::MOUSE_OFF),
+                "{before:?}"
+            );
+            assert!(!after.contains('\x1b'), "late terminal output: {after:?}");
+            return;
+        }
+
+        drop(arm_panic_restore());
+        let terminal = test_terminal(false);
         terminal.set_mouse(true);
-        assert!(
-            !terminal.mouse(),
-            "settings bypassed the effective mouse gate"
-        );
-        assert_eq!(terminal.pointer_mode(), ansi::Pointer::Terminal);
+        // A hook also runs when the panicking thread already owns stdout.
+        let worker = std::thread::spawn(|| {
+            let _out = screen_output().expect("screen held by worker");
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        // The UI may still have a tick and a frame to process before abort.
+        terminal.heal_mouse();
+        terminal.present(&Frame::new(12, 2));
+        terminal.set_motion(true);
+        terminal.set_title("late title");
+        terminal.show_transcript("late transcript");
+        terminal.back_from_transcript();
+        terminal.restore();
     }
 
     /// A console's own mode is the answer where there is a console: crossterm
@@ -3893,7 +4257,7 @@ mod tests {
 
         // Arming without having entered anything is safe: nothing was taken,
         // so the restore is a few bytes at a stdout the harness is capturing.
-        arm_panic_restore(None);
+        drop(arm_panic_restore());
         assert!(SCREEN_HELD.load(Ordering::SeqCst), "armed");
         emergency_restore();
         assert!(
@@ -3984,5 +4348,70 @@ mod tests {
         impossible.extend_from_slice(&u64::MAX.to_le_bytes());
         impossible.extend_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(decode_clipboard_rgba(&impossible), None);
+    }
+
+    /// The freeze this exists for: an owner that never hands over what it put
+    /// on the clipboard held the read — and the screen's loop behind it — for
+    /// good. The read now gives up, and the child does not outlive it.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_is_never_answered_gives_up_and_kills_the_child() {
+        use super::{read_child_with_limit, ChildRead};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "echo $$ > \"$1\"; exec sleep 30", "sh"])
+            .arg(&pid_file);
+        let started = std::time::Instant::now();
+        let read = read_child_with_limit(command, std::time::Duration::from_secs(2));
+        assert_eq!(read, ChildRead::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Killed and reaped: the pid names no process any more.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_read_that_answers_brings_back_all_of_it() {
+        use super::{read_child_with_limit, ChildRead};
+        let limit = std::time::Duration::from_secs(10);
+        let mut text = std::process::Command::new("printf");
+        text.arg("复制来的");
+        assert_eq!(
+            read_child_with_limit(text, limit),
+            ChildRead::Done("复制来的".as_bytes().to_vec())
+        );
+        // Past a pipe's buffer: a screenshot's pixels must not stall the child
+        // against a reader that is only watching the clock.
+        let mut big = std::process::Command::new("head");
+        big.args(["-c", "3000000", "/dev/zero"]);
+        assert!(
+            matches!(read_child_with_limit(big, limit), ChildRead::Done(bytes) if bytes.len() == 3_000_000)
+        );
+        let refused = std::process::Command::new("false");
+        assert_eq!(read_child_with_limit(refused, limit), ChildRead::Failed);
+        let missing = std::process::Command::new("/nonexistent/clipboard-helper");
+        assert_eq!(read_child_with_limit(missing, limit), ChildRead::Failed);
+    }
+
+    /// One unanswered read stands for the owner, not for that read: the reads
+    /// right behind it are not sent to wait out the same limit again, and the
+    /// clipboard is asked again once the pause is over.
+    #[test]
+    fn an_unanswered_read_pauses_the_clipboard_for_a_while() {
+        use super::{StallGate, CLIPBOARD_STALL_PAUSE};
+        let gate = StallGate::new();
+        let at = std::time::Instant::now();
+        assert!(!gate.holding(at));
+        gate.trip(at);
+        assert!(gate.holding(at));
+        assert!(gate.holding(at + CLIPBOARD_STALL_PAUSE - std::time::Duration::from_millis(1)));
+        assert!(!gate.holding(at + CLIPBOARD_STALL_PAUSE));
     }
 }

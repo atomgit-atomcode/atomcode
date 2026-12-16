@@ -68,7 +68,12 @@ PLATFORMS=(
   "linux-x64:linux:x64"
   "win32-x64:win32:x64"
   "ohos-arm64:ohos:arm64"
+  "android-arm64:android:arm64"
 )
+
+# Platform packages actually published; the core depends on these only, so it
+# never names a version that does not exist (an asset missing from a release).
+PUBLISHED=()
 
 publish_platform() {
   local tag="$1" os="$2" arch="$3"
@@ -85,27 +90,32 @@ publish_platform() {
   # 修复 #1515：平台包此前与 core 包同名发布（版本号带 -win32-x64 后缀）且缺 bin 字段，
   # 导致 npm -g update 装到平台包时没有 atomcode 命令 shim。
   # 现改为独立包名 @atomgit.com/atomcode-{os}-{arch}，并补 bin 字段兜底直装场景。
-  cat > "$dir/package.json" <<EOF
-{"name":"@atomgit.com/atomcode-${tag}","version":"${VERSION}","os":["${os}"],"cpu":["${arch}"],"files":["bin/"],"bin":{"atomcode":"./bin/${bin_name}"}}
-EOF
+  # 修复 #1900：npm 安装期按 process.platform 校验 os 字段，鸿蒙 PC 上报 openharmony，
+  # 因此 ohos 平台包的 os 必须同时声明 openharmony 与 ohos；清单由 platform-package.js 生成。
+  node "$NPM_DIR/scripts/platform-package.js" "$tag" "$os" "$arch" "$VERSION" > "$dir/package.json"
 
   echo "  ↓ downloading ${tag}..."
-  local http_code
+  local http_code status=0
   if [ -n "$ATOMGIT_TOKEN" ]; then
-    http_code=$(curl -fsSL -w '%{http_code}' -H "PRIVATE-TOKEN: $ATOMGIT_TOKEN" --connect-timeout 30 --retry 3 "$url" -o "$dir/bin/$bin_name" 2>/dev/null)
+    http_code=$(curl -fsSL -w '%{http_code}' -H "PRIVATE-TOKEN: $ATOMGIT_TOKEN" --connect-timeout 30 --retry 3 "$url" -o "$dir/bin/$bin_name" 2>/dev/null) || status=$?
   else
-    http_code=$(curl -fsSL -w '%{http_code}' --connect-timeout 30 --retry 3 "$url" -o "$dir/bin/$bin_name" 2>/dev/null)
+    http_code=$(curl -fsSL -w '%{http_code}' --connect-timeout 30 --retry 3 "$url" -o "$dir/bin/$bin_name" 2>/dev/null) || status=$?
   fi
   if [ "$http_code" = "404" ]; then
     echo "  ⚠ binary not found for ${tag}, skipping"
     rm -f "$dir/bin/$bin_name"
     return 0
   fi
+  if [ "$status" -ne 0 ]; then
+    echo "Error: download failed for ${tag} (HTTP ${http_code})" >&2
+    return "$status"
+  fi
   chmod +x "$dir/bin/$bin_name"
 
   # publish
   cd "$dir"
   npm publish --registry=https://registry.npmjs.org/ --access public $NPM_EXTRA
+  PUBLISHED+=("$tag")
   echo "  ✓ @atomgit.com/atomcode-${tag}@${VERSION}"
 }
 
@@ -119,27 +129,30 @@ for entry in "${PLATFORMS[@]}"; do
   publish_platform "$tag" "$os" "$arch"
 done
 
+# A wrong version or inaccessible release can return 404 for every asset.
+# Never publish a launcher that cannot install a binary on any platform.
+if [ "${#PUBLISHED[@]}" -eq 0 ]; then
+  echo "Error: no platform packages available for v${VERSION}" >&2
+  exit 1
+fi
+
 # 2. publish core
 CORE_DIR="$WORK_DIR/core"
 mkdir -p "$CORE_DIR/bin"
-cp "$NPM_DIR/package.json" "$CORE_DIR/"
+cp "$NPM_DIR/package.json" "$NPM_DIR/README.md" "$CORE_DIR/"
 cp "$NPM_DIR/bin/atomcode.js" "$CORE_DIR/bin/"
 cd "$CORE_DIR"
 # Inject version + optionalDependencies dynamically (like Codex does in CI)
 # 修复 #1515：平台包已改为独立包名发布（@atomgit.com/atomcode-{os}-{arch}），
 # 这里直接引用独立包名版本，不再用 npm: alias 指向同名平台版本。
-node -e "
+PUBLISHED_TAGS="${PUBLISHED[*]:-}" node -e "
 var fs = require('fs');
 var pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 pkg.version = '$VERSION';
-pkg.optionalDependencies = {
-  '@atomgit.com/atomcode-darwin-arm64': '$VERSION',
-  '@atomgit.com/atomcode-darwin-x64': '$VERSION',
-  '@atomgit.com/atomcode-linux-arm64': '$VERSION',
-  '@atomgit.com/atomcode-linux-x64': '$VERSION',
-  '@atomgit.com/atomcode-win32-x64': '$VERSION',
-  '@atomgit.com/atomcode-ohos-arm64': '$VERSION'
-};
+pkg.optionalDependencies = {};
+process.env.PUBLISHED_TAGS.split(' ').filter(Boolean).forEach(function (tag) {
+  pkg.optionalDependencies['@atomgit.com/atomcode-' + tag] = '$VERSION';
+});
 fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
 "
 npm publish --registry=https://registry.npmjs.org/ --access public $NPM_EXTRA

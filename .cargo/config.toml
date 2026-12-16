@@ -12,6 +12,13 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# Standalone LLVM-MinGW releases must carry their unwind runtime in the exe.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-gnullvm]
+rustflags = ["-C", "target-feature=+crt-static"]
+
 # 关掉 workspace 的增量编译。dev profile 默认开它,但在本仓库成本远超收益:
 #
 # 1. `target/debug/incremental/` 里 per-unit × per-session 的 dep-graph.bin +

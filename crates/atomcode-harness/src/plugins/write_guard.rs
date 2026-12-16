@@ -96,7 +96,10 @@ async fn exists(ctx: &Context, path: &Path) -> bool {
 #[async_trait]
 impl Waterfall<ToolsExecute> for WriteGuard {
     async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
-        if exec.call.name != "write_file" {
+        if exec.call.name != "write_file"
+            || (crate::exec::is_nested_call(&exec.call.id)
+                && atomcode_capabilities::tools::WriteFileTool::has_bound_request(&exec.call))
+        {
             return next.run(exec).await;
         }
         let Some(path) = target(&exec.call.arguments, &exec.working_dir) else {

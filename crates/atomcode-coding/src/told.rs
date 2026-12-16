@@ -138,11 +138,15 @@ pub(crate) fn context_window_warning(
         return None;
     }
 
-    let percent = used.saturating_mul(100) / window;
-    Some(format!(
-        "已切换到模型 {}。上一模型最近一次上报的输入约 {used} tokens，相当于新模型 {window} tokens 上下文窗口的约 {percent}%；已达到新模型的上下文窗口或配置的自动压缩触发线。不同模型的 tokenizer 和用量统计可能不同，此数值仅供参考。下一次请求可能先触发自动压缩；如果压缩不可用或失败，服务端可能拒绝请求。可先执行 /compact，或切换到上下文窗口更大的模型。",
-        to.model
-    ))
+    // Use the same rounding as the status line. The old model's input count
+    // is only an estimate in the new model's tokenizer.
+    let percent = (used as f64 / window as f64 * 100.0).round() as u64;
+    let reason = if used >= window {
+        format!("上下文约占新模型窗口的 {percent}%")
+    } else {
+        format!("已达到压缩阈值（约占新模型窗口的 {percent}%）")
+    };
+    Some(format!("{reason}，下次请求前会尝试自动压缩。"))
 }
 
 fn mode_name(mode: RuntimeMode) -> &'static str {
@@ -339,6 +343,7 @@ mod tests {
             | C::Shutdown { .. }
             | C::Snapshot { .. }
             | C::ContextStats { .. }
+            | C::StoppableTurn { .. }
             | C::Mode { .. }
             | C::ModelSelection { .. }
             | C::CurrentTurnModel { .. }
@@ -349,6 +354,7 @@ mod tests {
             | C::McpTools { .. }
             | C::McpRows { .. }
             | C::McpDetail { .. }
+            | C::PluginCommands { .. }
             | C::ToolCatalog { .. }
             // The model a recap is written on: a read, and the recap is the
             // screen's alone — the model never reads it back.
@@ -363,6 +369,8 @@ mod tests {
             | C::WorkspaceChanges { .. }
             | C::PendingQuestions { .. }
             | C::TaskSpecs { .. } | C::FollowUp { .. } | C::ImportPatch { .. }
+            | C::InjectContext { .. }
+            | C::ApprovedMemberTurn { .. }
             | C::QuestionReplyFinished { .. } => Heard::Nothing,
         }
     }
@@ -572,14 +580,16 @@ mod tests {
 
         let warning = context_window_warning(&old, &new, Some(92_000))
             .expect("usage exceeds the configured compaction trigger");
-        assert!(warning.contains("约 71%"), "{warning}");
-        assert!(
-            warning.contains("已达到新模型的上下文窗口或配置的自动压缩触发线"),
-            "{warning}"
+        assert!(warning.contains("72%"), "{warning}");
+        assert!(warning.contains("下次请求前会尝试自动压缩"), "{warning}");
+
+        old.context_window = 1_000_000;
+        new.context_window = 512_000;
+        let warning = context_window_warning(&old, &new, Some(634_853)).unwrap();
+        assert_eq!(
+            warning,
+            "上下文约占新模型窗口的 124%，下次请求前会尝试自动压缩。"
         );
-        assert!(warning.contains("tokenizer"), "{warning}");
-        assert!(warning.contains("/compact"), "{warning}");
-        assert!(!warning.contains("无法继续"), "{warning}");
     }
 
     #[test]
@@ -628,8 +638,8 @@ mod tests {
 
         let warning = context_window_warning(&old, &new, Some(25_000))
             .expect("usage exceeds the configured token cap");
-        assert!(warning.contains("约 19%"), "{warning}");
-        assert!(warning.contains("压缩触发线"), "{warning}");
+        assert!(warning.contains("20%"), "{warning}");
+        assert!(warning.contains("压缩阈值"), "{warning}");
         assert!(!warning.contains("已接近新模型"), "{warning}");
     }
 

@@ -405,6 +405,11 @@ impl Waterfall<AgentRequest> for Retry {
                     return Ok(response);
                 }
                 Err(error) => {
+                    // A bare 400 is resent once as it was; the overflow row
+                    // reads the count and compacts if it comes back again.
+                    // Without that row, a second one ends the request here.
+                    let repeated_empty_bad_request =
+                        error.is_empty_bad_request() && req.empty_bad_requests > 0;
                     observation.outcome = "failed";
                     observation.error_kind = retry_error_kind(&error);
                     // The provider already classified this. Deciding again from
@@ -425,7 +430,8 @@ impl Waterfall<AgentRequest> for Retry {
                         // handler that knows how to make the next attempt
                         // different; a blind retry here would just burn budget.
                         && !error.is_rate_limited()
-                        && !error.context_overflow;
+                        && !error.context_overflow
+                        && !repeated_empty_bad_request;
                     if attempt >= self.attempts || !worth_retrying {
                         let mut error = error;
                         if worth_retrying {
@@ -520,6 +526,9 @@ impl Waterfall<AgentRequest> for Retry {
                         }),
                     );
                     tokio::time::sleep(wait).await;
+                    if error.is_empty_bad_request() {
+                        req.empty_bad_requests += 1;
+                    }
                     attempt += 1;
                     // The native provider boundary emits the actual shared
                     // attempt ordinal. A local retry sequence is not a new
@@ -1093,7 +1102,11 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         }
         if result.decision.is_none() {
             if let Some(reason) = result.diagnostic {
-                let bytes = session.derive_messages().iter().map(|m| m.text.len()).sum();
+                let bytes = session
+                    .derive_messages()
+                    .iter()
+                    .map(Message::compaction_size)
+                    .sum();
                 super::recovery::notice(
                     &self.ctx,
                     crate::session::NoticeKind::CompactionDegraded,
@@ -1125,7 +1138,19 @@ pub(crate) fn reproject(req: &mut ModelRequest, session: &crate::session::Sessio
         .take_while(|m| m.role == atomcode_kernel::message::Role::System && !m.synthetic)
         .cloned()
         .collect();
-    messages.extend(session.derive_messages());
+    if req.omitted_reasoning_rounds.is_empty() {
+        messages.extend(session.derive_messages());
+    } else {
+        session.read_events(|events| {
+            let omitted = super::truncation::omitted_reasoning_sources(req, events);
+            messages.extend(
+                crate::session::derive_traced(events)
+                    .into_iter()
+                    .filter(|message| !omitted.contains(&message.source))
+                    .map(|message| message.message),
+            );
+        });
+    }
     req.messages = messages;
 }
 
@@ -1222,8 +1247,7 @@ fn default_stop() -> u32 {
 /// that is not keyed by session lets one agent's calls stop another's turn.
 #[derive(Default)]
 struct LoopState {
-    /// Hash of the (call signature, result) repeated consecutively — a hash,
-    /// so a session that ends keeps a few bytes here rather than the output.
+    /// Hash of the (call signature, result) repeated consecutively this turn.
     last: u64,
     count: u32,
     tripped: bool,
@@ -1237,9 +1261,9 @@ fn guarded_session(ctx: &Context) -> String {
         .unwrap_or_default()
 }
 
-fn digest(text: &str) -> u64 {
+fn digest(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1339,7 +1363,7 @@ impl Waterfall<ToolsExecute> for ToolLoopGuard {
             state.count = 0;
             return result;
         }
-        let key = digest(&format!("{signature}=>{}", result.content));
+        let key = digest(format!("{signature}=>{}", result.content));
         // Only consecutive repetition counts: a call that made progress in
         // between is not a loop, and starting over here keeps it that way.
         if state.count == 0 || state.last != key {
@@ -1368,12 +1392,11 @@ impl Waterfall<ToolsExecute> for ToolLoopGuard {
 impl Listener<TurnStopping> for ToolLoopGuard {
     async fn call(&self, _progress: &TurnProgress) -> Option<StopReason> {
         let session = guarded_session(&self.ctx);
-        let mut states = self.state.lock().expect("loop guard poisoned");
-        if states.get(&session).is_some_and(|state| state.tripped) {
-            states.remove(&session);
-            return Some(StopReason::ToolLoopDetected);
-        }
-        None
+        let states = self.state.lock().expect("loop guard poisoned");
+        states
+            .get(&session)
+            .is_some_and(|state| state.tripped)
+            .then_some(StopReason::ToolLoopDetected)
     }
 }
 
@@ -1418,7 +1441,7 @@ struct MalformedRound {
 
 #[derive(Default)]
 struct RepeatState {
-    /// Hash of the round's signature: a session that ends keeps a few bytes.
+    /// Hash of the round's signature, retained only for this turn.
     signature: u64,
     rounds: u32,
     nudged: bool,
@@ -1431,20 +1454,6 @@ You have issued the SAME tool call with the SAME arguments several rounds in a r
 repeating it and change your approach. If you are trying to ask the user something, do not \
 print it with a shell command — end your turn with a plain-text question. If the task is done, \
 reply with a short summary and no tool calls. If you are blocked, say what you need.";
-
-/// Order-independent signature of one round's calls.
-///
-/// Call ids are excluded on purpose: providers commonly mint a fresh id for an
-/// otherwise identical retry, and keying on them would make every repeat look
-/// like a new call.
-fn round_signature(calls: &[atomcode_kernel::tool::ToolCall]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|call| format!("{}\u{0}{}", call.name, call.arguments))
-        .collect();
-    parts.sort();
-    parts.join("\u{1}")
-}
 
 #[async_trait]
 impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
@@ -1459,7 +1468,7 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
         if batch.calls.is_empty() {
             return next.run(batch).await;
         }
-        let signature = digest(&round_signature(&batch.calls));
+        let signature = digest(atomcode_kernel::agent::round_tool_signature(&batch.calls));
         let session_id = guarded_session(&self.ctx);
         let rounds = {
             let mut states = self.state.lock().expect("repeat fuse poisoned");
@@ -1548,17 +1557,20 @@ impl Waterfall<ToolsExecuteBatch> for RepeatFuse {
 impl RepeatFuse {
     /// Say the owed nudge, once the round that earned it has logged its results.
     fn on_committed(&self, committed: &crate::session::Committed) {
-        // A backstop: the loop logs `StepEnd` after every batch, a cancelled one
-        // included, so the nudge is normally said by then. Should a turn end
-        // without it, the nudge goes with the turn rather than into the next.
-        let ends_turn = matches!(committed.event, SessionEvent::TurnEnd { .. });
-        if ends_turn {
+        // Another guard can end the turn before this one reaches its limit.
+        // Neither the count nor an outstanding nudge belongs to the next turn.
+        if matches!(committed.event, SessionEvent::TurnEnd { .. }) {
+            self.state
+                .lock()
+                .expect("repeat fuse poisoned")
+                .remove(&committed.session);
             self.malformed
                 .lock()
                 .expect("repeat fuse poisoned")
                 .remove(&committed.session);
+            return;
         }
-        if !ends_turn && !matches!(committed.event, SessionEvent::StepEnd { .. }) {
+        if !matches!(committed.event, SessionEvent::StepEnd { .. }) {
             return;
         }
         // Taken under the lock, said outside it: committing re-enters this
@@ -1569,7 +1581,6 @@ impl RepeatFuse {
                 .get_mut(&committed.session)
                 .and_then(|state| state.owed.take())
         };
-        let session = session.filter(|_| !ends_turn);
         let Some(session) = session else {
             return;
         };
@@ -1591,24 +1602,19 @@ impl RepeatFuse {
 impl Listener<TurnStopping> for RepeatFuse {
     async fn call(&self, progress: &TurnProgress) -> Option<StopReason> {
         if let Some(session) = crate::agent::scoped(&self.ctx).service::<SessionSvc>() {
-            let mut malformed = self.malformed.lock().expect("repeat fuse poisoned");
+            let malformed = self.malformed.lock().expect("repeat fuse poisoned");
             if malformed.get(session.id()).is_some_and(|round| {
                 round.turn == progress.turn && round.step == progress.rounds && round.repeated
             }) {
-                malformed.remove(session.id());
                 return Some(StopReason::ToolLoopDetected);
             }
         }
         let session = guarded_session(&self.ctx);
-        let mut states = self.state.lock().expect("repeat fuse poisoned");
-        if states
+        let states = self.state.lock().expect("repeat fuse poisoned");
+        states
             .get(&session)
             .is_some_and(|state| state.rounds >= self.stop_at)
-        {
-            states.remove(&session);
-            return Some(StopReason::ToolLoopDetected);
-        }
-        None
+            .then_some(StopReason::ToolLoopDetected)
     }
 }
 
@@ -1703,10 +1709,18 @@ impl Plugin for ToolLoopGuardPlugin {
             warn_after: row.warn_after,
             stop_after: row.stop_after,
         });
-        // The same object on two seams: it observes executions and it answers
-        // the stopping question. One owner, one piece of state.
         let _ = ctx.on_waterfall::<ToolsExecute>(guard.clone(), false);
-        let _ = ctx.on_serial::<TurnStopping>(guard);
+        let _ = ctx.on_serial::<TurnStopping>(guard.clone());
+        // TurnStopping short-circuits when another policy stops the turn.
+        let _ = ctx.on_emit::<crate::events::SessionEventCommitted>(move |committed| {
+            if matches!(committed.event, SessionEvent::TurnEnd { .. }) {
+                guard
+                    .state
+                    .lock()
+                    .expect("loop guard poisoned")
+                    .remove(&committed.session);
+            }
+        });
         Ok(())
     }
 }
@@ -1800,9 +1814,13 @@ mod focused_policy_tests {
 
     #[test]
     fn only_successful_bounded_waits_on_live_jobs_are_polling() {
+        let note =
+            atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(u64::MAX).unwrap();
+        let clamped = format!("{note}status: running");
         for (name, args, content, is_error, pending) in [
             ("bash_poll", r#"{"job_id":"bg-1"}"#, "status: running", false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":null}"#, "status: running", false, true),
+            ("bash_poll", r#"{"job_id":"bg-1","wait_ms":18446744073709551615}"#, clamped.as_str(), false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":60000}"#, "status: running", false, true),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":0}"#, "status: running", false, false),
             ("bash_poll", r#"{"job_id":"bg-1","wait_ms":1}"#, "status: running", false, false),

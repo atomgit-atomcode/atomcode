@@ -85,8 +85,20 @@ pub fn plugin_hook_set_hash(hooks: &[PluginCcHook]) -> String {
 /// trust scope. Links to files are included only when their targets stay in
 /// the root; linked directories are rejected to avoid cycles or omitted code.
 pub(crate) fn plugin_content_hash(root: &Path) -> Result<String> {
+    plugin_content_hash_with(root, &mut |_, _| {})
+}
+
+pub(super) fn plugin_content_hash_with(
+    root: &Path,
+    observe: &mut dyn FnMut(&Path, &[u8]),
+) -> Result<String> {
     use std::io::Read;
-    fn walk(root: &Path, dir: &Path, hash: &mut Sha256) -> Result<()> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        hash: &mut Sha256,
+        observe: &mut dyn FnMut(&Path, &[u8]),
+    ) -> Result<()> {
         let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
@@ -110,7 +122,7 @@ pub(crate) fn plugin_content_hash(root: &Path) -> Result<String> {
             hash.update(name.as_bytes());
             if meta.is_dir() {
                 hash.update(b"dir");
-                walk(root, &path, hash)?;
+                walk(root, &path, hash, observe)?;
             } else {
                 anyhow::ensure!(
                     target.is_file(),
@@ -119,7 +131,7 @@ pub(crate) fn plugin_content_hash(root: &Path) -> Result<String> {
                 );
                 hash.update(b"file");
                 let mut file = std::fs::File::open(&target)?;
-                let mut content = Sha256::new();
+                let mut content = ring::digest::Context::new(&ring::digest::SHA256);
                 let mut buffer = [0u8; 16384];
                 loop {
                     let n = file.read(&mut buffer)?;
@@ -128,14 +140,16 @@ pub(crate) fn plugin_content_hash(root: &Path) -> Result<String> {
                     }
                     content.update(&buffer[..n]);
                 }
-                hash.update(content.finalize());
+                let digest = content.finish();
+                observe(relative, digest.as_ref());
+                hash.update(digest.as_ref());
             }
         }
         Ok(())
     }
     let root = std::fs::canonicalize(root).context("plugin directory cannot be read")?;
     let mut hash = Sha256::new();
-    walk(&root, &root, &mut hash)?;
+    walk(&root, &root, &mut hash, observe)?;
     Ok(format!("{:x}", hash.finalize()))
 }
 

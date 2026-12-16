@@ -19,6 +19,9 @@ fn status_runs_without_panic() {
         .args(["telemetry", "status"])
         .env("ATOMCODE_TELEMETRY", "0")
         .env("HOME", tmp.path())
+        // The localized status lines must match their en wording regardless
+        // of the host locale (same contract as the other integration tests).
+        .env("LC_ALL", "en_US.UTF-8")
         .output()
         .unwrap();
     assert!(

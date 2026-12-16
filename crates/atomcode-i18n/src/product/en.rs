@@ -168,6 +168,14 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("  ✓ Models step skipped — {}\n", reason).into(),
         Msg::CpModelsFailed { error } =>
             format!("  × Models step failed — {}\n", error).into(),
+        Msg::CpPlanStatusAuthExpired =>
+            "Your login has expired. Sign in again to confirm your CodingPlan tier.".into(),
+        Msg::CpPlanStatusUnavailable =>
+            "Could not check your CodingPlan status. Try syncing again later.".into(),
+        Msg::CpPlanNotActive =>
+            "Your account has no active CodingPlan. If your claim is under review, sync again after approval.".into(),
+        Msg::CpPlanUnknownTier =>
+            "The server returned an unrecognized CodingPlan tier.".into(),
         Msg::CpStatusHeader =>
             "  ✓ CodingPlan status:\n".into(),
         Msg::CpPlanPending { plan } =>
@@ -1434,6 +1442,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CompactSummaryRateLimited => "AI summary rate limited; wait before retrying".into(),
         Msg::CompactSummaryRequestFailed => "AI summary request failed after bounded retries".into(),
         Msg::CompactNotSmaller => "The proposed compaction did not reduce context".into(),
+        Msg::CompactNotSmallerRetained => "Nothing to compact yet (a summary would not be smaller than the history it replaces); history unchanged.".into(),
         Msg::CompactDiagnosticRetained { reason, before, after } => format!("{reason}; history retained unchanged ({before} → {after} text bytes). Address the cause above before retrying /compact; check logs for diagnostics.").into(),
         Msg::CompactDiagnosticReduced { reason, before, after } => format!("{reason}; only tool output was folded ({before} → {after} text bytes). Conversation history retained.").into(),
         Msg::CompactNothingShort => "(nothing to compact — conversation is short)\n".into(),
@@ -1551,6 +1560,27 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CmdCatalogRememberUsage => "[--topic <topic>] [--source <source>] [--pin] [--ttl-days N] <what to remember>".into(),
         Msg::CmdCatalogForget => "Delete one of the lines you remembered".into(),
         Msg::CmdCatalogForgetUsage => "<keyword> | --id <ID>".into(),
+        Msg::RelayQrHint { url, detail } => {
+            format!("Scan with a phone browser (relay): {url}\n{detail}").into()
+        }
+        Msg::RelayNotStarted { error } => {
+            format!("\nRelay access did not start: {error}. The local address still works.").into()
+        }
+        Msg::RelayInvalidAddress => "The relay address is invalid".into(),
+        Msg::RelayHttpsRequired => "The relay requires HTTPS (HTTP is fine for local testing)".into(),
+        Msg::RelayStartCancelled => "Relay start cancelled".into(),
+        Msg::RelayConnectTimeout => {
+            "Relay connection timed out — check the network or the access phrase".into()
+        }
+        Msg::RelayInitFailed => "Could not initialize the relay connection".into(),
+        Msg::RelayUnreachable => "Could not reach the relay service".into(),
+        Msg::RelayWebuiNotEnabled => {
+            "The relay has no WebUI yet — upgrade the relay service and configure the WebUI static assets".into()
+        }
+        Msg::RelayClientStartFailed => "The relay client failed to start".into(),
+        Msg::RelayClientExited => {
+            "The relay client exited — check the access phrase and the client version".into()
+        }
         Msg::MigrationSkillActive => "Already in effect: read directly, nothing to move.".into(),
         Msg::MigrationSkillRejected { reason } => {
             format!("The skill loader rejected it: {reason}").into()
@@ -1717,6 +1747,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliHelpDir => "Working directory (defaults to current directory)".into(),
         Msg::CliHelpPrompt => "Prompt to run in headless (non-interactive) mode".into(),
         Msg::CliHelpPromptFile => "Read the prompt from a file".into(),
+        Msg::CliHelpImage => "Attach a local image to a headless prompt (repeatable)".into(),
         Msg::CliHelpVerbose => "Show tool calls, token usage, and turn summary on stderr".into(),
         Msg::CliHelpDev => "Disable auto-update for this launch".into(),
         Msg::CliHelpNoTelemetry => "Disable telemetry for this invocation".into(),
@@ -1829,6 +1860,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::AppliesAgentReassemble => "after the agent is reassembled".into(),
         Msg::AppliesCapabilityReprepare => "after the capabilities are rebuilt".into(),
         Msg::AppliesNextStartup => "at the next start".into(),
+        Msg::AppliesNextWebuiStart => "at the next WebUI start".into(),
         Msg::NoSuchSettingCli { id } => format!("there is no `{id}`").into(),
         Msg::ConfigFileUnreadable { error } => format!("the config file cannot be read: {error}").into(),
         Msg::SettingValueRejected { value, error } => format!("`{value}` will not do: {error}").into(),
@@ -1988,6 +2020,282 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             )
             .into()
         }
+
+        // ── `atomcode webui --install-service` and its siblings ──
+        Msg::WebuiResidentNoRelay => {
+            "The resident service is reachable from this machine only and has no phone QR code; \
+             for one you can scan, start a foreground WebUI: atomcode webui --port 13458"
+                .into()
+        }
+        Msg::WebuiForegroundHint => {
+            "Closing this window stops the WebUI; to keep it running in the background, starting \
+             at login: atomcode webui --install-service"
+                .into()
+        }
+        Msg::WebuiLegacyItemUnreadable { name } => format!(
+            "The login item from an earlier version ({name}) does not say which program it runs, \
+             so it cannot be told apart from this configuration"
+        )
+        .into(),
+        Msg::WebuiLockBusy => {
+            "Another install or uninstall of the resident WebUI service is in progress; \
+             try again once it finishes."
+                .into()
+        }
+        Msg::WebuiResidentRunning { url } => {
+            format!("The resident WebUI service is running: {url}").into()
+        }
+        Msg::WebuiResidentOpened { url } => {
+            format!("Opened the resident WebUI in the browser: {url}").into()
+        }
+        Msg::WebuiResidentRunningManually { url } => {
+            format!("The resident WebUI service is running; open it in a browser: {url}").into()
+        }
+        Msg::WebuiCannotStopProcess { binary, pids } => {
+            format!("cannot stop the processes running {binary} (pid {pids})").into()
+        }
+        Msg::WebuiCannotReplace { target } => format!("cannot replace {target}").into(),
+        Msg::WebuiRolledBack => "Rolled this install back to the state it was in before.".into(),
+        Msg::WebuiRestoredPort { port } => {
+            format!("Restored the resident service on its previous port {port}.").into()
+        }
+        Msg::WebuiRestoredNotStarted { port, log } => format!(
+            "Registered the resident service on its previous port {port} again, but it did not \
+             start. Log: {log}"
+        )
+        .into(),
+        Msg::WebuiRollbackFailed { error } => format!(
+            "Rolling back failed ({error}); run atomcode webui --uninstall-service to clean up."
+        )
+        .into(),
+        Msg::WebuiFixedPortRequired => {
+            "The resident service needs a fixed port; --port 0 cannot be used.".into()
+        }
+        Msg::WebuiPortInUse { port } => format!(
+            "Port {port} is already in use (a foreground atomcode webui, or an IDE daemon). Stop \
+             it first, or pick another port with --port."
+        )
+        .into(),
+        Msg::WebuiReadLoginItemFailed => {
+            "Could not read the existing login item; nothing was changed".into()
+        }
+        Msg::WebuiReadLegacyItemFailed => {
+            "Could not read the login item from the earlier version; nothing was changed".into()
+        }
+        Msg::WebuiInstallFailed { note } => {
+            format!("Installing the resident WebUI service failed. {note}").into()
+        }
+        Msg::WebuiNotListening { port, log } => format!(
+            "The resident WebUI service did not start on 127.0.0.1:{port}. Log: {log}"
+        )
+        .into(),
+        Msg::WebuiInstalled { opened } => format!(
+            "The WebUI is now a resident service (starts at login, reachable from this machine \
+             only).\n{opened}\nFrom now on `atomcode webui` opens it directly; \
+             uninstall: atomcode webui --uninstall-service"
+        )
+        .into(),
+        Msg::WebuiStillRunning { dir, login_item } => format!(
+            "The resident WebUI service is still running, so {dir} was not removed; \
+             login item {login_item}"
+        )
+        .into(),
+        Msg::WebuiLoginItemUnregistered => "unregistered".into(),
+        Msg::WebuiLoginItemNotUnregistered => "could not be unregistered either".into(),
+        Msg::WebuiCannotRemoveDir { dir } => {
+            format!("The resident service was unregistered, but {dir} cannot be removed").into()
+        }
+        Msg::WebuiUnregisterFailed => {
+            "Stopped and removed the resident WebUI service, but unregistering the login item \
+             failed"
+                .into()
+        }
+        Msg::WebuiUninstalled => "Uninstalled the resident WebUI service.".into(),
+        Msg::WebuiStateRegistered => "registered".into(),
+        Msg::WebuiStateMissing => "not registered".into(),
+        Msg::WebuiStateUnknown { why } => format!("unknown ({why})").into(),
+        Msg::WebuiStatusRunning { version, url } => {
+            format!("running, version {version}, {url}").into()
+        }
+        Msg::WebuiVersionUnknown => "unknown".into(),
+        Msg::WebuiStatusNotRunning => "not running".into(),
+        Msg::WebuiStatusWithLegacyItem { registered } => format!(
+            "{registered} (a login item from an earlier version is present; reinstalling or \
+             uninstalling handles it)"
+        )
+        .into(),
+        Msg::WebuiStatusLegacyUnreadable { registered, error } => format!(
+            "{registered} (the login item from an earlier version could not be read: {error})"
+        )
+        .into(),
+        Msg::WebuiStatus {
+            registered,
+            port,
+            running,
+            binary,
+            log,
+        } => format!(
+            "WebUI resident service: {registered}\nPort {port}: {running}\nProgram: {binary}\n\
+             Log: {log}"
+        )
+        .into(),
+        Msg::WebuiServiceLoopbackOnly => {
+            "The resident service binds to this machine only (127.0.0.1); to expose it on the \
+             network, run atomcode webui --host in the foreground."
+                .into()
+        }
+        Msg::UninstallAborted { error } => {
+            format!("atomcode uninstall: {error} — nothing was cleaned up.").into()
+        },
+        Msg::CloudEnabled => "Huawei Cloud sandbox integration enabled. Restart the session; discover tools with mcp_search (server: huaweicloud).\nCredentials stay outside chat: configure HW_ACCESS_KEY/HW_SECRET_KEY in your launcher environment or use the upstream Devkit's local auth init. Cloud actions retain native MCP approval.".into(),
+        Msg::CloudDisabled => "Huawei Cloud disabled for new sessions. Restart or disable the live server in /mcp. No cloud resources were removed.".into(),
+        Msg::CloudDoctorChecksOk => "Node >=22.19: OK\nnpm: OK\nCredentials: not inspected (configure locally, never in chat)".into(),
+        Msg::CloudDoctorBundledOk => "Bundled adapter and dependencies: OK".into(),
+        Msg::CloudNpmMissing => "npm is missing; install Node.js >=22.19 with npm".into(),
+        Msg::CloudNodeMissing => "Node.js is missing; install Node.js >=22.19 with npm".into(),
+        Msg::CloudNpmUnavailable => "npm is unavailable; repair your Node.js installation".into(),
+        Msg::CloudNodeTooOld => "Huawei Cloud requires Node.js >=22.19; update your local Node.js installation".into(),
+        Msg::CloudDepsIncomplete => "Huawei Cloud runtime dependencies are incomplete; remove the integration cache and run atomcode cloud enable again".into(),
+        Msg::CloudNpmRunFailed => "could not run npm; install Node.js >=22.19 with npm".into(),
+        Msg::CloudDepsInstallFailed => "Huawei Cloud dependency installation failed; check npm registry/network access and retry. Integration was not enabled.".into(),
+        Msg::CloudNotEnabled => "Huawei Cloud is not enabled.".into(),
+        Msg::CloudDependencies { dependencies } => format!("Local dependencies: {dependencies}").into(),
+        Msg::CloudStatus { state, approval, bundled } => format!("Huawei Cloud: {state}\nScope: user; sandbox preview + diagnostics\nDiscovery: existing MCP search policy (default on)\nApproval: {approval}\nBundled upstream: {bundled}").into(),
+        Msg::CloudStateNotEnabled => "not enabled".into(),
+        Msg::CloudStateDisabled => "disabled".into(),
+        Msg::CloudStateEnabled => "enabled".into(),
+        Msg::CloudDepsReady => "ready".into(),
+        Msg::CloudDepsNotReady => "not ready; enable/reconnect in MCP to retry, or run atomcode cloud doctor".into(),
+        Msg::CloudApprovalGranted => "user-configured trust or automatic approval grants are present".into(),
+        Msg::CloudApprovalNone => "no server trust or automatic approval grants".into(),
+
+        Msg::GitAuthRemembered => "Passphrase saved in the OS keyring. The key is loaded in the current agent with the requested lifetime; future hosts will attempt automatic loading.".into(),
+        Msg::GitAuthLoaded { count } => format!("Loaded {count} registered SSH keys into the existing agent.").into(),
+        Msg::GitAuthForgotten => "Saved passphrase removed and automatic loading disabled. Already-loaded keys remain usable until removed from each agent or their lifetime expires; remove this identity externally for immediate revocation.".into(),
+        Msg::GitAuthPassphrasePrompt => "SSH key passphrase (hidden): ".into(),
+        Msg::GitAuthRememberTerminalOnly => "Run remember yourself in an external terminal; passphrases are never accepted through arguments or piped stdin".into(),
+        Msg::GitAuthSshAgent { agent } => format!("SSH agent: {agent}").into(),
+        Msg::GitAuthRegistered { registered, pending_cleanup } => format!("Registered keys: {registered}; disabled registrations awaiting cleanup: {pending_cleanup}").into(),
+        Msg::GitAuthSockInherited { inherited } => format!("SSH_AUTH_SOCK inherited: {inherited}").into(),
+        Msg::GitAuthCredHelper { helper } => format!("Git credential helper: {helper}").into(),
+        Msg::GitAuthLocalOnly => "Local checks only; remote authentication and push permission are NOT verified.".into(),
+        Msg::GitAuthHelperCaveat => "A helper setting may be empty/reset or scoped to another remote; its presence does not prove a usable credential.".into(),
+        Msg::GitAuthUnattendedSsh => "For unattended SSH, load the intended key into your agent in an external terminal before starting {brand}. Ensure the daemon/container sees that agent too; a confirmation-required key can still need a person.".into(),
+        Msg::GitAuthHttpsAdvice => "For HTTPS, configure/unlock the remote's credential helper externally. Never put passwords or tokens in chat or command arguments.".into(),
+
+        Msg::TelemetryTracked { events } => format!("Tracked:   {events} events").into(),
+        Msg::TelemetryDropped { mpsc, disk } => format!("Dropped:   {mpsc} mpsc, {disk} disk").into(),
+        Msg::TelemetryStatusEnabled => "Telemetry: enabled".into(),
+        Msg::TelemetryStatusDisabled { reason } => format!("Telemetry: disabled (reason: {reason})").into(),
+        Msg::TelemetryStatusConfig { enabled, path } => format!("Config:    enabled = {enabled} ({path}/config.toml)").into(),
+        Msg::TelemetryStatusQueue { events, segments, kb } => format!("Queue:     {events} events in {segments} segment(s) ({kb} KB)").into(),
+        Msg::TelemetryStatusPartial { segments, kb } => format!("Partial:   {segments} segment(s) not ready ({kb} KB)").into(),
+        Msg::TelemetryStatusQueueEmpty => "Queue:     (empty)".into(),
+        Msg::TelemetryStatusEndpoint { endpoint } => format!("Endpoint:  {endpoint}").into(),
+        Msg::TelemetryStatusSchema { version } => format!("Schema:    v{version}").into(),
+        Msg::TelemetryStatusSent { segments, kb, last } => format!("Sent:      {segments} segments / {kb} KB (last: {last})").into(),
+        Msg::TelemetryEnabled => "Telemetry enabled.".into(),
+        Msg::TelemetryDisabled => "Telemetry disabled. Queued events retained for 7 days (use `telemetry clear` to remove).".into(),
+        Msg::TelemetryQueueEmpty => "(no queued events)".into(),
+        Msg::TelemetryQueueAlreadyEmpty => "(already empty)".into(),
+        Msg::TelemetryClearedSkipped { removed, skipped } => format!("Queue cleared ({removed} file(s) removed, {skipped} active file(s) skipped).").into(),
+        Msg::TelemetryCleared { removed } => format!("Queue cleared ({removed} file(s) removed).").into(),
+        Msg::TelemetryNoLegacy => "(no legacy telemetry segments)".into(),
+        Msg::TelemetryRecovered { recovered } => format!("Recovered {recovered} legacy telemetry segment(s).").into(),
+
+        Msg::ReviewNoChanges => "No changes to review.".into(),
+        Msg::ReviewTrace { label, model } => format!("Running {label} with {model} …").into(),
+        Msg::ReviewTraceSummary { calls, profile } => format!("— trace — {calls} tool call(s): {profile}").into(),
+        Msg::ReviewIncomplete => "Review did not complete — no findings were collected.".into(),
+        Msg::ReviewClean => "No findings — the diff looks clean.".into(),
+        Msg::ReviewerSummary { text } => format!("\n— reviewer summary —\n{text}").into(),
+
+        Msg::GrapeDisconnected => "Grape disconnected.".into(),
+
+        Msg::UninstallFound { count } => format!("\nFound {count} running atomcode process(es):").into(),
+        Msg::UninstallKillPrompt => "Kill them and continue? [y/N]: ".into(),
+        Msg::UninstallKillFailed { pid, error } => format!("could not kill pid {pid}: {error}").into(),
+        Msg::UninstallKillFailedContinuing { pid, error } => format!("warn: could not kill pid {pid}: {error} (continuing — Unix unlink doesn't need it)").into(),
+        Msg::UninstallDryRun => "DRY RUN — no changes will be made.\n".into(),
+        Msg::UninstallGroupBinaryLabel => "[Group 1] Binary + PATH edit".into(),
+        Msg::UninstallGroupCredentialsLabel => "[Group 2] Credentials and global config".into(),
+        Msg::UninstallGroupStateLabel => "[Group 3] Local state and extensions".into(),
+        Msg::UninstallGroupBinaryQ => "[Group 1] Remove binary and PATH edit?".into(),
+        Msg::UninstallGroupCredentialsQ => "[Group 2] Remove credentials and global config?".into(),
+        Msg::UninstallGroupStateQ => "[Group 3] Remove local state and extensions?".into(),
+        Msg::UninstallWillRemove => "WILL REMOVE".into(),
+        Msg::UninstallKeep => "KEEP".into(),
+        Msg::UninstallGroupDeclined => "Group 1 declined; aborting (cannot keep binary while removing data).".into(),
+        Msg::UninstallBanner => "This will uninstall {brand} from your system.\n".into(),
+        Msg::UninstallNoTty => "atomcode uninstall: refusing to run interactively without a TTY.\nPass one of: --yes (use defaults), --purge (delete everything), --keep-data (binary only), --dry-run.".into(),
+        Msg::UninstallBinaryRequired => "atomcode uninstall: cannot uninstall without removing binary; aborted.".into(),
+        Msg::UninstallAbortedProcesses => "aborted: running processes were not terminated.".into(),
+        Msg::UninstallLockFailed { error } => format!("atomcode uninstall: {error}; nothing was cleaned up.").into(),
+        Msg::ReviewTokens { prompt, completion, cached } => format!("— tokens — prompt {prompt} / completion {completion} / cached {cached}").into(),
+        Msg::TelemetryLastNever => "never".into(),
+        Msg::TelemetryLastSeconds { secs } => format!("{secs}s ago").into(),
+        Msg::TelemetryLastMinutes { mins } => format!("{mins}min ago").into(),
+        Msg::TelemetryLastHours { hours } => format!("{hours}h ago").into(),
+        Msg::CloudNonRegularFile { path } => format!("refusing non-regular file: {path}").into(),
+        Msg::CloudReadFailed { path } => format!("read {path}").into(),
+        Msg::CloudMcpInvalidJson => "MCP config is invalid JSON; repair it before enabling Huawei Cloud".into(),
+        Msg::CloudMcpServerExists => "MCP server 'huaweicloud' already belongs to your configuration; rename or remove it explicitly before enabling the bundled integration".into(),
+        Msg::CloudMissingParentDir => "missing parent directory".into(),
+        Msg::CloudPathNotUtf8 => "integration path is not UTF-8".into(),
+        Msg::CloudMcpChangedDuringPreinstall => "MCP config changed during preinstallation; retry on next launch".into(),
+        Msg::CloudDepsNotInstalled => "Huawei Cloud dependencies were not installed; integration was not enabled".into(),
+        Msg::CloudCacheNotDirectory => "integration cache is not a regular directory".into(),
+        Msg::UninstallProceed { suffix } => format!("Proceed? {suffix}: ").into(),
+        Msg::UninstallSummaryHeader => "\nSummary:".into(),
+        Msg::UninstallContinuePrompt => "\nContinue? [y/N]: ".into(),
+        Msg::UninstallSummaryLine { action, count, label } => format!("  {action}: {count} items ({label})").into(),
+        Msg::UninstallActionRemove => "Remove".into(),
+        Msg::UninstallActionKeep => "Keep".into(),
+        Msg::UninstallLabelBinary => "binary + PATH".into(),
+        Msg::UninstallLabelCredentials => "credentials".into(),
+        Msg::UninstallLabelState => "local state".into(),
+        Msg::UninstallRemoved => "Removed:".into(),
+        Msg::UninstallKeptPurge => "Kept (use --purge to remove later):".into(),
+        Msg::UninstallFailed => "Failed:".into(),
+        Msg::UninstallBackups => "Backups:".into(),
+
+        Msg::UntrustedHooksHeader => "Untrusted plugin hooks (not loaded):".into(),
+        Msg::UntrustedHooksInvalid { plugin, hash } => format!("  {plugin} — incompatible hooks: {hash} · repair the script entry point or disable this plugin").into(),
+        Msg::UntrustedHooksLine { plugin, count, events } => format!("  {plugin} — {count} hook(s) [{events}] · run: atomcode plugin trust {plugin}").into(),
+        Msg::UntrustedHooksUntrusted { name } => format!("Untrusted hooks from `{name}`.").into(),
+        Msg::UninstallPurgeConflict => "atomcode uninstall: --purge conflicts with --keep-data".into(),
+        Msg::ForkSessionIdentityMissing => "fork committed without a session identity".into(),
+        Msg::PluginHooksTrusted { hooks, name, events } => format!("Trusted {hooks} hook(s) from `{name}` [{events}].").into(),
+        Msg::PluginDshTrustRevoked { package } => format!("Revoked DSH trust for `{package}`.").into(),
+        Msg::CloudCacheModified => "Huawei Cloud integration cache was modified; preserve it and remove the cache directory before retrying".into(),
+        Msg::CloudSkillExists => "huaweicloud-preview skill already exists with local changes; preserve or rename it before enabling".into(),
+        Msg::CloudMcpChangedDuringInstall => "MCP config changed during installation; retry enabling".into(),
+        Msg::CloudSkillChanged => "Huawei Cloud routing skill changed during installation; preserve it before retrying".into(),
+        Msg::UninstallWebuiServiceFailed { error } => format!("atomcode uninstall: WebUI resident service uninstall failed, nothing else was cleaned up: {error}\nFix it and retry, or run atomcode webui --uninstall-service first.").into(),
+        Msg::ReviewCoverageTrace { calls, profile } => format!("— coverage trace — {calls} tool call(s): {profile}").into(),
+        Msg::CloudCacheDepsMissing => "Huawei Cloud cache dependencies are missing; reconnect in MCP to retry installation".into(),
+        Msg::PluginDshModelRevoked { package } => format!("Revoked session-model access for `{package}`.").into(),
+        Msg::PluginDshModelAllowed { package } => format!("Allowed session-model calls for the trusted version of `{package}`.").into(),
+        Msg::TelemetryStatusDefaultTrue => "default (true)".into(),
+        Msg::DaemonSessionNotFound { id } => format!("session `{id}` not found").into(),
+        Msg::DaemonListening { addr } => format!("AtomCode API server listening on http://{addr}").into(),
+        Msg::DaemonApiEndpoints => "\nAPI endpoints:".into(),
+        Msg::TelemetryTomlInvalid { path, error } => format!("`{path}` is not valid TOML, so it will not be rewritten and risk losing your other settings: {error}\nFix the syntax error (or move the file aside) and re-run.").into(),
+        Msg::ReviewStdinConflict { names } => format!("{names} all read stdin; give all but one of them a file path").into(),
+        Msg::PluginDshTrusted { package, digest } => format!("Trusted DSH package `{package}` for local Node execution [{digest}].").into(),
+        Msg::ReviewDidNotComplete { why } => format!("review did not complete ({why}): no findings collected").into(),
+        Msg::ReviewEndedEarly { why, findings } => format!("warning: review ended early ({why}); {findings} finding(s) collected before it stopped").into(),
+
+        Msg::IdleTimeoutMinutes { minutes } => format!("Idle timeout: {minutes} minutes").into(),
+        Msg::IdleTimeoutDisabled => "Idle timeout: disabled".into(),
+        Msg::ForkProjectionWarning => "The copy was created, but the live view needs reconnecting. Reopen this conversation.".into(),
+        Msg::ForkUsage => "Usage: /fork".into(),
+        Msg::ForkSessionIdRequired => "session_id required for fork".into(),
+        Msg::ForkBusy => "Finish the current task and pending interactions before forking.".into(),
+        Msg::ForkStaleBinding => "The current session changed. Retry /fork in the selected conversation.".into(),
+        Msg::ForkRejected { reason } => format!("Could not fork the conversation: {reason}").into(),
+        Msg::ForkUnavailable => "Cannot fork this conversation now. Reopen it and retry.".into(),
+        Msg::ForkSessionNotFound => "session not found".into(),
 }
 }
 

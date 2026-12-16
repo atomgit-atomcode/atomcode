@@ -152,10 +152,8 @@ fn load_native_command_session(
 ) -> anyhow::Result<Option<NativeCommandSession>> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
     let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        )
-        .join(bucket),
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+            .join(bucket),
     );
     let has_existing = [
         manager.meta_path(id)?,
@@ -186,8 +184,11 @@ fn load_command_session_view(
     id: &str,
 ) -> anyhow::Result<crate::legacy_convert::CatalogSessionView> {
     let bucket = command_project_bucket(working_dir, project_hash)?;
-    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?
-        .ok_or_else(|| anyhow::anyhow!("session {id:?} not found"))
+    crate::legacy_convert::load_catalog_session_view_in_project(&bucket, id)?.ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::DaemonSessionNotFound { id }
+        ))
+    })
 }
 
 fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<CommandResult> {
@@ -368,8 +369,16 @@ async fn exec_fork(
     session_id: Option<&str>,
     arg: &str,
 ) -> anyhow::Result<CommandResult> {
-    anyhow::ensure!(arg.trim().is_empty(), "Usage: /fork");
-    let source = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for fork"))?;
+    anyhow::ensure!(
+        arg.trim().is_empty(),
+        "{}",
+        atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUsage)
+    );
+    let source = session_id.ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::ForkSessionIdRequired
+        ))
+    })?;
     if let Ok(binding) = crate::native_live::binding() {
         if binding.session_id == source {
             let result = crate::native_live::fork_session(&binding)
@@ -379,31 +388,40 @@ async fn exec_fork(
                     use crate::live_hub::HubError;
                     let message = match e {
                         HubError::ActiveTurn => {
-                            "Finish the current task and pending interactions before forking."
-                                .to_owned()
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkBusy)
+                                .into_owned()
                         }
                         HubError::StaleBinding
                         | HubError::StaleEvent
                         | HubError::RuntimeGenerationChanged { .. } => {
-                            "The current session changed. Retry /fork in the selected conversation."
-                                .to_owned()
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkStaleBinding)
+                                .into_owned()
                         }
                         HubError::RuntimeRejected(reason) => {
-                            format!("Could not fork the conversation: {reason}")
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkRejected {
+                                reason: &reason,
+                            })
+                            .into_owned()
                         }
-                        _ => "Cannot fork this conversation now. Reopen it and retry.".to_owned(),
+                        _ => {
+                            atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkUnavailable)
+                                .into_owned()
+                        }
                     };
                     anyhow::anyhow!(message)
                 })?;
             return Ok(CommandResult::Fork {
-                session_id: result
-                    .changed
-                    .session_id
-                    .ok_or_else(|| anyhow::anyhow!("fork committed without a session identity"))?,
+                session_id: result.changed.session_id.ok_or_else(|| {
+                    anyhow::anyhow!(atomcode_i18n::product::t(
+                        atomcode_i18n::product::Msg::ForkSessionIdentityMissing
+                    ))
+                })?,
                 source_id: source.into(),
-                warning: result
-                    .projection_error
-                    .map(|e| { tracing::warn!(error = ?e, "fork committed but live projection failed"); "The copy was created, but the live view needs reconnecting. Reopen this conversation.".to_owned() }),
+                warning: result.projection_error.map(|e| {
+                    tracing::warn!(error = ?e, "fork committed but live projection failed");
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::ForkProjectionWarning)
+                        .into_owned()
+                }),
             });
         }
     }
@@ -417,7 +435,11 @@ async fn exec_fork(
         }
         Err(error) => return Err(error),
     }
-    .ok_or_else(|| anyhow::anyhow!("session not found"))?;
+    .ok_or_else(|| {
+        anyhow::anyhow!(atomcode_i18n::product::t(
+            atomcode_i18n::product::Msg::ForkSessionNotFound
+        ))
+    })?;
     let id = uuid::Uuid::new_v4().to_string();
     let (_, _lease) = native.manager.branch_native_session(
         &native.lease,
@@ -451,10 +473,8 @@ fn fork_held_session(
     use atomcode_capabilities::session::SessionStoreError;
     let bucket = command_project_bucket(working_dir, project_hash)?;
     let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(
-            atomcode_coding::config::product_dirs_from_env().user(),
-        )
-        .join(bucket),
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env())
+            .join(bucket),
     );
     let id = uuid::Uuid::new_v4().to_string();
     match manager.branch_committed_session(source, &id, atomcode_capabilities::session::now_ms()) {

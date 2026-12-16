@@ -335,10 +335,30 @@ async fn check_stock(node: &Path, server: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` is one of the bundled versions of the skill.
+///
+/// The comparison ignores line endings. The recorded hashes were computed from
+/// the LF blob in the repository, but a checkout with `core.autocrlf=true`
+/// (the default on Windows) puts CRLF in the working tree — so the same file
+/// hashes differently per platform. Without the normalization, Windows refuses
+/// to recognize its own bundled skill and the upgrade path treats it as a
+/// local edit.
 fn bundled_skill(text: &str) -> bool {
-    text == SKILL
-        || [OLD_SKILL_SHA256, PREVIOUS_SKILL_SHA256]
-            .contains(&format!("{:x}", Sha256::digest(text.as_bytes())).as_str())
+    let normalized = normalize_lines(text);
+    if normalized == normalize_lines(SKILL) {
+        return true;
+    }
+    let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    [OLD_SKILL_SHA256, PREVIOUS_SKILL_SHA256].contains(&digest.as_str())
+}
+
+/// The text with its line endings normalized to LF.
+fn normalize_lines(text: &str) -> String {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    }
 }
 
 #[cfg(test)]

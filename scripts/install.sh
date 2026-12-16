@@ -25,7 +25,15 @@ ext=""  # binary filename suffix; ".exe" on Windows shells (set below)
 
 case "$uname_s" in
     Darwin) os="darwin" ;;
-    Linux)  os="linux"  ;;
+    # Termux reports Linux. Its own build links Android's libc and so uses the
+    # system DNS resolver, which the static musl Linux build cannot (#1800).
+    Linux)
+        if [ "$(uname -o 2>/dev/null)" = "Android" ] || [ -n "${TERMUX_VERSION:-}" ]; then
+            os="android"
+        else
+            os="linux"
+        fi
+        ;;
     HarmonyOS) os="ohos" ;;
     # MSYS2 / MinGW / Git-Bash / Cygwin: a Unix shell running ON Windows. `uname -s` looks
     # like MSYS_NT-10.0-26100 / MINGW64_NT-... / CYGWIN_NT-.... Install the native Windows
@@ -39,6 +47,12 @@ case "$uname_m" in
     x86_64|amd64)  arch="x64"   ;;
     *) echo "Unsupported arch: $uname_m"; exit 1 ;;
 esac
+
+# Only arm64 has an Android build, and it needs Android's own loader — absent in
+# a proot/chroot Linux rootfs that inherited Termux's environment.
+if [ "$os" = "android" ] && { [ "$arch" != "arm64" ] || [ ! -e /system/bin/linker64 ]; }; then
+    os="linux"
+fi
 
 # --- pick install dir ---
 if [ -n "${ATOMCODE_PREFIX:-}" ]; then
@@ -153,13 +167,81 @@ URL="${REPO_BASE}/${VERSION}/${BIN_NAME}"
 
 echo "==> Downloading $BIN_NAME"
 echo "    from $URL"
-$_down "$DEST" "$URL"
+if [ "$os" != "android" ]; then
+    $_down "$DEST" "$URL"
+else
+    rc=0
+    $_down "$DEST" "$URL" || rc=$?
+    # A missing asset is an HTTP error (curl -f exits 22, wget 8) or an HTML page.
+    # Anything else — DNS, timeout, reset — is a failed download, not a reason
+    # to install the Linux build this platform was moved off (#1800).
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 22 ] && [ "$rc" -ne 8 ]; then
+        exit "$rc"
+    fi
+fi
+if [ "$os" = "android" ] && { [ "$rc" -ne 0 ] || head -c 4 "$DEST" | grep -q "<" 2>/dev/null; }; then
+    # Releases before the Android build only ship the Linux one; it still runs.
+    os="linux"
+    BIN_NAME="atomcode-${VERSION}-${os}-${arch}${ext}"
+    URL="${REPO_BASE}/${VERSION}/${BIN_NAME}"
+    echo "==> No Android build in ${VERSION}; downloading $BIN_NAME instead"
+    $_down "$DEST" "$URL"
+fi
 
 # Sanity check: must be a real binary, not an HTML 404 page
 if head -c 4 "$DEST" | grep -q "<" 2>/dev/null; then
     echo "Error: download looks like an HTML page, not a binary."
     echo "       The release may not exist for your platform, or the URL is wrong."
     echo "       URL: $URL"
+    exit 1
+fi
+
+# --- verify the published digest ---
+#
+# latest.json publishes { version, commit, released_at, binaries: { "<target>":
+# { sha256, size } } } for the latest release. The digest travels over the same
+# channel as the binary, so this catches a truncated transfer or a swapped
+# mirror, not a compromised release host. A mismatch is fatal.
+#
+# Only the latest release carries a manifest: a pinned older tag, or a target the
+# release skipped, has no digest anywhere. Those are loud and need an explicit
+# opt-out rather than a silent unverified install.
+target_key="${os}-${arch}"
+manifest=$($_fetch "$REPO_LATEST_MANIFEST" 2>/dev/null || true)
+manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
+published_sha=""
+if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
+    entry=$(printf '%s\n' "$manifest" | grep -F "\"$target_key\":" | head -n 1 || true)
+    published_sha=$(printf '%s' "$entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p')
+fi
+actual_sha=""
+if [ -n "$published_sha" ]; then
+    # Fed through stdin, not as a filename argument: on MSYS a Windows path with
+    # backslashes makes coreutils escape the WHOLE output line with a leading `\`,
+    # which would compare against a hash that has one character too many.
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual_sha=$(sha256sum < "$DEST" | awk '{print $1}')
+    elif command -v shasum >/dev/null 2>&1; then
+        actual_sha=$(shasum -a 256 < "$DEST" | awk '{print $1}')
+    fi
+fi
+if [ -n "$published_sha" ] && [ -n "$actual_sha" ]; then
+    if [ "$published_sha" != "$actual_sha" ]; then
+        echo "Error: $BIN_NAME does not match its published sha256." >&2
+        echo "       expected: $published_sha" >&2
+        echo "       got:      $actual_sha" >&2
+        echo "       The download is not the release; refusing to install." >&2
+        exit 1
+    fi
+    echo "==> Digest verified: $actual_sha"
+elif [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "1" ] || [ "${ATOMCODE_ALLOW_UNVERIFIED:-}" = "true" ]; then
+    echo "Warning: no published digest for ${VERSION}/${target_key} (or no sha256 tool);" >&2
+    echo "         installing unverified because ATOMCODE_ALLOW_UNVERIFIED is set." >&2
+else
+    echo "Error: no published sha256 for ${VERSION}/${target_key}." >&2
+    echo "       Only the latest release carries a manifest; a pinned version has" >&2
+    echo "       no digest to check against. Re-run without ATOMCODE_VERSION, or" >&2
+    echo "       set ATOMCODE_ALLOW_UNVERIFIED=1 to install unverified." >&2
     exit 1
 fi
 

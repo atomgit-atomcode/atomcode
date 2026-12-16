@@ -265,12 +265,15 @@ impl ScheduleCommands {
         let mut modes = vec![
             Choice::new("plan", tr(Msg::AutomationReadOnly)),
             Choice::new("accept_edits", tr(Msg::AutomationAllowEdits)),
+            // `auto` is offered here like it is in the CLI and the panel. Leaving
+            // it out made this the one editor that changed a task on sight: a
+            // stored `auto` was shown as `accept_edits` and saved as
+            // `accept_edits`, so the permission dropped without a word — and
+            // the unattended-`auto` allowance stayed in the file, ready to wake
+            // up the next time somebody switched the mode back.
+            Choice::new("auto", tr(Msg::AutomationAuto)),
         ];
-        let current_mode = if task.permission_mode == "auto" {
-            "accept_edits"
-        } else {
-            &task.permission_mode
-        };
+        let current_mode = task.permission_mode.as_str();
         modes.sort_by_key(|choice| choice.value != current_mode);
         let mut steps = if deleting {
             Vec::new()

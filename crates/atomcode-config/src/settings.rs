@@ -28,6 +28,7 @@ pub enum ApplyPolicy {
     AgentReassemble,
     CapabilityReprepare,
     NextStartup,
+    NextWebuiStart,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +106,24 @@ const MODE_SWITCH_KEYS: &[&str] = &["shift_tab", "tab"];
 const SCROLLBARS: &[&str] = &["auto", "always", "hidden"];
 
 pub static SETTINGS: &[SettingSpec] = &[
+    SettingSpec {
+        id: "webui.port",
+        path: &["webui", "port"],
+        label_en: "WebUI port (0 = automatic)",
+        label_zh: "WebUI 端口（0 = 自动分配）",
+        aliases: &["port", "listen", "端口"],
+        kind: SettingKind::Integer { min: 0, max: 65535 },
+        apply: ApplyPolicy::NextWebuiStart,
+    },
+    SettingSpec {
+        id: "webui.host",
+        path: &["webui", "host"],
+        label_en: "WebUI bind address",
+        label_zh: "WebUI 绑定地址",
+        aliases: &["host", "bind", "监听", "绑定地址"],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::NextWebuiStart,
+    },
     SettingSpec {
         id: "permissions.default_mode",
         path: &["permissions", "default_mode"],
@@ -274,6 +293,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         label_zh: "单回合最大轮数",
         aliases: &["rounds"],
         kind: SettingKind::Integer { min: 0, max: 10000 },
+        apply: ApplyPolicy::AgentReassemble,
+    },
+    SettingSpec {
+        id: "coding.max_reasoning_continuations",
+        path: &["coding", "max_reasoning_continuations"],
+        label_en: "Reasoning-only stop retries (0 = off)",
+        label_zh: "纯思考结束后的恢复次数（0 = 关闭）",
+        aliases: &["reasoning", "recovery", "retry", "思考", "恢复", "重试"],
+        kind: SettingKind::Integer {
+            min: 0,
+            max: crate::config::MAX_REASONING_STOP_RETRIES as i64,
+        },
         apply: ApplyPolicy::AgentReassemble,
     },
     SettingSpec {
@@ -591,6 +622,12 @@ impl SettingSpec {
 
     pub fn value(&self, config: &Config) -> String {
         match self.id {
+            "webui.port" => config
+                .webui
+                .port
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            "webui.host" => config.webui.host.clone().unwrap_or_default(),
             "permissions.automation_approval" => {
                 config.permissions.automation_approval.as_str().into()
             }
@@ -625,6 +662,12 @@ impl SettingSpec {
             "coding.auto_review" => config.coding.auto_review.to_string(),
             "coding.architecture_topology" => config.coding.architecture_topology.to_string(),
             "coding.max_rounds" => config.coding.max_rounds.to_string(),
+            "coding.max_reasoning_continuations" => config
+                .coding
+                .max_reasoning_continuations
+                .unwrap_or(crate::config::DEFAULT_REASONING_STOP_RETRIES)
+                .min(crate::config::MAX_REASONING_STOP_RETRIES)
+                .to_string(),
             "coding.shell_guard_policy" => {
                 format!("{:?}", config.coding.shell_guard_policy).to_lowercase()
             }
@@ -898,6 +941,37 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webui_settings_patch_and_reset_without_rewriting_other_fields() {
+        use super::*;
+        let port = SETTINGS
+            .iter()
+            .find(|spec| spec.id == "webui.port")
+            .unwrap();
+        let host = SETTINGS
+            .iter()
+            .find(|spec| spec.id == "webui.host")
+            .unwrap();
+        let mut document = "# keep me\n[ui]\nmouse = true\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(port.patch(&mut document, "65536").is_err());
+        port.patch(&mut document, "0").unwrap();
+        host.patch(&mut document, " ::1 ").unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(port.value(&config), "0");
+        assert_eq!(host.value(&config), "::1");
+        assert_eq!(port.apply, ApplyPolicy::NextWebuiStart);
+        port.reset(&mut document);
+        host.reset(&mut document);
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[ui]\nmouse = true\n"));
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(config.webui.port, None);
+        assert_eq!(config.webui.host, None);
+        assert!(!toml::to_string(&config).unwrap().contains("[webui]"));
+    }
     #[test]
     fn automation_approval_is_strict_resettable_and_roundtrips() {
         let spec = super::SETTINGS
@@ -1558,6 +1632,26 @@ model = "model-a"
     }
 
     #[test]
+    fn reasoning_stop_retries_are_editable_and_reset_to_two() {
+        let setting = SETTINGS
+            .iter()
+            .find(|setting| setting.id == "coding.max_reasoning_continuations")
+            .unwrap();
+        let mut document = DocumentMut::new();
+        assert_eq!(setting.value(&Config::default()), "2");
+        for value in ["0", "3"] {
+            setting.patch(&mut document, value).unwrap();
+            let config: Config = toml::from_str(&document.to_string()).unwrap();
+            assert_eq!(setting.value(&config), value);
+        }
+        assert!(setting.patch(&mut document, "4").is_err());
+        assert!(setting.patch(&mut document, "-1").is_err());
+        setting.reset(&mut document);
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(setting.value(&config), "2");
+    }
+
+    #[test]
     fn runtime_owned_settings_require_reprepare() {
         for id in [
             "keep_interrupted_context",
@@ -1565,6 +1659,7 @@ model = "model-a"
             "tools.atomgit.enabled",
             "tools.todo.eager",
             "coding.max_rounds",
+            "coding.max_reasoning_continuations",
             "coding.architecture_topology",
             "coding.shell_guard_policy",
             "subagent.max_concurrent",

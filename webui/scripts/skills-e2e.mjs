@@ -1,5 +1,5 @@
 // Real WebUI, synthetic host: never submits a prompt or changes a user session.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -8,6 +8,8 @@ const root = resolve(import.meta.dirname, '../dist');
 const id = 'skills-fixture';
 let failSkills = false;
 let submissions = 0;
+let pluginInstance = 'first';
+const calls = [];
 const skill = { name: 'atomcode-smoke-test:atomcode-smoke-test', description: '24 sequential smoke steps' };
 const meta = { id, name: 'Context summary', working_dir: '/fixture', project_hash: 'fixture', created_at: 1700000000, updated_at: 1700000001, message_count: 2 };
 const messages = [{ role: 'user', content: 'Check the resource boundary' }, { role: 'assistant', content: 'The resource read boundary is ready.' }];
@@ -34,17 +36,26 @@ const server = createServer(async (req, res) => {
   if (path === '/chat/active') return json([]);
   if (path === '/sessions' || path === '/projects/fixture/sessions') return json([meta]);
   if (path === '/skills') { if (failSkills) { res.statusCode = 503; return json({ error: 'Skill fixture unavailable' }); } return json([skill]); }
-  if (path === '/chat') { submissions++; return json({}); }
+  if (path === '/live/plugin-commands') {
+    if (req.method === 'GET') return json([{name:'clock-test', description:'Plugin clock', instance:pluginInstance}]);
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const call = JSON.parse(body);
+    calls.push(call);
+    if (call.instance !== pluginInstance) { res.statusCode = 409; return json({error:'Plugin command was replaced'}); }
+    return json({text:'Clock command completed'});
+  }
+  if (path === '/chat' || path === '/live/message') { submissions++; return json({}); }
   if (path === '/projects') return json([]);
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(root + '/')) throw new Error('path');
+    if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
     const data = await readFile(file);
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream'); res.end(data);
   } catch { res.writeHead(404); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({ executablePath: process.env.SKILLS_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.SKILLS_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
 try {
   for (const width of [1200, 390]) {
@@ -53,6 +64,20 @@ try {
     await page.addInitScript(() => { localStorage.setItem('atomcode.lang', 'en'); localStorage.setItem('atomcode.onboarding.done', '1'); });
     await page.goto(`http://127.0.0.1:${server.address().port}/?sync=1&session=${id}`);
     const input = page.locator('.message-input');
+    pluginInstance = 'first';
+    await input.fill('/clock');
+    await page.locator('.slash-row').filter({hasText:'Plugin clock'}).click();
+    pluginInstance = 'second';
+    await input.fill('/clock-test  exact input');
+    await input.press('Enter');
+    await page.getByText(/Plugin command was replaced/).first().waitFor();
+    assert.deepEqual(calls.at(-1), {session_id:id, name:'clock-test', instance:'first', args:'  exact input'});
+    await input.fill('/clock');
+    await page.locator('.slash-row').filter({hasText:'Plugin clock'}).waitFor();
+    await input.press('Enter');
+    await input.press('Enter');
+    await page.getByText('Clock command completed', {exact:true}).waitFor();
+    assert.equal(calls.at(-1).instance, 'second');
     await input.fill('/skills atom');
     const row = page.locator('.slash-row').filter({ hasText: skill.name });
     await row.waitFor();

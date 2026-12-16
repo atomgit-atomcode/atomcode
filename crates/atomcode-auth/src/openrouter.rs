@@ -6,7 +6,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -655,6 +655,50 @@ pub fn start_local_callback() -> Result<LocalCallback> {
     Ok(LocalCallback { listener })
 }
 
+const CALLBACK_HEAD_LIMIT: usize = 16 * 1024;
+const CALLBACK_IO_TICK: Duration = Duration::from_millis(100);
+
+fn read_callback_head(
+    stream: &mut TcpStream,
+    head: &mut [u8],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<usize> {
+    let mut filled = 0;
+    while filled < head.len() && !cancel.load(Ordering::Relaxed) {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            break;
+        }
+        stream
+            .set_read_timeout(Some(remaining.min(CALLBACK_IO_TICK)))
+            .ok()?;
+        match stream.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                // Include the previous three bytes in case the delimiter crossed a read.
+                let start = filled.saturating_sub(3);
+                filled += n;
+                if let Some(end) = head[start..filled]
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                {
+                    return Some(start + end + 4);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 impl LocalCallback {
     pub fn port(&self) -> u16 {
         self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
@@ -664,7 +708,7 @@ impl LocalCallback {
     /// `Ok(None)` = 取消或超时(不视为错误)。
     ///
     /// 无 code 的连接(浏览器预检、favicon 等)会收到一个响应但被跳过,循环继续等待真正
-    /// 带 code 的回调。慢连接建立后若 2s 内不发送请求,视为无效连接同样跳过。
+    /// 带 code 的回调。单条连接需在 2 秒内发送完整且不超过上限的请求头。
     pub fn wait_for_code(self, timeout: Duration, cancel: &AtomicBool) -> Result<Option<String>> {
         let deadline = Instant::now() + timeout;
         let success_body = "<html><body>已接入 OpenRouter,可关闭此页返回终端。</body></html>";
@@ -679,20 +723,25 @@ impl LocalCallback {
                     // 继承 O_NONBLOCK。此时 set_read_timeout 无效、read 会在浏览器
                     // 的 HTTP 请求到达前立即返回 WouldBlock,导致真实回调被当作无效
                     // 连接丢弃、OAuth 卡到超时。显式转回阻塞,让下方的 read 超时生效。
-                    let _ = stream.set_nonblocking(false);
-                    // F1: 设置 read 超时,防止慢连接建立后迟迟不发请求时无限阻塞,
-                    // 使 cancel/deadline 轮询得以继续。
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-
-                    let mut buf = [0u8; 2048];
-                    let n = match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => {
-                            // F1: 读超时(WouldBlock/TimedOut)或连接提前关闭 → 无效连接,
-                            // 丢弃并 continue 重新检查 cancel/deadline。
-                            continue;
-                        }
-                        Ok(n) => n,
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let read_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+                    let mut buf = [0u8; CALLBACK_HEAD_LIMIT];
+                    let Some(n) = read_callback_head(&mut stream, &mut buf, read_deadline, cancel)
+                    else {
+                        continue;
                     };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    if stream
+                        .set_write_timeout(Some(remaining.min(CALLBACK_IO_TICK)))
+                        .is_err()
+                    {
+                        continue;
+                    }
 
                     let text = String::from_utf8_lossy(&buf[..n]);
                     let first_line = text.lines().next().unwrap_or("");
@@ -1480,6 +1529,58 @@ mod tests {
             .unwrap();
         h.join().unwrap();
         assert_eq!(code.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn local_callback_reassembles_a_fragmented_request_head() {
+        let cb = start_local_callback().unwrap();
+        let port = cb.port();
+        let browser = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            stream.write_all(b"GET /callback?co").unwrap();
+            // The server must wait for the rest rather than send the no-code page.
+            let mut response = [0; 1];
+            let error = stream.read(&mut response).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ));
+            stream
+                .write_all(b"de=abc%2Bxyz HTTP/1.1\r\nHost: localhost\r\n\r")
+                .unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+        let code = cb
+            .wait_for_code(Duration::from_secs(4), &AtomicBool::new(false))
+            .unwrap();
+        browser.join().unwrap();
+        assert_eq!(code.as_deref(), Some("abc+xyz"));
+    }
+
+    #[test]
+    fn local_callback_discards_an_oversized_head_then_accepts_another_connection() {
+        let cb = start_local_callback().unwrap();
+        let port = cb.port();
+        let browser = std::thread::spawn(move || {
+            let mut oversized = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            oversized
+                .write_all(b"GET /callback?code=discard-me HTTP/1.1\r\nX-Large: ")
+                .unwrap();
+            let _ = oversized.write_all(&[b'x'; CALLBACK_HEAD_LIMIT]);
+            drop(oversized);
+            let mut valid = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            valid
+                .write_all(b"GET /callback?code=valid HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+        });
+        let code = cb
+            .wait_for_code(Duration::from_secs(4), &AtomicBool::new(false))
+            .unwrap();
+        browser.join().unwrap();
+        assert_eq!(code.as_deref(), Some("valid"));
     }
 
     /// 回归:模拟真实浏览器——TCP 握手完成(accept 返回)后隔一段延迟才发送

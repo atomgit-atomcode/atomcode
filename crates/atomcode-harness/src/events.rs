@@ -48,6 +48,13 @@ pub struct ModelRequest {
     /// person sent. A recovery policy reads it to know that "no content" is an
     /// answer here — the model has nothing to add — and not a provider failing.
     pub answering_a_nudge: bool,
+    /// Reasoning-only stops already retried in this turn to omit from this
+    /// request, including if a later listener reprojects it from the log.
+    pub omitted_reasoning_rounds: Vec<u32>,
+    /// Bare 400s (see [`RequestError::is_empty_bad_request`]) this request was
+    /// already resent after. `llm-retry` counts them; `compaction-overflow`
+    /// takes another one as an overflow it was not told about.
+    pub empty_bad_requests: u32,
     /// What may be done with this request's pictures — and, once it is sent,
     /// what was. The loop applies it to the messages it actually sends, after
     /// every row has had its say (a row may rebuild the request from the log),
@@ -61,6 +68,8 @@ pub struct ModelRequest {
 pub struct ImageLimits {
     /// Encoded image bytes the request may carry; `None`: no limit.
     pub max_bytes: Option<usize>,
+    /// Pictures the request may carry, the newest kept; `None`: no limit.
+    pub max_count: Option<usize>,
     /// Send no pictures at all: the provider refused this request's.
     pub none: bool,
     /// Pictures and encoded bytes the request was sent with.
@@ -189,7 +198,15 @@ impl RequestError {
     /// Auth and bad-request failures never improve on a retry; burning a budget
     /// on them costs time and, on a paid endpoint, money.
     pub fn is_fatal(&self) -> bool {
-        matches!(self.http_status, Some(400 | 401 | 403 | 404)) && !self.context_overflow
+        matches!(self.http_status, Some(400 | 401 | 403 | 404))
+            && !self.context_overflow
+            && !self.is_empty_bad_request()
+    }
+
+    /// A 400 with nothing in it: retried once, then treated as an overflow.
+    pub fn is_empty_bad_request(&self) -> bool {
+        self.http_status == Some(400)
+            && self.code.as_deref() == Some(atomcode_kernel::stream::EMPTY_BAD_REQUEST_CODE)
     }
 }
 
@@ -305,6 +322,10 @@ impl Authorization {
 /// What one step was given, before it becomes model-visible history.
 #[derive(Clone, Debug)]
 pub struct StepDecision {
+    pub session_id: String,
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// Context to commit after the claimed message if this step enters.
+    pub appended: Vec<(String, crate::session::InjectionOrigin)>,
     pub turn: u64,
     /// 1-based index of this step within the turn.
     pub step: u32,
@@ -329,7 +350,7 @@ impl StepDecision {
     /// Nothing to say to the model. A first claim that ends up empty closes the
     /// turn rather than sending a request with no new input.
     pub fn is_empty(&self) -> bool {
-        self.message.is_none() && self.injections.is_empty()
+        self.message.is_none() && self.injections.is_empty() && self.appended.is_empty()
     }
 }
 
@@ -373,7 +394,10 @@ plexus_event!(
     /// Persistence, telemetry, transcripts and UIs are all listeners here —
     /// none of them is wired into the loop. The payload names its session,
     /// because a listener above two logs receives facts from both.
-    SessionEventCommitted, "session/event", Emit, Committed
+    SessionEventCommitted,
+    "session/event",
+    Emit,
+    Committed
 );
 plexus_event!(TurnStart, "turn/start", Emit, TurnStarted);
 plexus_event!(
@@ -389,7 +413,10 @@ plexus_event!(
     /// Every listener runs, concurrently, and the turn waits for all of them.
     /// Nothing here can change the outcome; it is the last await before the
     /// boundary is committed.
-    TurnFinishing, "turn/finishing", Parallel, TurnOutcome
+    TurnFinishing,
+    "turn/finishing",
+    Parallel,
+    TurnOutcome
 );
 plexus_event!(TurnEnd, "turn/end", Emit, TurnOutcome);
 /// Ephemeral model tool output; never a persisted fact or executable call.
@@ -440,7 +467,10 @@ plexus_event!(
 plexus_event!(
     /// An agent was created. A UI, a scheduler or a supervisor listens here
     /// rather than being told by whoever created it.
-    AgentCreated, "agent/created", Emit, AgentInfo
+    AgentCreated,
+    "agent/created",
+    Emit,
+    AgentInfo
 );
 
 /// An agent that changed status or left the registry, with what a listener
@@ -456,13 +486,24 @@ pub struct AgentChange {
 plexus_event!(
     /// An agent's status moved. Emitted on the agent's own context, in the order
     /// the moves happened, and only for a real move.
-    AgentStatusChanged, "agent/status", Emit, AgentChange
+    AgentStatusChanged,
+    "agent/status",
+    Emit,
+    AgentChange
 );
 
 plexus_event!(
     /// An agent left the registry. Emitted on its own context after what was
     /// mounted for it alone is torn down; `status` is what it had then.
-    AgentRemoved, "agent/removed", Emit, AgentChange
+    AgentRemoved,
+    "agent/removed",
+    Emit,
+    AgentChange
+);
+
+plexus_event!(
+    /// A mounted agent's command descriptors changed.
+    AgentCommandsChanged, "agent/commands-changed", Emit, AgentInfo
 );
 
 /// A description being put together. Each row that implements part of an agent
@@ -481,7 +522,10 @@ plexus_event!(
     /// knows is about one agent. Registration order decides between two
     /// writers, so a session-wide default fills a field only if it is still
     /// empty and a per-agent one overwrites.
-    DescribeAgent, "agent/describe", Emit, Describing
+    DescribeAgent,
+    "agent/describe",
+    Emit,
+    Describing
 );
 
 /// A message whose command asked for a receipt was taken by a turn.
@@ -504,7 +548,10 @@ plexus_event!(
     /// knows whether it starts a turn or joins the one running, and whether it
     /// joins it at all: a fold a stop overtook is [`InputWithdrawn`] instead.
     /// Emitted on the agent's own context, like [`InboxInserted`].
-    InputClaimed, "agent/inbox/claimed", Emit, ClaimedInput
+    InputClaimed,
+    "agent/inbox/claimed",
+    Emit,
+    ClaimedInput
 );
 
 plexus_event!(
@@ -518,7 +565,10 @@ plexus_event!(
     /// went into a turn that was over before it was asked anything — in the
     /// conversation, never answered, and never handed back. The driver answers
     /// its receipt `Rejected { NotRunning }`, exactly as for the rest.
-    InputWithdrawn, "agent/inbox/withdrawn", Emit, ClaimedInput
+    InputWithdrawn,
+    "agent/inbox/withdrawn",
+    Emit,
+    ClaimedInput
 );
 
 plexus_event!(
@@ -529,7 +579,10 @@ plexus_event!(
     /// so a message from a peer, a timer or a goal controller sat in the inbox
     /// until a person happened to type. Emitted on the agent's own context, so
     /// its driver hears it and so does anything supervising from above.
-    InboxInserted, "agent/inbox/inserted", Emit, AgentInfo
+    InboxInserted,
+    "agent/inbox/inserted",
+    Emit,
+    AgentInfo
 );
 
 plexus_event!(

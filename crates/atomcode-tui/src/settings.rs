@@ -314,6 +314,7 @@ pub enum Applies {
     Reprepare,
     /// Only after a restart.
     Restart,
+    NextWebuiStart,
 }
 
 impl Applies {
@@ -324,6 +325,7 @@ impl Applies {
             Self::Reload => t(Msg::AppliesReload),
             Self::Reprepare => t(Msg::AppliesReprepare),
             Self::Restart => t(Msg::AppliesRestart),
+            Self::NextWebuiStart => t(Msg::AppliesNextWebuiStart),
         }
         .into_owned()
     }

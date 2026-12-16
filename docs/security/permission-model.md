@@ -479,16 +479,20 @@ and argument vector directly to the native process runner. It does not quote a
 shell script or require Git Bash on Windows. Bash, literal cmd.exe commands, and
 literal PowerShell commands share the same bounded read-only Git probes. Inspection
 never resets, unstages, commits, or rewrites the index. Approval
-cannot be remembered as an “always allow Bash” grant for these reviews. The index
-is inspected again after approval; changes invalidate that review. Explicit
-Auto/bypass policies still follow their configured bypass behavior. Without an
-approval policy or a successful inspection, the reviewed operation is refused.
+cannot be remembered as an “always allow Bash” grant for these reviews. The gate
+checks HEAD and the full staged diff again after approval, including object IDs
+and modes. Bulk staging also rechecks the workspace candidates. Changes to these
+inputs invalidate the review. Explicit Auto/bypass policies still follow their
+configured bypass behavior. The gate refuses the operation if the approval policy
+is unavailable or inspection fails.
 
 This prevents common accidental bulk submissions; it is not an OS sandbox for
 arbitrary programs, Git aliases, interpreter scripts, or dynamically generated
 commands. Preview lists are bounded and indicate omissions; very large inspections
-fail closed. External processes may still change a repository after the final
-check: the check and Git's eventual index lock are not one atomic transaction.
+fail closed. Commit inspection applies the output limit to the staged diff,
+regardless of how many unchanged files the repository tracks. External processes
+may still change a repository after the final check: the check and Git's eventual
+index lock are not one atomic transaction.
 Remote worlds must explicitly implement direct program execution; unsupported
 worlds fail closed without falling back to the local machine. Cmd/PowerShell
 support covers standalone literal invocations, not arbitrary scripts: expansions,

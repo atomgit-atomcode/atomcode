@@ -4,6 +4,8 @@
 // Public API surface (per spec §10): the high-level entry points used by
 // the TUI dispatcher and downstream registries.
 pub mod bootstrap;
+mod dsh_distribution;
+pub mod dsh_trust;
 pub mod hook_trust;
 pub mod installer;
 pub mod loader;

@@ -899,6 +899,38 @@ async fn a_turn_after_a_stop_is_judged_fresh_by_the_guard() {
     assert_eq!(second.rounds, 5, "the second turn counts from zero");
 }
 
+/// Both guards see a busy poll. Whichever stops the turn first, the other
+/// must not count a person's next request as one more poll in that turn.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn continuing_after_a_busy_poll_starts_both_guards_from_zero() {
+    for (exact, batch) in [(5, 6), (6, 5)] {
+        let dir = scratch("continue-poll");
+        let script = always_calls("bash_poll", r#"{ job_id = "bg-1", wait_ms = 0 }"#);
+        let rows = format!(
+            r#"
+[[patch]]
+id = "tool-bash-world"
+name = "test-pending-poll"
+[[patch]]
+id = "tool-loop-guard"
+config = {{ warn_after = 3, stop_after = {exact} }}
+[[patch]]
+id = "repeat-fuse"
+config = {{ nudge_at = 3, stop_at = {batch} }}
+"#
+        );
+        let mut registry = atomcode_coding::on_harness::catalog();
+        registry.register(Arc::new(PendingPollRow));
+        let mut app = App::new(registry, tree(&dir, &script, &[&rows]));
+        app.start().await.unwrap();
+        for prompt in ["watch the build", "continue"] {
+            let outcome = run_turn(&app, prompt).await.unwrap();
+            assert_eq!(outcome.stop, StopReason::ToolLoopDetected);
+            assert_eq!(outcome.rounds, 5, "{prompt}: exact={exact}, batch={batch}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_guard_does_not_fire_when_results_differ() {
     let dir = scratch("guard-progress");

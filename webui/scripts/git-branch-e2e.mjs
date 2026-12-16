@@ -1,5 +1,5 @@
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '..');
@@ -24,7 +24,7 @@ const server = await createServer({ root, server: { host: '127.0.0.1', port: 0 }
 }] });
 await server.listen();
 const base = server.resolvedUrls.local[0];
-const browser = await chromium.launch({ executablePath: process.env.GIT_BRANCH_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.GIT_BRANCH_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 try {
   const page = await browser.newPage({ viewport: { width: 1100, height: 500 } });
   const errors = [];
@@ -35,7 +35,12 @@ try {
     reads++;
     const dir = new URL(route.request().url()).searchParams.get('dir');
     if (dir === '/slow') await new Promise(resolve => setTimeout(resolve, 500));
-    await route.fulfill({ json: { working_dir: dir, branch: dir === '/slow' ? 'stale' : branch } }).catch(() => {});
+    const checkout = dir === '/jj'
+      ? { branch: 'underlying-git', vcs: 'jj', label: 'my-bookmark' }
+      : dir === '/jj-unavailable'
+        ? { branch: 'underlying-git', vcs: 'jj' }
+        : { branch: dir === '/slow' ? 'stale' : branch };
+    await route.fulfill({ json: { working_dir: dir, ...checkout } }).catch(() => {});
   });
   await page.goto(base + '__branch_fixture');
   await page.waitForFunction(() => document.querySelector('.input-cwd-branch-name')?.textContent === 'main');
@@ -60,6 +65,12 @@ try {
   branch = 'feature/' + 'long-branch-'.repeat(12);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await page.waitForFunction(() => document.querySelector('.input-cwd-branch'));
+  await page.evaluate(() => window.showBranchCwd('/jj'));
+  await page.waitForFunction(() => document.querySelector('.input-cwd-branch-name')?.textContent === 'jj my-bookmark');
+  await page.evaluate(() => window.showBranchCwd('/jj-unavailable'));
+  await page.waitForFunction(() => document.querySelector('.input-cwd-branch-name')?.textContent === 'jj');
+  await page.evaluate(() => window.showBranchCwd('/second'));
+  await page.waitForFunction(() => document.querySelector('.input-cwd-branch-name')?.textContent.startsWith('feature/'));
   await page.setViewportSize({ width: 390, height: 500 });
   assert.ok(await page.locator('.input-cwd-branch').evaluate(el => el.getBoundingClientRect().right <= el.parentElement.getBoundingClientRect().right));
   await page.screenshot({ path: '/tmp/atomcode-web-branch-mobile.png' });

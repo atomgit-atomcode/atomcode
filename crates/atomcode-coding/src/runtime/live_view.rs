@@ -22,6 +22,14 @@ pub struct RuntimeLiveView {
     policy: Option<SequencedRuntimeEvent>,
     turn: Option<SequencedRuntimeEvent>,
     provider_pending: Option<SequencedRuntimeEvent>,
+    /// The input that opened the turn currently running, if any.
+    ///
+    /// A browser can attach while a turn is already in flight — the person opens
+    /// WebUI mid-task. The committed snapshot stops at the previous turn and
+    /// [`Self::events`] only carries what the runtime emitted since, so without
+    /// this the prompt that caused the work would be missing from the view and
+    /// every later event would render under the previous assistant message.
+    pub pending_input: Option<UserInput>,
 }
 
 fn sample_controller(
@@ -79,7 +87,17 @@ impl RuntimeLiveView {
             policy: None,
             turn: None,
             provider_pending: None,
+            pending_input: None,
         }
+    }
+
+    /// Remember the input that opened a turn.
+    ///
+    /// Called from the submit path the moment a receipt says the send opened a
+    /// turn. A steer keeps the turn's original input: the prompt the person is
+    /// waiting on is the one that started the work, not the aside they added.
+    pub(super) fn record_turn_input(&mut self, input: UserInput) {
+        self.pending_input = Some(input);
     }
 
     /// A presentation read ages controller countdowns without changing the
@@ -142,6 +160,7 @@ impl RuntimeLiveView {
             self.policy = None;
             self.turn = None;
             self.provider_pending = None;
+            self.pending_input = None;
             self.valid = seed.is_some();
             if let Some((snapshot, mode, model)) = seed {
                 self.model = model;
@@ -221,7 +240,7 @@ impl RuntimeLiveView {
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
                 );
                 if completed {
-                    self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if atomcode_capabilities::tools::request_user_input::is_continued_question(&request.kind, &request.payload)));
+                    self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if super::request_outlives_turn(&request.kind, &request.payload)));
                 }
                 self.events = self.pending.values().cloned().collect();
                 if matches!(
@@ -456,6 +475,50 @@ mod tests {
         );
         assert_eq!(view.sequence, Some(4));
         assert_eq!(view.snapshot.messages[0].text, "new base");
+    }
+
+    #[test]
+    fn an_unanswered_session_approval_survives_a_foreground_turn() {
+        let mut view = view();
+        view.observe(
+            &event(
+                1,
+                CodingRuntimeEvent::Request(RuntimeRequest {
+                    id: 9,
+                    kind: "approval".into(),
+                    payload: serde_json::json!({"request_scope":"session"}),
+                    snapshot: None,
+                }),
+            ),
+            None,
+        );
+        view.observe(
+            &event(
+                2,
+                CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
+                    turn_id: 1,
+                    reason: StopReason::Stopped,
+                    snapshot: Arc::new(SessionSnapshot::new(vec![])),
+                    stats: Default::default(),
+                }),
+            ),
+            None,
+        );
+        assert!(view.has_pending_blocking_request());
+        assert!(
+            matches!(&view.events[0].event, CodingRuntimeEvent::Request(request) if request.id == 9)
+        );
+        view.observe(
+            &event(
+                3,
+                CodingRuntimeEvent::RequestResolved {
+                    id: 9,
+                    kind: "approval".into(),
+                },
+            ),
+            None,
+        );
+        assert!(!view.has_pending_blocking_request());
     }
 
     #[test]

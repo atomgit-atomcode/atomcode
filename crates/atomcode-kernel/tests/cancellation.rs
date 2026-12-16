@@ -642,6 +642,38 @@ async fn cancel_mid_round_halts_the_whole_multi_round_turn() {
 // with a `(cancelled)` result (no dangling — API stays valid).
 #[tokio::test]
 async fn cancel_preserves_turn_when_keep_interrupted_context() {
+    use atomcode_kernel::middleware::{AfterOutcome, ToolMiddleware};
+
+    struct PostToolBlock;
+
+    #[async_trait]
+    impl ToolMiddleware for PostToolBlock {
+        async fn after(&self, result: &mut ToolResult, _: Option<&Arc<dyn Tool>>) -> AfterOutcome {
+            if result.call_id == "c_cancel" {
+                AfterOutcome::Block {
+                    reason: "post-tool feedback".into(),
+                }
+            } else {
+                AfterOutcome::Proceed
+            }
+        }
+    }
+
+    fn assert_cancelled_batch(messages: &[Message]) {
+        let start = messages
+            .iter()
+            .position(|m| m.tool_calls.iter().any(|call| call.id == "c_cancel"))
+            .expect("cancelled assistant batch must be preserved");
+        let batch = &messages[start + 1..];
+        assert_eq!(batch[0].tool_call_id.as_deref(), Some("c_cancel"));
+        assert_eq!(batch[0].text, "did the work then cancelled");
+        assert_eq!(batch[1].tool_call_id.as_deref(), Some("c_echo"));
+        assert_eq!(batch[1].text, "(cancelled)");
+        assert_eq!(batch[2].role, Role::User);
+        assert!(batch[2].synthetic);
+        assert_eq!(batch[2].text, "post-tool feedback");
+    }
+
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(SelfCancelTool));
     reg.register(Arc::new(EchoTool));
@@ -662,6 +694,7 @@ async fn cancel_preserves_turn_when_keep_interrupted_context() {
     let mut handle = atomcode_kernel::agent::Agent::builder()
         .provider(provider)
         .tools(reg.mount(&["self_cancel", "echo"]))
+        .middleware(Arc::new(PostToolBlock))
         .keep_interrupted_context(true)
         .build()
         .spawn();
@@ -678,6 +711,14 @@ async fn cancel_preserves_turn_when_keep_interrupted_context() {
             break;
         }
     }
+    handle.commands.send(AgentCommand::Snapshot).unwrap();
+    while let Some(event) = handle.events.recv().await {
+        if let AgentEvent::Snapshot { snapshot } = event {
+            assert_cancelled_batch(&snapshot.messages);
+            break;
+        }
+    }
+
     handle
         .commands
         .send(AgentCommand::SendMessage {
@@ -708,14 +749,7 @@ async fn cancel_preserves_turn_when_keep_interrupted_context() {
     );
     // (2) still API-valid: every tool_call has a result (c_echo was never run → backfilled).
     assert_no_dangling_tool_calls(history);
-    let result_ids: std::collections::HashSet<&str> = history
-        .iter()
-        .filter_map(|m| m.tool_call_id.as_deref())
-        .collect();
-    assert!(
-        result_ids.contains("c_echo"),
-        "the skipped tool_call must be backfilled with a (cancelled) result: {history:?}"
-    );
+    assert_cancelled_batch(history);
 }
 
 /// A provider that HANGS on its first `chat_stream` (the OPEN never resolves, so the

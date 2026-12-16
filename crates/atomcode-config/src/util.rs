@@ -39,7 +39,14 @@ pub fn real_home_dir() -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        dirs::home_dir()
+        // `dirs::home_dir` asks Windows for the profile folder, which no
+        // environment setting can redirect. A host that sets `USERPROFILE`
+        // means that directory instead — the same variable
+        // `atomcode_capabilities::pathutil` reads.
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(dirs::home_dir)
     }
 }
 

@@ -6,7 +6,28 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git).";
+/// A classification failure contains no arguments, paths or shell text.
+/// Callers can give specific advice without parsing a diagnostic or re-scanning input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewRefusal {
+    Standalone,
+    StageOptions,
+    CommitOptions,
+    Compound,
+    Dynamic,
+    Unsupported(&'static str),
+}
+
+impl ReviewRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Unsupported(reason) => reason,
+            _ => SPLIT,
+        }
+    }
+}
+
+const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +71,7 @@ fn literal(word: &str) -> Option<String> {
     }
     quote.is_none().then_some(out)
 }
+
 fn base(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
@@ -63,7 +85,7 @@ fn broad_path(s: &str) -> bool {
         || s.ends_with('/')
 }
 
-fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
+fn git_plan(words: &[String]) -> Result<Option<Plan>, ReviewRefusal> {
     let Some(exe) = words.first() else {
         return Ok(None);
     };
@@ -76,7 +98,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     while let Some(arg) = words.get(at).filter(|a| a.starts_with('-')) {
         match arg.as_str() {
             "-C" => {
-                git.extend_from_slice(words.get(at..at + 2).ok_or(SPLIT)?);
+                git.extend_from_slice(words.get(at..at + 2).ok_or(ReviewRefusal::Standalone)?);
                 at += 2;
             }
             "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
@@ -102,7 +124,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     }
     let args = &words[at + 1..];
     if unsupported {
-        return Err(SPLIT.into());
+        return Err(ReviewRefusal::Standalone);
     }
     if sub == "add" {
         let mut paths = Vec::new();
@@ -121,7 +143,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                     || (!arg.starts_with("--")
                         && arg.chars().skip(1).any(|c| matches!(c, 'p' | 'i' | 'e')))
                 {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::StageOptions);
                 }
                 // Git accepts abbreviated long options (e.g. --for = --force).
                 // Only exact, understood spellings may affect this preview.
@@ -146,14 +168,14 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                             | "--chmod=-x"
                             | "--no-warn-embedded-repo"
                     ) {
-                        return Err("Git staging review requires full, supported option names and explicit file paths; abbreviated options are not supported.".into());
+                        return Err(ReviewRefusal::Unsupported("Git staging review requires full, supported option names and explicit file paths; abbreviated options are not supported."));
                     }
                 } else if !arg
                     .chars()
                     .skip(1)
                     .all(|flag| matches!(flag, 'A' | 'u' | 'v' | 'N' | 'f' | 'n'))
                 {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::StageOptions);
                 }
                 if arg == "--dry-run" || (!arg.starts_with("--") && arg.contains('n')) {
                     dry_run = true;
@@ -184,16 +206,16 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                 dry_run = true;
             } else if arg == "--" {
                 if at + 1 != args.len() {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::CommitOptions);
                 }
             } else if !arg.starts_with('-') {
-                return Err(SPLIT.into());
+                return Err(ReviewRefusal::CommitOptions);
             } else if matches!(
                 arg.split('=').next().unwrap_or(arg),
                 "--all" | "--include" | "--only" | "--patch" | "--interactive"
             ) || arg.starts_with("--pathspec-")
             {
-                return Err(SPLIT.into());
+                return Err(ReviewRefusal::CommitOptions);
             } else if matches!(
                 arg.as_str(),
                 "--message"
@@ -210,7 +232,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
             ) {
                 at += 1;
                 if at >= args.len() {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::CommitOptions);
                 }
             } else if arg.starts_with("--") {
                 let supported_flag = matches!(
@@ -252,24 +274,24 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                     )
                 });
                 if !supported_flag && !supported_value {
-                    return Err("Git commit review requires full, supported option names; abbreviated or unknown options may change the index and are not supported.".into());
+                    return Err(ReviewRefusal::Unsupported("Git commit review requires full, supported option names; abbreviated or unknown options may change the index and are not supported."));
                 }
             } else {
                 for (index, flag) in arg.char_indices().skip(1) {
                     if matches!(flag, 'a' | 'i' | 'o' | 'p') {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::CommitOptions);
                     }
                     if matches!(flag, 'm' | 'F' | 'C' | 'c' | 't' | 'S') {
                         if index + 1 == arg.len() && flag != 'S' {
                             at += 1;
                             if at >= args.len() {
-                                return Err(SPLIT.into());
+                                return Err(ReviewRefusal::CommitOptions);
                             }
                         }
                         break;
                     }
                     if !matches!(flag, 'q' | 'v' | 'n' | 's' | 'e') {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::CommitOptions);
                     }
                 }
             }
@@ -285,12 +307,20 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     }
 }
 
+/// Preserve the original text diagnostics for existing callers.
+pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, String> {
+    classify_for_review(source, dialect).map_err(|e| e.reason().to_owned())
+}
+
 /// Inspect literal native-shell invocations without applying Bash escaping to
 /// Windows paths. This deliberately accepts only a standalone command, not a
 /// general cmd/PowerShell program. Unsupported mutations must be split/rephrased.
-pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, String> {
+pub fn classify_for_review(
+    source: &str,
+    dialect: ShellDialect,
+) -> Result<Option<Plan>, ReviewRefusal> {
     if dialect == ShellDialect::Bash {
-        return classify(source);
+        return classify_inner(source, 0);
     }
     let powershell = dialect == ShellDialect::PowerShell;
     let source = source.trim_matches([' ', '\t', '\r', '\n']);
@@ -304,6 +334,7 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
     let mut started = false;
     let mut quote = None;
     let mut unsafe_syntax = false;
+    let mut rhs = None;
     let mut chars = source.chars().peekable();
     let mut previous = None;
     while let Some(ch) = chars.next() {
@@ -350,6 +381,11 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
         } else if matches!(ch, '&' | '|' | '<' | '>' | '(' | ')')
             || (powershell && matches!(ch, ';' | '{' | '}' | '@' | '#'))
         {
+            // Record a possible command boundary without changing the
+            // native-shell review decision. A trailing separator has no RHS.
+            if ch == '&' || (powershell && ch == ';') {
+                rhs.get_or_insert(words.len() + usize::from(started));
+            }
             unsafe_syntax = true;
             if started {
                 words.push(std::mem::take(&mut word));
@@ -376,16 +412,22 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
     if !unsafe_syntax && !wrapper {
         return git_plan(&words);
     }
+    // Native shells tokenize both sides together. Options from the second
+    // command (e.g. commit -m) can otherwise look like invalid add options.
+    // Only refine the diagnostic after the original check rejects the call.
+    let compound = rhs.is_some_and(|i| i > 0 && words.get(i).is_some_and(|w| is_git(w)));
     let mut found = None;
     for (at, word) in words.iter().enumerate() {
         if !is_git(word) {
             continue;
         }
-        if let Some(plan) = git_plan(&words[at..])? {
-            if at != 0 || unsafe_syntax {
-                return Err(SPLIT.into());
-            }
-            found = Some(plan);
+        match git_plan(&words[at..]) {
+            Ok(None) => continue,
+            Ok(Some(plan)) if at == 0 && !unsafe_syntax => found = Some(plan),
+            Err(reason @ ReviewRefusal::Unsupported(_)) => return Err(reason),
+            _ if compound => return Err(ReviewRefusal::Compound),
+            Err(reason) => return Err(reason),
+            Ok(Some(_)) => return Err(ReviewRefusal::Standalone),
         }
     }
     Ok(found)
@@ -394,11 +436,11 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
 /// Locate index-mutating Git calls. Compound/wrapped commands cannot be approved
 /// against an index which another segment might change later in the same call.
 pub fn classify(source: &str) -> Result<Option<Plan>, String> {
-    classify_inner(source, 0)
+    classify_in(source, ShellDialect::Bash)
 }
-fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
+fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, ReviewRefusal> {
     if depth > 8 {
-        return Err(SPLIT.into());
+        return Err(ReviewRefusal::Standalone);
     }
     let Some(calls) = bash_invocations(source) else {
         let words: Vec<_> = source.split_whitespace().collect();
@@ -406,7 +448,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
             .windows(2)
             .any(|w| matches!(base(w[0]), "git" | "git.exe") && matches!(w[1], "add" | "commit"))
         {
-            Err(SPLIT.into())
+            Err(ReviewRefusal::Standalone)
         } else {
             Ok(None)
         };
@@ -427,7 +469,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     if matches!(pair[0].as_str(), "-c" | "-lc")
                         && !matches!(classify_inner(&pair[1], depth + 1), Ok(None))
                     {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::Standalone);
                     }
                 }
             }
@@ -439,7 +481,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     .position(|w| matches!(base(w), "git" | "git.exe"))
                 {
                     if !matches!(git_plan(&words[i..]), Ok(None)) {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::Standalone);
                     }
                 }
             }
@@ -457,7 +499,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     .map(|w| literal(w).unwrap_or_else(|| "__dynamic_argument__".into()))
                     .collect();
                 if !matches!(git_plan(&skeleton), Ok(None)) {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::Dynamic);
                 }
                 inspections_only = false;
                 continue;
@@ -473,13 +515,15 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
     let Some(plan) = found else {
         return Ok(None);
     };
-    let tree = parse_bash(source).ok_or(SPLIT)?;
+    let tree = parse_bash(source).ok_or(ReviewRefusal::Standalone)?;
     let root = tree.root_node();
     let nodes: Vec<_> = (0..root.named_child_count() as u32)
         .filter_map(|i| root.named_child(i))
         .filter(|n| n.kind() != "comment")
         .collect();
-    let standalone = calls.len() == 1 && nodes.len() == 1 && simple_command(nodes[0]);
+    let standalone = nodes.len() == 1
+        && ((calls.len() == 1 && simple_command(nodes[0]))
+            || (calls.len() == 2 && trimmed_output(nodes[0], source)));
     // `git add <explicit paths> && git diff --cached --stat` is the shape a model reaches
     // for after staging. The inspections cannot move the index, so the review of the add
     // still describes exactly what the chain leaves staged. A commit stays standalone:
@@ -497,7 +541,13 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
         && nodes.len() == 1
         && and_chain(nodes[0]);
     if !standalone && !staged_then_inspected {
-        return Err(SPLIT.into());
+        // Reuse the parsed commands. A separator inside an argument or a
+        // trailing semicolon does not introduce another invocation.
+        return Err(if calls.len() > 1 {
+            ReviewRefusal::Compound
+        } else {
+            ReviewRefusal::Standalone
+        });
     }
     Ok(Some(plan))
 }
@@ -513,6 +563,52 @@ fn simple_command(node: tree_sitter::Node) -> bool {
                     "command_name" | "word" | "raw_string" | "string" | "concatenation" | "number"
                 )
             })
+}
+
+/// `<one command> [2>&1] | tail|head [-N | -n N]`. The filter only shortens what
+/// the one command prints, so a review of that command still covers the call.
+/// Models reach for this on every commit; refusing it cost a round per repository.
+fn trimmed_output(node: tree_sitter::Node, source: &str) -> bool {
+    let text = |n: tree_sitter::Node| n.utf8_text(source.as_bytes()).unwrap_or_default();
+    if node.kind() != "pipeline" {
+        return false;
+    }
+    let parts: Vec<_> = (0..node.child_count() as u32)
+        .filter_map(|i| node.child(i))
+        .collect();
+    let [first, pipe, filter] = parts.as_slice() else {
+        return false;
+    };
+    if pipe.kind() != "|" {
+        return false;
+    }
+    let first_ok = simple_command(*first)
+        || (first.kind() == "redirected_statement"
+            && first
+                .child_by_field_name("body")
+                .is_some_and(simple_command)
+            && first.named_child_count() == 2
+            && first
+                .child_by_field_name("redirect")
+                .is_some_and(|r| r.kind() == "file_redirect" && text(r) == "2>&1"));
+    if !first_ok || !simple_command(*filter) {
+        return false;
+    }
+    let words: Vec<_> = (0..filter.named_child_count() as u32)
+        .filter_map(|i| filter.named_child(i))
+        .map(text)
+        .collect();
+    let count = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    matches!(words.first().copied(), Some("tail" | "head"))
+        && match &words[1..] {
+            [] => true,
+            [n] => n
+                .strip_prefix("-n")
+                .or_else(|| n.strip_prefix('-'))
+                .is_some_and(count),
+            [flag, n] => *flag == "-n" && count(n),
+            _ => false,
+        }
 }
 
 /// Simple commands joined only by `&&` — no `;`, `||`, pipes, background jobs or subshells.
@@ -618,6 +714,13 @@ async fn probe(
             }
         }
         let exit = process.wait().await?;
+        // Git uses 129 for usage errors, including options unknown to older versions.
+        if exit.code == Some(129) && args.first().is_some_and(|arg| arg == "diff") {
+            return Err("Git rejected the staged diff inspection options. If your Git does not \
+                        support --ita-invisible-in-index, upgrade Git in this execution environment. \
+                        No staging or commit was executed."
+                .into());
+        }
         if !exit.success() && !(allow_missing && exit.code == Some(1)) {
             return Err("Git index inspection failed; no staging or commit was executed".into());
         }
@@ -651,7 +754,7 @@ fn preview_path(path: &str) -> String {
     serde_json::to_string(&short).unwrap_or_default()
 }
 
-/// Snapshot the exact staged blob IDs/modes, HEAD, and (for bulk staging) the
+/// Snapshot HEAD, staged paths with their object IDs/modes, and (for bulk staging) the
 /// candidate path list. No index mutation, refresh, diff contents or Git hooks.
 pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Option<Review>, String> {
     let mut broad = matches!(plan.operation, Operation::Commit);
@@ -755,7 +858,7 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
         true,
     )
     .await?;
-    let index = probe(
+    let staged_diff = probe(
         shell,
         plan,
         cwd,
@@ -770,27 +873,23 @@ pub async fn inspect(shell: &dyn Shell, plan: &Plan, cwd: &Path) -> Result<Optio
             "--ignore-submodules=none",
             "--no-ext-diff",
             "--no-textconv",
+            "--ita-invisible-in-index",
         ]),
         false,
     )
     .await?;
     let mut snapshot = inspected_git_dir;
     snapshot.extend(head);
-    snapshot.extend(
-        probe(
-            shell,
-            plan,
-            cwd,
-            &args(&["ls-files", "--stage", "-z"]),
-            false,
-        )
-        .await?,
-    );
+    // HEAD and the raw staged diff identify the proposed tree without listing
+    // unchanged index entries. Use the whole diff, including paths omitted from the summary.
     snapshot.push(0);
-    snapshot.extend(&index);
-    let fields: Vec<_> = index.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
+    snapshot.extend(&staged_diff);
+    let fields: Vec<_> = staged_diff
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
     if fields.len() % 2 != 0 {
-        return Err("Unsupported Git index listing".into());
+        return Err("Unsupported Git staged diff format".into());
     }
     let mut lines = Vec::new();
     let mut count = 0usize;
@@ -902,6 +1001,44 @@ mod tests {
         ] {
             assert!(classify(command).is_err(), "{command}");
         }
+    }
+
+    #[test]
+    fn a_reviewed_command_may_have_its_output_trimmed() {
+        // Refused before, once per repository, in a 100-repository session.
+        for command in [
+            "git -C repo commit -F /tmp/msg.txt 2>&1 | tail -2",
+            "git commit -m fix | tail",
+            "git commit -m fix | head -n 3",
+            "git commit -m fix 2>&1 | head -n5",
+            "git -C repo add src/a.rs 2>&1 | tail -1",
+        ] {
+            assert!(matches!(classify(command), Ok(Some(_))), "{command}");
+        }
+        for command in [
+            // Anything but a line count can do more than shorten the output.
+            "git commit -m fix | tail -f",
+            "git commit -m fix | tail -c 10",
+            "git commit -m fix | tee log",
+            "git commit -m fix | head -n 3 | tail -1",
+            "git commit -m fix 2>/dev/null | tail -2",
+            "git commit -m fix > out | tail -2",
+            "git commit -m fix |& tail -2",
+            "cd repo && git commit -m fix | tail -2",
+            "git add . && git commit -m fix | tail -2",
+            "git commit -m fix | tail -2; git status",
+            "echo x | git commit -F -",
+        ] {
+            assert!(classify(command).is_err(), "{command}");
+        }
+        // The trimmed command is still reviewed for what it stages.
+        assert!(matches!(
+            classify("git add . 2>&1 | tail -3"),
+            Ok(Some(Plan {
+                operation: Operation::Stage { broad: true, .. },
+                ..
+            }))
+        ));
     }
 
     #[test]
@@ -1092,6 +1229,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_staged_change_in_an_index_larger_than_the_probe_limit_is_reviewable() {
+        use std::io::{Seek, Write};
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("changed.txt"), "baseline").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let blob = Command::new("git")
+            .current_dir(root.path())
+            .args(["rev-parse", ":changed.txt"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        let padding = "x".repeat(180);
+        let mut entries = tempfile::tempfile().unwrap();
+        for n in 0..10_000 {
+            writeln!(entries, "100644 {}\t{padding}-{n}.txt", blob.trim()).unwrap();
+        }
+        entries.rewind().unwrap();
+        let populated = Command::new("git")
+            .current_dir(root.path())
+            .args(["update-index", "--index-info"])
+            .stdin(Stdio::from(entries))
+            .output()
+            .unwrap();
+        assert!(populated.status.success(), "{:?}", populated.stderr);
+        git(
+            root.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-verify",
+                "-qm",
+                "baseline",
+            ],
+        );
+        std::fs::write(root.path().join("changed.txt"), "updated").unwrap();
+        git(root.path(), &["add", "--", "changed.txt"]);
+        let listing = Command::new("git")
+            .current_dir(root.path())
+            .args(["ls-files", "--stage", "-z"])
+            .output()
+            .unwrap();
+        assert!(listing.status.success());
+        assert!(listing.stdout.len() > LIMIT);
+
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let review = inspect(&crate::world::LocalShell, &plan, root.path())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            review.summary.contains("1 staged entries"),
+            "{}",
+            review.summary
+        );
+        assert!(
+            review.summary.ends_with("M \"changed.txt\""),
+            "{}",
+            review.summary
+        );
+    }
+
+    #[tokio::test]
     async fn actual_index_is_read_only_and_blob_changes_invalidate_review() {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q"]);
@@ -1172,6 +1380,7 @@ mod probe_tests {
     };
     struct FakeProcess {
         oversized: bool,
+        exit_code: Option<i32>,
         killed: AtomicBool,
     }
     #[async_trait]
@@ -1179,12 +1388,20 @@ mod probe_tests {
         async fn next_chunk(&self) -> Option<Chunk> {
             if self.oversized {
                 Some(Chunk::Stdout(vec![b'x'; LIMIT + 1]))
+            } else if self.exit_code.is_some() {
+                None
             } else {
                 std::future::pending().await
             }
         }
         async fn wait(&self) -> Result<Exit, String> {
-            std::future::pending().await
+            match self.exit_code {
+                Some(code) => Ok(Exit {
+                    code: Some(code),
+                    signal: None,
+                }),
+                None => std::future::pending().await,
+            }
         }
         async fn kill(&self) {
             self.killed.store(true, Ordering::SeqCst);
@@ -1236,10 +1453,30 @@ mod probe_tests {
         }
     }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn staged_diff_usage_error_suggests_upgrading_git() {
+        let shell = FakeShell(Arc::new(FakeProcess {
+            oversized: false,
+            exit_code: Some(129),
+            killed: AtomicBool::new(false),
+        }));
+        let plan = classify("git commit -m fix").unwrap().unwrap();
+        let error = probe(
+            &shell,
+            &plan,
+            Path::new("/remote/repo"),
+            &args(&["diff", "--cached", "--ita-invisible-in-index"]),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("upgrade Git"), "{error}");
+    }
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn remote_inspection_times_out_and_kills_without_local_fallback() {
         for oversized in [false, true] {
             let process = Arc::new(FakeProcess {
                 oversized,
+                exit_code: None,
                 killed: AtomicBool::new(false),
             });
             let plan = classify("git commit -m fix").unwrap().unwrap();

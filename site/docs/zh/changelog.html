@@ -5,7 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>更新日志 · AtomCode 文档</title>
 <meta name="description" content="按版本查看 AtomCode 的新功能、修复和关联Issues。">
-<meta name="theme-color" content="#050605">
+<meta name="theme-color" content="#0f120f">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="AtomCode">
+<meta property="og:title" content="更新日志 · AtomCode 文档">
+<meta property="og:description" content="按版本查看 AtomCode 的新功能、修复和关联Issues。">
+<meta property="og:image" content="https://atomcode.atomgit.com/assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../assets/atomgit-mark.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -19,7 +25,7 @@
 <!-- ==================== 头部 ==================== -->
 <header class="dh">
   <button class="ib sb-btn" id="sbBtn" aria-label="目录" aria-expanded="false">☰</button>
-  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.2.10</small></a>
+  <a class="dh-brand" href="../../index.html"><img class="dh-mark" src="../../assets/atomgit-mark.svg" width="24" height="24" alt=""><span>AtomCode</span><em>DOCS</em><small>v5.3.0</small></a>
   <button class="dh-search" id="sBtn"><b>/</b><span>搜索文档…</span><kbd>⌘K</kbd></button>
   <nav class="dh-r">
     <a class="ib txt" href="../../index.html">官网</a>
@@ -32,22 +38,22 @@
 <div class="dl">
   <!-- ==================== 侧栏 ==================== -->
   <aside class="ds" id="ds" aria-label="目录">
-<div class="sg"><div class="sg-t">概览</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">概览</div>
 <a class="sl" href="./index.html"><i>Ac</i><span>文档首页</span></a>
 </div>
-<div class="sg"><div class="sg-t">开始</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">开始</div>
 <a class="sl" href="./getting-started.html"><i>Qs</i><span>快速开始</span></a>
 <a class="sl" href="./login.html"><i>Lg</i><span>登录方式</span></a>
 <a class="sl" href="./configuration.html"><i>Cf</i><span>配置文件</span></a>
 </div>
-<div class="sg"><div class="sg-t">使用</div>
+<div class="sg" style="--sc:var(--k-green)"><div class="sg-t">使用</div>
 <a class="sl" href="./basic-usage.html"><i>Bu</i><span>基本使用</span></a>
 <a class="sl" href="./slash-commands.html"><i>Sc</i><span>斜杠命令</span></a>
 <a class="sl" href="./keybindings.html"><i>Kb</i><span>快捷键</span></a>
 <a class="sl" href="./sessions.html"><i>Ud</i><span>会话与撤销</span></a>
 <a class="sl" href="./interactive-questions.html"><i>Iq</i><span>交互提问</span></a>
 </div>
-<div class="sg"><div class="sg-t">进阶</div>
+<div class="sg" style="--sc:var(--k-pink)"><div class="sg-t">进阶</div>
 <a class="sl" href="./tools.html"><i>Tl</i><span>内置工具</span></a>
 <a class="sl" href="./subagents.html"><i>Sa</i><span>子代理</span></a>
 <a class="sl" href="./approvals.html"><i>Ap</i><span>权限审批</span></a>
@@ -59,10 +65,10 @@
 <a class="sl" href="./webui.html"><i>Wb</i><span>WebUI 界面</span></a>
 <a class="sl" href="./webui-remote-access.html"><i>Ra</i><span>远程访问指南</span></a>
 </div>
-<div class="sg"><div class="sg-t">问题</div>
+<div class="sg" style="--sc:var(--ph)"><div class="sg-t">问题</div>
 <a class="sl" href="./faq.html"><i>Fq</i><span>常见问题</span></a>
 </div>
-<div class="sg"><div class="sg-t">发布</div>
+<div class="sg" style="--sc:var(--k-blue)"><div class="sg-t">发布</div>
 <a class="sl on" href="./changelog.html" aria-current="page"><i>Cl</i><span>更新日志</span></a>
 </div>
   </aside>
@@ -70,17 +76,26 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>发布</span><span>/</span><b>更新日志</b><em>186 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>发布</span><span>/</span><b>更新日志</b><em>197 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1>更新日志</h1>
 <p class="lede">按版本查看 AtomCode 的新功能、修复和关联Issues。</p>
 <p><a href="https://atomgit.com/atomgit_atomcode/atomcode/releases">查看发行版和安装包 ↗</a></p>
-<details class="release-jump"><summary>按版本浏览</summary><ul><li><a href="#v5.2.10">v5.2.10</a></li><li><a href="#v5.2.9">v5.2.9</a></li><li><a href="#v5.2.8">v5.2.8</a></li><li><a href="#v5.2.7">v5.2.7</a></li><li><a href="#v5.2.6">v5.2.6</a></li><li><a href="#v5.2.5">v5.2.5</a></li><li><a href="#v5.2.4">v5.2.4</a></li><li><a href="#v5.2.3">v5.2.3</a></li><li><a href="#v5.2.2">v5.2.2</a></li><li><a href="#v5.1.0">v5.1.0</a></li><li><a href="#v5.0.9">v5.0.9</a></li><li><a href="#v5.0.8">v5.0.8</a></li><li><a href="#v5.0.7">v5.0.7</a></li><li><a href="#v5.0.6">v5.0.6</a></li><li><a href="#v5.0.5">v5.0.5</a></li><li><a href="#v5.0.4">v5.0.4</a></li><li><a href="#v5.0.3">v5.0.3</a></li><li><a href="#v5.0.2">v5.0.2</a></li><li><a href="#v5.0.1">v5.0.1</a></li><li><a href="#v5.0.0">v5.0.0</a></li><li><a href="#v4.26.0">v4.26.0</a></li><li><a href="#v4.25.9">v4.25.9</a></li><li><a href="#v4.25.8">v4.25.8</a></li><li><a href="#v4.25.7">v4.25.7</a></li><li><a href="#v4.25.6">v4.25.6</a></li><li><a href="#v4.25.5">v4.25.5</a></li><li><a href="#v4.25.4">v4.25.4</a></li><li><a href="#v4.25.3">v4.25.3</a></li><li><a href="#v4.25.2">v4.25.2</a></li><li><a href="#v4.25.1">v4.25.1</a></li><li><a href="#v4.25.0">v4.25.0</a></li><li><a href="#v4.24.2">v4.24.2</a></li><li><a href="#v4.24.1">v4.24.1</a></li><li><a href="#v4.24.0">v4.24.0</a></li><li><a href="#v4.23.3">v4.23.3</a></li><li><a href="#v4.23.2">v4.23.2</a></li><li><a href="#v4.23.1">v4.23.1</a></li><li><a href="#v4.23.0">v4.23.0</a></li><li><a href="#v4.22.3">v4.22.3</a></li></ul></details>
+<details class="release-jump"><summary>按版本浏览</summary><ul><li><a href="#v5.3.0">v5.3.0</a></li><li><a href="#v5.2.10">v5.2.10</a></li><li><a href="#v5.2.9">v5.2.9</a></li><li><a href="#v5.2.8">v5.2.8</a></li><li><a href="#v5.2.7">v5.2.7</a></li><li><a href="#v5.2.6">v5.2.6</a></li><li><a href="#v5.2.5">v5.2.5</a></li><li><a href="#v5.2.4">v5.2.4</a></li><li><a href="#v5.2.3">v5.2.3</a></li><li><a href="#v5.2.2">v5.2.2</a></li><li><a href="#v5.1.0">v5.1.0</a></li><li><a href="#v5.0.9">v5.0.9</a></li><li><a href="#v5.0.8">v5.0.8</a></li><li><a href="#v5.0.7">v5.0.7</a></li><li><a href="#v5.0.6">v5.0.6</a></li><li><a href="#v5.0.5">v5.0.5</a></li><li><a href="#v5.0.4">v5.0.4</a></li><li><a href="#v5.0.3">v5.0.3</a></li><li><a href="#v5.0.2">v5.0.2</a></li><li><a href="#v5.0.1">v5.0.1</a></li><li><a href="#v5.0.0">v5.0.0</a></li><li><a href="#v4.26.0">v4.26.0</a></li><li><a href="#v4.25.9">v4.25.9</a></li><li><a href="#v4.25.8">v4.25.8</a></li><li><a href="#v4.25.7">v4.25.7</a></li><li><a href="#v4.25.6">v4.25.6</a></li><li><a href="#v4.25.5">v4.25.5</a></li><li><a href="#v4.25.4">v4.25.4</a></li><li><a href="#v4.25.3">v4.25.3</a></li><li><a href="#v4.25.2">v4.25.2</a></li><li><a href="#v4.25.1">v4.25.1</a></li><li><a href="#v4.25.0">v4.25.0</a></li><li><a href="#v4.24.2">v4.24.2</a></li><li><a href="#v4.24.1">v4.24.1</a></li><li><a href="#v4.24.0">v4.24.0</a></li><li><a href="#v4.23.3">v4.23.3</a></li><li><a href="#v4.23.2">v4.23.2</a></li><li><a href="#v4.23.1">v4.23.1</a></li><li><a href="#v4.23.0">v4.23.0</a></li><li><a href="#v4.22.3">v4.22.3</a></li></ul></details>
+<h2 id="v5.3.0">v5.3.0 <time datetime="2026-12-16">2026-12-16</time></h2>
+<h3>概览</h3>
+<p>这一版的主题是长会话稳定性、插件生态与多开体验。DSH 插件正式接入 CodingRuntime 与 WebUI，可信插件的工具、视图、命令和工作台面板可以直接运行；后台任务有了自己的门面，多个会话可以同时活着；终端与网页端同步跟进一批交互增强；性能做了成体系的一轮优化；推理与压缩路径、ACP 协议和一批日常缺陷均已修复。发布前还补上几处收尾：正文复读提前停止、压缩通知信息完整化、<code>resume</code> 真正支持 <code>-p</code> 无头续跑。</p>
+<h3>更新内容</h3>
+<ul><li><strong>DSH 插件接入运行时</strong>：独立 DSH 工具经 CodingRuntime 运行，可信插件桥接到原生驱动，WebUI 承载插件的视图、命令与工作台面板，安装与配置有引导。随附的 DSH 运行时跟进到上游 0.3.0-rc.2。</li><li><strong>后台任务管理</strong>：新增 <code>/work</code> 查看与丢弃后台任务，状态栏右侧提示后台任务运行状态；daemon 的 live 视图按会话分片，多个会话可以同时活着。</li><li><strong>Jujutsu 识别</strong>：会话上下文与状态栏识别 jj（Jujutsu）仓库，减少重复探测，模型不再把 jj 仓库当成非 git 仓库。</li><li><strong>会话与性能</strong>：会话元数据按 (path, mtime, len) 缓存，清理元数据缓存时借用路径；读会话事实改为借用，不再每次深拷贝整个对话；大文件显式窗口改为流式读取，新增 <code>read_at</code> 有界窗口读取；多开时按实例分核，worker 数按实例数共享。</li><li><strong>会话引用与长会话统计</strong>：引用会话时跳过事件日志末尾未写完的记录，标记因分页预算截断的消息；回合统计直接写入索引，对话超过快照上限时统计仍可保存。</li><li><strong>TUI 交互</strong>：回复里显示 web sources；点击吸顶提问栏定位原始消息；点击推理状态切换实时推理；页脚在 Git 分支旁显示项目名。</li><li><strong>WebUI 增强</strong>：实时会话支持 goal 命令；<code>[webui] port / host</code> 可持久化到配置；WebUI 可设为常驻服务，<code>npx webui</code> 遇到常驻服务直接打开；EditFile 行显示本次改动的行数 (+N -M)；补上 CSP 与安全响应头；流式回复按窗口合并分片，Markdown 解析次数不再跟随分片数。</li><li><strong>CLI 与 ACP</strong>：<code>status</code> 与已保存会话列表支持 JSON 输出；headless 提示可附加本地图片；ACP 支持编辑器内嵌的文件上下文（embeddedContext）；daemon <code>/chat</code> 新增 <code>isolated_workspace</code> 参数。</li><li><strong><code>resume</code> 真正支持 <code>-p</code> 无头续跑</strong>：修复 <code>resume</code> 子命令不支持帮助文档宣称的 <code>-p</code> 参数的问题（#1867），无头会话可以正常续跑。</li><li><strong>正文复读提前停止</strong>：回复陷入重复循环时提前终止生成，不再空耗 token 与等待。</li><li><strong>ACP 协议修复</strong>：<code>available_commands_update</code> 广播的本地命令（<code>/compact</code> 等）在 v2 wire 下真正执行，不再被当成提问；<code>session/new</code> 的 <code>mcpServers</code> 被忽略时在响应 <code>_meta</code> 中说明；压缩生命周期事件转发到 wire，压缩提示带上移除条数与字节变化。</li><li><strong>新增 <code>atomcode skill check</code></strong>：启动前校验 skill 并报告文件与行号诊断。</li><li><strong>推理与压缩修复</strong>：推理-only 模型停止可恢复、推理占位符拆分与重复处理、推理与工具批次顺序保持、压缩压力与中断处理修正、请求 token 估算溢出防护；压缩摘要中的用户要求带适用范围。</li><li><strong>Git 与门禁审查</strong>：门禁审查改为只预览暂存差异条目、按暂存 diff 限定提交审查、审查过的提交支持 tail/head 裁剪输出；取消卡住的 Git 工作区检查点。</li><li><strong>子代理与外部代理</strong>：识别 Claude Code 额度变体并退避；外部代理输出限制与读取错误保留；只读委派单轮并行执行；stderr 诊断整理与超长事件记录。</li><li><strong>平台与构建</strong>：支持编译 aarch64-linux-android（Termux），安装、升级与发布清单识别 android-arm64；机器本地状态迁入 <code>local/</code> 并前置通配 gitignore 哨兵；剩余硬编码英文用户提示接入中英双语表。</li><li><strong>官网与文档</strong>：整站对齐新主视觉，首屏换为 3D 机械控制台并适配深色/浅色；新增 WebUI 的 npx 启动入口。</li></ul>
+<details class="release-issues"><summary>关联Issues</summary><p>本节收录 <a href="https://atomgit.com/atomgit_atomcode/atomcode/milestones/53">v5.3.0 里程碑</a>下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。</p>
+<ul><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1800">#1800 [共创大赛][Bug] atomcode提示一直无法连接到服务器</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1814">#1814 提案：status 与会话列表的 JSON 接口（面向桌面客户端 / IDE 集成场景）</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1848">#1848 perf(read_file): 大文件显式窗口改为流式读取</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1851">#1851 [Bug] WebUI 回合中断后该会话被判「没有消息」，此后无法再切回（RuntimeRejected: That session has no messages yet）</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1852">#1852 atomcode v5.2.10版本在正常使用中突然无法输入任何字符到输入框里。只能重启程序才可以。</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1853">#1853 [Feature] 增加 atomcode skill check：启动前校验 skill 并报告文件与行号</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1854">#1854 [Feature] config.toml 支持 [webui] port / host 持久化，免去每次命令行传参</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1855">#1855 门禁审查应改为只预览「暂存差异条目」（git diff --cached --name-status，本例只有 1 行）而不是全量 index；或把上限随 index 大小自适应。</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1857">#1857 [Security] WebUI 缺少 CSP 和安全响应头</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1858">#1858 web_fetch：HTML 转文本与实体解码存在多趟全量扫描</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1860">#1860 关于新模型 Qwen4-35B-A3B识别图片的bug。</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1862">#1862 [性能] 会话列表按 (path, mtime, len) 缓存 meta</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1863">#1863 Code Review: AtomCode Harness</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1864">#1864 Code Review: atomcode-kernel (provided modules)</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1865">#1865 Code Review: <code>atomcode_kernel::agent</code> (mod.rs / catalog.rs / description.rs / engine.rs)</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1867">#1867 [Bug] resume 子命令不支持帮助文档宣称的 -p 无头参数（v5.2.10）</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1868">#1868 AtomCode 无法识别 jj（Jujutsu）版本控制，导致模型对仓库状态认知混乱</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1875">#1875 Code Review: External-Agent Subagent Drivers</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1877">#1877 Code Review: <code>atomcode</code> CodingPlan Module</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1882">#1882 Code Review: auth/ssh/oauth crate</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1888">#1888 ACP：available_commands_update 广播的本地命令（/compact 等）在 v2 wire 下不生效</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1889">#1889 ACP：session/new 的 mcpServers 字段被静默丢弃（无错误无告警），客户端无法按协议注入工具</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1892">#1892 ACP：压缩生命周期事件（CompactionStarted/Compacted）未转发到 wire，客户端对压缩零感知【自 #1890 拆出·缺陷】</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1893">#1893 [性能] WebUI 流式回复按分片重复解析整段 Markdown</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1895">#1895 [讨论] 重复熔断的签名不含结果，编译-改-再编译的合法迭代可能被 RepeatLoop 误停</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1898">#1898 审批弹窗的决策在 GitCode 前端送不回会话：300s 超时后静默判负，且不可投递的应答被静默丢弃</a></li></ul></details>
 <h2 id="v5.2.10">v5.2.10 <time datetime="2026-11-30">2026-11-30</time></h2>
 <h3>概览</h3>
-<p>安全修复版本，建议所有用户升级。项目自带的命令（<code>.hooks.json</code>，以及项目 skill / 命令里的 shell 片段与工具预授权）不再自动生效，须先用 <code>atomcode trust</code> 查看并授权。</p>
+<p>安全修复版本，建议所有用户升级。项目自带的命令（<code>.hooks.json</code>，以及项目 skill / 命令里的 shell 片段与工具预授权）不再自动生效，须先用 <code>atomcode trust</code> 查看并授权。此外还修掉了一批影响面明确的日常缺陷：首次启动 provider 配置被卡住、Windows 上 WebUI 文件选择器面包屑报「os error 123」、tmux 里复制粘贴失效、机器睡眠导致流式假超时；压缩摘要里用户提出的要求现在带适用范围，多次压缩后仍保留、随任务结束移除。</p>
 <h3>更新内容</h3>
-<ul><li><strong>项目自带的命令须先授权</strong>：项目目录下的 <code>.hooks.json</code> 在授权前不加载，TUI、<code>-p</code>、ACP 与 daemon 一致；授权绑定当前目录与文件内容，文件变化或换目录后须重新授权。未加载时启动会提示。<strong>依赖项目 hook 做拦截或审计的，升级后请先授权。</strong></li><li><strong>项目 skill 与命令同样适用</strong>：授权前 `<code> !</code>命令<code> </code><code> 保留为文字、</code>allowed-tools` 不生效，内容仍可正常读取和使用。用户目录下的 skill 与已安装插件不受影响。</li><li><strong>新增 <code>atomcode trust</code></strong>：列出项目要运行的命令并询问是否授权；<code>--yes</code> 供已审阅的自动化使用，<code>--revoke</code> 撤销。</li><li><strong>skill 的 shell 片段遵守 Bash 拒绝规则</strong>：被 <code>deny</code> 的命令不再执行；命令的输出只作为文字，不会再被当作片段执行。</li><li><strong>暂存的升级包不再造成降级</strong>：启动时只应用比当前更新的暂存版本，其余直接丢弃。此前手动安装新版后，遗留的旧暂存包会在下次启动时把它换回旧版。</li></ul>
+<ul><li><strong>项目自带的命令须先授权</strong>：项目目录下的 <code>.hooks.json</code> 在授权前不加载，TUI、<code>-p</code>、ACP 与 daemon 一致；授权绑定当前目录与文件内容，文件变化或换目录后须重新授权。未加载时启动会提示。<strong>依赖项目 hook 做拦截或审计的，升级后请先授权。</strong></li><li><strong>项目 skill 与命令同样适用</strong>：授权前，内嵌的 shell 片段保留为文字，<code>allowed-tools</code> 不生效，内容仍可正常读取和使用。用户目录下的 skill 与已安装插件不受影响。</li><li><strong>新增 <code>atomcode trust</code></strong>：列出项目要运行的命令并询问是否授权；<code>--yes</code> 供已审阅的自动化使用，<code>--revoke</code> 撤销。</li><li><strong>skill 的 shell 片段遵守 Bash 拒绝规则</strong>：被 <code>deny</code> 的命令不再执行；命令的输出只作为文字，不会再被当作片段执行。</li><li><strong>暂存的升级包不再造成降级</strong>：启动时只应用比当前更新的暂存版本，其余直接丢弃。此前手动安装新版后，遗留的旧暂存包会在下次启动时把它换回旧版。</li><li><strong>压缩后用户要求仍保留</strong>：用户提出的要求带适用范围写进压缩摘要——仅限本次的要求随任务结束移除，持续性的要求在多次压缩后仍保留。</li><li><strong>首次启动 provider 配置修复</strong>：首次配置光标落在首个服务商，Esc 可跳过引导；模式短文案与审批策略对齐，auto 模式文案注明定时任务变更例外；前端测试改用 /quit 正常退出。</li><li><strong>Windows 文件选择器修复</strong>：归一化 Windows 路径分隔符，修复 WebUI 文件/目录选择器点击面包屑报「os error 123」的问题，选择器可选状态改由成功响应显式驱动，导航发起时立即清除旧状态（<a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1850">#1850</a>）。</li><li><strong>tmux 复制粘贴修复</strong>：tmux 内复制交给 tmux 转发，多客户端时复制转给所有终端，按当前 attach 的终端判断是否远端，修复本机重新 attach 后无法粘贴/复制、Ctrl+V 贴图持锁读剪贴板等问题。</li><li><strong>其他修复</strong>：流超时计入机器睡眠时间，睡眠唤醒后不再假超时；后台审查容忍字符串 scope，工具失败不再误报成 ProviderError；bash/pwsh 工具描述提前说明 git commit 要单独执行。</li><li><strong>官网与文档</strong>：主题默认深色，工作流程时间线改为「出错时间线」直观对比验证节奏，新增 WebUI 的 npx 启动入口，修复更新日志目录滚动与关联 Issues 文案。</li></ul>
+<details class="release-issues"><summary>关联Issues</summary><p>本节收录 <a href="https://atomgit.com/atomgit_atomcode/atomcode/milestones/1142325?iid=54">v5.2.10 里程碑</a>下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。</p>
+<ul><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1849">#1849 [共创大赛]-[Feature] TUI无法粘贴密钥 | WebUI在无连通服务方密钥时无法启动 | 互斥</a></li><li><a href="https://atomgit.com/atomgit_atomcode/atomcode/issues/1850">#1850 [Bug] WebUI 文件选择器在 Windows 下点击面包屑必现报错「os error 123」，且无法选择目录、不支持拖拽上传</a></li></ul></details>
 <h2 id="v5.2.9">v5.2.9 <time datetime="2026-11-26">2026-11-26</time></h2>
 <h3>概览</h3>
 <p>这一版的主题是团队协作、长会话稳定性与日常操作体验。团队成员之间可以在授权下直接交接，不必全部经 lead 中转，成员还能按需开启申请预算与任务成本记账；会话侧补上跨项目浏览与恢复、旧会话预览与清理，写文件加了写保护——本会话没碰过的已有文件不会被覆盖，压缩前的评审原文也能重新展开。长回合跑完后可以要点一段回顾，工作台也能整棵浏览并下载会话工作区里的文件。</p>

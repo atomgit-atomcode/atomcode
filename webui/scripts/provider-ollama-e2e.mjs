@@ -1,5 +1,5 @@
 // Real provider form with a mock daemon. Run after npm run build.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -27,12 +27,12 @@ const server = createServer(async (req, res) => {
   if (path === '/live/mode') return json({ mode: 'build' });
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(root + '/')) throw new Error('path');
+    if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
     const data = await readFile(file); res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream'); res.end(data);
   } catch { res.writeHead(404); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({ executablePath: process.env.OLLAMA_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.OLLAMA_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const page = await browser.newPage({ viewport: { width: 1200, height: 1000 } });
 const errors = []; page.on('pageerror', error => errors.push(error.message));
 try {

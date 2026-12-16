@@ -2,6 +2,7 @@
 export interface NavigationMessage {
   role: string;
   ts?: number;
+  turnId?: number;
   parts: readonly { kind: string; text?: string }[];
   retainedHistory?: boolean;
   images?: readonly unknown[];
@@ -10,6 +11,7 @@ export interface NavigationMessage {
 export interface TurnNavigationItem {
   key: string;
   ts?: number;
+  turnId?: number;
   messageIndex: number;
   endIndex: number;
   user: string;
@@ -33,7 +35,7 @@ export function deriveTurnNavigation(messages: readonly NavigationMessage[], pen
   const turns: TurnNavigationItem[] = [];
   messages.forEach((message, index) => {
     if (message.role === 'user') {
-      turns.push({ ts: message.ts, key: `message-${index}`, messageIndex: index, endIndex: index,
+      turns.push({ ts: message.ts, turnId: message.turnId, key: `message-${index}`, messageIndex: index, endIndex: index,
         user: textOf(message), assistant: '', retained: !!message.retainedHistory,
         pending: message.pendingSteerId !== undefined && pendingIds.has(message.pendingSteerId) });
     } else if (turns.length) {
@@ -103,29 +105,34 @@ export interface ArchivedNavigationTurn {
   undone: boolean;
 }
 
-/** Linear merge: timestamps identify current turns, unique summaries support old
- * records. Retained compaction prompts are represented by their original record. */
+/** Match by server turn ID when known. Older messages use timestamps or
+ * unambiguous legacy previews. Retained prompts use their original record. */
 export function mergeTurnNavigation<T extends ArchivedNavigationTurn>(records: readonly T[], items: readonly TurnNavigationItem[]) {
   const counts = new Map<string, number>();
   for (const record of records) if (!record.undone) {
     const text = navigationSummary(record.user);
     counts.set(text, (counts.get(text) ?? 0) + 1);
   }
+  const byId = new Map<number, number[]>();
   const byTime = new Map<number, number[]>();
   const byText = new Map<string, number[]>();
   items.forEach((item, index) => {
     if (item.retained) return;
+    if (item.turnId != null) {
+      byId.set(item.turnId, [...(byId.get(item.turnId) ?? []), index]);
+      return;
+    }
     if (item.ts != null) byTime.set(item.ts, [...(byTime.get(item.ts) ?? []), index]);
     byText.set(item.user, [...(byText.get(item.user) ?? []), index]);
   });
   const covered = new Set<number>();
   const entries = records.map(record => {
     const text = navigationSummary(record.user);
-    let matches = record.started_at != null ? byTime.get(record.started_at) : undefined;
+    let matches = byId.get(record.turn_id) ?? (record.started_at != null ? byTime.get(record.started_at) : undefined);
     if (!matches?.length && !record.user_truncated && counts.get(text) === 1) {
       matches = (byText.get(text) ?? []).filter(index => record.started_at == null || items[index].ts == null);
     }
-    const live = !record.undone && matches?.length === 1 ? matches[0] : -1;
+    const live = !record.undone && matches?.length === 1 && !covered.has(matches[0]) ? matches[0] : -1;
     if (live >= 0) covered.add(live);
     return { record: record as T | null, live };
   });

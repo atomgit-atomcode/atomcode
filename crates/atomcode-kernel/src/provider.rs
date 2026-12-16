@@ -196,6 +196,14 @@ pub trait LlmProvider: Send + Sync {
     /// that don't forward an affinity id, and test doubles, ignore it. Never called ⇒
     /// no affinity (header omitted) — the neutral default for session-less sub-agents.
     fn bind_session_id(&self, _session_id: &str) {}
+    /// Capture a live adapter and its configured effort for one request.
+    /// Ordinary adapters already are their own request snapshot.
+    fn request_snapshot(
+        &self,
+    ) -> Option<(std::sync::Arc<dyn LlmProvider>, Option<ReasoningEffort>)> {
+        None
+    }
+
     /// Open the stream for one turn. `Err` = a failed OPEN (auth/connect/etc.);
     /// the stream itself may then still fail mid-flight via `StreamEvent::Error`.
     ///

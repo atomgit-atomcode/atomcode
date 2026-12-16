@@ -606,6 +606,12 @@ impl Tool for TaskTool {
     fn always_grant_scope(&self, _args: &str) -> String {
         "task".into()
     }
+    /// Children that can only read change nothing another call could observe,
+    /// so several in one round overlap (bounded by `max_concurrent`) instead of
+    /// each waiting out the last — which is what delegating several at once is for.
+    fn parallel_safe(&self, _args: &str) -> bool {
+        self.read_only
+    }
 
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let args: TaskArgs = match serde_json::from_str(args) {

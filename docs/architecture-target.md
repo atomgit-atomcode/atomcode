@@ -230,7 +230,7 @@ auth / updater / telemetry 在 Host 层,按需换。插件编译期链接,装插
 ```text
 crates/
   agent/    kernel  plexus  harness  host-api
-  host/     cli  daemon  tree-host
+  host/     cli  daemon  tree-host  runtime-host
   rows/     capabilities  review  team  discipline
   product/  atomcode
   host/     config  auth  codingplan  updater  telemetry  store  cli  daemon
@@ -246,11 +246,14 @@ gates/layers.sh                                      # 用 cargo metadata 断言
   **协议**」),只依赖 kernel 取三个值类型,零实现。
 - 宿主侧 adapter(`impl HostControl`、`connect`)从 `coding` 搬进 `cli` —— cli 今天
   就是 Host(§2.4),而 coding 在下面的 `legacy/` 里,只删不加。不另开宿主共享库,依据
-  本节的「拆 crate 痛点驱动」:今天只有一个调用方。
+  本节的「拆 crate 痛点驱动」:今天只有一个调用方。2026-12-01 daemon 成了第二个调用方
+  (要答远程终端的 `HostCommand`,又不能依赖 cli),adapter 因此抽成宿主层的
+  `atomcode-runtime-host`(!1246),`gates/layers.sh` 守着只有宿主能嵌它。
 - `gates/layers.sh` 用各 Cargo.toml 的**直接**依赖断言方向,并把 harness 的混层债
   钉成只能变小的基线(`gates/harness-layer.baseline`)。**它数的是全部直接 atomcode
   依赖**,所以 `plexus` 与 `kernel` 这两条也在里面——它们是机制层自身,债的真实下限
-  是 2,不是 0。现在是 5:`plexus`、`kernel`、`capabilities`、`config`、`review`。
+  是 2,不是 0。现在是 4:`plexus`、`kernel`、`capabilities`、`config`(`review` 已在
+  c5348a3c2 搬走,基线 2026-12-01 跟上)。
 
   **剩下这三条不是三笔小债,是同一笔大债的三个出口**——按引用数看它们是 54 / 9 / 2 处,
   按真实代价看不是。2026-09-18 量过:

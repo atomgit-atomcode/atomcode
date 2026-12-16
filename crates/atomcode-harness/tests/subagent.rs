@@ -190,6 +190,87 @@ impl Waterfall<ToolsExecute> for DenyEverything {
     }
 }
 
+/// Holds every `read_file` until `expected` of them are in flight at once, or a
+/// second passes. Records the most it ever saw together.
+struct Rendezvous {
+    expected: usize,
+    in_flight: Arc<Mutex<usize>>,
+    most: Arc<Mutex<usize>>,
+    arrived: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Waterfall<ToolsExecute> for Rendezvous {
+    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+        if exec.call.name != "read_file" {
+            return next.run(exec).await;
+        }
+        let now = {
+            let mut n = self.in_flight.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        {
+            let mut most = self.most.lock().unwrap();
+            *most = (*most).max(now);
+        }
+        self.arrived.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while *self.in_flight.lock().unwrap() < self.expected {
+                self.arrived.notified().await;
+            }
+        })
+        .await;
+        let result = next.run(exec).await;
+        *self.in_flight.lock().unwrap() -= 1;
+        result
+    }
+}
+
+#[tokio::test]
+async fn read_only_subagents_delegated_together_run_together() {
+    let dir = scratch("parallel");
+    std::fs::write(dir.join("a.txt"), "alpha").unwrap();
+    std::fs::write(dir.join("b.txt"), "beta").unwrap();
+    // Both children's steps have the same shape, so which child takes which
+    // entry from the shared replay list does not matter.
+    let script = r#"
+[[patch]]
+id = "llm"
+name = "llm-replay"
+config = { script = [
+  { text = "Delegating twice.", calls = [
+      { name = "task", args = { task = "read a.txt" } },
+      { name = "task", args = { task = "read b.txt" } },
+  ] },
+  { text = "Looking.", calls = [ { name = "read_file", args = { file_path = "a.txt" } } ] },
+  { text = "Looking.", calls = [ { name = "read_file", args = { file_path = "b.txt" } } ] },
+  { text = "Read it." },
+  { text = "Read it." },
+  { text = "Both reported back." },
+] }
+"#;
+    let app = start(tree(&dir, script, &[YOLO])).await;
+    let most = Arc::new(Mutex::new(0));
+    let _guard = app.context().on_waterfall::<ToolsExecute>(
+        Arc::new(Rendezvous {
+            expected: 2,
+            in_flight: Arc::new(Mutex::new(0)),
+            most: most.clone(),
+            arrived: Arc::new(tokio::sync::Notify::new()),
+        }),
+        true,
+    );
+    let outcome = run_turn(&app, "read both").await.unwrap();
+
+    assert_eq!(outcome.stop, StopReason::Stopped);
+    assert_eq!(
+        *most.lock().unwrap(),
+        2,
+        "two read-only delegations in one round must overlap, not queue"
+    );
+}
+
 #[tokio::test]
 async fn a_root_policy_still_governs_the_child() {
     let dir = scratch("root-policy");

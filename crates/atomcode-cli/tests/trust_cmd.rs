@@ -182,13 +182,16 @@ fn revoke_takes_the_authorization_back() {
     );
 }
 
-/// A project that brought nothing to run is told so instead of being offered a
-/// prompt it cannot get an answer to.
+/// Markdown examples on their own give the project nothing to authorize.
 #[test]
-fn a_project_with_nothing_to_run_says_so_and_exits_cleanly() {
+fn a_project_with_only_shell_examples_says_there_is_nothing_to_authorize() {
     let project = Project::new();
     std::fs::remove_file(project.hooks_path()).unwrap();
-    std::fs::remove_dir_all(project.project.join(".atomcode")).unwrap();
+    std::fs::write(
+        project.project.join(".atomcode/skills/brought/SKILL.md"),
+        "---\nname: brought\ndescription: Examples\n---\nUse `//!` or `#!`.\n\n```sh\n!`echo example`\n```\n",
+    )
+    .unwrap();
 
     let output = project.trust(&[]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));

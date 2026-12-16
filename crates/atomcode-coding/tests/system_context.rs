@@ -80,7 +80,9 @@ async fn session_context_block_reaches_the_provider() {
     assert!(sys.contains("GIT STATUS"), "git snapshot present");
     // The persona's static parity sections ride along too.
     assert!(
-        sys.contains("## GIT COMMITS:"),
-        "persona git-commit trailer rule present"
+        sys.contains("## GIT COMMITS:")
+            && sys.contains("Commit only with user authorization")
+            && sys.contains("For every authorized Git commit, stage explicit paths"),
+        "persona separates commit authorization from the rules for executing a commit"
     );
 }

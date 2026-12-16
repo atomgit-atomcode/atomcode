@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data: blob:; img-src data: blob:; media-src data: blob:">
+<script>
+  if (parent !== window) {
+    function loadPlugin(event) {
+      if (event.source !== parent || event.origin !== location.origin ||
+          event.data?.type !== 'atomcode.dsh.frame-content' || typeof event.data.html !== 'string') return;
+      removeEventListener('message', loadPlugin);
+      document.open();
+      document.write(event.data.html);
+      document.close();
+    }
+    addEventListener('message', loadPlugin);
+    parent.postMessage({type: 'atomcode.dsh.frame-bootstrap'}, location.origin);
+  }
+</script>

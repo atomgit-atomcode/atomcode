@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'vite';
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
 const esbuild = createRequire(root + '/extensions/vscode/package.json')('esbuild');
@@ -33,7 +33,7 @@ const bundle = await esbuild.build({
 });
 const server = await createServer({ root: root + '/webui', server: { host: '127.0.0.1', port: 0 } });
 await server.listen();
-const browser = await chromium.launch({ executablePath: process.env.SCROLL_IME_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.SCROLL_IME_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const results = {};
 try {
     const page = await browser.newPage({ viewport: { width: 900, height: 800 } });

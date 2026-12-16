@@ -420,6 +420,22 @@ struct FsWorldPatch<'a> {
     also_readable: Vec<&'a std::path::Path>,
 }
 
+/// The config shape the `fs-saf` row reads.
+///
+/// It is deliberately **not** [`FsWorldPatch`]: that is the fenced shape, and a
+/// row that reads two fields cannot be handed four. Naming the shape here is
+/// what makes the mismatch visible at the point where it happens — the swap
+/// that hands this row a config written for another one.
+#[derive(serde::Serialize)]
+struct SafWorldPatch<'a> {
+    /// The path the world reports as its root. Synthetic: SAF has no paths.
+    root: Option<&'a str>,
+    /// Refuse every mutation. The granted tree is read-only unless something
+    /// says otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    read_only: bool,
+}
+
 /// For `skip_serializing_if`, which hands the field over by reference.
 fn is_false(value: &bool) -> bool {
     !*value
@@ -461,6 +477,9 @@ struct ProductDirsPatch<'a> {
     user: &'a std::path::Path,
     project_dir_name: &'a str,
     home_dir_name: &'a str,
+    /// The host's override for the sessions root, when it set one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sessions_root: Option<&'a std::path::Path>,
 }
 
 #[derive(serde::Serialize)]
@@ -679,6 +698,22 @@ fn persona_patch(
     serde_json::Value::Object(config)
 }
 
+fn chat_options_patch(cfg: &crate::CodingAgentConfig, provider_effort: bool) -> ChatOptionsPatch {
+    ChatOptionsPatch {
+        provider_effort,
+        reasoning_loop_guard: cfg.chat_options.reasoning_loop_guard.clone(),
+        reasoning_effort: cfg.chat_options.reasoning_effort,
+        max_tokens: cfg.chat_options.max_tokens,
+        // A non-finite temperature is dropped HERE, on purpose and where
+        // it can be read. `nan` is legal in `config.toml` and has no JSON
+        // number to become: left alone it serializes as `null`, which the
+        // row reads as "not set" anyway — but as an accident of serde
+        // rather than a decision. Saying it here means the next person
+        // sees a rule instead of a surprise.
+        temperature: cfg.chat_options.temperature.filter(|t| t.is_finite()),
+    }
+}
+
 /// Rows whose config follows the running model — patched at mount and again on
 /// every model switch, because each one is a fact about the model.
 /// What `llm-retry` carries in `bundle::INFRA`, restated here because a swap to
@@ -712,6 +747,7 @@ struct RateLimitPatch<'a> {
 
 #[derive(serde::Serialize)]
 struct ChatOptionsPatch {
+    provider_effort: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_loop_guard: Option<atomcode_kernel::reasoning_loop::ReasoningLoopConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -732,7 +768,7 @@ struct RetryPatch {
 
 /// Rows whose config follows the running model — patched at mount and again on
 /// every model switch, because each one is a fact about the model.
-fn model_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+fn model_rows(cfg: &crate::CodingAgentConfig, provider_effort: bool) -> Result<Layer, String> {
     // Retries. An explicit upstream budget is the visible tier and wins; an
     // explicit provider budget becomes the shared total. Budgeted native calls
     // delegate adapter retries to this row, so the tiers cannot multiply.
@@ -770,21 +806,7 @@ fn model_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
             },
         )
         .map_err(|e| e.to_string())?
-        .patch(
-            "chat-options",
-            ChatOptionsPatch {
-                reasoning_loop_guard: cfg.chat_options.reasoning_loop_guard.clone(),
-                reasoning_effort: cfg.chat_options.reasoning_effort,
-                max_tokens: cfg.chat_options.max_tokens,
-                // A non-finite temperature is dropped HERE, on purpose and where
-                // it can be read. `nan` is legal in `config.toml` and has no JSON
-                // number to become: left alone it serializes as `null`, which the
-                // row reads as "not set" anyway — but as an accident of serde
-                // rather than a decision. Saying it here means the next person
-                // sees a rule instead of a surprise.
-                temperature: cfg.chat_options.temperature.filter(|t| t.is_finite()),
-            },
-        )
+        .patch("chat-options", chat_options_patch(cfg, provider_effort))
         .map_err(|e| e.to_string())?
         // Retries belong HERE rather than in `config_rows` because
         // `retry_max_attempts` is the PROVIDER's (`ProviderConfig`): a `/model`
@@ -806,6 +828,8 @@ fn model_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
 struct TruncationPatch {
     max_continuations: u32,
     checkpoint: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_reasoning_stop_continuations: Option<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -878,13 +902,24 @@ pub fn names_sessions_with_a_model(cfg: &crate::CodingAgentConfig) -> bool {
 }
 
 pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+    config_rows_with_effort(cfg, false)
+}
+
+pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
+    config_rows_with_effort(cfg, true)
+}
+
+fn config_rows_with_effort(
+    cfg: &crate::CodingAgentConfig,
+    provider_effort: bool,
+) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
     let search = cfg
         .tool_search
         .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
         .map_err(|e| e.to_string())?;
-    let mut out = model_rows(cfg)?
+    let mut out = model_rows(cfg, provider_effort)?
         .patch(
             "tool-code-review",
             serde_json::json!({"auto_review": cfg.auto_review}),
@@ -907,6 +942,15 @@ pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
             serde_json::json!({"tool_search": cfg.mcp_tool_search}),
         )
         .map_err(|e| e.to_string())?;
+    out = out.insert(
+        Entry::named("dsh-host")
+            .with(serde_json::json!({
+                "provider": cfg.provider_name,
+                "model": cfg.model,
+                "reasoningEffort": cfg.chat_options.reasoning_effort.map(|effort| effort.as_str()),
+            }))
+            .map_err(|e| e.to_string())?,
+    );
     if cfg.architecture_topology {
         out = out.enable("architecture-topology");
     }
@@ -922,19 +966,59 @@ pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
     if names_sessions_with_a_model(cfg) {
         out = out.swap("session-title-first-prompt", "session-title-model");
     }
+    // A build that has a granted folder works in that folder instead of the disk.
+    //
+    // The Android app cannot hold all-files access in a Play-distributable build,
+    // and outside the app's own directory there are then no paths at all — only
+    // `content://` documents. What makes this a swap rather than a second mode is
+    // the world seam: `fs` is the only row that knows where files live, so
+    // everything above it (tools, gates, the walk) follows without knowing.
+    //
+    // Desktop never installs a backend, so this is a no-op there.
+    if atomcode_capabilities::saf::installed_backend().is_some() {
+        tracing::debug!("SAF: swapping the `fs` row to `fs-saf`");
+        out = out.swap("fs", "fs-saf");
+        // `swap` keeps the row's config, and the config the `fs` row was
+        // patched with is in the **fenced** shape (`FsWorldPatch`) — the
+        // `fs-saf` row knows only `root` and `read_only`. Left alone, the fence
+        // fields would be dropped in silence, and in the headless case the
+        // `root` would still be the real working directory: the SAF world's
+        // root would become the app's private directory instead of `/saf`, and
+        // the daemon's `/fs/*` routes (which work on real paths) and the file
+        // tools (which work on the granted tree) would be looking at two
+        // different namespaces.
+        //
+        // So the shape is made explicit here: the SAF world is the granted
+        // tree, and whether it is read-only is the fence's own question, asked
+        // of the row rather than inherited from a shape it cannot read.
+        out = out
+            .patch(
+                "fs",
+                SafWorldPatch {
+                    root: Some(atomcode_capabilities::saf::SAF_ROOT),
+                    read_only: false,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+    } else {
+        tracing::debug!("SAF: no backend installed, keeping the local world");
+    }
+    // With the checkpoint, a front end that draws the question is asked before a
+    // turn is cut off by its budget or ends with its answer cut off.
     out = out
         .patch(
             "llm-stream-recovery",
             serde_json::json!({"max_recoveries": 3}),
         )
         .map_err(|e| e.to_string())?;
-    if cfg.round_cap_checkpoint {
+    if cfg.round_cap_checkpoint || cfg.max_reasoning_continuations.is_some() {
         out = out
             .patch(
                 "truncation-recovery",
                 TruncationPatch {
                     max_continuations: 4,
-                    checkpoint: true,
+                    checkpoint: cfg.round_cap_checkpoint,
+                    max_reasoning_stop_continuations: cfg.max_reasoning_continuations,
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -1133,7 +1217,7 @@ pub fn coding_overlay_for(
 /// so unloading `llm` leaves `agent-loop` and `ui-handle` running. That is the
 /// whole reason a model swap here does not have to rebuild anything.
 pub struct ProviderSlots {
-    slots: std::sync::RwLock<std::collections::HashMap<String, Arc<dyn LlmProvider>>>,
+    slots: std::sync::RwLock<std::collections::HashMap<String, Arc<MountedProvider>>>,
     next: std::sync::atomic::AtomicU64,
 }
 
@@ -1165,6 +1249,10 @@ impl ProviderSlots {
     /// once at mount and then holds the `Arc` itself, and a row retried out of
     /// `App::pending` re-reads the tree, which by then names the new id.
     pub fn insert(&self, provider: Arc<dyn LlmProvider>) -> String {
+        self.insert_mounted(Arc::new(MountedProvider::new(provider, None)))
+    }
+
+    fn insert_mounted(&self, provider: Arc<MountedProvider>) -> String {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let id = format!("gen-{n}");
         let mut slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
@@ -1177,6 +1265,11 @@ impl ProviderSlots {
     ///
     /// Well-defined precisely because [`Self::insert`] keeps exactly one entry.
     pub fn current(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.mounted()
+            .map(|provider| provider as Arc<dyn LlmProvider>)
+    }
+
+    fn mounted(&self) -> Option<Arc<MountedProvider>> {
         self.slots
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1191,7 +1284,102 @@ impl ProviderSlots {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .cloned()
+            .map(|provider| provider as Arc<dyn LlmProvider>)
     }
+}
+
+type RequestProvider = (
+    Arc<dyn LlmProvider>,
+    Option<atomcode_kernel::provider::ReasoningEffort>,
+);
+
+struct MountedProvider {
+    model: String,
+    request: std::sync::RwLock<RequestProvider>,
+}
+
+impl MountedProvider {
+    fn new(
+        provider: Arc<dyn LlmProvider>,
+        effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+    ) -> Self {
+        Self {
+            model: provider.model_name().into(),
+            request: std::sync::RwLock::new((provider, effort)),
+        }
+    }
+
+    fn snapshot(&self) -> RequestProvider {
+        self.request
+            .read()
+            .expect("mounted provider poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for MountedProvider {
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+
+    fn context_window(&self) -> u32 {
+        self.snapshot().0.context_window()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.snapshot().0.supports_vision()
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        self.snapshot().0.effort_levels()
+    }
+
+    fn replays_reasoning(&self) -> bool {
+        self.snapshot().0.replays_reasoning()
+    }
+
+    fn bind_session_id(&self, id: &str) {
+        self.snapshot().0.bind_session_id(id);
+    }
+
+    fn request_snapshot(&self) -> Option<RequestProvider> {
+        Some(self.snapshot())
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[atomcode_kernel::message::Message],
+        tools: &[atomcode_kernel::tool::ToolDef],
+        options: &atomcode_kernel::provider::ChatOptions,
+    ) -> Result<
+        futures::stream::BoxStream<'static, atomcode_kernel::stream::StreamEvent>,
+        atomcode_kernel::stream::ProviderError,
+    > {
+        let (provider, effort) = self.snapshot();
+        let mut options = options.clone();
+        options.reasoning_effort = options.reasoning_effort.or(effort);
+        provider.chat_stream(messages, tools, &options).await
+    }
+}
+
+pub(crate) async fn update_provider_effort(
+    app: &mut App,
+    slots: &ProviderSlots,
+    provider: Arc<dyn LlmProvider>,
+    config: &crate::CodingAgentConfig,
+) -> Result<(), String> {
+    let mounted = slots.mounted().ok_or("no mounted provider")?;
+    if mounted.model_name() != provider.model_name() {
+        return Err("effort update resolved a different model".into());
+    }
+    let layer = Layer::new()
+        .patch("chat-options", chat_options_patch(config, true))
+        .map_err(|error| error.to_string())?;
+    app.patch(&layer).await.map_err(|error| error.to_string())?;
+    *mounted.request.write().expect("mounted provider poisoned") =
+        (provider, config.chat_options.reasoning_effort);
+    Ok(())
 }
 
 /// What the host knows about models, handed to the tree at mount.
@@ -1330,8 +1518,9 @@ pub async fn swap_provider_for(
     // one provider and its own children on another — with the model NAME still
     // reading as the old one, because that comes from the config the tree
     // mounted with.
-    let previous = slots.current();
-    let id = slots.insert(next);
+    let previous = slots.mounted();
+    let effort = config.and_then(|config| config.chat_options.reasoning_effort);
+    let id = slots.insert_mounted(Arc::new(MountedProvider::new(next, effort)));
     // Three rows, one patch, and the two extras are there for the same reason:
     // `App::patch` remounts only rows whose OWN entry changed, so a row that
     // captured something from the `llm` seam keeps what it captured.
@@ -1347,7 +1536,7 @@ pub async fn swap_provider_for(
     //                     the differential fails the moment this line is gone.
     let restore = |error: String| {
         if let Some(previous) = previous.clone() {
-            slots.insert(previous);
+            slots.insert_mounted(previous);
         }
         error
     };
@@ -1356,8 +1545,27 @@ pub async fn swap_provider_for(
         .and_then(|layer| layer.patch("persona-atomcode", persona_patch(app, model, config)))
         .and_then(|layer| layer.patch("tool-code-review", CodeReviewModelPatch { model }))
         .map_err(|e| restore(e.to_string()))?;
+    if let Some(entry) = app
+        .tree()
+        .entries
+        .iter()
+        .find(|entry| entry.id == "dsh-host")
+    {
+        let mut settings = entry.config.clone();
+        settings["providerInstance"] = serde_json::json!(id);
+        settings["model"] = serde_json::json!(model);
+        settings["providerAvailable"] = serde_json::json!(model != NoProvider.model_name());
+        if let Some(config) = config {
+            settings["provider"] = serde_json::json!(config.provider_name);
+            settings["reasoningEffort"] =
+                serde_json::json!(config.chat_options.reasoning_effort.map(|e| e.as_str()));
+        }
+        layer = layer
+            .patch("dsh-host", settings)
+            .map_err(|e| restore(e.to_string()))?;
+    }
     if let Some(config) = config {
-        layer = layer.then(model_rows(config).map_err(&restore)?);
+        layer = layer.then(model_rows(config, true).map_err(&restore)?);
     }
     app.patch(&layer).await.map_err(|e| restore(e.to_string()))
 }
@@ -1557,7 +1765,12 @@ pub fn plugins() -> Vec<Arc<dyn Plugin>> {
 /// [`CODING_DEFAULTS`] also names rows the harness provides, and the review
 /// rows it inserts (`tool-code-review`) are this crate's, not the harness's.
 pub fn catalog() -> atomcode_plexus::PluginRegistry {
+    catalog_with_dsh(crate::dsh::DshHost(None))
+}
+
+fn catalog_with_dsh(dsh: crate::dsh::DshHost) -> atomcode_plexus::PluginRegistry {
     let mut registry = atomcode_harness::plugins::catalog();
+    registry.register(Arc::new(dsh));
     for row in plugins() {
         registry.register(row);
     }
@@ -1677,6 +1890,7 @@ pub struct HostState {
     /// person picked. `swap_provider_for` has always passed the configured name
     /// for the same reason; this is the other half of it, at mount.
     pub model: Option<String>,
+    pub(crate) reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// The provider a requested compaction's summary is written with.
     pub summary_provider: Option<SharedCompactionProviders>,
     /// The native snapshot writer a committed compaction is stored through.
@@ -1886,6 +2100,13 @@ fn compose_hosted(
         .clone()
         .unwrap_or_else(|| provider.model_name().to_string());
     let (providers, provider_id) = ProviderSlots::new(provider);
+    if let Some(mounted) = providers.mounted() {
+        mounted
+            .request
+            .write()
+            .expect("mounted provider poisoned")
+            .1 = host.reasoning_effort;
+    }
     let artifacts = artifacts_dir(working_dir, dirs);
     // The two halves of one rule. Attended: no `root`, so the fs world is not
     // fenced and a target next door reaches `tool-write-approval`, which asks.
@@ -1995,6 +2216,11 @@ fn compose_hosted(
                 user: dirs.user(),
                 project_dir_name: dirs.project_dir_name(),
                 home_dir_name: dirs.home_dir_name(),
+                // The host's *choice* about where sessions live, not the
+                // resolved path: without it the rows fall back to
+                // `<user>/sessions` and the catalogue and the session contents
+                // end up in two different trees.
+                sessions_root: dirs.sessions_root_override(),
             },
         )
         .map_err(|e| e.to_string())?
@@ -2154,7 +2380,23 @@ fn compose_hosted(
     // and every other assembly from ever mounting them.
     //
     // What IS registered here is what this crate owns: the coding discipline.
-    let mut registry = catalog();
+    let mut registry = catalog_with_dsh(crate::dsh::DshHost(
+        host.session
+            .id
+            .clone()
+            .zip(host.runtime_commands.clone())
+            .map(|(session, commands)| crate::dsh::SessionMount {
+                session,
+                commands,
+                resume: host.session.resume,
+                stored: host
+                    .session
+                    .stored
+                    .as_ref()
+                    .map(|stored| (stored.store.clone(), stored.status.clone())),
+                cwd: working_dir.to_path_buf(),
+            }),
+    ));
     registry.register(Arc::new(InjectProvider(providers.clone())));
     if let Some(control) = host.quality.clone() {
         registry.register(Arc::new(crate::quality::QualityPlugin {
@@ -3356,6 +3598,8 @@ pub struct ChatOptionsPlugin;
 #[derive(serde::Deserialize, Default)]
 struct ChatOptionsRow {
     #[serde(default)]
+    provider_effort: bool,
+    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     max_tokens: Option<u32>,
@@ -3410,17 +3654,18 @@ impl Plugin for ChatOptionsPlugin {
         } else {
             serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
         };
+        let effort = atomcode_kernel::provider::ReasoningEffort::from_config(
+            row.reasoning_effort.as_deref(),
+        );
         let options = ChatOptions {
-            reasoning_effort: atomcode_kernel::provider::ReasoningEffort::from_config(
-                row.reasoning_effort.as_deref(),
-            ),
+            reasoning_effort: if row.provider_effort { None } else { effort },
             max_tokens: row.max_tokens,
             temperature: row.temperature,
             reasoning_loop_guard: row.reasoning_loop_guard,
         };
         // Said the way it is applied: for every agent, unless something more
         // specific — a member's role — already said otherwise.
-        if let Some(level) = options.reasoning_effort {
+        if let Some(level) = effort {
             let _ = ctx.on_emit::<atomcode_harness::events::DescribeAgent>(
                 move |describing: &atomcode_harness::events::Describing| {
                     let mut description =

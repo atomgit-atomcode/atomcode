@@ -17,9 +17,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_capabilities::session::{CatalogEntry, CatalogScan, SessionManager};
+use atomcode_capabilities::tools::bash::{
+    drop_job, job_detail, list_jobs, DropOutcome, JobInfo, JobState,
+};
 use atomcode_harness::feed::Feed;
 use atomcode_host_api::{
-    HostCommand, HostConnection, HostControl, HostError, HostEvent, HostReply, StoredSession,
+    BackgroundJob, BackgroundJobState, HostCommand, HostConnection, HostControl, HostError,
+    HostEvent, HostReply, StoredSession,
 };
 use atomcode_kernel::event::{AgentCommand, AgentEvent, CommandError, CommandId};
 use tokio::sync::mpsc;
@@ -27,9 +31,69 @@ use tokio::sync::mpsc;
 use atomcode_coding::front_end::FrontEnd;
 use atomcode_coding::runtime::{
     CodingRuntime, CodingRuntimeEvent, CodingRuntimeHandle, CompactionCompletion,
-    ProviderUnavailableReason, RuntimeError, TurnCompletion, UserInput,
+    ProviderUnavailableReason, RuntimeError, SequencedRuntimeEvent, TurnCompletion, UserInput,
 };
 use atomcode_coding::CodingAgentConfig;
+
+/// What the adapter needs from the process it runs in, beyond the runtime.
+///
+/// The adapter used to call back into the CLI binary directly, which meant the
+/// daemon could not embed it (a crate cycle). Each method here is one of those
+/// callbacks: a host installs an implementation once at startup and the adapter
+/// asks it, so the same adapter serves a terminal and a daemon.
+#[async_trait]
+pub trait HostServices: Send + Sync {
+    /// Hand the live runtime to whatever publishes it to sharing (`/webui` /
+    /// `/sync` / `/app`), which decides for itself whether it is sharing.
+    fn remember_live(&self, control: Arc<dyn Live>);
+    /// One sequenced event of the foreground runtime, for the sharing layers.
+    fn publish_live(&self, runtime_id: usize, event: &SequencedRuntimeEvent);
+    /// The person's input, echoed to sharing only when input was accepted.
+    fn echo_local_input(&self, input: &UserInput);
+    /// Stop every sharing channel; whether any was running.
+    fn stop_all_sharing(&self) -> bool;
+    /// Apply a language setting to the process (its tables follow on next draw).
+    fn apply_language(&self, value: &str);
+    /// A browser setup/diagnostic action, answered with the note to show. The
+    /// runtime's product directories are passed in: which installation to act on
+    /// is the runtime's configuration, not this process's.
+    async fn browser(
+        &self,
+        dirs: &atomcode_capabilities::ProductDirs,
+        action: atomcode_host_api::BrowserAction,
+    ) -> Result<String, HostError>;
+    /// Prepare a catalog session for this runtime to take over, forking when
+    /// another live runtime holds it.
+    fn prepare_catalog_resume(
+        &self,
+        project_bucket: &str,
+        id: &str,
+    ) -> Result<Option<PreparedResume>, String>;
+}
+
+/// A catalog session prepared for this runtime, as the adapter needs it: the id
+/// to resume, whether it is a copy, and the lease it was prepared under.
+pub struct PreparedResume {
+    /// The session to hand to the runtime: the one asked for, or its fork.
+    pub session_id: String,
+    /// Set to the original id when the asked-for session was busy and a copy
+    /// was opened instead.
+    pub forked_from: Option<String>,
+    /// The prepared lease, handed straight to the runtime so there is no
+    /// acquire/drop race between deciding and switching.
+    pub lease: atomcode_capabilities::session::SessionLease,
+}
+
+/// What the sharing layers need from a live runtime, without naming the runtime
+/// type. Defined here, with the adapter that implements it, so both a terminal
+/// host and a daemon host can speak it.
+pub trait Live: Send + Sync {
+    fn runtime_id(&self) -> usize;
+    fn provider_info(&self) -> Result<(String, String), String>;
+    fn handle(&self) -> CodingRuntimeHandle;
+    fn session(&self) -> String;
+    fn working_dir(&self) -> std::path::PathBuf;
+}
 
 /// The exact config revisions on either side of a host-owned settings write.
 #[derive(Debug)]
@@ -181,17 +245,27 @@ pub struct Identity {
 /// options.
 ///
 /// Takes the runtime whole: its event stream has one reader, and from here on
-/// that reader is this connection.
+/// that reader is this connection. It projects runtime turn numbers for
+/// callers correlating completion with a runtime submit receipt.
 pub fn connect(
     runtime: CodingRuntime,
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
+    services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, false)?;
+    let (connection, control) = attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        false,
+        true,
+        services,
+    )?;
     // 共享(`/webui` / `/sync` / `/app`)要的是这个 runtime 的句柄,而句柄不在
     // 宿主契约里——它是产品的东西。接上时交给那一层,它自己判断现在共享没有。
-    crate::tui_share::remember(control);
+    control.services.remember_live(control.clone());
     Ok(connection)
 }
 
@@ -208,22 +282,44 @@ pub fn connect_screen(
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
+    services: Arc<dyn HostServices>,
 ) -> Result<HostConnection, String> {
-    let (connection, control) = attach(runtime, front_end, config, host_config, true)?;
-    crate::tui_share::remember(control);
+    let (connection, control) = attach(runtime, front_end, config, host_config, true, services)?;
+    control.services.remember_live(control.clone());
     Ok(connection)
 }
 
 /// [`connect`], for a host that holds more than one runtime
 /// (`crate::background`): the control comes back as itself. Shared event
 /// publication checks the foreground runtime identity under the sharing lock.
-pub(crate) fn attach(
+pub fn attach(
     runtime: CodingRuntime,
     front_end: Arc<FrontEnd>,
     config: CodingAgentConfig,
     host_config: Option<Arc<dyn HostConfig>>,
     // The screen asks `Readiness` as it starts (see [`connect_screen`]).
     asks_readiness: bool,
+    services: Arc<dyn HostServices>,
+) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
+    attach_inner(
+        runtime,
+        front_end,
+        config,
+        host_config,
+        asks_readiness,
+        false,
+        services,
+    )
+}
+
+fn attach_inner(
+    runtime: CodingRuntime,
+    front_end: Arc<FrontEnd>,
+    config: CodingAgentConfig,
+    host_config: Option<Arc<dyn HostConfig>>,
+    asks_readiness: bool,
+    runtime_turns: bool,
+    services: Arc<dyn HostServices>,
 ) -> Result<(HostConnection, Arc<RuntimeControl>), String> {
     let events = front_end
         .take_receiver()
@@ -248,6 +344,7 @@ pub(crate) fn attach(
         } else {
             None
         }),
+        services: services.clone(),
     });
 
     // Runtime events, as the handle protocol says them.
@@ -270,10 +367,9 @@ pub(crate) fn attach(
             // 的回合不是共享出去的那段对话。
             // Check runtime identity under the sharing lock, not a flag read
             // before it: a foreground handover may happen between those reads.
-            crate::tui_share::publish_from(
-                crate::tui_share::Live::runtime_id(watched.as_ref()),
-                &sequenced,
-            );
+            watched
+                .services
+                .publish_live(Live::runtime_id(watched.as_ref()), &sequenced);
             // A provider serving again, by either road back: a model switch
             // (`ProviderChanged`) or a reload — `/login`, onboarding — which
             // reprepares and reports `Reconfigured`. Losing it after that is
@@ -375,10 +471,28 @@ pub(crate) fn attach(
                     }
                     // The turn's own completion still goes through the one
                     // mapping, because the turn did complete.
-                    if let Some(event) = translate(CodingRuntimeEvent::TurnFinished(completion)) {
-                        if out.send(event).is_err() {
-                            break;
+                    let (turn_id, reason) = match completion {
+                        TurnCompletion::Completed {
+                            turn_id, reason, ..
                         }
+                        | TurnCompletion::SnapshotUnavailable {
+                            turn_id, reason, ..
+                        } => (turn_id, reason),
+                    };
+                    if out
+                        .send(AgentEvent::TurnComplete {
+                            turn: runtime_turns.then_some(turn_id),
+                            reason,
+                            provider_failure: None,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                CodingRuntimeEvent::Agent(AgentEvent::TurnStarted { .. }) if !runtime_turns => {
+                    if out.send(AgentEvent::TurnStarted { turn: None }).is_err() {
+                        break;
                     }
                 }
                 CodingRuntimeEvent::ProviderUnavailable { reason, forced } => {
@@ -395,8 +509,21 @@ pub(crate) fn attach(
                     }
                 }
                 CodingRuntimeEvent::ProviderChanged { .. }
-                | CodingRuntimeEvent::Reconfigured { .. }
-                | CodingRuntimeEvent::ReasoningEffortChanged { .. } => watched.redescribe(),
+                | CodingRuntimeEvent::Reconfigured { .. } => watched.redescribe(),
+                CodingRuntimeEvent::ReasoningEffortChanged {
+                    effort, transition, ..
+                } => {
+                    if let Some(transition) = transition {
+                        let session = watched.session.lock().expect("session poisoned").clone();
+                        watched.announce(HostEvent::ReasoningEffortPending {
+                            session,
+                            previous: transition.previous,
+                            effort,
+                            next_turn: transition.next_turn,
+                        });
+                    }
+                    watched.redescribe();
+                }
                 // How much the session may do without asking is session state,
                 // not a fact in the log — so a screen draws it from here or not
                 // at all. Pushed rather than polled, like the two above: the
@@ -573,7 +700,7 @@ pub(crate) fn attach(
                 AgentCommand::SendMessage { .. } | AgentCommand::SendMessageWithContext { .. }
             );
             let stop = matches!(command, AgentCommand::Shutdown);
-            let answered = run(&handle, &front, &out, command, receipt.as_ref()).await;
+            let answered = run(&handle, &front, &out, command, receipt.as_ref(), &services).await;
             match answered {
                 Ok(_) if answered_by_the_turn => {}
                 other => reply(&out, receipt, other),
@@ -596,7 +723,7 @@ pub(crate) fn attach(
     ))
 }
 
-impl crate::tui_share::Live for RuntimeControl {
+impl Live for RuntimeControl {
     fn runtime_id(&self) -> usize {
         self as *const Self as usize
     }
@@ -606,7 +733,9 @@ impl crate::tui_share::Live for RuntimeControl {
         let fingerprint = config
             .subagent_config
             .as_ref()
-            .map(|source| atomcode_daemon::native_live::provider_fingerprint(source, &provider))
+            .map(|source| {
+                atomcode_config::provider_fingerprint::provider_fingerprint(source, &provider)
+            })
             .transpose()?
             .unwrap_or_default();
         Ok((provider, fingerprint))
@@ -639,11 +768,16 @@ fn reply(out: &mpsc::UnboundedSender<AgentEvent>, receipt: Option<CommandId>, an
             });
         }
         (Some(command), Err((error, message))) => {
+            // A Busy receipt already contains the user-facing reason.
+            let reason_in_receipt = matches!(
+                &error,
+                CommandError::Busy { reason } if message.as_ref() == Some(reason)
+            );
             let _ = out.send(AgentEvent::Rejected { command, error });
             // 宿主自己的话,当它有的时候。此前这一半被 `_` 丢掉 ——
             // 而它比 `Rejected` 带的分类具体得多:`Unavailable` 把「没登录」、
             // 「正在换 provider」攼成了同一个词,而这两件事该做的是不同的。
-            if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
+            if let Some(message) = message.filter(|m| !reason_in_receipt && !m.trim().is_empty()) {
                 let _ = out.send(said(message.into()));
             }
         }
@@ -757,7 +891,7 @@ mod scope_tests {
 
 #[cfg(test)]
 mod refusal_tests {
-    use super::{refused_words, reply};
+    use super::{command_error, refused_words, reply, tr, RuntimeError, SMsg};
     use atomcode_kernel::event::{AgentEvent, CommandError};
 
     /// A refusal is said even when the command carried no receipt.
@@ -798,20 +932,24 @@ mod refusal_tests {
     #[test]
     fn a_refusal_with_a_receipt_is_answered_with_the_receipt() {
         let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let reason = tr(SMsg::RuntimeCancellationPending).into_owned();
         reply(
             &out,
             Some("c-1".into()),
             Err((
-                CommandError::Busy {
-                    reason: "working".into(),
-                },
-                None,
+                command_error(RuntimeError::CancellationPending),
+                Some(reason.clone()),
             )),
         );
         let event = events.try_recv().expect("the receipt is owed an answer");
         assert!(
-            matches!(event, AgentEvent::Rejected { ref command, .. } if command == "c-1"),
+            matches!(event, AgentEvent::Rejected { ref command, error: CommandError::Busy { reason: ref actual } }
+                if command == "c-1" && actual == &reason),
             "{event:?}"
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "the receipt already carries the reason"
         );
     }
 }
@@ -833,16 +971,33 @@ async fn submit_named(
     }
 }
 
+/// Forward a prompt and return the same runtime receipt used to identify its terminal.
+pub async fn submit_frontend_message(
+    handle: &CodingRuntimeHandle,
+    receipt: Option<&CommandId>,
+    input: UserInput,
+    services: &dyn HostServices,
+) -> Result<atomcode_coding::SubmitReceipt, RuntimeError> {
+    let result = submit_named(handle, receipt, input.clone()).await?;
+    // Only echo input that reached the agent, including when a picture was recognized.
+    if !matches!(result, atomcode_coding::SubmitReceipt::NotSent { .. }) {
+        services.echo_local_input(&input);
+    }
+    Ok(result)
+}
+
 async fn run(
     handle: &CodingRuntimeHandle,
     front: &FrontEnd,
     out: &mpsc::UnboundedSender<AgentEvent>,
     command: AgentCommand,
     receipt: Option<&CommandId>,
+    services: &Arc<dyn HostServices>,
 ) -> Answered {
     let refused = |error: RuntimeError| {
         let message = match error {
             RuntimeError::Busy => tr(SMsg::RuntimeBusy).into_owned(),
+            RuntimeError::CancellationPending => tr(SMsg::RuntimeCancellationPending).into_owned(),
             // The same sentence the screen was told when the provider went,
             // in the person's language — not the runtime's English `Display`.
             RuntimeError::ProviderUnavailable(reason) => match readiness_for(Some(reason)) {
@@ -856,19 +1011,14 @@ async fn run(
     match command {
         AgentCommand::SendMessage { text, images } => {
             let input = UserInput { text, images };
-            match submit_named(handle, receipt, input.clone()).await {
+            match submit_frontend_message(handle, receipt, input, services.as_ref()).await {
                 // 收下了,但这条消息一步都没进 agent(识图途中被停)。回执的终态就答
                 // 在调用方这一趟:拿着回执的驱动器等的是它,而不是一个永远不会来
                 // 认领这条消息的回合。不回显 —— 没送出去的话不该出现在别人的屏上。
                 Ok(atomcode_coding::SubmitReceipt::NotSent { .. }) => {
                     Err((CommandError::NotRunning, None))
                 }
-                // 终端里打的这句,网页端是从 hub 的「输入被接受」看到的——不回显,
-                // 那边就只见回答不见问题。提交成功才回显。
-                Ok(_) => {
-                    crate::tui_share::echo_local_input(&input);
-                    Ok(None)
-                }
+                Ok(_) => Ok(None),
                 Err(error) => Err(refused(error)),
             }
         }
@@ -1255,22 +1405,12 @@ fn translate(event: CodingRuntimeEvent) -> Option<AgentEvent> {
         {
             None
         }
+        CodingRuntimeEvent::RequestResolved { id, .. } => Some(AgentEvent::RequestWithdrawn { id }),
         CodingRuntimeEvent::Request(request) => Some(AgentEvent::Request {
             id: request.id,
             kind: request.kind,
             payload: request.payload,
         }),
-        CodingRuntimeEvent::TurnFinished(completion) => {
-            let reason = match completion {
-                TurnCompletion::Completed { reason, .. }
-                | TurnCompletion::SnapshotUnavailable { reason, .. } => reason,
-            };
-            Some(AgentEvent::TurnComplete {
-                turn: None,
-                reason,
-                provider_failure: None,
-            })
-        }
         CodingRuntimeEvent::CompactionStarted { trigger } => {
             Some(AgentEvent::CompactionStarted { trigger })
         }
@@ -1460,6 +1600,9 @@ fn said(message: std::borrow::Cow<'_, str>) -> AgentEvent {
 /// Why the runtime refused a handle-protocol command, in that protocol's words.
 fn command_error(error: RuntimeError) -> CommandError {
     match error {
+        RuntimeError::CancellationPending => CommandError::Busy {
+            reason: tr(SMsg::RuntimeCancellationPending).into_owned(),
+        },
         RuntimeError::Busy => CommandError::Busy {
             reason: tr(SMsg::RuntimeBusy).into_owned(),
         },
@@ -1469,7 +1612,7 @@ fn command_error(error: RuntimeError) -> CommandError {
 }
 
 /// Host control over a runtime.
-pub(crate) struct RuntimeControl {
+pub struct RuntimeControl {
     handle: CodingRuntimeHandle,
     /// The live session, as the runtime last said. Empty for a runtime with none.
     session: Mutex<String>,
@@ -1494,6 +1637,10 @@ pub(crate) struct RuntimeControl {
     /// same moment, and the person read the same sentence twice. Cleared when a
     /// provider serves again, so losing it later is said again.
     unavailable_said: Mutex<Option<ProviderUnavailableReason>>,
+    /// What this adapter asks the process for — sharing, the browser setup
+    /// command, the language switch, catalog resume. Handed in by the host that
+    /// connects the runtime, so one adapter serves a terminal and a daemon.
+    services: Arc<dyn HostServices>,
 }
 
 impl RuntimeControl {
@@ -1545,25 +1692,25 @@ impl RuntimeControl {
     /// the language, a provider, the thinking level. It moves no fact, so the
     /// front end hears `Described` once more instead of waiting for its next
     /// subscribe to notice.
-    pub(crate) fn redescribe(&self) {
+    pub fn redescribe(&self) {
         if let Some(app) = self.front_end.app() {
             self.front_end.feed().redescribe(&app);
         }
     }
     /// The runtime this controls — for a host holding several
     /// (`crate::background`), which cancels and stops them itself.
-    pub(crate) fn runtime(&self) -> &CodingRuntimeHandle {
+    pub fn runtime(&self) -> &CodingRuntimeHandle {
         &self.handle
     }
 
     /// The live session, as the runtime last said.
-    pub(crate) fn session_id(&self) -> String {
+    pub fn session_id(&self) -> String {
         self.session.lock().expect("session poisoned").clone()
     }
 
     /// Where the runtime works now: `/cd` moves it, the configuration it was
     /// started with does not follow.
-    pub(crate) async fn working_dir_now(&self) -> std::path::PathBuf {
+    pub async fn working_dir_now(&self) -> std::path::PathBuf {
         match self.handle.context_stats().await {
             Ok(stats) => stats.working_dir,
             Err(_) => self
@@ -1576,7 +1723,7 @@ impl RuntimeControl {
     }
 
     /// The front end this runtime's App feeds.
-    pub(crate) fn front_end(&self) -> &Arc<FrontEnd> {
+    pub fn front_end(&self) -> &Arc<FrontEnd> {
         &self.front_end
     }
 
@@ -1686,12 +1833,11 @@ impl RuntimeControl {
         use atomcode_capabilities::session::SessionManager;
         // Which project's store it is in: sessions are kept per working
         // directory, and the one being deleted is usually not this session's.
-        let scan =
-            SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+        let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
         let entry = unique_stored_entry(&scan.entries, session)?;
         let dirs = atomcode_coding::config::product_dirs_from_env();
         let manager = SessionManager::with_root(
-            SessionManager::sessions_root(dirs.user()).join(&entry.project_bucket),
+            SessionManager::sessions_root(&dirs).join(&entry.project_bucket),
         );
         // The lease is the other runtime's answer to "is anyone using this?":
         // one held elsewhere fails here rather than deleting under it.
@@ -1741,7 +1887,7 @@ impl RuntimeControl {
             .await
     }
 
-    pub(crate) async fn resume_catalog_entry(
+    pub async fn resume_catalog_entry(
         &self,
         session: &str,
         entry: &CatalogEntry,
@@ -1758,16 +1904,12 @@ impl RuntimeControl {
         // continue from its last committed state in a native fork. The
         // prepared lease is handed straight to the runtime, so there is
         // no acquire/drop race between deciding and switching.
-        let prepared =
-            atomcode_daemon::legacy_convert::prepare_catalog_session_resume_or_fork_in_project(
-                &entry.project_bucket,
-                &entry.id,
-            )
-            .map_err(|error| HostError::Failed {
-                message: error.to_string(),
-            })?
+        let prepared = self
+            .services
+            .prepare_catalog_resume(&entry.project_bucket, &entry.id)
+            .map_err(|error| HostError::Failed { message: error })?
             .ok_or(HostError::NotFound)?;
-        let resumed_id = prepared.view.meta.id.clone();
+        let resumed_id = prepared.session_id.clone();
         let forked_from = prepared.forked_from;
         let changed = self
             .handle
@@ -1789,8 +1931,7 @@ impl RuntimeControl {
 
     fn list(working_dir: Option<String>) -> HostReply {
         use atomcode_capabilities::session::SessionManager;
-        let scan =
-            SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+        let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
         // 不按 fork 谱系折叠(`collapse_fork_lineages`,daemon 的目录调了它)。那条
         // 规矩只留谱系里最新的一条,而被藏起来的那条分叉**可能带着独有内容**:两个
         // runtime 同时接着一段对话跑(自动分叉的成因就是这个)时,两条都往前走了,
@@ -1802,7 +1943,9 @@ impl RuntimeControl {
             .entries
             .into_iter()
             .filter(|entry| {
-                entry.message_count > 0 && !entry.delegated() && entry.working_directory_available()
+                entry.has_conversation()
+                    && !entry.delegated()
+                    && entry.working_directory_available()
             })
             .map(|entry| {
                 (
@@ -1823,7 +1966,7 @@ impl RuntimeControl {
             })
             .collect();
         let sessions_root =
-            SessionManager::sessions_root(atomcode_coding::config::product_dirs_from_env().user());
+            SessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
         let buckets: std::collections::HashMap<String, String> = all
             .iter()
             .map(|(bucket, session)| (session.id.clone(), bucket.clone()))
@@ -1846,7 +1989,11 @@ impl RuntimeControl {
                         || issue.project_bucket.is_none()
                         || issue.project_bucket == here_bucket
                 })
-                .map(|issue| issue.path.to_string_lossy().replace(char::is_control, "�")),
+                .map(|issue| {
+                    let path = issue.path.to_string_lossy().replace(char::is_control, "�");
+                    tracing::debug!(%path, kind = ?issue.kind, reason = %issue.message, "Resume session catalog scan issue");
+                    path
+                }),
         };
         let mut sessions = scope_sessions(all, working_dir.as_deref(), here_bucket.as_deref());
         // Only the rows the picker shows are probed: a lease and a log tail each.
@@ -1941,13 +2088,13 @@ fn scope_sessions(
 /// the runtime recognised for a text-only model.
 ///
 /// The message a text-only model reads has the VL caption folded into it
-/// (`content::split_vl_caption`), so a reader that wants the person's half has to
-/// split it back out — the same thing the live recall does in `Host::absorb`.
-/// Skipped here once, a resumed session seeded the up-arrow history with the
-/// whole `[图片内容（由 …）]` wall, and an up-arrow dropped a 997-char image
-/// description into the composer.
+/// (`atomcode_i18n::product::split_vl_caption`), so a reader that wants the
+/// person's half has to split it back out — the same thing the live recall does
+/// in `Host::absorb`. Skipped here once, a resumed session seeded the up-arrow
+/// history with the whole `[图片内容（由 …）]` wall, and an up-arrow dropped a
+/// 997-char image description into the composer.
 fn typed_words(user: &str) -> String {
-    atomcode_tui::content::split_vl_caption(user)
+    atomcode_i18n::product::split_vl_caption(user)
         .map(|(said, ..)| said)
         .unwrap_or_else(|| user.to_string())
 }
@@ -2049,12 +2196,11 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
     /// under it.
     const WIDE: usize = 160;
 
-    let scan = SessionManager::scan_all(atomcode_coding::config::product_dirs_from_env().user());
+    let scan = SessionManager::scan_all(&atomcode_coding::config::product_dirs_from_env());
     let entry = unique_stored_entry(&scan.entries, session)?;
     let dirs = atomcode_coding::config::product_dirs_from_env();
-    let manager = SessionManager::with_root(
-        SessionManager::sessions_root(dirs.user()).join(&entry.project_bucket),
-    );
+    let manager =
+        SessionManager::with_root(SessionManager::sessions_root(&dirs).join(&entry.project_bucket));
     let history = manager
         .read_history_text(session)
         .map_err(|error| HostError::Failed {
@@ -2104,6 +2250,7 @@ fn preview_of(session: &str) -> Result<Vec<String>, HostError> {
 fn source_groups(
     working_dir: &std::path::Path,
     assets: &atomcode_coding::runtime::RuntimeAssetSources,
+    dirs: &atomcode_capabilities::ProductDirs,
 ) -> Vec<atomcode_host_api::SourceGroup> {
     use atomcode_capabilities::instructions::InstructionState;
     use atomcode_capabilities::memory::MemoryStore;
@@ -2179,25 +2326,19 @@ fn source_groups(
             files: vec![
                 file(
                     &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeGlobal),
-                    MemoryStore::global(atomcode_coding::config::product_dirs_from_env().user())
+                    MemoryStore::global(dirs.user()).path().to_path_buf(),
+                ),
+                file(
+                    &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeProject),
+                    MemoryStore::project(&dirs.project(working_dir))
                         .path()
                         .to_path_buf(),
                 ),
                 file(
-                    &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeProject),
-                    MemoryStore::project(
-                        &atomcode_coding::config::product_dirs_from_env().project(working_dir),
-                    )
-                    .path()
-                    .to_path_buf(),
-                ),
-                file(
                     &atomcode_config::i18n::t(atomcode_config::i18n::Msg::StatusMemoryScopeLocal),
-                    MemoryStore::local(
-                        &atomcode_coding::config::product_dirs_from_env().project(working_dir),
-                    )
-                    .path()
-                    .to_path_buf(),
+                    MemoryStore::local(&dirs.project(working_dir))
+                        .path()
+                        .to_path_buf(),
                 ),
             ],
         },
@@ -2260,9 +2401,9 @@ async fn session_disk<T: Send + 'static>(
         })?
 }
 
-pub(crate) async fn scan_session_catalog() -> Result<CatalogScan, HostError> {
+pub async fn scan_session_catalog() -> Result<CatalogScan, HostError> {
     let dirs = atomcode_coding::config::product_dirs_from_env();
-    session_disk(move || Ok(SessionManager::scan_all(dirs.user()))).await
+    session_disk(move || Ok(SessionManager::scan_all(&dirs))).await
 }
 
 #[async_trait]
@@ -2294,11 +2435,12 @@ impl HostControl for RuntimeControl {
                 self.resume_stored(session, target, true).await
             }
             HostCommand::SetReasoningEffort { session, level } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let mut next = self.handle.configuration().await.map_err(refused)?;
                 next.chat_options.reasoning_effort = level;
                 self.handle
-                    .reassemble_provider(next.clone())
+                    .update_reasoning_effort(next.clone())
                     .await
                     .map_err(refused)?;
                 let selection = next.provider_name.clone();
@@ -2320,7 +2462,11 @@ impl HostControl for RuntimeControl {
                     .await
                     .map_err(refused)?;
                 Ok(HostReply::Sources {
-                    groups: source_groups(&now.working_dir, &now.assets.unwrap_or_default()),
+                    groups: source_groups(
+                        &now.working_dir,
+                        &now.assets.unwrap_or_default(),
+                        &atomcode_coding::config::product_dirs_from_env(),
+                    ),
                 })
             }
             HostCommand::ListSessions { working_dir } => {
@@ -2393,7 +2539,10 @@ impl HostControl for RuntimeControl {
                         turns,
                     )
                     .map_err(|e| format!("History cursor refused: {e:?}"))?;
-                    let seed = atomcode_tui::history::state_seed(&id, &events[..range.start]);
+                    let seed = atomcode_capabilities::session::history_seed::state_seed(
+                        &id,
+                        &events[..range.start],
+                    );
                     Ok::<_, String>((page, seed))
                 })
                 .await
@@ -2534,6 +2683,7 @@ impl HostControl for RuntimeControl {
                 })
             }
             HostCommand::SwitchModel { session, model } => {
+                let _update = atomcode_coding::runtime::lock_model_selection_update().await;
                 self.addressed(&session)?;
                 let Some(source) = self.host_config.clone() else {
                     return Err(HostError::Failed {
@@ -2590,52 +2740,8 @@ impl HostControl for RuntimeControl {
             }
             HostCommand::Browser { session, action } => {
                 self.addressed(&session)?;
-                use crate::browser_cmd::BrowserCli;
-                use atomcode_host_api::BrowserAction;
-                let command = match action {
-                    BrowserAction::Status => BrowserCli::Status,
-                    BrowserAction::Doctor => BrowserCli::Doctor {
-                        server: None,
-                        node: None,
-                    },
-                    BrowserAction::Enable => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: Default::default(),
-                    },
-                    BrowserAction::EnableScoped { origins } => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            deny_all_origins: origins.is_empty(),
-                            allowed_origins: origins,
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::EnablePolicyFile { path } => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            origin_policy_file: Some(path.into()),
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::EnableUnrestricted => BrowserCli::Enable {
-                        server: None,
-                        node: None,
-                        scope: crate::browser_cmd::OriginArgs {
-                            unrestricted_origins: true,
-                            ..Default::default()
-                        },
-                    },
-                    BrowserAction::Disable => BrowserCli::Disable,
-                };
                 let dirs = self.config.lock().expect("config poisoned").dirs.clone();
-                let note = crate::browser_cmd::execute(&dirs, command)
-                    .await
-                    .map_err(|error| HostError::Failed {
-                        message: format!("{error:#}"),
-                    })?;
+                let note = self.services.browser(&dirs, action).await?;
                 Ok(HostReply::DoneWithNote { note })
             }
             HostCommand::McpStatus { session } => {
@@ -2753,7 +2859,7 @@ impl HostControl for RuntimeControl {
                     .set_setting(&id, &value)
                     .map_err(|message| HostError::Failed { message })?;
                 if id == "language" {
-                    crate::tui_settings::apply_language(&value);
+                    self.services.apply_language(&value);
                     // The screen's own table follows the locale on its next
                     // draw; the rows' glosses are in the description it
                     // already holds, so they have to be pushed again.
@@ -2770,7 +2876,7 @@ impl HostControl for RuntimeControl {
                     .reset_setting(&id)
                     .map_err(|message| HostError::Failed { message })?;
                 if id == "language" {
-                    crate::tui_settings::apply_language("auto");
+                    self.services.apply_language("auto");
                     self.redescribe();
                 }
                 Ok(HostReply::Done)
@@ -3022,7 +3128,7 @@ impl HostControl for RuntimeControl {
                 // Best-effort by construction (`stop_all_sharing` never
                 // errors): a relay child that will not die must not be able to
                 // keep somebody logged in.
-                crate::tui_share::stop_all_sharing();
+                self.services.stop_all_sharing();
                 // Credentials, then the live provider — the same order
                 // the classic screen's logout uses: a failure below must not
                 // leave the identity file behind saying otherwise.
@@ -3374,6 +3480,51 @@ impl HostControl for RuntimeControl {
                 }
                 Ok(readiness_for(reason))
             }
+            // The shell jobs the host holds, as the process table holds them.
+            //
+            // **Not the sessions above.** A background *session* is a
+            // conversation out of view (`/bg`); a background *job* is a
+            // command the agent started (`/work`). The table behind these is
+            // the host's own — one process, one set of jobs — so it is not
+            // filtered by session: a job a background session started is in
+            // it too, and that is the truth rather than a guess about who
+            // started what.
+            //
+            // The whole table, not only the running part: a job that has
+            // ended and that nobody collected is still here, and each one
+            // says which state it is in.
+            //
+            // The detail decodes a job's output tail, and the drop signals a
+            // process tree — neither belongs on the runtime that is drawing the
+            // screen. `session_disk` is the same `spawn_blocking` seam the disk
+            // reads use.
+            HostCommand::BackgroundJobs => {
+                let jobs = session_disk(|| Ok(list_jobs())).await?;
+                Ok(HostReply::BackgroundJobs {
+                    // The list is an index: it carries no output. That is the
+                    // contract, so it is made here rather than left to the
+                    // store happening to leave the field empty.
+                    jobs: jobs
+                        .into_iter()
+                        .map(|job| BackgroundJob {
+                            output_tail: String::new(),
+                            ..background_job(job)
+                        })
+                        .collect(),
+                })
+            }
+            HostCommand::BackgroundJob { job_id } => {
+                match session_disk(move || Ok(job_detail(&job_id))).await? {
+                    Some(job) => Ok(HostReply::BackgroundJobDetail {
+                        job: background_job(job),
+                    }),
+                    None => Err(HostError::NotFound),
+                }
+            }
+            HostCommand::DropBackgroundJob { job_id } => match drop_job(&job_id).await {
+                Some(outcome) => drop_reply(job_id, outcome),
+                None => Err(HostError::NotFound),
+            },
             _ => Err(HostError::Failed {
                 message: "this host does not do that yet".into(),
             }),
@@ -3384,6 +3535,27 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// The host's own job, in the contract's shape.
+///
+/// A translation, not a copy: the table behind it is the host's, and this
+/// says the same facts in the words the front end draws. The state keeps its
+/// meaning — `Exited { code }` is the shell's own code, `Killed` is "stopped",
+/// and nothing here invents a third way a job can end.
+fn background_job(job: JobInfo) -> BackgroundJob {
+    BackgroundJob {
+        job_id: job.job_id,
+        command: job.command,
+        state: match job.state {
+            JobState::Running => BackgroundJobState::Running,
+            JobState::Exited(code) => BackgroundJobState::Exited { code },
+            JobState::Killed => BackgroundJobState::Killed,
+        },
+        started_at: job.started_at_ms,
+        left_running: job.left_running,
+        output_tail: job.output_tail,
     }
 }
 
@@ -3454,7 +3626,7 @@ fn file_change(
 
 /// A foreign selection must still map to the bucket that supplied the row before
 /// the host takes a lease, forks a busy session, or changes the foreground.
-pub(crate) fn resume_working_dir(
+pub fn resume_working_dir(
     entry: &atomcode_capabilities::session::CatalogEntry,
     here: std::path::PathBuf,
     across_projects: bool,
@@ -3480,12 +3652,12 @@ pub(crate) fn resume_working_dir(
 /// The destination of a session switch, looked up in the catalog. A
 /// session with no messages is found but not switchable: say so, instead of
 /// answering "not found" for a session that exists.
-pub(crate) fn find_switchable_entry<'a>(
+pub fn find_switchable_entry<'a>(
     entries: &'a [atomcode_capabilities::session::CatalogEntry],
     target: &str,
 ) -> Result<&'a atomcode_capabilities::session::CatalogEntry, HostError> {
     let entry = unique_stored_entry(entries, target)?;
-    if entry.message_count > 0 {
+    if entry.has_conversation() {
         Ok(entry)
     } else {
         Err(HostError::Failed {
@@ -3494,7 +3666,7 @@ pub(crate) fn find_switchable_entry<'a>(
     }
 }
 
-pub(crate) fn unique_stored_entry<'a>(
+pub fn unique_stored_entry<'a>(
     entries: &'a [atomcode_capabilities::session::CatalogEntry],
     id: &str,
 ) -> Result<&'a atomcode_capabilities::session::CatalogEntry, HostError> {
@@ -3511,6 +3683,9 @@ pub(crate) fn unique_stored_entry<'a>(
 pub fn refused(error: RuntimeError) -> HostError {
     {
         match error {
+            RuntimeError::CancellationPending => HostError::Busy {
+                reason: tr(SMsg::RuntimeCancellationPending).into_owned(),
+            },
             RuntimeError::Busy => HostError::Busy {
                 reason: tr(SMsg::RuntimeBusy).into_owned(),
             },
@@ -3568,6 +3743,18 @@ mod source_tests {
     use super::source_groups;
     use atomcode_i18n::screen::{t as tr, Msg as SMsg};
 
+    /// The product dirs a test hands in: a tree of its own, so the memory tiers
+    /// it reports belong to the temp project. Reading the process environment
+    /// here made the panel answer for this machine instead of the project under
+    /// test — the reason a clean CI passed while any checkout with a memory file
+    /// failed.
+    fn temp_product_dirs(project: &std::path::Path) -> atomcode_capabilities::ProductDirs {
+        atomcode_capabilities::ProductDirs::new(
+            project.join("product-tree"),
+            atomcode_config::distribution::PROJECT_DIR_NAME,
+        )
+    }
+
     #[test]
     fn skill_sources_keep_details_but_provide_a_bounded_status_summary() {
         let project = tempfile::tempdir().unwrap();
@@ -3580,18 +3767,20 @@ mod source_tests {
             skill_diagnostics: vec![
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("old/SKILL.md"),
+                    line: None,
                     reason: "overridden by new".into(),
                     warning: false,
                 },
                 atomcode_capabilities::skills::SkillDiagnostic {
                     path: project.path().join("invalid/SKILL.md"),
+                    line: Some(3),
                     reason: "invalid name".into(),
                     warning: true,
                 },
             ],
             ..Default::default()
         };
-        let groups = source_groups(project.path(), &assets);
+        let groups = source_groups(project.path(), &assets, &temp_product_dirs(project.path()));
         let skills = groups.iter().find(|group| group.label == "Skills").unwrap();
         assert_eq!(skills.files.len(), 4, "detailed sources remain available");
         let summary = skills.summary.as_ref().unwrap();
@@ -3630,7 +3819,7 @@ mod source_tests {
             instructions: loaded.sources_on_disk(),
             ..Default::default()
         };
-        let groups = source_groups(project.path(), &assets);
+        let groups = source_groups(project.path(), &assets, &temp_product_dirs(project.path()));
         let files: Vec<_> = groups.iter().flat_map(|g| &g.files).collect();
         let original = files
             .iter()
@@ -3675,6 +3864,7 @@ mod source_tests {
                 instructions: instructions.sources_on_disk(),
                 ..Default::default()
             },
+            &temp_product_dirs(project.path()),
         );
         // Read from the table rather than spelled out, so this asserts *which
         // three groups* there are and not one language's words for them.
@@ -3727,6 +3917,47 @@ mod source_tests {
         assert!(
             all.iter().any(|file| file.path.ends_with("AGENTS.md")),
             "the project's own instructions are among them: {all:#?}"
+        );
+    }
+
+    /// The other half of the pair above: a project memory file that **is** there
+    /// is reported as present — and it is the project tier that answers, not the
+    /// global one.
+    ///
+    /// Pinned because the fix for the criterion above moved both tiers onto the
+    /// dirs the host hands in. A list that answered "absent" for everything
+    /// would satisfy the missing half and still tell a person nothing.
+    #[test]
+    fn a_project_memory_file_that_is_there_is_reported() {
+        let project = tempfile::tempdir().unwrap();
+        let dirs = temp_product_dirs(project.path());
+        let memory = dirs.project(project.path()).join("memory.md");
+        std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+        std::fs::write(&memory, "- 记住这一条\n").unwrap();
+
+        let groups = source_groups(
+            project.path(),
+            &atomcode_coding::runtime::RuntimeAssetSources::default(),
+            &dirs,
+        );
+        let files: Vec<_> = groups.iter().flat_map(|group| &group.files).collect();
+        let project_memory = files
+            .iter()
+            .find(|file| file.path == memory.display().to_string())
+            .expect("the project tier is listed even when it is the one that exists");
+        assert!(
+            project_memory.present,
+            "the project's memory file is reported as present: {files:#?}"
+        );
+
+        let global = dirs.user().join("memory.md");
+        let global_memory = files
+            .iter()
+            .find(|file| file.path == global.display().to_string())
+            .expect("the global tier carries its path whether or not it is there");
+        assert!(
+            !global_memory.present,
+            "the tree handed in has no global memory file: {files:#?}"
         );
     }
 }
@@ -3830,9 +4061,103 @@ fn catalog_tool(listing: atomcode_harness::seams::ToolListing) -> atomcode_host_
     }
 }
 
+/// What a drop of a background job reports.
+///
+/// **The fact, not a sentence.** When the host could not signal the tree
+/// safely, the job stays in the table — and a `Failed` with an English
+/// message in it would reach a Chinese screen as English. The fact itself is
+/// what a front end needs, so that it can say this in its own language.
+///
+/// A function rather than an inline match: the direction of that mapping *is*
+/// the contract, and a mapping nobody can call is a mapping nobody can check.
+fn drop_reply(job_id: String, outcome: DropOutcome) -> Result<HostReply, HostError> {
+    match outcome {
+        DropOutcome::Dropped => Ok(HostReply::BackgroundJobDropped {
+            job_id,
+            signalled: true,
+        }),
+        DropOutcome::Unreachable => Err(HostError::BackgroundJobKept { job_id }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job the host could not safely signal is **kept**, and the report says
+    /// so as a fact.
+    ///
+    /// **The production side of the contract, pinned.** The front end's tests
+    /// hand the error to it, so they only pin the consumer; if this mapping
+    /// went back to a `Failed` with an English sentence in it, every one of
+    /// them would still pass while a Chinese screen showed English again.
+    #[test]
+    fn a_job_that_could_not_be_signalled_is_reported_as_kept() {
+        assert_eq!(
+            drop_reply("bg-4".into(), DropOutcome::Unreachable),
+            Err(HostError::BackgroundJobKept {
+                job_id: "bg-4".into()
+            }),
+            "the fact is in the contract, so any front end can say it"
+        );
+        assert_eq!(
+            drop_reply("bg-5".into(), DropOutcome::Dropped),
+            Ok(HostReply::BackgroundJobDropped {
+                job_id: "bg-5".into(),
+                signalled: true,
+            }),
+            "and a job that was signalled says so"
+        );
+    }
+
+    /// The three states the table can be in, each said in the contract's own
+    /// words.
+    ///
+    /// This is a translation, and a translation can be written backwards: put
+    /// `Exited` and `Killed` the wrong way round and every screen shows the
+    /// opposite of what happened, with nothing red anywhere.
+    #[test]
+    fn a_jobs_state_is_said_in_the_contracts_words() {
+        let job = |state| JobInfo {
+            job_id: "bg-7".into(),
+            command: "cargo build".into(),
+            state,
+            started_at_ms: 1_758_000_000_000,
+            left_running: false,
+            output_tail: String::new(),
+        };
+        assert_eq!(
+            background_job(job(JobState::Running)).state,
+            BackgroundJobState::Running
+        );
+        assert_eq!(
+            background_job(job(JobState::Exited(3))).state,
+            BackgroundJobState::Exited { code: 3 }
+        );
+        assert_eq!(
+            background_job(job(JobState::Killed)).state,
+            BackgroundJobState::Killed
+        );
+    }
+
+    /// The rest of the job crosses over as it is.
+    #[test]
+    fn a_job_keeps_its_facts_across_the_translation() {
+        let job = JobInfo {
+            job_id: "bg-9".into(),
+            command: "npm run dev".into(),
+            state: JobState::Running,
+            started_at_ms: 1_758_000_000_000,
+            left_running: true,
+            output_tail: "listening on 3000".into(),
+        };
+        let said = background_job(job);
+        assert_eq!(said.job_id, "bg-9");
+        assert_eq!(said.command, "npm run dev");
+        assert_eq!(said.started_at, 1_758_000_000_000);
+        assert!(said.left_running, "the leftover child still holds the pipe");
+        assert_eq!(said.output_tail, "listening on 3000");
+    }
 
     #[test]
     fn find_switchable_entry_tells_missing_from_empty() {
@@ -3850,6 +4175,7 @@ mod tests {
                 turn_count: 0,
                 presence: CatalogPresence::NativeOnly,
                 needs_newer_version: false,
+                unindexed_conversation: false,
                 origin: atomcode_capabilities::session::manager::SessionOrigin::Manual,
             }
         }
@@ -3863,6 +4189,13 @@ mod tests {
             Err(HostError::Failed { message }) if message.contains("no messages")
         ));
         let found = find_switchable_entry(&entries, "full").expect("switchable");
+        // #1851: the index never counted the first turn, the log holds it.
+        let cut_off = CatalogEntry {
+            unindexed_conversation: true,
+            ..entry("cut-off", 0)
+        };
+        let entries_with_cut_off = vec![cut_off];
+        assert!(find_switchable_entry(&entries_with_cut_off, "cut-off").is_ok());
         assert_eq!(found.id, "full");
     }
 
@@ -3949,7 +4282,7 @@ mod tests {
         // 测试模块之前的那半。**这一刀是必须的**:不切的话,下面那两个
         // 字符串字面量自己就是两次命中 —— 删掉真正的调用点它照样全绿。
         // 第一版就是这么写的,做阴性对照时当场抳出来了。
-        let source = include_str!("host.rs");
+        let source = include_str!("lib.rs");
         let production = source.split("\n#[cfg(test)]").next().expect("the file");
         for (hook, at) in [
             ("notify_turn(&", "TurnFinished"),

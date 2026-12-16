@@ -296,6 +296,14 @@ impl FileSystem for WaitingWorld {
     async fn read_bytes(&self, p: &Path) -> Result<Vec<u8>, atomcode_capabilities::world::FsError> {
         self.0.read_bytes(p).await
     }
+    async fn read_byte_range(
+        &self,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, atomcode_capabilities::world::FsError> {
+        self.0.read_byte_range(path, offset, length).await
+    }
     async fn write_bytes(
         &self,
         p: &Path,

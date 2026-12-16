@@ -45,7 +45,7 @@ export function ModelSelector({
   runtime,
   currentTurn,
   liveEffort,
-  busy = false,
+  effortBlocked = false,
   onError,
   onChange,
   onDefaultChange,
@@ -55,7 +55,7 @@ export function ModelSelector({
   runtime?: RuntimeModelIdentity | null;
   currentTurn?: RuntimeModelIdentity | null;
   liveEffort?: string | null;
-  busy?: boolean;
+  effortBlocked?: boolean;
   onError?: (message: string) => void;
   onChange: (p: string) => void;
   onDefaultChange?: (p: string) => void;
@@ -176,7 +176,7 @@ export function ModelSelector({
     return o.val === v ? t(o.key) : (v ?? t('effort.default'));
   };
   const selectEffort = (v: string | null) => {
-    if (busy || effortSaving || !current) return;
+    if (effortBlocked || effortSaving || !current) return;
     const target = current.provider;
     const previous = effort;
     setEffortError(null);
@@ -249,7 +249,7 @@ export function ModelSelector({
               return <div class="model-effort-slider" style={{'--effort-count': options.length}}>
                 <input type="range" min="0" max={options.length - 1} step="1" value={index}
                   aria-label={t('effort.label')} aria-valuetext={effortLabel(preview)}
-                  disabled={busy || options.length < 2} aria-disabled={busy || effortSaving} aria-busy={effortSaving}
+                  disabled={effortBlocked || options.length < 2} aria-disabled={effortBlocked || effortSaving} aria-busy={effortSaving}
                   onInput={e => {
                     if (effortSaving) { e.currentTarget.value = String(index); return; }
                     setEffortDraft(options[Number(e.currentTarget.value)].val);
@@ -261,9 +261,9 @@ export function ModelSelector({
                 <div class="model-effort-stops" role="group" aria-label={t('effort.label')}>
                   {options.map((o, i) => <button key={o.val ?? 'default'} type="button"
                     class={i === index ? 'active' : ''} aria-pressed={i === index}
-                    disabled={busy || effortSaving} onClick={() => selectEffort(o.val)}>{effortLabel(o.val)}</button>)}
+                    disabled={effortBlocked || effortSaving} onClick={() => selectEffort(o.val)}>{effortLabel(o.val)}</button>)}
                 </div>
-                {busy && <p class="model-effort-hint">{t('effort.busy')}</p>}
+                {effortBlocked && <p class="model-effort-hint">{t('effort.busy')}</p>}
               </div>;
             })()}
             {!current.effort_applicable && <p class="model-effort-hint">{t('effort.unavailable')}</p>}

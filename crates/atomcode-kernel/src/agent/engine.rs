@@ -211,18 +211,6 @@ const REPEAT_LOOP_NUDGE: &str =
      request-user-input tool when available. If the task is done, reply with a short summary \
      and no tool calls. If you are blocked, explain what you need.";
 
-/// Order-independent signature of the model-emitted calls in one round. Call ids
-/// are deliberately excluded because providers commonly mint a new id for every
-/// otherwise-identical retry.
-fn round_tool_signature(calls: &[ToolCall]) -> String {
-    let mut parts: Vec<String> = calls
-        .iter()
-        .map(|call| format!("{}\u{0}{}", call.name, call.arguments))
-        .collect();
-    parts.sort();
-    parts.join("\u{1}")
-}
-
 /// Two consecutive OUTPUT-truncated responses that share a long identical LEADING prefix
 /// are the model RE-DUMPING the same content (restarting from the top) instead of
 /// resuming incrementally as [`TRUNCATION_RESUME_NUDGE`] asks. Detecting it lets a turn
@@ -290,45 +278,58 @@ const TRUNCATED_TOOLCALL_COACH: &str =
      the first chunk, then append the rest with successive edit_file calls; for a large \
      file, create it then grow it section by section).";
 
-// Provider adapters can emit these placeholder strings when no usable reasoning
-// was captured. Keep the neutral kernel cleanup list aligned with adapter output.
-const REASONING_FILLER_MARKERS: &[&str] = &[
-    "·",
-    "(no reasoning detected)",
-    "(no reasoning recorded)",
-    "no reasoning detected",
-    "no reasoning recorded",
-];
+const LEGACY_REASONING_TAG: &str = "</parameter>";
 
-// Keep the DSML cleanup helpers below together: they form the kernel's single
-// normalization path for provider reasoning filler.
-fn strip_reasoning_filler(reasoning: &str) -> String {
-    let (mut cleaned, mut changed) = strip_dsml_parameter_fragments(reasoning);
-    for marker in REASONING_FILLER_MARKERS {
-        if cleaned.contains(marker) {
-            cleaned = cleaned.replace(marker, "");
-            changed = true;
+// A legacy gateway can leave a bare closing tag after a placeholder. Only
+// remove it when the entire prefix before the tag consists of placeholders.
+fn reasoning_without_legacy_tail(reasoning: &str) -> &str {
+    if let Some((placeholder, _)) = reasoning.split_once('<') {
+        let tail = &reasoning[placeholder.len()..];
+        if tail
+            .get(..LEGACY_REASONING_TAG.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(LEGACY_REASONING_TAG))
+            && crate::stream::is_reasoning_placeholder(placeholder)
+        {
+            return tail[LEGACY_REASONING_TAG.len()..].trim_start();
         }
     }
+    reasoning
+}
 
-    if changed {
-        let (tail_cleaned, tail_changed) = strip_leading_parameter_tail(&cleaned);
-        if tail_changed {
-            cleaned = tail_cleaned;
+fn pending_reasoning_prefix(reasoning: &str, verified: usize) -> Option<usize> {
+    let suffix = crate::stream::reasoning_after_placeholders(&reasoning[verified..]);
+    let offset = reasoning.len() - suffix.len();
+    if crate::stream::is_reasoning_placeholder_prefix(suffix) {
+        return Some(offset);
+    }
+    // A closing tag can straddle deltas and be followed by more filler.
+    // Keep buffering until the body is distinguishable from placeholders.
+    if suffix.starts_with('<') && crate::stream::is_reasoning_placeholder(&reasoning[..offset]) {
+        let tag_len = suffix.len().min(LEGACY_REASONING_TAG.len());
+        if suffix
+            .get(..tag_len)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(&LEGACY_REASONING_TAG[..tag_len]))
+            && crate::stream::is_reasoning_placeholder_prefix(
+                crate::stream::reasoning_after_placeholders(&suffix[tag_len..]),
+            )
+        {
+            return Some(offset);
         }
     }
+    None
+}
 
-    if changed {
-        cleaned.trim().to_string()
+fn strip_reasoning_protocol_fragments(reasoning: String) -> String {
+    if reasoning.contains("DSML") {
+        strip_dsml_parameter_fragments(&reasoning)
     } else {
-        cleaned
+        reasoning
     }
 }
 
-fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
+fn strip_dsml_parameter_fragments(input: &str) -> String {
     let mut rest = input;
     let mut out = String::new();
-    let mut changed = false;
 
     while let Some(dsml_idx) = rest.find("DSML") {
         let before_dsml = &rest[..dsml_idx];
@@ -342,7 +343,6 @@ fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
             if fragment.to_ascii_lowercase().contains("parameter") {
                 out.push_str(&rest[..start]);
                 rest = &rest[end..];
-                changed = true;
                 continue;
             }
         }
@@ -353,24 +353,7 @@ fn strip_dsml_parameter_fragments(input: &str) -> (String, bool) {
     }
 
     out.push_str(rest);
-    (out, changed)
-}
-
-/// Strip a legacy tail left behind after removing `(no reasoning detected)`.
-/// Keep this deliberately narrow so real XML/code examples using
-/// `<parameter ...>` survive unchanged.
-fn strip_leading_parameter_tail(input: &str) -> (String, bool) {
-    let trimmed = input.trim_start();
-    if !trimmed
-        .get(.."</parameter>".len())
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("</parameter>"))
-    {
-        return (input.to_string(), false);
-    }
-
-    let skipped_ws = input.len() - trimmed.len();
-    let tail_start = skipped_ws + "</parameter>".len();
-    (input[tail_start..].to_string(), true)
+    out
 }
 
 /// Short, human reason for the visible "retrying" advisory. Branches on the
@@ -546,7 +529,7 @@ pub(crate) fn is_terminal_rate_limit(e: &crate::stream::ProviderError) -> bool {
 /// case. `ctx_window == 0` (window unknown) can never claim an over-size cause.
 fn empty_exhaustion_message(
     saw_malformed: bool,
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     max_retries: u32,
     already_advised: bool,
@@ -556,9 +539,8 @@ fn empty_exhaustion_message(
             "模型连续 {max_retries} 次返回无法解析的响应（上游偶发）。可直接重试，或稍后再试。"
         );
     }
-    // u64 to avoid overflow on the *10 / *9 scaling for very large windows.
-    let near_or_over_window =
-        ctx_window > 0 && (est_prompt_tokens as u64) * 10 >= (ctx_window as u64) * 9;
+    let near_window_threshold = (u64::from(ctx_window) * 9).div_ceil(10);
+    let near_or_over_window = ctx_window > 0 && est_prompt_tokens >= near_window_threshold;
     if near_or_over_window && already_advised {
         // The pre-send over-window advisory already explained the size cause and
         // the remedy this turn — don't repeat the full size-blame. Keep a SHORT
@@ -626,11 +608,11 @@ pub fn measured_input_limit(window: u32, max_tokens: Option<u32>, unmeasured: u6
 /// warns BEFORE the real request crosses the model's usable limit. The user-facing
 /// text still references the full `ctx_window` — the reserve is internal.
 fn over_window_advisory(
-    est_prompt_tokens: u32,
+    est_prompt_tokens: u64,
     ctx_window: u32,
     trigger_limit: u32,
 ) -> Option<String> {
-    if ctx_window == 0 || (est_prompt_tokens as u64) < (trigger_limit as u64) {
+    if ctx_window == 0 || est_prompt_tokens < u64::from(trigger_limit) {
         return None;
     }
     Some(format!(
@@ -638,6 +620,13 @@ fn over_window_advisory(
         est_prompt_tokens / 1000,
         ctx_window / 1000,
     ))
+}
+
+fn total_estimate_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(|message| u64::from(message.estimate_tokens()))
+        .sum()
 }
 
 /// Auto-compaction pressure verdict: `used_tokens / ctx_window >= threshold`.
@@ -796,6 +785,14 @@ impl ToolLoopState {
 /// not change call identity; array order and malformed input still do.
 fn tool_call_dedup_key(call: &ToolCall) -> (String, String) {
     (call.name.clone(), canonicalize_tool_args(&call.arguments))
+}
+
+/// Order-independent identity for the calls in one model round. Provider call
+/// IDs may change across retries, but equivalent JSON arguments compare equal.
+pub fn round_tool_signature(calls: &[ToolCall]) -> Vec<(String, String)> {
+    let mut signature: Vec<_> = calls.iter().map(tool_call_dedup_key).collect();
+    signature.sort_unstable();
+    signature
 }
 
 /// Number of DISTINCT tool calls in `calls` by kernel identity (`name` +
@@ -2069,6 +2066,16 @@ impl RunningAgent {
         });
     }
 
+    fn emit_pending_reasoning(&self, prefix: &mut Option<usize>, reasoning: &str) {
+        if prefix.is_some() {
+            let text = reasoning_without_legacy_tail(reasoning);
+            if !text.trim().is_empty() && !crate::stream::is_reasoning_placeholder(text) {
+                *prefix = None;
+                self.rt.emit(AgentEvent::Reasoning(text.to_owned()));
+            }
+        }
+    }
+
     /// Persist only the replay-safe, fully assembled portion of a failed stream.
     /// `ToolCallDelta` is display-only and never enters `pending_calls`; complete calls
     /// are retained but paired with synthetic error results so resume cannot execute
@@ -2081,7 +2088,17 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
     ) {
-        let partial_reasoning = strip_reasoning_filler(reasoning);
+        let partial_reasoning = strip_reasoning_protocol_fragments(reasoning.to_owned());
+        let partial_reasoning = if reasoning_blocks.is_empty() {
+            let text = reasoning_without_legacy_tail(&partial_reasoning);
+            if crate::stream::is_reasoning_placeholder(text) {
+                ""
+            } else {
+                text
+            }
+        } else {
+            &partial_reasoning
+        };
         if assistant_text.is_empty() && partial_reasoning.is_empty() && pending_calls.is_empty() {
             return;
         }
@@ -2099,7 +2116,8 @@ impl RunningAgent {
             partial.reasoning = None;
             partial.reasoning_blocks.clear();
         } else {
-            partial.reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
+            partial.reasoning =
+                (!partial_reasoning.is_empty()).then(|| partial_reasoning.to_owned());
             partial.reasoning_blocks = reasoning_blocks.to_vec();
         }
         convo.push(partial);
@@ -2198,7 +2216,7 @@ impl RunningAgent {
         steer: SteerBuf,
         mut tool_loop_state: Option<&mut ToolLoopState>,
     ) {
-        self.hooks.turn_start(convo).await;
+        self.hooks.turn_start_with_cancel(convo, &cancel).await;
         self.rt.emit(AgentEvent::TurnStarted { turn: None });
         // A turn must execute against the exact same tool set advertised to the
         // provider. Runtime catalog updates become visible on the next turn.
@@ -2278,7 +2296,7 @@ impl RunningAgent {
         // Per-turn state for the always-on coarse fuse. Unlike the exact guard's
         // session-owned streak, this only describes consecutive rounds of this
         // running turn.
-        let mut last_round_sig: Option<String> = None;
+        let mut last_round_sig = None;
         let mut repeat_rounds: u32 = 0;
         let mut repeat_nudged = false;
         // Re-armable round cap: on each checkpoint "continue" this grows by the base
@@ -2440,9 +2458,6 @@ impl RunningAgent {
                 let (recorded_window, _, _) = convo.last_pressure();
                 let window = effective_compact_window(live, recorded_window);
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
-                let est = |msgs: &[Message]| -> u64 {
-                    msgs.iter().map(|m| m.estimate_tokens() as u64).sum()
-                };
                 // Only worth compacting if a COMPLETED exchange exists to drain. On the
                 // very first request an over-window prompt is a single oversized input that
                 // compaction can't shrink (it IS the active turn) — skip to the advisory.
@@ -2453,7 +2468,7 @@ impl RunningAgent {
                 let mut attempts: u8 = 0;
                 while has_drainable
                     && window > 0
-                    && est(&messages) >= limit as u64
+                    && total_estimate_tokens(&messages) >= u64::from(limit)
                     && attempts < MAX_OVERFLOW_ATTEMPTS
                 {
                     self.run_compaction(convo, CompactTrigger::Overflow { attempt: attempts })
@@ -2481,7 +2496,7 @@ impl RunningAgent {
             // request under the window (single input too large), so the user gets the
             // actionable advice instead of a silent doomed request.
             if !over_window_warned {
-                let est: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est = total_estimate_tokens(&messages);
                 let window = self.provider.context_window();
                 let limit = effective_input_limit(window, self.chat_options.max_tokens);
                 if let Some(advisory) = over_window_advisory(est, window, limit) {
@@ -2707,7 +2722,13 @@ impl RunningAgent {
                 // errors (auth / 400 / balance) skip this and hard-fail below, so we
                 // never spin through the (now-patient) retry backoff on an error that
                 // cannot recover. 429 is handled above by the host hook before this branch.
-                Err(e) if e.retryable && provider_retry < self.max_provider_retries => {
+                // A bare 400 gets one resend, as on the harness path; this loop
+                // has no compaction to try after that.
+                Err(e)
+                    if e.retryable
+                        && provider_retry < self.max_provider_retries
+                        && !(e.is_empty_bad_request() && provider_retry > 0) =>
+                {
                     provider_retry += 1;
                     let wait = provider_retry_backoff_secs(provider_retry, e.retry_after_secs);
                     self.rt.emit(AgentEvent::ProviderRetry {
@@ -2787,6 +2808,7 @@ impl RunningAgent {
             let mut saw_stream_content = false;
             let mut saw_tool_stream = false;
             let mut saw_suppressed_reasoning_filler = false;
+            let mut reasoning_prefix = Some(0);
             // Did the adapter report dropping an UNPARSEABLE chunk this round (a
             // `StreamEvent::Malformed`)? Only used to flavor the empty-response retry
             // notice (malformed/garbled vs truly empty); it is NOT content.
@@ -2832,6 +2854,7 @@ impl RunningAgent {
                 let ev = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                         self.finish_cancelled(
                             convo,
                             rollback_len,
@@ -2902,6 +2925,7 @@ impl RunningAgent {
                         }
                         if saw_stream_content {
                             let progress_len = convo.messages.len();
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3056,6 +3080,9 @@ impl RunningAgent {
                             if suppress_internal_stream {
                                 continue;
                             }
+                            if assistant_text.is_empty() {
+                                self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
+                            }
                             assistant_text.push_str(&t);
                             self.rt.emit(AgentEvent::TextDelta(t));
                         }
@@ -3074,7 +3101,7 @@ impl RunningAgent {
                         saw_stream_content = true; // provider streamed reasoning (see TextDelta)
                         self.hooks.on_reasoning_delta(&mut t).await;
                         if !t.is_empty() {
-                            let t = strip_reasoning_filler(&t);
+                            let t = strip_reasoning_protocol_fragments(t);
                             if t.is_empty() {
                                 saw_suppressed_reasoning_filler = true;
                                 continue;
@@ -3088,17 +3115,35 @@ impl RunningAgent {
                             // stored block is transformed consistently with the flat
                             // `reasoning` and the live channel.
                             reasoning_block_text.push_str(&t);
-                            self.rt.emit(AgentEvent::Reasoning(t));
+                            if let Some(verified) = reasoning_prefix {
+                                // A delta containing only "·" may be part of real
+                                // text. Wait until the accumulated prefix resolves.
+                                reasoning_prefix = pending_reasoning_prefix(&reasoning, verified);
+                                if reasoning_prefix.is_none() {
+                                    let visible = reasoning_without_legacy_tail(&reasoning);
+                                    let text = if visible.len() == t.len() {
+                                        t
+                                    } else {
+                                        visible.to_owned()
+                                    };
+                                    self.rt.emit(AgentEvent::Reasoning(text));
+                                }
+                            } else {
+                                self.rt.emit(AgentEvent::Reasoning(t));
+                            }
                         }
                     }
                     // FINALIZE one signed reasoning block: the text since the last
                     // boundary, paired with this opaque token + provider. A redacted
-                    // block (no preceding text) yields an empty-text block. Pure storage
-                    // — no live event (the text already streamed via Reasoning above).
+                    // block (no preceding text) yields an empty-text block. A signature
+                    // also confirms any outstanding reasoning prefix belongs to the block.
                     StreamEvent::ReasoningSignature { opaque, provider } => {
                         saw_stream_content = true; // provider streamed a (signed) reasoning block
                         if suppress_internal_stream {
                             continue;
+                        }
+                        if reasoning_prefix.take().is_some() && !reasoning.is_empty() {
+                            self.rt.emit(AgentEvent::Reasoning(reasoning.clone()));
                         }
                         reasoning_blocks.push(crate::message::ReasoningBlock {
                             text: std::mem::take(&mut reasoning_block_text),
@@ -3164,6 +3209,7 @@ impl RunningAgent {
                         // but do not auto-retry this partially-consumed stream. A 429 before
                         // the first content event remains safe to retry below.
                         if saw_stream_content {
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3274,6 +3320,7 @@ impl RunningAgent {
                             && !saw_tool_stream
                             && partial_stream_recoveries < MAX_PARTIAL_STREAM_RECOVERIES;
                         if saw_stream_content {
+                            self.emit_pending_reasoning(&mut reasoning_prefix, &reasoning);
                             Self::persist_partial_assistant(
                                 convo,
                                 &assistant_text,
@@ -3372,12 +3419,28 @@ impl RunningAgent {
             // response, never empty. The two retry tiers in the `match opened` above
             // never catch this: an empty 200 OPENS successfully (`Ok`), so it is
             // neither a retryable `Err` nor a context overflow.
-            let mut cleaned_reasoning = strip_reasoning_filler(&reasoning);
+            let had_reasoning = !reasoning.trim().is_empty();
+            let mut cleaned_reasoning = strip_reasoning_protocol_fragments(reasoning);
+            if reasoning_blocks.is_empty() {
+                let text = reasoning_without_legacy_tail(&cleaned_reasoning);
+                if text.len() != cleaned_reasoning.len() {
+                    cleaned_reasoning.drain(..cleaned_reasoning.len() - text.len());
+                }
+            }
+            saw_suppressed_reasoning_filler |= had_reasoning && cleaned_reasoning.trim().is_empty();
+            let is_placeholder = reasoning_blocks.is_empty()
+                && crate::stream::is_reasoning_placeholder(&cleaned_reasoning);
+            if is_placeholder {
+                cleaned_reasoning.clear();
+            } else if reasoning_prefix.is_some() && !cleaned_reasoning.trim().is_empty() {
+                self.rt
+                    .emit(AgentEvent::Reasoning(cleaned_reasoning.clone()));
+            }
             let filler_only_reasoning = saw_stream_content
                 && assistant_text.trim().is_empty()
                 && pending_calls.is_empty()
                 && reasoning_blocks.is_empty()
-                && (saw_suppressed_reasoning_filler || !reasoning.trim().is_empty())
+                && (saw_suppressed_reasoning_filler || is_placeholder)
                 && cleaned_reasoning.trim().is_empty();
             let empty_completion = (!saw_stream_content || filler_only_reasoning) && !truncated;
             if empty_completion {
@@ -3425,7 +3488,7 @@ impl RunningAgent {
                 // compare to the model window. An empty 200 at/over the window is
                 // very likely a too-large request, so don't assert it's
                 // context-independent — point at /compact instead.
-                let est_prompt: u32 = messages.iter().map(|m| m.estimate_tokens()).sum();
+                let est_prompt = total_estimate_tokens(&messages);
                 let msg = empty_exhaustion_message(
                     saw_malformed,
                     est_prompt,
@@ -3461,13 +3524,13 @@ impl RunningAgent {
             // task-boundary auto-compaction trigger NEVER fires and context grows unbounded
             // until a hard overflow or a manual /compact. (`tokens` below keeps the raw
             // provider report as-is; only the DERIVED pressure is estimated.)
-            let used_tokens = if usage.prompt > 0 {
-                usage.prompt
+            let estimated_or_reported_tokens = if usage.prompt > 0 {
+                u64::from(usage.prompt)
             } else {
-                messages.iter().map(|m| m.estimate_tokens()).sum()
+                total_estimate_tokens(&messages)
             };
             let utilization = if ctx_window > 0 {
-                used_tokens as f32 / ctx_window as f32
+                estimated_or_reported_tokens as f32 / ctx_window as f32
             } else {
                 0.0
             };
@@ -3493,7 +3556,7 @@ impl RunningAgent {
                 elapsed_ms: self.clock.now_millis().saturating_sub(start),
                 reasoning_elapsed_ms,
                 ctx_window,
-                used_tokens,
+                used_tokens: u32::try_from(estimated_or_reported_tokens).unwrap_or(u32::MAX),
                 utilization,
                 round,
                 turn_id,
@@ -4184,6 +4247,8 @@ impl RunningAgent {
                         progress: {
                             let events = events.clone();
                             let call_id = call.id.clone();
+                            let edit_events = events.clone();
+                            let edit_id = call_id.clone();
                             ProgressSink::with_source_id(
                                 call_id.clone(),
                                 std::sync::Arc::new(move |message| {
@@ -4192,7 +4257,12 @@ impl RunningAgent {
                                         message,
                                     });
                                 }),
-                            )
+                            ).with_file_edits(Arc::new(move |edit| {
+                                let _ = edit_events.send(AgentEvent::ToolFileEdited {
+                                    call_id: edit_id.clone(),
+                                    edit,
+                                });
+                            }))
                         },
                         requester: Some(self.rt.requester()),
                     };
@@ -4278,6 +4348,7 @@ impl RunningAgent {
             let mut policy_denied = false;
             let mut batch_confirmed = true;
             let mut batch_evidence = Vec::new();
+            let mut post_blocks = Vec::new();
             for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
                 let Some(ExecutedCallResult {
                     reused,
@@ -4402,13 +4473,8 @@ impl RunningAgent {
                 ) {
                     policy_denied = true;
                 }
-                // CC PostToolUse `decision: "block"`: feed the reason back to the
-                // model so it can course-correct. Hard turn-termination (stop before
-                // the next model call) needs a dedicated StopReason and lands with the
-                // CC-bridge producer (M2); no middleware emits `Block` yet, so this is
-                // currently inert.
                 if let Some(reason) = post_block {
-                    convo.push(Message::synthetic_user(reason));
+                    post_blocks.push(reason);
                 }
 
                 // (3) Dedup RECORD is HOISTED to Phase ① classification: the old
@@ -4454,7 +4520,16 @@ impl RunningAgent {
             // block below), so a driver never sees a recovery contract without the
             // matching terminal. The hard block still stands — its paired blocked
             // ToolResult was already persisted above. See `PolicyIntervention`.
-            if cancelled_during_batch || cancel.is_cancelled() {
+            let cancelled = cancelled_during_batch || cancel.is_cancelled();
+            // Post-tool hook feedback follows the entire result batch, including
+            // any cancellation stubs, so every call has a contiguous result.
+            if cancelled && self.keep_interrupted_context && !post_blocks.is_empty() {
+                convo.backfill_cancelled_tool_results();
+            }
+            for reason in post_blocks {
+                convo.push(Message::synthetic_user(reason));
+            }
+            if cancelled {
                 if let Some((batch_id, started_at)) = &batch_start {
                     self.rt.emit(AgentEvent::ToolBatchCompleted {
                         batch_id: batch_id.clone(),
@@ -4549,7 +4624,7 @@ impl RunningAgent {
                 continue;
             }
 
-            if last_round_sig.as_deref() == Some(round_sig.as_str()) {
+            if last_round_sig.as_ref() == Some(&round_sig) {
                 repeat_rounds = repeat_rounds.saturating_add(1);
             } else {
                 last_round_sig = Some(round_sig);
@@ -5131,6 +5206,15 @@ mod over_window_advisory_tests {
             over_window_advisory(339_000, 200_000, 200_000).is_some(),
             "over window must warn"
         );
+    }
+
+    #[test]
+    fn estimate_above_u32_range_still_warns() {
+        let estimate = u64::from(u32::MAX) + 1_001;
+        let advisory = over_window_advisory(estimate, 200_000, 180_000).unwrap();
+        let exhausted = super::empty_exhaustion_message(false, estimate, 200_000, 5, false);
+        assert!(advisory.contains("4294968K tokens"));
+        assert!(exhausted.contains("4294968K tokens"));
     }
 
     #[test]

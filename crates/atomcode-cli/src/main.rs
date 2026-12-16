@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::Result;
+use atomcode_i18n::product::{t, Msg};
 use clap::{ArgGroup, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
@@ -22,6 +23,9 @@ mod headless_json;
 mod lsp_cmd;
 mod review;
 mod schedule_cmd;
+mod sessions_cmd;
+mod skill_cmd;
+mod status_cmd;
 mod telemetry_cmd;
 mod trust_cmd;
 mod vision;
@@ -50,6 +54,7 @@ use atomcode_capabilities::mcp::{
     merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
     McpTokenStore, McpTransportConfig,
 };
+use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
 
 use atomcode_auth as auth;
@@ -356,7 +361,7 @@ fn close_thinking_chunk(out: &mut String, open: &mut bool) {
 /// `Cli` so `clap::Parser` accepts it without erroring after the early
 /// scan.
 fn is_dev_mode() -> bool {
-    std::env::args().skip(1).any(|a| a == "--dev")
+    std::env::args_os().skip(1).any(|a| a == "--dev")
 }
 
 /// True when the currently-running binary's filename ends in `.bak`.
@@ -383,16 +388,14 @@ fn is_running_as_backup() -> bool {
 /// This runs BEFORE clap parses the arguments, so that the i18n locale
 /// can be set in time for clap to render localised --help text.
 fn scan_argv_for_lang() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1; // skip program name
-    while i < args.len() {
-        if args[i] == "--lang" && i + 1 < args.len() {
-            return Some(args[i + 1].clone());
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--lang" {
+            return args.next().and_then(|value| value.into_string().ok());
         }
-        if let Some(val) = args[i].strip_prefix("--lang=") {
+        if let Some(val) = arg.to_str().and_then(|value| value.strip_prefix("--lang=")) {
             return Some(val.to_string());
         }
-        i += 1;
     }
     None
 }
@@ -471,6 +474,7 @@ fn build_i18n_command() -> clap::Command {
         .mut_arg("prompt_file", |a| {
             a.help(t(Msg::CliHelpPromptFile).into_owned())
         })
+        .mut_arg("images", |a| a.help(t(Msg::CliHelpImage).into_owned()))
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
         .mut_arg("no_telemetry", |a| {
@@ -676,6 +680,15 @@ struct Cli {
     )]
     prompt_file: Option<std::path::PathBuf>,
 
+    /// Attach a local image to a headless prompt (repeatable).
+    #[arg(
+        long = "image",
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
+        requires = "headless_input"
+    )]
+    images: Vec<PathBuf>,
+
     /// Run without creating, resuming, or writing session state (headless only).
     #[arg(long, requires = "headless_input", conflicts_with = "continue_last")]
     ephemeral: bool,
@@ -812,13 +825,33 @@ enum Commands {
     /// Logout from AtomCode
     Logout,
     /// Show current login status
-    Status,
-    /// Resume a session by id or name (launches the TUI on it). With no
-    /// argument, resumes the most recent session. Add `-p "<prompt>"` to run
-    /// headless instead. Mirrors `--resume`; the exit hint prints this form.
+    Status {
+        /// Print a versioned JSON document with login and CodingPlan status.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect locally saved sessions.
+    #[command(subcommand)]
+    Sessions(sessions_cmd::SessionsCli),
+    /// Resume a session in the TUI by ID or name.
+    ///
+    /// Omit the session to resume the most recent session in the current project.
+    /// For headless mode, run `atomcode -p "<prompt>" --resume <id-or-name>`.
     Resume {
-        /// Session id or name to resume (default: the most recent session).
+        /// Session ID or name to resume.
         session: Option<String>,
+        /// Prompt to run in headless (non-interactive) mode instead of opening
+        /// the TUI on the resumed session. Same as `-p` on `--resume`.
+        #[arg(
+            short = 'p',
+            long,
+            value_name = "PROMPT",
+            conflicts_with = "prompt_file"
+        )]
+        prompt: Option<String>,
+        /// Read the headless prompt from a UTF-8 file (alternative to `-p`).
+        #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+        prompt_file: Option<std::path::PathBuf>,
     },
     /// Upgrade atomcode in-place to the latest released version
     Upgrade {
@@ -867,14 +900,26 @@ enum Commands {
         #[arg(long)]
         port: Option<u16>,
         /// 绑定地址（默认 127.0.0.1；用 0.0.0.0 暴露到局域网/外网，注意仅 token 保护、无 TLS）
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        #[arg(long)]
+        host: Option<String>,
         /// 不自动打开浏览器（脚本/桌面客户端集成场景）；访问 URL 仍会打印
         #[arg(long)]
         no_open: bool,
         /// 仅本机访问，不连接中继服务
         #[arg(long)]
         local: bool,
+        /// 设为常驻服务：登录后自动运行，关掉终端也不停（仅本机 127.0.0.1）
+        #[arg(long, conflicts_with_all = ["uninstall_service", "service_status"])]
+        install_service: bool,
+        /// 卸载常驻服务
+        #[arg(long, conflicts_with_all = ["service_status"])]
+        uninstall_service: bool,
+        /// 查看常驻服务状态
+        #[arg(long)]
+        service_status: bool,
+        /// Windows 登录项内部使用：无窗口启动常驻服务后退出
+        #[arg(long, hide = true)]
+        resident_launch: bool,
     },
     /// Telemetry controls
     Telemetry {
@@ -925,6 +970,9 @@ enum Commands {
     /// Manage hooks (list, test, enable/disable)
     #[command(subcommand)]
     Hooks(HookCommands),
+    /// Validate skill files and directories, then exit.
+    #[command(subcommand)]
+    Skill(skill_cmd::SkillCli),
     /// Review and authorize the commands this project brought (.hooks.json, skills)
     Trust {
         /// Authorize without asking. For automation that has reviewed the files.
@@ -954,6 +1002,8 @@ enum Commands {
     /// the ACP client's `session/new` request.
     #[command(hide = true)]
     Acp,
+    #[command(name = "__acp-login", hide = true)]
+    AcpLogin,
 }
 
 #[derive(clap::Args)]
@@ -1077,28 +1127,41 @@ enum HookCommands {
 
 #[derive(Subcommand)]
 enum PluginCli {
+    /// Download this build's pinned DSH runtime, preserving installed plugins and trust.
+    InstallDshRuntime,
     /// Marketplace registry operations (add/remove/update/list).
     #[command(subcommand)]
     Marketplace(MarketplaceCli),
-    /// Install a plugin from a registered marketplace.
+    /// Install a marketplace plugin or a DSH npm bundle (dsh:<npm-spec>).
     /// Spec format: `<plugin>@<marketplace>` (matches the slash command).
     Install {
         /// e.g. `ascend-model-agent-plugin@ascend-model-agent-plugin`
         spec: String,
+        /// Explicitly allow one pending DSH package build key reported by pnpm.
+        #[arg(long = "approve-build")]
+        approved_builds: Vec<String>,
     },
     /// Uninstall a previously-installed plugin (does not touch its marketplace).
     Uninstall {
         /// e.g. `ascend-model-agent-plugin@ascend-model-agent-plugin`
         spec: String,
     },
-    /// Trust an installed plugin's hooks so they run (records the current hook-set hash).
+    /// Allow this trusted DSH package version to make billable session-model calls.
+    AllowDshModel { package: String },
+    /// Revoke model access while keeping the package trusted for local execution.
+    DenyDshModel { package: String },
+    /// Allow the installed hook set or a selected DSH package version to run locally.
     Trust {
-        /// Plugin name (as installed), or `plugin@marketplace` for disambiguation.
+        /// Installed hook plugin, `plugin@marketplace`, or `dsh:<npm-name>` for a Node bundle.
         name: String,
+        /// For a DSH package: the digest `atomcode plugin list` showed. Trust is
+        /// refused if the installed contents have changed since.
+        #[arg(long)]
+        digest: Option<String>,
     },
-    /// Untrust an installed plugin's hooks (they stop running).
+    /// Revoke local execution trust for an installed hook set or DSH package.
     Untrust {
-        /// Plugin name (as installed), or `plugin@marketplace` for disambiguation.
+        /// Installed hook plugin, `plugin@marketplace`, or `dsh:<npm-name>` for a Node bundle.
         name: String,
     },
     /// List installed plugins.
@@ -1107,6 +1170,11 @@ enum PluginCli {
 
 #[derive(Subcommand)]
 enum MarketplaceCli {
+    /// Read a DSH format-1 plugin index, including exact versions and install sources.
+    DshIndex {
+        /// HTTPS index URL or local file URL.
+        url: String,
+    },
     /// Clone a marketplace git repo and register it locally.
     Add {
         /// Git URL (https or ssh) of a marketplace repo.
@@ -1275,15 +1343,110 @@ fn main() {
     }
 }
 
+/// What this invocation is here to do, from the worker count's point of view.
+///
+/// The command line is **parsed** here rather than read as text: only the
+/// parser knows which argument is a subcommand and which is an option's value
+/// (`--resume daemon` names a session, it is not the server). The parse is the
+/// same one the run path makes a moment later; it is cheap next to the
+/// process-table probe it lets us skip.
+///
+/// The match in [`workload_of`] is exhaustive on purpose: a new subcommand does
+/// not compile until someone says whether it runs an agent, so "a local command
+/// quietly became an agent" cannot happen by omission — that direction would
+/// hand an agent every core instead of its share.
+fn workload() -> atomcode::worker_threads::Workload {
+    // The detached upgrade-prep child (see `spawn_detached_upgrade_prep`) is
+    // handed no arguments — it runs this same binary with only the marker
+    // variable set — so its command line is the bare launch, which by itself
+    // says "the screen". It downloads one release and exits; no agent.
+    if std::env::var(INTERNAL_PREPARE_UPGRADE_ENV).is_ok() {
+        return atomcode::worker_threads::Workload::Local;
+    }
+    match Cli::try_parse() {
+        Ok(cli) => workload_of(cli.command.as_ref()),
+        // `--help` and `--version` answer and exit. Any other parse failure is
+        // reported by the run path a moment later, in the localised parser —
+        // and it exits there without running an agent either.
+        Err(_) => atomcode::worker_threads::Workload::Local,
+    }
+}
+
+/// Which of the three kinds of invocation this is.
+///
+/// Errs towards `Agent`: that keeps the probe and the share, which is what the
+/// program had before this distinction existed. The other direction — calling an
+/// agent a local command — would give it every core and oversubscribe the
+/// machine, which is the problem this module exists to fix.
+fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload {
+    use atomcode::worker_threads::Workload;
+    match command {
+        // The servers answer clients for as long as those stay connected, and
+        // may be doing work on everyone's behalf, so they keep the machine.
+        Some(Commands::Daemon { .. } | Commands::Webui { .. } | Commands::Acp) => Workload::Server,
+        // No subcommand is the screen (or a headless `-p` run). These drive an
+        // agent from the command line: a resumed session, the login flow that
+        // then opens the screen, and the one-shot review.
+        None
+        | Some(
+            Commands::Resume { .. } | Commands::Login | Commands::Codingplan | Commands::Review(_),
+        ) => Workload::Agent,
+        // A scheduled task is an agent run — the store carries the prompt and
+        // the lease; it is the same turn, reached from the scheduler.
+        Some(Commands::Schedule(schedule_cmd::ScheduleCli::Run { .. })) => Workload::Agent,
+        // What is left reads or writes local state and exits: it configures a
+        // tool, prints a report, installs a plugin, swaps the binary. None of
+        // them runs a turn, so none of them needs a share of the cores.
+        Some(
+            Commands::Import { .. }
+            | Commands::Browser(_)
+            | Commands::Cloud(_)
+            | Commands::Grape(_)
+            | Commands::GitAuth(_)
+            | Commands::Logout
+            | Commands::Status { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Rollback
+            | Commands::Mcp(_)
+            | Commands::Lsp(_)
+            | Commands::Telemetry { .. }
+            | Commands::Plugin(_)
+            | Commands::Uninstall { .. }
+            | Commands::Setup { .. }
+            | Commands::Hooks(_)
+            | Commands::Trust { .. }
+            | Commands::Completion(_)
+            | Commands::Askpass { .. }
+            | Commands::Skill(_)
+            | Commands::Schedule(_)
+            | Commands::Sessions(_)
+            | Commands::AcpLogin,
+        ) => Workload::Local,
+    }
+}
+
 fn real_main(process_start: std::time::Instant) {
+    // The worker count is shared out among the instances running on this
+    // machine: one instance still gets every core (nothing changes for the
+    // common case), several instances each take their share, so the total is
+    // one worker per core instead of one per core *per instance* — as long as
+    // they were all running when each of them started.
+    // See `atomcode::worker_threads` for why, and for the override.
+    //
+    // The count has to be known here — the runtime is built around it. The
+    // line saying so is written later, once the log subscriber exists: said
+    // here it would go to a dispatcher that is still a no-op, and at `debug`
+    // it would not have been written down either.
+    let plan = atomcode::worker_threads::plan(workload());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .worker_threads(plan.workers)
         // Worker threads (for `tokio::spawn`ed tasks) get a generous stack
         // too — same rationale as the main thread above.
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("failed to build tokio runtime");
-    rt.block_on(async_main(process_start));
+    rt.block_on(async_main(process_start, plan));
 }
 
 /// 启动时该说的那几句「你现在的处境和默认不一样」。
@@ -1413,7 +1576,10 @@ async fn load_saved_git_auth() -> Result<()> {
     Ok(())
 }
 
-async fn async_main(process_start: std::time::Instant) {
+async fn async_main(
+    process_start: std::time::Instant,
+    worker_plan: atomcode::worker_threads::WorkerPlan,
+) {
     if let Some(code) = atomcode_auth::git_ssh::worker_exit_code() {
         std::process::exit(code);
     }
@@ -1422,9 +1588,31 @@ async fn async_main(process_start: std::time::Instant) {
     // must not create a product tree. Parse the full CLI, not an argv substring
     // that could also be a prompt or an option value.
     if let Ok(cli) = Cli::try_parse() {
+        if !cli.images.is_empty() && !matches!(&cli.command, None | Some(Commands::Resume { .. })) {
+            eprintln!("AtomCode error: --image applies to the main headless coding agent");
+            std::process::exit(2);
+        }
+        // The early-dispatch subcommands (git-auth, browser, sessions, skill)
+        // exit before the main flow's locale bootstrap runs: resolve here so
+        // their wordings honor the configured language and brand.
+        let early_scan = scan_config_pre();
+        atomcode_config::i18n::set_brand(&early_scan.brand_name, &early_scan.oauth_provider_name);
+        atomcode_coding::config::settle_dir_names(&atomcode_coding::config::product_dirs_from_env());
+        atomcode_config::i18n::set_locale(atomcode_config::i18n::resolve_initial_locale(
+            cli.lang.as_deref(),
+            early_scan.language,
+        ));
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
+                command,
+                &atomcode_coding::config::product_dirs_from_env(),
+            )),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
+            Some(Commands::Skill(command)) => {
+                std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
+            }
             _ => None,
         };
         if let Some(result) = local_result {
@@ -1445,6 +1633,15 @@ async fn async_main(process_start: std::time::Instant) {
         running_version = VERSION,
         process_id = std::process::id(),
         "running atomcode build"
+    );
+    // Why this many workers — said here, where the log subscriber exists and
+    // the level reaches the file. Said earlier it would have gone to a
+    // dispatcher that was still a no-op, and at `debug` it would not have been
+    // written down at all: so "why is this only using 3 cores" had no answer.
+    tracing::info!(
+        workers = worker_plan.workers,
+        reason = ?worker_plan.reason,
+        "tokio worker count"
     );
     warn_console_encoding();
     // Detached upgrade-prep worker mode. The parent atomcode spawns a
@@ -1672,8 +1869,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // Build the clap Command with i18n-injected about/help text, then parse.
     // Check if --help or -h was requested by scanning argv.
     // If so, render the i18n-localised help via our custom Command and exit.
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--help" || a == "-h")
+    {
         // --help renders BEFORE the authoritative Config load, so settle the
         // brand from the pre-scan (default config path + env) just for this
         // branch. The normal launch path does NOT call set_brand here — it
@@ -1690,7 +1889,30 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     }
 
     // No --help was passed. Parse normally to get the Cli struct.
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    fold_resume_headless(&mut cli)?;
+    // Headless startup can fail before the runtime is built. Keep its output
+    // free of terminal restore escapes on those paths too.
+    HEADLESS_MODE.store(
+        cli.prompt.is_some() || cli.prompt_file.is_some(),
+        Ordering::Relaxed,
+    );
+    let images = cli
+        .images
+        .iter()
+        .map(|path| vision::load_headless_image(path))
+        .collect::<Result<Vec<_>>>()?;
+
+    if matches!(&cli.command, Some(Commands::AcpLogin)) {
+        HEADLESS_MODE.store(true, Ordering::Relaxed);
+        if !atomcode_auth::gateway_crypto::signer_available() {
+            anyhow::bail!("CodingPlan authentication is unavailable in this build");
+        }
+        let path = cli.config.unwrap_or_else(Config::default_path);
+        tokio::task::spawn_blocking(move || run_codingplan_core(&path, None, true)).await??;
+        return Ok(0);
+    }
+
     if matches!(
         &cli.command,
         None | Some(Commands::Resume { .. } | Commands::Acp)
@@ -1736,13 +1958,6 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             .ok_or_else(|| anyhow::anyhow!("schedule store has no product directory"))?;
         std::env::set_var("ATOMCODE_HOME", home);
     }
-    // Configuration errors happen before run_headless; keep its stdout free
-    // of terminal restore escapes even when startup fails early.
-    HEADLESS_MODE.store(
-        cli.prompt.is_some() || cli.prompt_file.is_some(),
-        Ordering::Relaxed,
-    );
-
     // Scheduled execution owns its configuration error boundary: admit a run
     // first so malformed config/provider startup failures receive a terminal
     // fact instead of exiting in the generic CLI bootstrap without history.
@@ -1937,7 +2152,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
     // this selector applied (see the launch flow).
     let resume_selector: Option<ResumeSelector> = if let Some(sel) = cli.resume.clone() {
         Some(ResumeSelector::Specific(sel))
-    } else if let Some(Commands::Resume { session }) = &cli.command {
+    } else if let Some(Commands::Resume { session, .. }) = &cli.command {
         Some(match session {
             Some(s) => ResumeSelector::Specific(s.clone()),
             None => ResumeSelector::Latest,
@@ -2007,7 +2222,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     let telemetry = telemetry.clone();
                     tokio::task::spawn_blocking(move || {
                         CurrentContext::scope_blocking(scope_ctx, || {
-                            run_codingplan_core(Some(&telemetry))
+                            run_codingplan_core(&Config::default_path(), Some(&telemetry), false)
                         })
                     })
                     .await
@@ -2045,6 +2260,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 no_auth,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
+                // `$ATOMCODE_SESSIONS_DIR` — same knob the Android host uses to keep
+                // one history with the app. Read where the host resolves its
+                // directories (`product_dirs_from_env`), not pinned here: a
+                // process-global would also move every other runtime's sessions root.
                 eprintln!("Starting AtomCode daemon on port {}...", port);
                 eprintln!("Press Ctrl+C to stop.");
                 // Run the bundled server IN-PROCESS (same `run_server` the webui uses),
@@ -2106,14 +2325,98 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 host,
                 no_open,
                 local,
+                install_service,
+                uninstall_service,
+                service_status,
+                resident_launch,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
+                use atomcode::webui_service;
+                let resident_port = port
+                    .or_else(webui_service::installed_port)
+                    .unwrap_or(atomcode_config::distribution::WEBUI_PORT);
+                if resident_launch {
+                    let exe = std::env::current_exe()?;
+                    // A `Run` entry carries no environment: the service binary
+                    // sits inside the product directory it belongs to.
+                    let home = webui_service::home_of(&exe).unwrap_or_else(|| {
+                        atomcode_coding::config::product_dirs_from_env()
+                            .user()
+                            .to_path_buf()
+                    });
+                    return Ok(
+                        match webui_service::spawn_resident(&exe, resident_port, &home) {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                tracing::error!(target: "atomcode::webui", %error, "resident webui failed to start");
+                                1
+                            }
+                        },
+                    );
+                }
+                if service_status {
+                    println!("{}", webui_service::status(resident_port).await);
+                    return Ok(0);
+                }
+                if uninstall_service {
+                    return Ok(match webui_service::uninstall().await {
+                        Ok(message) => {
+                            eprintln!("{message}");
+                            0
+                        }
+                        Err(error) => {
+                            eprintln!("{error:#}");
+                            1
+                        }
+                    });
+                }
                 // Fail before binding a port and opening a browser: without the
                 // assets every page would be a 404, and the cause is a build
                 // step, not anything the running server can recover from.
                 if !atomcode_daemon::webui::is_built() {
                     eprint!("{}", atomcode_daemon::webui::NOT_BUILT_HELP);
                     return Ok(1);
+                }
+                let config =
+                    atomcode::webui_relay::load_config(&config_path_for_tel, cli.config.is_some())?;
+                let (host, port) = atomcode::webui_relay::bind_options(&config.webui, host, port);
+                let resident_host = matches!(host.as_str(), "127.0.0.1" | "localhost");
+                let loopback = atomcode::webui_relay::is_loopback(&host);
+                let resident_port = port.requested().unwrap_or(resident_port);
+                if install_service {
+                    if !loopback {
+                        eprintln!(
+                            "{}",
+                            atomcode_i18n::product::t(
+                                atomcode_i18n::product::Msg::WebuiServiceLoopbackOnly
+                            )
+                        );
+                        return Ok(2);
+                    }
+                    return Ok(
+                        match webui_service::install(resident_port, !no_open).await {
+                            Ok(message) => {
+                                eprintln!("{message}");
+                                0
+                            }
+                            Err(error) => {
+                                eprintln!("{error:#}");
+                                1
+                            }
+                        },
+                    );
+                }
+                // A resident server is already up: open it and leave, so this
+                // terminal can be closed. Exposing to a network is a different
+                // request and still gets a foreground server of its own.
+                if resident_host {
+                    if let Some(resident) = webui_service::discover(resident_port).await {
+                        eprintln!("{}", resident.open(!no_open));
+                        if !local && atomcode_config::endpoints::relay_enabled() {
+                            eprintln!("{}", webui_service::resident_no_relay_hint());
+                        }
+                        return Ok(0);
+                    }
                 }
                 let launched = atomcode::webui_relay::launch(
                     &host,
@@ -2125,6 +2428,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 .await;
                 let msg = launched.message;
                 eprintln!("{msg}");
+                if loopback && atomcode_daemon::webui_port().is_some() {
+                    eprintln!("{}", webui_service::foreground_hint());
+                }
                 // Nothing is listening: say so and exit non-zero. Waiting on
                 // Ctrl+C anyway is what left a launcher script piling up idle
                 // `atomcode webui` processes, none of them serving, with no
@@ -2221,159 +2527,66 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             Commands::Acp => {
                 // stdout is the ACP JSON-RPC channel — no banner or diagnostic output here.
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
-                // Load config the same way the TUI path does so provider/model resolution
-                // is identical (honors --provider, --model, and config.toml).
                 let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
                 let seed_source = config_seed_source(cli.seed_config.as_deref());
                 prepare_config_file(&config_path, cli.config.is_some(), seed_source.as_deref())?;
-                let mut config = if config_path.exists() {
-                    Config::load(&config_path).unwrap_or_default()
-                } else {
-                    Config::default()
-                };
-                apply_cli_runtime_overrides(
-                    &mut config,
-                    cli.provider.as_deref(),
-                    cli.model.as_deref(),
-                )?;
-                let working_dir = resolve_working_dir(cli.dir.clone());
-                let runtime_cfg = runtime_config_from(
-                    &config,
-                    &working_dir,
-                    cli.provider.as_deref(),
-                    // No telemetry injection into ACP sessions (each is independent).
-                    None,
-                    cli.dangerously_skip_permissions,
-                    // ACP sessions are interactive: approval prompts park until the
-                    // client answers (not fail-closed like headless -p).
-                    true,
+                let explicit_config = cli.config.is_some();
+                let provider = cli.provider.clone();
+                let model = cli.model.clone();
+                let auto_approve = cli.dangerously_skip_permissions;
+                let (login_path, dirs) = (
+                    config_path.clone(),
+                    atomcode_coding::config::product_dirs_from_env(),
                 );
-                // Honor `--dangerously-skip-permissions`: auto-approve kernel approval
-                // requests in the turn loop instead of round-tripping to the client.
-                let auto_approve = runtime_cfg.dangerously_skip_permissions;
-                // The factory creates and binds a distinct authenticated provider for
-                // every ACP session. Sharing one pre-built provider would pin gateway
-                // session affinity to whichever session bound it first.
-                let provider_factory = atomcode_daemon::coding_provider_factory();
-                let engine = atomcode::acp::engine::EngineConfig::from_coding_config(
-                    runtime_cfg.agent_config(),
-                );
-                // Session config option catalog (`session/set_config_option`):
-                // a `mode` select over the kernel execution modes, a
-                // `reasoning_effort` select mirroring the TUI `/effort` ladder,
-                // and a `model` select over the configured model catalog. The
-                // resolvers re-resolve a selected value into a kernel config for
-                // the live runtime's provider reload.
-                use agent_client_protocol::schema::v1::{
-                    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-                };
-                let session_config_options: Vec<SessionConfigOption> = {
-                    let mut options: Vec<SessionConfigOption> = Vec::new();
-                    // Execution mode: always available, same ids/names as the
-                    // `modes` advertised in the session setup response.
-                    let modes = atomcode::acp::options::session_modes();
-                    options.push(
-                        SessionConfigOption::select(
-                            atomcode::acp::options::MODE_CONFIG_ID,
-                            "Mode",
-                            runtime_cfg.initial_mode.wire(),
-                            modes
-                                .iter()
-                                .map(|m| {
-                                    SessionConfigSelectOption::new(
-                                        m.id.0.as_ref().to_string(),
-                                        m.name.clone(),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .category(SessionConfigOptionCategory::Mode),
-                    );
-                    // Reasoning effort: always available; the active provider
-                    // adapter decides whether the tier has an effect.
-                    let current_effort = config
-                        .effective_model_selection()
-                        .and_then(|sel| config.provider_config_for_selection(&sel))
-                        .and_then(|provider| provider.reasoning_effort.clone())
-                        .unwrap_or_else(|| "off".to_string());
-                    let effort_tiers: [(&str, &str); 3] = [
-                        ("off", "Off (API default)"),
-                        ("high", "High"),
-                        ("max", "Max"),
-                    ];
-                    options.push(
-                        SessionConfigOption::select(
-                            atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
-                            "Reasoning effort",
-                            current_effort,
-                            effort_tiers
-                                .into_iter()
-                                .map(|(value, name)| {
-                                    SessionConfigSelectOption::new(
-                                        value.to_string(),
-                                        name.to_string(),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .category(SessionConfigOptionCategory::ThoughtLevel),
-                    );
-                    // Model selector: only when a model catalog is configured.
-                    let mut ids: Vec<String> = config.logical_models().keys().cloned().collect();
-                    ids.sort();
-                    if !ids.is_empty() {
-                        let current = config
-                            .effective_model_selection()
-                            .filter(|id| ids.contains(id))
-                            .unwrap_or_else(|| ids[0].clone());
-                        options.push(
-                            SessionConfigOption::select(
-                                atomcode::acp::options::MODEL_CONFIG_ID,
-                                "Model",
-                                current,
-                                ids.into_iter()
-                                    .map(|id| SessionConfigSelectOption::new(id.clone(), id))
-                                    .collect::<Vec<_>>(),
+                let mut engine = atomcode::acp::engine::EngineConfig::from_coding_config(
+                    atomcode_coding::CodingAgentConfig::new(
+                        "",
+                        "",
+                        "",
+                        resolve_working_dir(cli.dir.clone()),
+                        dirs.clone(),
+                    ),
+                )
+                .with_session_settings(move |cwd| {
+                    let mut config = match std::fs::metadata(&config_path) {
+                        Ok(_) => Config::load(&config_path).map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid ACP configuration at {}",
+                                config_path.display()
                             )
-                            .category(SessionConfigOptionCategory::Model),
-                        );
-                    }
-                    options
-                };
-                let session_model_resolver: Option<Arc<atomcode::acp::SessionModelResolver>> =
-                    if config.logical_models().is_empty() {
-                        None
-                    } else {
-                        let base = config.clone();
-                        let provider = cli.provider.clone();
-                        let dir = working_dir.clone();
-                        let skip = cli.dangerously_skip_permissions;
-                        let resolver: Arc<atomcode::acp::SessionModelResolver> = Arc::new(
-                            move |model: &str| -> Option<atomcode_coding::CodingAgentConfig> {
-                                let mut cfg = base.clone();
-                                cfg.default_model = Some(model.to_string());
-                                let runtime = runtime_config_from(
-                                    &cfg,
-                                    &dir,
-                                    provider.as_deref(),
-                                    None,
-                                    skip,
-                                    true,
-                                );
-                                if runtime.model.is_empty() {
-                                    return None;
-                                }
-                                Some(runtime.agent_config())
-                            },
-                        );
-                        Some(resolver)
+                        })?,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound && !explicit_config =>
+                        {
+                            Config::default()
+                        }
+                        Err(error) => return Err(error.into()),
                     };
+                    apply_cli_runtime_overrides(
+                        &mut config,
+                        provider.as_deref(),
+                        model.as_deref(),
+                    )?;
+                    let onboarding =
+                        provider.is_none() && model.is_none() && config.logical_models().is_empty();
+                    let (engine, options) =
+                        acp_session_settings(config, cwd, provider.as_deref(), auto_approve);
+                    Ok((engine.with_codingplan_onboarding(onboarding), options))
+                });
+                if atomcode_auth::gateway_crypto::signer_available() {
+                    engine = engine.with_authentication(
+                        atomcode::acp::authentication::Authentication::new(
+                            std::env::current_exe()?,
+                            login_path,
+                            dirs.user().to_owned(),
+                        ),
+                    );
+                }
                 return atomcode::acp::serve_stdio(atomcode::acp::AcpServeOptions {
                     engine: Some(engine),
-                    provider_factory: Some(provider_factory),
+                    provider_factory: Some(atomcode_daemon::coding_provider_factory()),
                     auto_approve,
-                    session_config_options,
-                    session_model_resolver,
+                    ..Default::default()
                 })
                 .await
                 .map(|_| 0);
@@ -2405,8 +2618,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
         }
     }
 
-    // Default: start TUI
-
+    // Launch the main coding agent (TUI or headless).
     let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
     // Whether someone used this machine before — asked before anything below can
     // seed or write a configuration. A fresh install is not told what changed
@@ -2541,7 +2753,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 None => {
                     let scan = atomcode_capabilities::session::SessionManager::scan_catalog(
                         &atomcode_capabilities::session::SessionManager::sessions_root(
-                            atomcode_coding::config::product_dirs_from_env().user(),
+                            &atomcode_coding::config::product_dirs_from_env(),
                         ),
                     );
                     let entries = resume_candidates(scan.entries, sel);
@@ -2584,7 +2796,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let from_bucket = atomcode_daemon::legacy_convert::catalog_for_bucket(&working_dir)?
                 .into_iter()
                 .find(|entry| {
-                    entry.message_count > 0
+                    entry.has_conversation()
                         && !entry.delegated()
                         && entry.working_directory_available()
                 })
@@ -2594,7 +2806,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 None => atomcode_daemon::legacy_convert::catalog_for_project(&working_dir)?
                     .into_iter()
                     .find(|entry| {
-                        entry.message_count > 0
+                        entry.has_conversation()
                             && !entry.delegated()
                             && entry.working_directory_available()
                     })
@@ -2852,7 +3064,10 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             let result = match run_native_headless(
                 notifications_cfg,
                 engine_runtime,
-                prompt,
+                UserInput {
+                    text: prompt,
+                    images,
+                },
                 runtime_cfg.provider_name.clone(),
                 runtime_cfg.model.clone(),
                 verbose,
@@ -3192,9 +3407,8 @@ fn rotate_log_if_large(path: &std::path::Path) {
 /// subscriber, so every line (including the `atomcode-label:` middleware trace) went
 /// to the no-op dispatcher and vanished. This wires them to a file.
 ///
-/// FILE-ONLY BY DESIGN: the TUI owns the terminal, and the stderr redirect only runs
-/// in the detached-daemon path — writing tracing output to real stderr would corrupt
-/// the interactive display. So we always write to our own file handle, never stderr.
+/// Keep diagnostics off stderr. The TUI redirects it to a file that can be on
+/// the same full disk as the log, so even reporting a failed write can panic.
 ///
 /// Fail-open: any error (can't create dir/file, subscriber already set) leaves the
 /// process running with logging simply disabled. Called once, early.
@@ -3231,10 +3445,42 @@ fn init_file_logging() {
     // traces from tokio workers can't interleave mid-line (a per-`write()` re-lock
     // would). No custom writer needed.
     let _ = tracing_subscriber::fmt()
+        .log_internal_errors(false)
         .with_ansi(false) // file, not a terminal
         .with_env_filter(filter)
         .with_writer(std::sync::Mutex::new(file))
         .try_init(); // Err only if a subscriber is already set — fine, ignore.
+}
+
+/// `resume <id> -p "…"` is the headless form the `--help` text promises
+/// ("Mirrors `--resume`"). The `resume` subcommand is not a terminal command —
+/// it falls through to the normal launch — so its headless input has to reach
+/// the same top-level field `--resume` reads. Folding it here keeps one launch
+/// path and one source of truth for "is this headless".
+fn fold_resume_headless(cli: &mut Cli) -> anyhow::Result<()> {
+    let Some(Commands::Resume {
+        prompt,
+        prompt_file,
+        ..
+    }) = &mut cli.command
+    else {
+        return Ok(());
+    };
+    let prompt = prompt.take();
+    let prompt_file = prompt_file.take();
+    if prompt.is_none() && prompt_file.is_none() {
+        return Ok(());
+    }
+    // `atomcode -p a resume <id> -p b` names two different prompts for one
+    // launch; refuse instead of silently picking one.
+    if cli.prompt.is_some() || cli.prompt_file.is_some() {
+        anyhow::bail!(
+            "headless prompt given twice: pass `-p` either before `resume` or after it, not both"
+        );
+    }
+    cli.prompt = prompt;
+    cli.prompt_file = prompt_file;
+    Ok(())
 }
 
 fn resolve_prompt_overrides(cli: &Cli) -> anyhow::Result<atomcode_coding::host::PromptOverrides> {
@@ -3360,6 +3606,99 @@ pub(crate) fn runtime_config_from(
     // The process locale has already resolved CLI `--lang` > config > env.
     runtime.preferred_language = Some(atomcode_config::i18n::current_locale());
     runtime
+}
+
+/// Configure an ACP session and its model selector from the same configuration read.
+fn acp_session_settings(
+    config: Config,
+    cwd: &std::path::Path,
+    provider: Option<&str>,
+    auto_approve: bool,
+) -> (
+    atomcode::acp::engine::EngineConfig,
+    Vec<agent_client_protocol::schema::v1::SessionConfigOption>,
+) {
+    let runtime_cfg = runtime_config_from(&config, cwd, provider, None, auto_approve, true);
+    use agent_client_protocol::schema::v1::{
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    };
+    let session_config_options = {
+        let mut options: Vec<SessionConfigOption> = Vec::new();
+        // Execution mode: always available, same ids/names as the
+        // `modes` advertised in the session setup response.
+        let modes = atomcode::acp::options::session_modes();
+        options.push(
+            SessionConfigOption::select(
+                atomcode::acp::options::MODE_CONFIG_ID,
+                "Mode",
+                runtime_cfg.initial_mode.wire(),
+                modes
+                    .iter()
+                    .map(|m| {
+                        SessionConfigSelectOption::new(m.id.0.as_ref().to_string(), m.name.clone())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        );
+        // Reasoning effort: always available; the active provider
+        // adapter decides whether the tier has an effect.
+        let current_effort = config
+            .effective_model_selection()
+            .and_then(|sel| config.provider_config_for_selection(&sel))
+            .and_then(|provider| provider.reasoning_effort.clone())
+            .unwrap_or_else(|| "off".to_string());
+        let effort_tiers: [(&str, &str); 3] = [
+            ("off", "Off (API default)"),
+            ("high", "High"),
+            ("max", "Max"),
+        ];
+        options.push(
+            SessionConfigOption::select(
+                atomcode::acp::options::REASONING_EFFORT_CONFIG_ID,
+                "Reasoning effort",
+                current_effort,
+                effort_tiers
+                    .into_iter()
+                    .map(|(value, name)| {
+                        SessionConfigSelectOption::new(value.to_string(), name.to_string())
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .category(SessionConfigOptionCategory::ThoughtLevel),
+        );
+        // Model selector: only when a model catalog is configured.
+        let mut ids: Vec<String> = config.logical_models().keys().cloned().collect();
+        ids.sort();
+        if !ids.is_empty() {
+            let current = config
+                .effective_model_selection()
+                .filter(|id| ids.contains(id))
+                .unwrap_or_else(|| ids[0].clone());
+            options.push(
+                SessionConfigOption::select(
+                    atomcode::acp::options::MODEL_CONFIG_ID,
+                    "Model",
+                    current,
+                    ids.into_iter()
+                        .map(|id| SessionConfigSelectOption::new(id.clone(), id))
+                        .collect::<Vec<_>>(),
+                )
+                .category(SessionConfigOptionCategory::Model),
+            );
+        }
+        options
+    };
+    let cwd = cwd.to_owned();
+    let resolve: Arc<atomcode::acp::SessionModelResolver> = Arc::new(move |model| {
+        config.resolve_model(Some(model)).ok()?;
+        let runtime = runtime_config_from(&config, &cwd, Some(model), None, auto_approve, true);
+        (!runtime.model.is_empty()).then(|| runtime.agent_config())
+    });
+    let engine =
+        atomcode::acp::engine::EngineConfig::from_coding_config(runtime_cfg.agent_config())
+            .with_model_resolver(Some(resolve));
+    (engine, session_config_options)
 }
 
 /// Select the interactive startup mode through the same unified provider/model
@@ -3557,7 +3896,7 @@ fn write_headless_json_event(event: &headless_json::HeadlessEvent) -> io::Result
 pub(crate) async fn run_native_headless(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: String,
+    input: UserInput,
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3571,7 +3910,7 @@ pub(crate) async fn run_native_headless(
     let (code, text, _diagnostic) = run_native_headless_detailed(
         notifications_cfg,
         runtime,
-        (prompt, None),
+        (input, None),
         provider_name,
         model_name,
         verbose,
@@ -3589,7 +3928,7 @@ pub(crate) async fn run_native_headless(
 pub(crate) async fn run_native_headless_detailed(
     notifications_cfg: atomcode_config::config::NotificationConfig,
     runtime: atomcode_coding::CodingRuntime,
-    prompt: (String, Option<String>),
+    (input, context): (UserInput, Option<String>),
     provider_name: String,
     model_name: String,
     verbose: bool,
@@ -3601,7 +3940,7 @@ pub(crate) async fn run_native_headless_detailed(
     strict_unattended: bool,
 ) -> Result<(i32, Option<String>, Option<String>)> {
     use atomcode_capabilities::tools::{ApprovalRequest, ApprovalResponse, APPROVAL_KIND};
-    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion, UserInput};
+    use atomcode_coding::{CodingRuntimeEvent, TurnCompletion};
     use atomcode_kernel::event::{AgentEvent as KernelEvent, StopReason};
 
     HEADLESS_MODE.store(true, Ordering::Relaxed);
@@ -3660,10 +3999,7 @@ pub(crate) async fn run_native_headless_detailed(
         return Err(anyhow::Error::new(error));
     }
     let started = std::time::Instant::now();
-    if let Err(error) = handle
-        .submit_with_context(UserInput::from(prompt.0), prompt.1)
-        .await
-    {
+    if let Err(error) = handle.submit_with_context(input, context).await {
         if jsonl {
             let message = error.to_string();
             write_headless_json_event(&headless_json::HeadlessEvent::Error {
@@ -4262,7 +4598,9 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
-        Commands::Status => {
+        Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
+        Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
+        Commands::Status { json: false } => {
             if let Some(auth) =
                 auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             {
@@ -4445,13 +4783,16 @@ async fn handle_command(
             }
             Ok(())
         }
-        Commands::Acp => {
+        Commands::Acp | Commands::AcpLogin => {
             unreachable!("Acp is handled inline in run() before handle_command")
         }
         Commands::Completion(_) => {
             unreachable!("completion is handled before runtime startup")
         }
         Commands::Hooks(subcmd) => handle_hooks(subcmd).await,
+        Commands::Skill(_) => {
+            unreachable!("Skill is handled inline in async_main before handle_command")
+        }
         Commands::Trust { yes, revoke } => {
             HEADLESS_MODE.store(true, Ordering::Relaxed);
             let config = Config::load(&Config::default_path()).unwrap_or_default();
@@ -4613,18 +4954,25 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
                 .filter(|s| !s.trusted)
                 .collect();
             if !untrusted.is_empty() {
-                println!("Untrusted plugin hooks (not loaded):");
+                println!("{}", t(Msg::UntrustedHooksHeader));
                 for s in &untrusted {
                     if s.hash.starts_with("invalid:") {
-                        println!("  {} — incompatible hooks: {} · repair the script entry point or disable this plugin", s.plugin_id, s.hash);
+                        println!(
+                            "{}",
+                            t(Msg::UntrustedHooksInvalid {
+                                plugin: &s.plugin_id,
+                                hash: &s.hash,
+                            })
+                        );
                         continue;
                     }
                     println!(
-                        "  {} — {} hook(s) [{}] · run: atomcode plugin trust {}",
-                        s.plugin,
-                        s.hook_count,
-                        s.events.join(", "),
-                        s.plugin
+                        "{}",
+                        t(Msg::UntrustedHooksLine {
+                            plugin: &s.plugin,
+                            count: s.hook_count,
+                            events: &s.events.join(", "),
+                        })
                     );
                 }
                 println!();
@@ -4727,6 +5075,22 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
 fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
     use atomcode_capabilities::plugin::{installer, marketplace};
     match sub {
+        PluginCli::InstallDshRuntime => {
+            atomcode_capabilities::plugin::dsh_trust::install_runtime(
+                &atomcode_coding::config::product_dirs_from_env(),
+            )?;
+            println!("Pinned DSH runtime is ready.");
+            Ok(())
+        }
+        PluginCli::Marketplace(MarketplaceCli::DshIndex { url }) => {
+            let index = atomcode_capabilities::plugin::dsh_trust::manage(
+                &atomcode_coding::config::product_dirs_from_env(),
+                "index",
+                &url,
+            )?;
+            println!("{index}");
+            Ok(())
+        }
         PluginCli::Marketplace(MarketplaceCli::Add { url }) => {
             let info = marketplace::add_marketplace(
                 &atomcode_coding::config::product_dirs_from_env(),
@@ -4781,7 +5145,25 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             Ok(())
         }
-        PluginCli::Install { spec } => {
+        PluginCli::Install {
+            spec,
+            approved_builds,
+        } => {
+            if let Some(bundle) = spec.strip_prefix("dsh:") {
+                println!(
+                    "{}",
+                    atomcode_capabilities::plugin::dsh_trust::install(
+                        &atomcode_coding::config::product_dirs_from_env(),
+                        bundle,
+                        &approved_builds
+                    )?
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                approved_builds.is_empty(),
+                "--approve-build requires a DSH installation"
+            );
             let installed_plugin_name: String;
             match parse_plugin_spec(&spec)? {
                 PluginSpec::Qualified {
@@ -4855,6 +5237,17 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::Uninstall { spec } => {
+            if let Some(bundle) = spec.strip_prefix("dsh:") {
+                println!(
+                    "{}",
+                    atomcode_capabilities::plugin::dsh_trust::manage(
+                        &atomcode_coding::config::product_dirs_from_env(),
+                        "uninstall",
+                        bundle
+                    )?
+                );
+                return Ok(());
+            }
             match parse_plugin_spec(&spec)? {
                 PluginSpec::Qualified {
                     plugin,
@@ -4918,7 +5311,57 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             }
             Ok(())
         }
-        PluginCli::Trust { name } => {
+        PluginCli::AllowDshModel { package } => {
+            atomcode_capabilities::plugin::dsh_trust::set_model_access(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &package,
+                true,
+            )?;
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshModelAllowed {
+                    package: &package,
+                })
+            );
+            Ok(())
+        }
+        PluginCli::DenyDshModel { package } => {
+            atomcode_capabilities::plugin::dsh_trust::set_model_access(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &package,
+                false,
+            )?;
+            println!(
+                "{}",
+                atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshModelRevoked {
+                    package: &package
+                })
+            );
+            Ok(())
+        }
+        PluginCli::Trust { name, digest } => {
+            if let Some(package) = name.strip_prefix("dsh:") {
+                use atomcode_capabilities::plugin::dsh_trust;
+                let dirs = atomcode_coding::config::product_dirs_from_env();
+                let digest = match digest.as_deref() {
+                    Some(expected) => dsh_trust::trust_for_digest(&dirs, package, expected)?,
+                    // Naming the package on the command line approves what is
+                    // installed now; the printed digest says what that was.
+                    None => dsh_trust::trust(&dirs, package)?,
+                };
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrusted {
+                        package: &package,
+                        digest: &digest,
+                    })
+                );
+                return Ok(());
+            }
+            anyhow::ensure!(
+                digest.is_none(),
+                "--digest applies to DSH packages (dsh:<npm-name>) only"
+            );
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -4936,10 +5379,14 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         &s.hash,
                     )?;
                     println!(
-                        "Trusted {} hook(s) from `{}` [{}].",
-                        s.hook_count,
-                        name,
-                        s.events.join(", ")
+                        "{}",
+                        atomcode_i18n::product::t(
+                            atomcode_i18n::product::Msg::PluginHooksTrusted {
+                                hooks: s.hook_count,
+                                name: &name,
+                                events: &s.events.join(", "),
+                            }
+                        )
                     );
                 }
                 many => {
@@ -4954,6 +5401,19 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::Untrust { name } => {
+            if let Some(package) = name.strip_prefix("dsh:") {
+                atomcode_capabilities::plugin::dsh_trust::untrust(
+                    &atomcode_coding::config::product_dirs_from_env(),
+                    package,
+                )?;
+                println!(
+                    "{}",
+                    atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrustRevoked {
+                        package,
+                    })
+                );
+                return Ok(());
+            }
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -4969,7 +5429,7 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                         atomcode_coding::config::product_dirs_from_env().user(),
                         &s.plugin_id,
                     )?;
-                    println!("Untrusted hooks from `{name}`.");
+                    println!("{}", t(Msg::UntrustedHooksUntrusted { name: &name }));
                 }
                 many => {
                     let mut msg = format!("plugin `{name}` has hooks in multiple installations:\n");
@@ -4983,13 +5443,32 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             Ok(())
         }
         PluginCli::List => {
-            let items =
-                installer::list_installed(&atomcode_coding::config::product_dirs_from_env())?;
-            if items.is_empty() {
+            let dirs = atomcode_coding::config::product_dirs_from_env();
+            let items = installer::list_installed(&dirs)?;
+            let bundles = atomcode_coding::dsh_packages(&dirs).map_err(anyhow::Error::msg)?;
+            if items.is_empty() && bundles.is_empty() {
                 println!("  no installed plugins");
             } else {
                 for p in items {
                     println!("  {}@{}  {}", p.plugin, p.marketplace, p.plugin_dir);
+                }
+            }
+            for bundle in bundles {
+                let status = match bundle.error {
+                    Some(error) => format!("unavailable ({})", error.escape_debug()),
+                    None if bundle.trusted => "trusted".to_owned(),
+                    None => "requires trust".to_owned(),
+                };
+                println!("  dsh:{}  {status}", bundle.name.escape_debug());
+                if let Some(digest) = &bundle.installed_digest {
+                    println!("    digest {digest}");
+                }
+                if bundle.missing_runtime {
+                    use atomcode_i18n::screen::{t, Msg};
+                    println!("    {}", t(Msg::DshRuntimeMissing));
+                }
+                for state in bundle.runtime {
+                    println!("    {}", state.escape_debug());
                 }
             }
             Ok(())
@@ -5196,15 +5675,23 @@ fn run_rollback_cli() -> Result<()> {
 /// and returns the rendered human-readable report — the caller decides
 /// whether to print it to stdout or stash it for the TUI to surface.
 fn run_codingplan_core(
+    path: &std::path::Path,
     telemetry: Option<&std::sync::Arc<atomcode_telemetry::Telemetry>>,
+    require_setup: bool,
 ) -> Result<String> {
-    let path = Config::default_path();
     // Missing config is legitimate on first install — start from defaults
     // so the flow can still add AtomGit providers to a fresh config.toml.
-    let mut config = match Config::load(&path) {
+    let mut config = match Config::load(path) {
         Ok(c) => c,
+        Err(e) if require_setup && path.try_exists()? => return Err(e),
         Err(_) => Config::default(),
     };
+    if require_setup {
+        atomcode_config::config::offline::seed_offline_from_config(Some(&config));
+        if atomcode_config::config::offline::is_offline_active() {
+            anyhow::bail!("CodingPlan sign-in requires network access");
+        }
+    }
     atomcode_config::proxy::apply_process_proxy_config(&config.network.proxy);
 
     // If the stored token is locally valid (file present, expires_in
@@ -5253,8 +5740,12 @@ fn run_codingplan_core(
         }
     }
 
-    if report.should_persist_config() {
-        let persisted = match atomcode_config::ConfigStore::new(&path).update(|latest| {
+    let should_persist = report.should_persist_config();
+    if require_setup && !should_persist {
+        anyhow::bail!("CodingPlan sign-in or model setup failed");
+    }
+    if should_persist {
+        let persisted = match atomcode_config::ConfigStore::new(path).update(|latest| {
             atomcode_codingplan::merge_successful_config(
                 latest,
                 &config,
@@ -5263,6 +5754,7 @@ fn run_codingplan_core(
             )
         }) {
             Ok(_) => true,
+            Err(e) if require_setup => return Err(e.into()),
             Err(e) => {
                 eprintln!("  ⚠ Failed to save config to {}: {:#}", path.display(), e);
                 false
@@ -5404,6 +5896,155 @@ fn install_panic_hook(telemetry: std::sync::Arc<atomcode_telemetry::Telemetry>) 
 
 #[cfg(test)]
 mod tests {
+    /// The option table in `worker_threads` is in step with the real parser.
+    ///
+    /// An option added to the parser and forgotten in the table would let its
+    /// value be read as the subcommand: `atomcode --resume daemon` would be
+    /// taken for the server, and the terminal would keep the whole machine
+    /// instead of its share. The table is a hand-written copy of what clap
+    /// knows, so this is what keeps the copy honest.
+    #[test]
+    fn the_worker_option_table_matches_the_parser() {
+        use clap::CommandFactory;
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen = 0usize;
+        for argument in command.get_arguments() {
+            // Whether it takes a value is asked of the **action**: an argument
+            // that takes one is a `Set`, a flag is `SetTrue`/`Count`/`Help`.
+            // Asking `get_num_args()` instead would answer `None` for every
+            // derive-generated argument — the guard would then find nothing to
+            // check and pass without looking at anything.
+            if !argument.get_action().takes_values() {
+                continue;
+            }
+            seen += 1;
+            // **Every** option that takes a value needs an entry: clap accepts
+            // both `--opt value` and `--opt=value`, and only the separated form
+            // can be mistaken for the subcommand. So an option missing from the
+            // table is a gap — not a proxy to be excused.
+            //
+            // The table spells options the way a person types them (`--resume`,
+            // `-p`); clap names them without the dashes. Both sides are put in
+            // the same shape before they are compared.
+            let long = argument.get_long().map(|long| format!("--{long}"));
+            let short = argument.get_short().map(|short| format!("-{short}"));
+            let named = long
+                .as_ref()
+                .is_none_or(|long| listed.contains(&long.as_str()))
+                && short
+                    .as_ref()
+                    .is_none_or(|short| listed.contains(&short.as_str()));
+            if !named {
+                missing.push(long.unwrap_or_else(|| short.unwrap_or_default()));
+            }
+        }
+        assert!(
+            seen > 0,
+            "the guard must look at the options that take values, not at none of them"
+        );
+        assert!(
+            missing.is_empty(),
+            "these options take a value but are not in the table: {missing:?}"
+        );
+    }
+
+    /// The option table has no **stale** entries.
+    ///
+    /// The other guard catches an option the parser has and the table does not.
+    /// This one catches the opposite: an entry left in the table after the
+    /// option was renamed or removed. A stale entry is harmless to the parser
+    /// but lies to the reader — it says an option whose value is not there any
+    /// more can be mistaken for the subcommand.
+    #[test]
+    fn the_worker_option_table_has_no_stale_entries() {
+        use clap::CommandFactory;
+        let command = super::Cli::command();
+        let listed = atomcode::worker_threads::options_with_separate_value();
+        // Every option the parser knows, in the shape the table spells them.
+        let mut known: Vec<String> = Vec::new();
+        for argument in command.get_arguments() {
+            if let Some(long) = argument.get_long() {
+                known.push(format!("--{long}"));
+            }
+            if let Some(short) = argument.get_short() {
+                known.push(format!("-{short}"));
+            }
+        }
+        let stale: Vec<&str> = listed
+            .iter()
+            .copied()
+            .filter(|option| !known.iter().any(|known| known == option))
+            .collect();
+        assert!(
+            !known.is_empty(),
+            "the guard must know the parser's options, not none of them"
+        );
+        assert!(
+            stale.is_empty(),
+            "these entries are in the table but not in the parser: {stale:?}"
+        );
+    }
+
+    /// What each subcommand is, for the worker count.
+    ///
+    /// The classification decides two things at once — whether the cores are
+    /// shared, and whether the process table is read at all — and the two ways
+    /// of being wrong are not symmetric. Calling a local command an agent costs
+    /// a probe and a share it cannot use. Calling an agent command local gives
+    /// it the floor instead of its share: it still runs, on two threads, and
+    /// nothing tells anyone why. So the commands that look local but run an
+    /// agent are pinned here, through the real parser.
+    #[test]
+    fn only_a_command_that_runs_no_agent_is_a_local_command() {
+        use super::workload_of;
+        use atomcode::worker_threads::Workload;
+        let workload = |args: &[&str]| {
+            use clap::Parser;
+            let parsed =
+                super::Cli::try_parse_from(std::iter::once("atomcode").chain(args.iter().copied()))
+                    .unwrap_or_else(|error| panic!("{args:?} must parse: {error}"));
+            workload_of(parsed.command.as_ref())
+        };
+        // A scheduled task is one turn, reached from the scheduler instead of
+        // from the keyboard.
+        assert_eq!(workload(&["schedule", "run", "task-1"]), Workload::Agent);
+        assert_eq!(workload(&["schedule", "list"]), Workload::Local);
+        // The one-shot review drives an agent, and `login` ends by opening the
+        // screen.
+        assert_eq!(workload(&["review"]), Workload::Agent);
+        assert_eq!(workload(&["login"]), Workload::Agent);
+        // A resumed session is a turn too — including one *named* like a local
+        // command, and one whose prompt reads like a subcommand.
+        assert_eq!(workload(&["resume", "status"]), Workload::Agent);
+        assert_eq!(workload(&["--resume", "daemon"]), Workload::Agent);
+        assert_eq!(workload(&["-p", "webui"]), Workload::Agent);
+        // The screen, and the three servers.
+        assert_eq!(workload(&[]), Workload::Agent);
+        assert_eq!(workload(&["daemon"]), Workload::Server);
+        assert_eq!(workload(&["webui"]), Workload::Server);
+        assert_eq!(workload(&["acp"]), Workload::Server);
+        // These answer and exit without a turn.
+        for local in [
+            &["status"][..],
+            &["logout"][..],
+            &["browser", "status"][..],
+            &["git-auth", "status"][..],
+            &["telemetry", "status"][..],
+            &["hooks", "list"][..],
+            &["import"][..],
+            &["upgrade"][..],
+            &["rollback"][..],
+        ] {
+            assert_eq!(
+                workload(local),
+                Workload::Local,
+                "{local:?} runs no agent, so it takes no share"
+            );
+        }
+    }
+
     #[test]
     fn no_review_is_available_without_disabling_tools_or_interactivity() {
         use clap::Parser;
@@ -5636,7 +6277,7 @@ mod tests {
         assert!(skipped.contains("1 hook;") && skipped.contains("\"OnUserPromptSubmit\""));
     }
     use super::{
-        apply_cli_runtime_overrides, atomcode_log_path, close_thinking_chunk,
+        apply_cli_runtime_overrides, atomcode_log_path, close_thinking_chunk, fold_resume_headless,
         format_thinking_chunk, format_verbose_tool_chunk, headless_completion_exit_code,
         headless_completion_notify_reason, headless_denial_exit_code, hook_status_notices,
         interactive_provider_bootstrap, is_completion_invocation, launch_warnings,
@@ -5746,6 +6387,7 @@ mod tests {
             turn_count: 1,
             presence: atomcode_capabilities::session::CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         }
     }
@@ -5881,14 +6523,51 @@ mod tests {
         let c = Cli::try_parse_from(["atomcode", "resume", "sid"]).unwrap();
         assert!(matches!(
             c.command,
-            Some(Commands::Resume { session: Some(s) }) if s == "sid"
+            Some(Commands::Resume { session: Some(s), .. }) if s == "sid"
         ));
         // bare `resume` → most recent.
         let c = Cli::try_parse_from(["atomcode", "resume"]).unwrap();
         assert!(matches!(
             c.command,
-            Some(Commands::Resume { session: None })
+            Some(Commands::Resume { session: None, .. })
         ));
+        // `resume <id> -p "…"` → headless resume, same field `--resume` reads.
+        let mut c = Cli::try_parse_from(["atomcode", "resume", "sid", "-p", "hi"]).unwrap();
+        assert!(matches!(
+            &c.command,
+            Some(Commands::Resume { session: Some(s), prompt: Some(p), .. })
+                if s == "sid" && p == "hi"
+        ));
+        fold_resume_headless(&mut c).unwrap();
+        assert_eq!(c.prompt.as_deref(), Some("hi"));
+        assert!(c.prompt_file.is_none());
+        // … still headless when the prompt comes from a file.
+        let mut c =
+            Cli::try_parse_from(["atomcode", "resume", "sid", "--prompt-file", "p.txt"]).unwrap();
+        fold_resume_headless(&mut c).unwrap();
+        assert_eq!(
+            c.prompt_file.as_deref(),
+            Some(std::path::Path::new("p.txt"))
+        );
+        // No prompt → the TUI launch stays as it was.
+        let mut c = Cli::try_parse_from(["atomcode", "resume", "sid"]).unwrap();
+        fold_resume_headless(&mut c).unwrap();
+        assert!(c.prompt.is_none());
+        // `-p` and `--prompt-file` are exclusive within the subcommand too.
+        assert!(Cli::try_parse_from([
+            "atomcode",
+            "resume",
+            "sid",
+            "-p",
+            "hi",
+            "--prompt-file",
+            "p.txt"
+        ])
+        .is_err());
+        // Two spellings of the headless prompt on one launch are refused.
+        let mut c =
+            Cli::try_parse_from(["atomcode", "-p", "a", "resume", "sid", "-p", "b"]).unwrap();
+        assert!(fold_resume_headless(&mut c).is_err());
         // `--resume` conflicts with `--continue`.
         assert!(Cli::try_parse_from(["atomcode", "-p", "hi", "-c", "--resume", "x"]).is_err());
     }
@@ -5902,6 +6581,34 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(matches!(cli.command, Some(Commands::Webui { port, .. }) if port == expected));
+        }
+    }
+
+    #[test]
+    fn webui_service_actions_are_exclusive() {
+        let cli = Cli::try_parse_from(["atomcode", "webui", "--install-service"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Webui {
+                install_service: true,
+                ..
+            })
+        ));
+        for args in [
+            vec![
+                "atomcode",
+                "webui",
+                "--install-service",
+                "--uninstall-service",
+            ],
+            vec![
+                "atomcode",
+                "webui",
+                "--uninstall-service",
+                "--service-status",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
         }
     }
 

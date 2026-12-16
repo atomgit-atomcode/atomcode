@@ -24,3 +24,32 @@ test('catalog trims search and sorts active tasks by next occurrence without cha
 test('legacy clock spellings stay editable without changing their stored rule',()=>{const task=entry().task;task.schedule={kind:'daily',time:'9:0'};assert.equal(clockInputValue(task.schedule.time),'09:00');assert.equal(scheduleProblem(task),null);assert.equal(task.schedule.time,'9:0');});
 
 test('changing daily/weekly keeps the chosen clock and selecting an existing interval is a no-op',()=>{assert.deepEqual(selectRule({kind:'daily',time:'17:45'},'weekly'),{kind:'weekly',weekday:1,time:'17:45'});assert.deepEqual(selectRule({kind:'weekly',weekday:5,time:'07:15'},'daily'),{kind:'daily',time:'07:15'});const interval={kind:'interval' as const,every_minutes:120};assert.equal(selectRule(interval,'interval'),interval);});
+
+test('a task from a daemon without the opt-in field is not treated as edited',()=>{
+  // The opt-in is newer than the schedule API, so an older daemon omits the key.
+  // "Absent" means "off" — comparing it against the editor's `false` would make
+  // every such task look edited the moment it is opened.
+  const base=entry(), incoming=entry();
+  delete (incoming.task as {allow_unattended_auto?: boolean}).allow_unattended_auto;
+  const draft=structuredClone(incoming.task);
+  assert.equal(sameTask(draft,incoming.task),true);
+  const result=rebaseSchedule(base,draft,incoming);
+  assert.deepEqual(result.conflicts,[]);
+  assert.equal(result.draft.allow_unattended_auto,undefined);
+});
+
+test('an explicit opt-in differs from an absent one',()=>{
+  const base=entry(), draft=structuredClone(base.task), incoming=entry();
+  draft.allow_unattended_auto=true;
+  incoming.task.allow_unattended_auto=true;
+  assert.equal(sameTask(draft,incoming.task),true);
+  // The remote did not touch the field, so there is nothing to conflict with —
+  // the local opt-in stands.
+  const result=rebaseSchedule(base,draft,incoming);
+  assert.deepEqual(result.conflicts,[]);
+  assert.equal(result.draft.allow_unattended_auto,true);
+  // An absent field and an explicit `false` are the same thing.
+  incoming.task.allow_unattended_auto=false;
+  assert.equal(sameTask(draft,incoming.task),false);
+  assert.deepEqual(rebaseSchedule(base,draft,incoming).conflicts,[]);
+});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 
 const dist = resolve(import.meta.dirname, '../dist');
 const first = { id: 'goal-session', name: 'Goal session', working_dir: '/fixture', project_hash: 'fixture' };
@@ -14,10 +14,13 @@ const condition = 'Verify regressions and keep the existing composer usable acro
 const goalId = 'eb19ea4a-c2ef-4ee0-9936-5116afe6f71c';
 const running = { control_id: goalId, condition, active: true, phase: 'pursuing', elapsed_secs: 3692, last_reason: null };
 const requests = [];
+const goalStarts = [];
+const chatSubmissions = [];
 const clients = new Set();
 let session = first;
 let goal = running;
 let rejectAction = false;
+let rejectStart = false;
 const emit = (res, event) => res.write(`data: ${JSON.stringify(event)}\n\n`);
 const publish = event => clients.forEach(res => emit(res, event));
 const publishGoal = progress => {
@@ -52,6 +55,19 @@ const server = createServer(async (req, res) => {
     publishGoal({ ...running, active: false, phase: paused ? 'paused' : 'ended', elapsed_secs: 3695 });
     return json({ accepted: true });
   }
+  if (path === '/live/goal/start') {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    goalStarts.push(body);
+    if (rejectStart) return json({ accepted: false, error: 'The live session has changed' });
+    publishGoal({ ...running, condition: body.condition });
+    return json({ accepted: true });
+  }
+  if (path === '/live/message' || path === '/chat') {
+    chatSubmissions.push(path);
+    return json({ accepted: false });
+  }
   if (path === '/project') return json({ working_dir: '/fixture', project_hash: 'fixture' });
   if (path === '/config') return json({ providers: [], notifications: { enabled: false } });
   if (path === '/models') return json([{ provider: 'fixture', model: 'fixture' }]);
@@ -66,7 +82,7 @@ const server = createServer(async (req, res) => {
   if (['/projects', '/skills', '/chat/active'].includes(path)) return json([]);
   try {
     const file = resolve(dist, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(dist + '/')) throw new Error('outside dist');
+    if (!file.split('\\').join('/').startsWith(dist.split('\\').join('/') + '/')) throw new Error('outside dist');
     const bytes = await readFile(file);
     res.setHeader('Content-Type', ({
       '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript',
@@ -81,7 +97,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 let browser;
 try {
-  browser = await chromium.launch({
+  browser = await e2eLaunch({
     executablePath: process.env.LIVE_GOAL_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     headless: true,
   });
@@ -148,10 +164,39 @@ try {
     goal = null;
     publish({ type: 'session_switched', session_id: second.id });
     await bar.waitFor({ state: 'hidden' });
+    if (width === 1200) {
+      await input.fill('/go');
+      await page.locator('.slash-row').filter({ hasText: '/goal' }).click();
+      assert.equal(await input.inputValue(), '/goal ');
+      await input.press('Enter');
+      await page.getByText('Use /goal <condition>, /goal status, /goal pause, or /goal clear.', { exact: true }).waitFor();
+      assert.equal(goalStarts.length, 0);
+
+      rejectStart = true;
+      await input.fill('/goal check the release');
+      await input.press('Enter');
+      await page.getByText('Goal action failed: The live session has changed', { exact: true }).waitFor();
+      assert.deepEqual(goalStarts.at(-1), { session_id: second.id, condition: 'check the release' });
+      rejectStart = false;
+      await input.fill('/goal check the release');
+      await input.press('Enter');
+      await bar.getByText('check the release', { exact: true }).waitFor();
+      await input.fill('/goal clear');
+      await input.press('Enter');
+      await bar.waitFor({ state: 'hidden' });
+      assert.deepEqual(requests.at(-1), { session_id: second.id, control_id: goalId, action: 'remove' });
+
+      await page.goto(`${base}/?sync=0&session=${first.id}`);
+      await input.fill('/goal requires live sync');
+      await input.press('Enter');
+      await page.getByText('Enable live sync and wait for this session to connect before using /goal.', { exact: true }).waitFor();
+      assert.equal(goalStarts.length, 2);
+      assert.deepEqual(chatSubmissions, []);
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('Live Goal: desktop and mobile layout, pause, delete, failure, draft and session isolation passed');
+  console.log('Live Goal: slash commands, desktop and mobile layout, pause, delete, failure, draft and session isolation passed');
 } finally {
   await browser?.close();
   for (const client of clients) client.end();

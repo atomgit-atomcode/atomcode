@@ -1,13 +1,13 @@
 // Real component; source transport is local and no session is accessed.
 import assert from 'node:assert/strict';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'vite';
 import { fileURLToPath } from 'node:url';
 const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), server: { host: '127.0.0.1', port: 0 } });
 let browser;
 try {
   await server.listen();
-  browser = await chromium.launch({ executablePath: process.env.TODO_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await e2eLaunch({ executablePath: process.env.TODO_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
   const page = await browser.newPage();
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   const items = [{ content: 'Apply fix', status: 'in_progress' }];

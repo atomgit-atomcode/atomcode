@@ -1,5 +1,6 @@
 //! Human-controlled Grape authorization. No credentials are printed or exposed as tools.
 use anyhow::Result;
+use atomcode_i18n::product::{t, Msg};
 use clap::Subcommand;
 
 #[derive(Subcommand)]
@@ -35,7 +36,7 @@ pub fn handle(command: GrapeCli) -> Result<()> {
             atomcode::grape_connect::online()?;
             let _lease = atomcode_auth::grape::lease(dirs.user())?;
             atomcode_auth::grape::disconnect(dirs.user())?;
-            println!("Grape disconnected.");
+            println!("{}", t(Msg::GrapeDisconnected));
         }
         GrapeCli::Connect { server, no_browser } => {
             atomcode::grape_connect::connect(

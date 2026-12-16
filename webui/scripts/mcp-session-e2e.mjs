@@ -1,6 +1,6 @@
 // Isolated UI fixture; never touches a real session or MCP connection.
 import { createServer } from 'vite';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 const fixture = `import {h,render} from 'preact'; import {Sidebar} from '/src/components/Sidebar.tsx'; import {SettingsProvider} from '/src/settings.tsx'; import '/src/styles/theme.css'; import '/src/styles/app.css'; window.selectSession = session => render(h(SettingsProvider,null,h(Sidebar,{activeSessionId:session,onSelect(){},onNew(){},onOpenSettings(){},cwd:'/fixture'})),document.getElementById('root')); window.selectSession('a');`;
@@ -9,7 +9,7 @@ const server = await createServer({root:resolve(import.meta.dirname,'..'),server
   resolveId(id){if(id==='/__mcp_fixture.js')return '\0mcp-fixture.js';},load(id){if(id==='\0mcp-fixture.js')return fixture;},
 }]});
 await server.listen();
-const browser=await chromium.launch({executablePath:process.env.MCP_SESSION_BROWSER??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
+const browser=await e2eLaunch({executablePath:process.env.MCP_SESSION_BROWSER??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 try {
  const page=await browser.newPage({viewport:{width:1100,height:700}}), errors=[],writes=[],states={a:false,b:false};
  let fail=false,hold=false,release;

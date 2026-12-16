@@ -212,19 +212,17 @@ async fn the_reported_log_path_is_the_file_persistence_actually_writes() {
     assert!(before.contains("\"header\""), "{before}");
 
     run_turn(&app, "hello").await.expect("a turn");
-    // Persistence listens rather than being called, so give the listener a beat.
+    // The header already exists, so wait for the asynchronous writer to put
+    // this turn in that file before checking its contents.
+    let mut body = std::fs::read_to_string(&path).unwrap();
     for _ in 0..50 {
-        if std::path::Path::new(&path).exists() {
+        if body.contains("hello") {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        body = std::fs::read_to_string(&path).unwrap();
     }
-    assert!(
-        std::path::Path::new(&path).exists(),
-        "the path the agent was given must be the file that appears: {path}"
-    );
-    let body = std::fs::read_to_string(&path).unwrap();
-    assert!(body.contains("hello"), "and it must hold this session");
+    assert!(body.contains("hello"), "{path} must hold this session");
 }
 
 // ---- the claim: the answer follows the tree ------------------------------

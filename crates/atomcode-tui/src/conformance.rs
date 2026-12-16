@@ -226,6 +226,7 @@ pub fn facts() -> Vec<SessionEvent> {
             turn: 2,
             answer: Some(atomcode_harness::seams::ANSWER_ALLOW.into()),
             by: "the person at the terminal".into(),
+            reason: None,
         },
         // And one closed with no answer at all — Esc, a cancel, nobody there.
         // A refusal and a question that was never put are different things on a
@@ -247,6 +248,7 @@ pub fn facts() -> Vec<SessionEvent> {
             turn: 2,
             answer: None,
             by: "the connected driver".into(),
+            reason: None,
         },
         // A question the turn ended on top of: asked, never closed. The card
         // has to settle as a refusal rather than stay lit as though someone

@@ -102,6 +102,7 @@ export const FRONTEND_COMMANDS: SlashCommandDef[] = [
   { name: 'memory', descKey: 'cmd.memory.desc', run: (a, h) => h.execServerCommand('memory', a) },
   { name: 'hooks', descKey: 'hooks.title', run: (a, h) => h.execServerCommand('hooks', a) },
   { name: 'followup', descKey: 'cmd.followup.desc', run: (a, h) => h.execServerCommand('followup', a) },
+  { name: 'goal', descKey: 'cmd.goal.desc', argHint: '<condition>', run: (a, h) => h.execServerCommand('goal', a) },
   { name: 'quality', descKey: 'cmd.quality.desc', argHint: 'on|off|status|evidence|waive <reason>', run: (a, h) => h.execServerCommand('quality', a) },
   { name: 'context', descKey: 'cmd.context.desc', run: (a, h) => h.execServerCommand('context', a) },
   { name: 'compact', descKey: 'cmd.compact.desc', argHint: '[focus]', run: (a, h) => h.execServerCommand('compact', a) },
@@ -168,6 +169,7 @@ export interface SlashMenuItem {
   name: string;
   description: string;
   kind: 'command' | 'skill';
+  usage?: string;
   display_name?: string;
 }
 
@@ -180,6 +182,7 @@ export function buildSlashMenuItems(
   // dropped so the list is unambiguously skills. Uses the `kind` split rather than
   // a name prefix so plugin skills (their own namespace, not `skills:`) still show.
   skillsOnly = false,
+  plugins: {name: string; description: string; usage?: string}[] = [],
 ): SlashMenuItem[] {
   const q = query.toLowerCase();
   const nameMatches: SlashMenuItem[] = [];
@@ -195,6 +198,12 @@ export function buildSlashMenuItems(
     for (const command of commands) {
       add({ name: command.name, description: t(command.descKey), kind: 'command' },
         [command.name, ...(command.aliases ?? [])]);
+    }
+  }
+  if (!skillsOnly && plugins.length) {
+    const reserved = new Set([...buildCommandMap(commands).keys(), ...skills.map(s => s.name)]);
+    for (const plugin of plugins) {
+      if (!reserved.has(plugin.name)) add({ ...plugin, kind: 'command' }, [plugin.name]);
     }
   }
   for (const skill of [...skills].sort((a, b) => a.name.localeCompare(b.name))) {

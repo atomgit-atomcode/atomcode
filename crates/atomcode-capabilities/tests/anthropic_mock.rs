@@ -166,6 +166,28 @@ async fn open_failure_parses_anthropic_error_type() {
     );
 }
 
+#[tokio::test]
+async fn a_400_with_no_body_is_marked_for_the_caller_to_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(MESSAGES_PATH))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+
+    let err = provider_for(&server.uri(), false)
+        .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+        .await
+        .err()
+        .expect("a 400 surfaces an Err");
+    assert!(err.retryable, "a 400 with no body may be resent");
+    assert_eq!(err.http_status, Some(400));
+    assert_eq!(
+        err.code.as_deref(),
+        Some(atomcode_kernel::stream::EMPTY_BAD_REQUEST_CODE)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Multi-round turn loop
 // ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 //! see [`standard_skill_dirs`], which takes our own dirs from the caller too). Ported from production `skill.rs` `SkillRegistry`.
 
 use super::authority::SkillTrust;
-use super::skill::{parse_skill_dir, parse_skill_file, Parsed, Skill};
+use super::skill::{parse_skill_dir, parse_skill_file, ParseError, Parsed, Skill};
 use crate::ProductDirs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,16 @@ fn ignored_discovery_directory(path: &Path) -> bool {
                 .iter()
                 .any(|ignored| name.eq_ignore_ascii_case(ignored))
         })
+}
+
+fn is_flat_skill_candidate(path: &Path) -> bool {
+    // Skills roots can also contain README.md and localized README.<locale>.md.
+    path.extension().and_then(|ext| ext.to_str()) == Some("md")
+        && !path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.split('.').next())
+            .is_some_and(|base| base.eq_ignore_ascii_case("readme"))
 }
 
 /// The failure an entry has, if it is there but cannot be used.
@@ -109,6 +119,8 @@ pub type TemplateDirectory = (PathBuf, String, TemplateKind);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillDiagnostic {
     pub path: PathBuf,
+    /// One-based source line, when the problem is tied to a declaration.
+    pub line: Option<usize>,
     pub reason: String,
     /// Overrides are informational; failures are surfaced as warnings.
     pub warning: bool,
@@ -218,9 +230,17 @@ pub struct FailedAsset {
     pub root: PathBuf,
     /// Why it could not be loaded.
     pub failure: LoadFailure,
+    /// One-based source line, when the loader tied the failure to a declaration.
+    pub line: Option<usize>,
     /// The reason, in the registry's own words. Meaningful for
     /// [`LoadFailure::Rejected`].
     pub reason: String,
+}
+
+#[derive(Clone, Copy)]
+struct DiscoverySlot {
+    index: usize,
+    name_line: Option<usize>,
 }
 
 #[derive(Default)]
@@ -244,10 +264,10 @@ struct SkillIndex {
     /// roots), and the same path can sit in both indexes — so looking a
     /// record up by path finds the wrong one. The slot says which record
     /// actually holds the name.
-    skill_records: BTreeMap<String, usize>,
+    skill_records: BTreeMap<String, DiscoverySlot>,
     /// The same, for the command index. A **separate** map: the two indexes
     /// never compete, so one index's loss says nothing about the other's.
-    command_records: BTreeMap<String, usize>,
+    command_records: BTreeMap<String, DiscoverySlot>,
     skills: BTreeMap<String, Arc<Skill>>,
     commands: BTreeMap<String, Arc<Skill>>,
 }
@@ -447,8 +467,13 @@ impl SkillRegistry {
     }
 
     fn diagnose(&self, path: &Path, reason: String, warning: bool) {
+        self.diagnose_at(path, None, reason, warning);
+    }
+
+    fn diagnose_at(&self, path: &Path, line: Option<usize>, reason: String, warning: bool) {
         self.write().diagnostics.push(SkillDiagnostic {
             path: path.to_path_buf(),
+            line,
             reason,
             warning,
         });
@@ -463,7 +488,7 @@ impl SkillRegistry {
     /// root EXACTLY as handed to the registry.
     fn insert_parsed(
         &self,
-        parsed: Result<Parsed, String>,
+        parsed: Result<Parsed, ParseError>,
         path: &Path,
         asset: &Path,
         root: &Path,
@@ -493,10 +518,11 @@ impl SkillRegistry {
                 for warning in parsed.warnings {
                     index.diagnostics.push(SkillDiagnostic {
                         path: path.to_path_buf(),
-                        reason: warning.clone(),
+                        line: warning.line,
+                        reason: warning.message.clone(),
                         warning: true,
                     });
-                    asset_diagnostics.push((warning, true));
+                    asset_diagnostics.push((warning.message, true));
                 }
                 // Compare loaded definitions, not current disk contents: a file
                 // may have changed since the earlier source was scanned.
@@ -530,7 +556,10 @@ impl SkillRegistry {
                 };
                 // The walk's own record of what it found. The report reads it
                 // instead of walking the disk a second time.
-                let record = index.discovered.len();
+                let record = DiscoverySlot {
+                    index: index.discovered.len(),
+                    name_line: parsed.name_line,
+                };
                 index.discovered.push(DiscoveredTemplate {
                     path: path.to_path_buf(),
                     asset: asset.to_path_buf(),
@@ -566,8 +595,14 @@ impl SkillRegistry {
                     // either.
                     if previous.source_path != source && !same_definition {
                         let reason = format!("overridden by {}", source.display());
+                        let line = displaced
+                            .filter(|slot| {
+                                index.discovered[slot.index].path == previous.source_path
+                            })
+                            .and_then(|slot| slot.name_line);
                         index.diagnostics.push(SkillDiagnostic {
                             path: previous.source_path.clone(),
+                            line,
                             reason: reason.clone(),
                             warning: false,
                         });
@@ -576,14 +611,14 @@ impl SkillRegistry {
                         // candidate can never borrow it. It goes on the
                         // DISPLACED record, which is the one that lost.
                         if let Some(slot) = displaced {
-                            if let Some(displaced_entry) = index.discovered.get_mut(slot) {
+                            if let Some(displaced_entry) = index.discovered.get_mut(slot.index) {
                                 displaced_entry.diagnostics.push((reason, false));
                             }
                         }
                     }
                 }
                 if let Some(slot) = displaced {
-                    if let Some(displaced_entry) = index.discovered.get_mut(slot) {
+                    if let Some(displaced_entry) = index.discovered.get_mut(slot.index) {
                         displaced_entry.replaced = true;
                     }
                 }
@@ -596,7 +631,7 @@ impl SkillRegistry {
                 //
                 // The diagnostic itself is UNCHANGED — the runtime's view of
                 // a failed load is exactly what it always was.
-                self.diagnose(path, error.clone(), true);
+                self.diagnose_at(path, error.line, error.message.clone(), true);
                 self.write().failed.push(FailedAsset {
                     path: path.to_path_buf(),
                     asset: asset.to_path_buf(),
@@ -604,7 +639,8 @@ impl SkillRegistry {
                     entry,
                     root: root.to_path_buf(),
                     failure: LoadFailure::Rejected,
-                    reason: error,
+                    line: error.line,
+                    reason: error.message,
                 });
             }
         }
@@ -622,6 +658,67 @@ impl SkillRegistry {
             TemplateKind::Skill
         };
         self.load_template_dir(dir, namespace, kind);
+    }
+
+    /// Register a file, bundle, or discovery root named by the offline checker.
+    pub(super) fn load_check_path(&self, path: &Path) -> std::io::Result<()> {
+        let metadata = std::fs::metadata(path)?;
+        if metadata.is_dir() {
+            let skill_md = path.join("SKILL.md");
+            if skill_md.is_file() {
+                self.insert_parsed(
+                    parse_skill_dir(path, &skill_md, None),
+                    &skill_md,
+                    path,
+                    path,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else if let Some(failure) = entry_failure(&skill_md) {
+                self.record_failed(
+                    &skill_md,
+                    path,
+                    path,
+                    EntryKind::SkillDir,
+                    failure,
+                    failure_reason(failure),
+                );
+            } else {
+                self.load_standard_dir(path, None);
+            }
+        } else if metadata.is_file() {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            if path.file_name().is_some_and(|name| name == "SKILL.md") {
+                self.insert_parsed(
+                    parse_skill_dir(parent, path, None),
+                    path,
+                    parent,
+                    parent,
+                    TemplateKind::Skill,
+                    EntryKind::SkillDir,
+                );
+            } else {
+                let kind = if parent.file_name().is_some_and(|name| name == "commands") {
+                    TemplateKind::Command
+                } else {
+                    TemplateKind::Skill
+                };
+                self.insert_parsed(
+                    parse_skill_file(path, None),
+                    path,
+                    path,
+                    parent,
+                    kind,
+                    EntryKind::FlatFile,
+                );
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a skill file or directory",
+            ));
+        }
+        Ok(())
     }
 
     pub fn load_template_dir(&self, dir: &Path, namespace: Option<&str>, kind: TemplateKind) {
@@ -695,7 +792,7 @@ impl SkillRegistry {
         entries.sort();
         for p in entries {
             if p.is_file() {
-                if depth == 0 && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if depth == 0 && is_flat_skill_candidate(&p) {
                     self.insert_parsed(
                         parse_skill_file(&p, namespace),
                         &p,
@@ -750,7 +847,7 @@ impl SkillRegistry {
                 // file). At depth 0 a flat `*.md` would have been a command
                 // template; deeper down it is nothing the loader loads. Either
                 // way it is an asset the walk found and could not use.
-                if depth == 0 && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                if depth == 0 && is_flat_skill_candidate(&p) {
                     self.record_failed(
                         &p,
                         &p,
@@ -783,6 +880,7 @@ impl SkillRegistry {
             entry,
             root: root.to_path_buf(),
             failure,
+            line: None,
             reason,
         });
     }
@@ -1364,6 +1462,28 @@ mod tests {
         assert!(reg.get("greet").is_some());
         let review = reg.get("review").unwrap();
         assert_eq!(review.description, "review code");
+    }
+
+    #[test]
+    fn flat_skill_discovery_skips_readmes_and_reports_invalid_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in [
+            "README.md",
+            "README.zh.md",
+            "ReadMe.zh-CN.md",
+            "readme-helper.md",
+            "invalid.name.md",
+        ] {
+            std::fs::write(dir.path().join(file), "Some markdown\n").unwrap();
+        }
+
+        let registry = SkillRegistry::load(&[dir.path().to_path_buf()]);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.get("readme-helper").is_some());
+        let diagnostics = registry.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].path, dir.path().join("invalid.name.md"));
+        assert_eq!(diagnostics[0].reason, "skill name has invalid characters");
     }
 
     /// A namespaced file skill (`skills:atomcode-smoke-test`) must resolve by

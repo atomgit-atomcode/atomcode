@@ -108,6 +108,17 @@ impl WelcomeWords for I18nWords {
         };
         Some(t(msg).into_owned())
     }
+
+    /// Read when the block is built, like the words: a `/login` in this
+    /// session changes the answer for the next one.
+    fn already_done(&self, command: &str) -> bool {
+        match command {
+            "login" => {
+                atomcode_auth::is_logged_in(atomcode_coding::config::product_dirs_from_env().user())
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]

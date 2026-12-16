@@ -23,6 +23,71 @@ pub struct Entry {
     pub last_run: Option<RunEvent>,
     pub running: bool,
 }
+/// The occurrence that is due at `now`, if any.
+///
+/// This lives here instead of in the Android-only runner so the rule can be
+/// tested on any machine — that runner is compiled only for `target_os =
+/// "android"`, so a mistake in this predicate would otherwise surface only on a
+/// phone. (It did: the first version compared `entry.next_run`, which is a
+/// prediction of the *future* occurrence, so no task ever fired.)
+///
+/// The question is "has an occurrence arrived that no run has covered yet":
+/// the latest occurrence at or before `now` is due when the last recorded run
+/// started or finished before it.
+///
+/// The answer is the **occurrence's own instant**, not a boolean. That instant
+/// is what identifies the run: it is the same for every sweep within that
+/// occurrence, so a retry after the app was killed recognises the run instead of
+/// starting a second one. (`entry.next_run` cannot serve that purpose — it is
+/// recomputed as "the next future occurrence" on every read, so it changes
+/// between two sweeps of the very same occurrence.)
+pub fn due_occurrence(entry: &Entry, now: i64) -> Option<i64> {
+    let task = &entry.definition.task;
+    if !task.enabled || entry.running {
+        return None;
+    }
+    let occurrence = crate::timing::previous(task, now)?;
+    let covered = entry.last_run.as_ref().and_then(last_run_at);
+    match covered {
+        Some(last) if last >= occurrence => None,
+        _ => Some(occurrence),
+    }
+}
+
+/// Whether this entry should be started at `now`.
+pub fn due_at(entry: &Entry, now: i64) -> bool {
+    due_occurrence(entry, now).is_some()
+}
+
+/// The earliest instant some enabled entry is next due, in unix seconds.
+///
+/// A phone kills a background process whenever it wants to, so the runtime cannot
+/// be the only thing that knows a task is coming: the host sets a system alarm for
+/// this instant and the alarm brings the process back. `None` means nothing is
+/// scheduled, and an alarm should be cancelled rather than left to wake the phone
+/// for a task that no longer exists.
+///
+/// Same placement rule as [`due_occurrence`]: the caller is the Android-only
+/// runner, so the arithmetic lives here where any machine can test it. `timing::next`
+/// is the same function the panel's "next run" uses, so the alarm and the displayed
+/// time cannot disagree.
+pub fn next_occurrence(entries: &[Entry], now: i64) -> Option<i64> {
+    entries
+        .iter()
+        .filter(|entry| entry.definition.task.enabled)
+        .filter_map(|entry| crate::timing::next(&entry.definition.task, now).map(|next| next.at))
+        .min()
+}
+
+/// When the recorded run event happened, whatever kind it is.
+fn last_run_at(event: &RunEvent) -> Option<i64> {
+    match event {
+        RunEvent::Started { at, .. }
+        | RunEvent::Session { at, .. }
+        | RunEvent::Finished { at, .. } => Some(*at),
+    }
+}
+
 impl Service {
     pub fn new(store: Store, os: Option<Arc<dyn OsScheduler + Send + Sync>>) -> Self {
         Self { store, os }
@@ -211,6 +276,143 @@ mod tests {
         assert_eq!(restored.catalog().unwrap()[0].registration, "error");
         assert_eq!(restored.store.get("test").unwrap().task.title, "Test");
         assert!(restored.store.history("test").unwrap().is_empty());
+    }
+
+    /// Build an entry without touching the store, so the predicate is what is
+    /// under test rather than the file layout.
+    fn entry(enabled: bool, running: bool, created_at: i64, last_run_at: Option<i64>) -> Entry {
+        let task = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "T", "prompt": "p", "cwd": std::env::temp_dir(),
+            // 每分钟一次：到期时刻就是 created_at + n*60，便于精确断言。
+            "schedule": {"kind": "interval", "every_minutes": 1},
+            "created_at": created_at,
+            "enabled": enabled
+        }))
+        .unwrap();
+        Entry {
+            definition: crate::Definition {
+                task,
+                revision: "rev".into(),
+            },
+            registration: "unknown".into(),
+            registration_error: None,
+            next_run: None,
+            last_run: last_run_at.map(|at| crate::RunEvent::Finished {
+                run_id: "r".into(),
+                status: "ok".into(),
+                error: None,
+                at,
+            }),
+            running,
+        }
+    }
+
+    /// The due occurrence's own instant is what identifies a run.
+    ///
+    /// It has to be the *occurrence*, not the schedule's next prediction: the
+    /// next prediction is recomputed as "the next future occurrence" on every
+    /// read, so it changes between two sweeps of the very same occurrence — and
+    /// a run keyed on it is never recognised as the same one, so the lease
+    /// cannot deduplicate it.
+    #[test]
+    fn the_due_occurrence_is_the_same_instant_for_every_sweep_of_it() {
+        let created = 1_800_000_000;
+        // Two sweeps inside the same occurrence (created+120 .. created+180).
+        let first = created + 125;
+        let second = created + 179;
+        let pending = entry(true, false, created, None);
+        assert_eq!(due_occurrence(&pending, first), Some(created + 120));
+        assert_eq!(
+            due_occurrence(&pending, second),
+            Some(created + 120),
+            "the same occurrence, so the same run"
+        );
+        // The next occurrence arrives: now it is a different run.
+        assert_eq!(due_occurrence(&pending, created + 181), Some(created + 180));
+        // A run that already covered this occurrence is not due again.
+        let covered = entry(true, false, created, Some(created + 121));
+        assert_eq!(due_occurrence(&covered, first), None);
+    }
+
+    /// An entry whose only interesting property is its interval.
+    fn entry_every(every_minutes: u32, enabled: bool, created_at: i64) -> Entry {
+        let task = serde_json::from_value(serde_json::json!({
+            "id": format!("t{every_minutes}"),
+            "title": "T",
+            "prompt": "p",
+            "cwd": std::env::temp_dir(),
+            "schedule": {"kind": "interval", "every_minutes": every_minutes},
+            "created_at": created_at,
+            "enabled": enabled
+        }))
+        .unwrap();
+        Entry {
+            definition: crate::Definition {
+                task,
+                revision: "rev".into(),
+            },
+            registration: "unknown".into(),
+            registration_error: None,
+            next_run: None,
+            last_run: None,
+            running: false,
+        }
+    }
+
+    /// The alarm has to ring for the earliest enabled task, and only for one that
+    /// can actually run — a disabled task must not keep waking the phone, and an
+    /// empty list has to clear the alarm rather than leave a stale one.
+    #[test]
+    fn the_next_wake_is_the_earliest_enabled_task() {
+        let created = 1_800_000_000;
+        let now = created + 30;
+
+        let entries = vec![entry_every(5, true, created), entry_every(1, true, created)];
+        assert_eq!(next_occurrence(&entries, now), Some(created + 60));
+
+        let entries = vec![
+            entry_every(1, false, created),
+            entry_every(5, true, created),
+        ];
+        assert_eq!(
+            next_occurrence(&entries, now),
+            Some(created + 300),
+            "a disabled task cannot arm the alarm, however soon it would be"
+        );
+
+        assert_eq!(next_occurrence(&[], now), None);
+    }
+
+    #[test]
+    fn a_task_runs_only_when_enabled_idle_and_its_occurrence_is_uncovered() {
+        // 每分钟一次，锚点是创建时刻：到期时刻 = created + n*60。
+        let created = 1_800_000_000;
+        let now = created + 125; // 已过 created+120 这次
+
+        assert!(
+            due_at(&entry(true, false, created, None), now),
+            "occurrence arrived and nothing has run yet"
+        );
+        // 三种绝不能跑的情况。
+        assert!(!due_at(&entry(false, false, created, None), now), "paused");
+        assert!(
+            !due_at(&entry(true, true, created, None), now),
+            "already running"
+        );
+        assert!(
+            !due_at(&entry(true, false, created, None), created + 59),
+            "the first occurrence has not arrived yet"
+        );
+
+        // 已经跑过这次就不再跑；只跑过上一次的仍然要跑。
+        assert!(
+            !due_at(&entry(true, false, created, Some(created + 121)), now),
+            "this occurrence was handled"
+        );
+        assert!(
+            due_at(&entry(true, false, created, Some(created + 60)), now),
+            "the run belongs to the previous occurrence, so this one is still due"
+        );
     }
 }
 

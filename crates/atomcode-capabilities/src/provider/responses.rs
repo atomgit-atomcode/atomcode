@@ -29,6 +29,7 @@
 use super::openai_compat::{open_stream, OpenAiCompatConfig};
 use super::reasoning::REASONING_PLACEHOLDER;
 use super::retry;
+use super::{MAX_RESPONSE_TOOL_ARG_BYTES, TOOL_ARGS_TOO_LARGE_MESSAGE};
 use async_trait::async_trait;
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
@@ -341,6 +342,13 @@ struct ResponsesSseDecoder {
     /// Largest one line (or its unterminated tail) may grow before the decoder
     /// refuses the stream. See [`MAX_SSE_LINE_BYTES`].
     max_line_bytes: usize,
+    /// Largest argument body all tool calls may hold together. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
+    max_tool_arg_bytes: usize,
+    /// Argument bytes held so far, across every call of the response. An
+    /// authoritative `.done` value replaces its slot, so it trades the slot's
+    /// old length for the new one instead of adding to it.
+    tool_arg_bytes: usize,
 }
 
 impl ResponsesSseDecoder {
@@ -354,6 +362,8 @@ impl ResponsesSseDecoder {
             response_id_seen: false,
             response_model_seen: false,
             max_line_bytes: MAX_SSE_LINE_BYTES,
+            max_tool_arg_bytes: MAX_RESPONSE_TOOL_ARG_BYTES,
+            tool_arg_bytes: 0,
         }
     }
 
@@ -460,11 +470,62 @@ impl ResponsesSseDecoder {
         })]
     }
 
+    /// Account for slot `idx` holding `held` argument bytes from now on, of which
+    /// `replaces` already counted bytes are given up. Over the cap the stream is
+    /// refused and `false` returned; the caller must not retain the bytes.
+    fn admit_tool_arg_bytes(
+        &mut self,
+        replaces: usize,
+        held: usize,
+        out: &mut Vec<StreamEvent>,
+    ) -> bool {
+        let total = self
+            .tool_arg_bytes
+            .saturating_sub(replaces)
+            .saturating_add(held);
+        if total > self.max_tool_arg_bytes {
+            self.tool_arguments_too_large(out);
+            return false;
+        }
+        self.tool_arg_bytes = total;
+        true
+    }
+
+    /// Refuse a response whose argument bodies exceed the cap. The stream is
+    /// terminal: the accumulator is cleared, so no truncated call can execute.
+    fn tool_arguments_too_large(&mut self, out: &mut Vec<StreamEvent>) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.buf = Vec::new();
+        self.tool_calls.clear();
+        tracing::warn!(
+            error_origin = "tool_call_arguments_too_large",
+            "provider stream diagnostic"
+        );
+        out.push(StreamEvent::Error(ProviderError {
+            retryable: false,
+            message: TOOL_ARGS_TOO_LARGE_MESSAGE.into(),
+            http_status: None,
+            code: Some("tool_call_arguments_too_large".into()),
+            retry_after_secs: None,
+        }));
+    }
+
     /// Test-only override for the line cap, so the boundary can be exercised
     /// without allocating a production-sized (16 MiB) line.
     #[cfg(test)]
     fn with_line_cap(mut self, cap: usize) -> Self {
         self.max_line_bytes = cap;
+        self
+    }
+
+    /// Test-only override for the response argument cap. See
+    /// [`MAX_RESPONSE_TOOL_ARG_BYTES`].
+    #[cfg(test)]
+    fn with_arg_cap(mut self, cap: usize) -> Self {
+        self.max_tool_arg_bytes = cap;
         self
     }
 
@@ -662,6 +723,11 @@ impl ResponsesSseDecoder {
                     .unwrap_or(0) as usize;
                 if self.ensure_tool_slot(idx) {
                     if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
+                        // Refuse an oversized body before copying the fragment.
+                        // The cap is shared by every call of the response.
+                        if !self.admit_tool_arg_bytes(0, delta.len(), out) {
+                            return;
+                        }
                         self.tool_calls[idx].2.push_str(delta);
                         if !delta.is_empty() {
                             out.push(StreamEvent::ToolCallDelta {
@@ -684,6 +750,10 @@ impl ResponsesSseDecoder {
                     .unwrap_or(0) as usize;
                 if self.ensure_tool_slot(idx) {
                     if let Some(args) = payload.get("arguments").and_then(|v| v.as_str()) {
+                        let replaces = self.tool_calls[idx].2.len();
+                        if !self.admit_tool_arg_bytes(replaces, args.len(), out) {
+                            return;
+                        }
                         self.tool_calls[idx].2 = args.to_string();
                     }
                 }
@@ -699,6 +769,14 @@ impl ResponsesSseDecoder {
                     .unwrap_or("");
                 if item_type == "function_call" && self.ensure_tool_slot(idx) {
                     // The completed item is authoritative — reconcile id/name/args.
+                    // Refuse an oversized replacement before borrowing the slot.
+                    if let Some(args) = payload.pointer("/item/arguments").and_then(|v| v.as_str())
+                    {
+                        let replaces = self.tool_calls[idx].2.len();
+                        if !self.admit_tool_arg_bytes(replaces, args.len(), out) {
+                            return;
+                        }
+                    }
                     let entry = &mut self.tool_calls[idx];
                     if let Some(id) = payload.pointer("/item/call_id").and_then(|v| v.as_str()) {
                         if !id.is_empty() {
@@ -1614,6 +1692,95 @@ mod tests {
         let tc = tc.expect("a ToolCall must be emitted from the recovered slot");
         assert_eq!(tc.id, "c9");
         assert_eq!(tc.arguments, "{\"a\":1}");
+    }
+
+    #[test]
+    fn tool_argument_bytes_are_bounded_per_response() {
+        let mut dec = ResponsesSseDecoder::new().with_arg_cap(8);
+        let delta = |index: usize, args: &str| {
+            format!(
+                "event: response.function_call_arguments.delta\n\
+                 data: {{\"output_index\":{index},\"delta\":\"{args}\"}}\n\n"
+            )
+        };
+
+        // Parallel calls share one budget: the response as a whole, not each
+        // call, is bounded by the output it may produce. At the cap is valid.
+        let mut evs = feed_all(&mut dec, &delta(0, "12345"));
+        evs.extend(feed_all(&mut dec, &delta(1, "678")));
+        assert!(!dec.done, "{evs:?}");
+        assert_eq!(dec.tool_calls[0].2, "12345");
+        assert_eq!(dec.tool_calls[1].2, "678");
+
+        // One more byte in either call refuses the stream and drops the
+        // partial calls, even though neither alone is over the cap.
+        evs.extend(feed_all(&mut dec, &delta(0, "9")));
+        assert!(dec.done, "{evs:?}");
+        assert!(evs.iter().any(|event| matches!(
+            event,
+            StreamEvent::Error(error)
+                if error.code.as_deref() == Some("tool_call_arguments_too_large")
+        )));
+        assert!(!evs
+            .iter()
+            .any(|event| matches!(event, StreamEvent::ToolCall(_) | StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn an_authoritative_replacement_is_not_counted_twice() {
+        let mut dec = ResponsesSseDecoder::new().with_arg_cap(8);
+        let mut evs = feed_all(
+            &mut dec,
+            "event: response.function_call_arguments.delta\n\
+             data: {\"output_index\":0,\"delta\":\"12345\"}\n\n\
+             event: response.function_call_arguments.done\n\
+             data: {\"output_index\":0,\"arguments\":\"12345\"}\n\n\
+             event: response.output_item.done\n\
+             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"12345\"}}\n\n",
+        );
+        // The `.done` values restate the streamed body; the response still
+        // holds five bytes, so a second call may take the remaining three.
+        evs.extend(feed_all(
+            &mut dec,
+            "event: response.function_call_arguments.delta\n\
+             data: {\"output_index\":1,\"delta\":\"678\"}\n\n",
+        ));
+        assert!(!dec.done, "{evs:?}");
+        evs.extend(feed_all(
+            &mut dec,
+            "event: response.function_call_arguments.delta\n\
+             data: {\"output_index\":1,\"delta\":\"9\"}\n\n",
+        ));
+        assert!(dec.done, "{evs:?}");
+    }
+
+    #[test]
+    fn authoritative_tool_arguments_are_bounded() {
+        for wire in [
+            "event: response.function_call_arguments.done\n\
+             data: {\"output_index\":0,\"arguments\":\"123456789\"}\n\n",
+            "event: response.output_item.done\n\
+             data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"123456789\"}}\n\n",
+        ] {
+            let mut dec = ResponsesSseDecoder::new().with_arg_cap(8);
+            let evs = feed_all(&mut dec, wire);
+            assert!(dec.done, "{wire}: {evs:?}");
+            assert!(
+                evs.iter().any(|event| matches!(
+                    event,
+                    StreamEvent::Error(error)
+                        if error.code.as_deref() == Some("tool_call_arguments_too_large")
+                )),
+                "{wire}: {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|event| matches!(
+                    event,
+                    StreamEvent::ToolCall(_) | StreamEvent::Done { .. }
+                )),
+                "{wire}: {evs:?}"
+            );
+        }
     }
 
     // ----- provider end-to-end (wiremock) -----

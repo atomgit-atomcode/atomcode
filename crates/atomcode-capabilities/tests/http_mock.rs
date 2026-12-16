@@ -228,6 +228,60 @@ async fn open_failure_parses_provider_error_code_and_reason() {
 }
 
 #[tokio::test]
+async fn a_400_with_no_body_is_marked_for_the_caller_to_retry() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CHAT_PATH))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+
+    let err = provider_for(&server.uri(), "glm-test")
+        .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+        .await
+        .err()
+        .expect("a 400 must surface an Err");
+
+    // A rejected request says why; a bare 400 is a gateway that did not.
+    assert!(err.retryable, "a 400 with no body may be resent");
+    assert_eq!(err.http_status, Some(400));
+    assert_eq!(
+        err.code.as_deref(),
+        Some(atomcode_kernel::stream::EMPTY_BAD_REQUEST_CODE)
+    );
+    assert!(
+        !err.is_context_overflow(),
+        "the harness decides that on a repeat"
+    );
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        1,
+        "the provider leaves the resend to its caller"
+    );
+}
+
+#[tokio::test]
+async fn the_kernel_loop_resends_a_bare_400_only_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CHAT_PATH))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&server)
+        .await;
+
+    let outcome = Agent::builder()
+        .provider(Arc::new(provider_for(&server.uri(), "glm-test")))
+        .tools(ToolRegistry::new().mount(&[]))
+        .max_rounds(3)
+        .build()
+        .run_to_completion("hi", AutoRespond::AllowAll)
+        .await;
+
+    assert!(outcome.error.is_some(), "the turn should fail");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn agent_outcome_carries_structured_error_code() {
     let server = MockServer::start().await;
     let body = serde_json::json!({

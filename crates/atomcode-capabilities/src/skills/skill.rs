@@ -5,8 +5,11 @@
 //! authority to ([`super::authority`]). Otherwise the block stays as it is written: the
 //! model reads it, and running it is then an ordinary, approvable tool call.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use pulldown_cmark::{Event, Parser};
 
 use super::authority::SkillAuthority;
 
@@ -18,6 +21,9 @@ pub enum AutoLoad {
     Unspecified,
     Debugging,
     BrowserUse,
+    /// The person says to start building what was designed ("按方案开始实现").
+    /// Opt-in only: no skill is ever guessed into this category by name.
+    Implementation,
     Never,
 }
 
@@ -45,7 +51,7 @@ pub struct Skill {
     /// Directory containing the skill file (for `${CLAUDE_SKILL_DIR}`).
     pub skill_dir: PathBuf,
     pub source_path: PathBuf,
-    /// SHA-256 of the file this was parsed from, as read.
+    /// Approval fingerprint of the file this was parsed from, as read.
     pub content_hash: String,
     /// Whether it may run its snippets and preauthorize tools.
     pub authority: SkillAuthority,
@@ -70,18 +76,14 @@ impl Skill {
 
     /// Whether the skill asks for more than being read.
     pub fn wants_authority(&self) -> bool {
-        !self.allowed_tools.is_empty() || !self.shell_snippets().is_empty()
+        !self.allowed_tools.is_empty() || shell_snippets(&self.template).next().is_some()
     }
 
     /// The commands its `` !`…` `` blocks would run, for a person to look at.
     pub fn shell_snippets(&self) -> Vec<&str> {
-        let mut found = Vec::new();
-        let mut rest = self.template.as_str();
-        while let Some((_, command, after)) = next_shell_snippet(rest) {
-            found.push(command);
-            rest = after;
-        }
-        found
+        shell_snippets(&self.template)
+            .map(|(_, command)| command)
+            .collect()
     }
 
     fn expand_inner(&self, arguments: &str, session_id: &str, run_shell: bool) -> String {
@@ -89,25 +91,22 @@ impl Skill {
         let skill_dir = self.skill_dir.to_string_lossy();
 
         // Substitution order is a SECURITY boundary:
-        //   1. TRUSTED variables (`${CLAUDE_SESSION_ID}`, `${CLAUDE_SKILL_DIR}` — a
-        //      UUID and a filesystem path, NOT attacker-controlled) are substituted
-        //      BEFORE shell expansion, so a template's `!`cat ${CLAUDE_SKILL_DIR}/x``
-        //      still resolves.
-        //   2. The template's own `!`cmd`` shell blocks run.
+        //   1. Locate shell snippets in the original template, as `trust` does.
+        //   2. Substitute trusted variables in each snippet before running it.
         //   3. ARGUMENTS (untrusted — a prompt-injected model can call `use_skill`
         //      with arbitrary args) are substituted LAST, so an argument value
         //      containing `!`rm -rf …`` (or `$1`) is inserted as literal text and can
         //      never introduce/fill a shell block → no command injection via args.
         // This matches the engine's existing rule that a substituted value is emitted
         // literally and never re-scanned; only the trusted template's blocks execute.
-        let pre = self
-            .template
-            .replace("${CLAUDE_SESSION_ID}", session_id)
-            .replace("${CLAUDE_SKILL_DIR}", skill_dir.as_ref());
+        let substitute = |text: &str| {
+            text.replace("${CLAUDE_SESSION_ID}", session_id)
+                .replace("${CLAUDE_SKILL_DIR}", skill_dir.as_ref())
+        };
         let shell_expanded = if run_shell {
-            expand_shell_injections(&pre, &self.authority)
+            expand_shell_injections(&self.template, &self.authority, substitute)
         } else {
-            pre
+            substitute(&self.template)
         };
 
         // SINGLE left-to-right pass: each substitution's value is emitted literally and
@@ -150,7 +149,7 @@ impl Skill {
 
     /// Static auto-loading never executes shell snippets or supplies guessed args.
     pub fn expand_static_for_injection(&self, session_id: &str) -> Result<String, &'static str> {
-        if self.template.contains("!`") {
+        if shell_snippets(&self.template).next().is_some() {
             return Err("dynamic_shell");
         }
         if self.args_requirement == ArgsRequirement::Required
@@ -255,13 +254,48 @@ fn match_substitution<'a>(
     None
 }
 
-/// The next `` !`cmd` `` in `text`: what precedes it, the command, what follows.
-/// `None` when there is no more, or the backtick is unclosed.
-fn next_shell_snippet(text: &str) -> Option<(&str, &str, &str)> {
-    let start = text.find("!`")?;
-    let body = &text[start + 2..];
-    let end = body.find('`')?;
-    Some((&text[..start], &body[..end], &body[end + 1..]))
+/// A single-backtick Markdown code span prefixed by an unescaped `!`.
+/// Source offsets keep the shell text intact and exclude fenced code and examples
+/// inside other code spans (including Rust's `//!` and `#!` comment markers).
+fn shell_snippets(template: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let markdown = template
+        .contains("!`")
+        .then(|| Parser::new(template).into_offset_iter());
+    markdown.into_iter().flatten().filter_map(|(event, range)| {
+        if !matches!(event, Event::Code(_)) {
+            return None;
+        }
+        let start = range.start.checked_sub(1)?;
+        let command = template.get(start..range.end)?.strip_prefix("!`")?;
+        let command = command.strip_suffix('`')?;
+        if command.starts_with('`') || command.trim().is_empty() {
+            return None;
+        }
+        let escapes = template.as_bytes()[..start]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte == b'\\')
+            .count();
+        (escapes % 2 == 0).then_some((start..range.end, command))
+    })
+}
+
+fn skill_trust_hash(content: &str, template: &str) -> String {
+    let hash = crate::project_trust::digest(content.as_bytes());
+    let mut rest = template;
+    // Older approvals saw the results of a plain delimiter search. Keep them
+    // only when every command the Markdown parser finds was shown in that order.
+    let mut previously_shown = std::iter::from_fn(|| {
+        let (_, after_start) = rest.split_once("!`")?;
+        let (command, after_end) = after_start.split_once('`')?;
+        rest = after_end;
+        Some(command)
+    });
+    if shell_snippets(template).all(|(_, command)| previously_shown.any(|old| old == command)) {
+        hash
+    } else {
+        crate::project_trust::digest(format!("skill-markdown-v1:{hash}").as_bytes())
+    }
 }
 
 /// Replace each `` !`cmd` `` with the command's trimmed stdout (sh -c). A command
@@ -270,21 +304,26 @@ fn next_shell_snippet(text: &str) -> Option<(&str, &str, &str)> {
 /// One pass, left to right, over the TEMPLATE. A command's output is copied out and
 /// never looked at again: it is whatever the command printed — a file of the
 /// repository, a commit message — and must not be able to supply the next command.
-fn expand_shell_injections(template: &str, authority: &SkillAuthority) -> String {
+fn expand_shell_injections(
+    template: &str,
+    authority: &SkillAuthority,
+    substitute: impl Fn(&str) -> String,
+) -> String {
     let mut result = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some((before, command, after)) = next_shell_snippet(rest) {
-        result.push_str(before);
-        if authority.may_run(command) {
-            result.push_str(&run_shell_command(command));
+    let mut end = 0;
+    for (range, command) in shell_snippets(template) {
+        result.push_str(&substitute(&template[end..range.start]));
+        let command = substitute(command);
+        if authority.may_run(&command) {
+            result.push_str(&run_shell_command(&command));
         } else {
             result.push_str("!`");
-            result.push_str(command);
+            result.push_str(&command);
             result.push('`');
         }
-        rest = after;
+        end = range.end;
     }
-    result.push_str(rest);
+    result.push_str(&substitute(&template[end..]));
     result
 }
 
@@ -318,13 +357,21 @@ struct Frontmatter {
     name: Option<String>,
     display_name: Option<String>,
     description: String,
-    allowed_tools: Vec<String>,
+    allowed_tools: Vec<(String, usize)>,
     tools_error: Option<String>,
+    /// One-based line of the declaration that produced `tools_error`.
+    tools_error_line: Option<usize>,
+    /// One-based line of `name:`, when the file declares one.
+    name_line: Option<usize>,
+    /// One-based line of `display-name:`, when the file declares one.
+    display_name_line: Option<usize>,
     /// If false (`user-invocable: false`), hidden from the `/` menu — the model can
     /// still auto-invoke. Absent → true.
     user_invocable: bool,
     auto_load: AutoLoad,
     auto_load_error: Option<String>,
+    /// One-based line of the declaration that produced `auto_load_error`.
+    auto_load_error_line: Option<usize>,
     /// Whether the front matter declared `args: required|optional|none`. The
     /// default `Unspecified` keeps a legacy skill's behaviour unchanged.
     args_requirement: ArgsRequirement,
@@ -332,6 +379,8 @@ struct Frontmatter {
     /// through the same `tools_error` slot as a bad `allowed-tools` list, so
     /// the loader's single diagnostic path carries it out.
     args_error: Option<String>,
+    /// One-based line of the declaration that produced `args_error`.
+    args_error_line: Option<usize>,
 }
 
 impl Default for Frontmatter {
@@ -342,11 +391,16 @@ impl Default for Frontmatter {
             description: String::new(),
             allowed_tools: Vec::new(),
             tools_error: None,
+            tools_error_line: None,
+            name_line: None,
+            display_name_line: None,
             user_invocable: true,
             auto_load: AutoLoad::Unspecified,
             auto_load_error: None,
+            auto_load_error_line: None,
             args_requirement: ArgsRequirement::Unspecified,
             args_error: None,
+            args_error_line: None,
         }
     }
 }
@@ -457,15 +511,15 @@ fn tool_list(value: &str) -> Result<Vec<String>, String> {
 
 /// Parse `---`-delimited frontmatter; returns `(Frontmatter, body)`. Absent/unclosed
 /// frontmatter → empty frontmatter + the whole content as body.
-fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
+fn parse_frontmatter(content: &str) -> (Frontmatter, &str) {
     let mut fm = Frontmatter::default();
     if !content.starts_with("---\n") && !content.starts_with("---\r\n") {
-        return (fm, content.to_string());
+        return (fm, content);
     }
     let after_open = &content[if content.starts_with("---\r\n") { 5 } else { 4 }..];
     let (close_pos, skip) = match find_frontmatter_close(after_open) {
         Some(x) => x,
-        None => return (fm, content.to_string()),
+        None => return (fm, content),
     };
     let block = &after_open[..close_pos];
     let body = &after_open[close_pos + skip..];
@@ -473,7 +527,9 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
     let mut tools_seen = false;
     // `description: >` / `|` / an empty value continue on the indented lines below.
     let mut desc_block: Option<(bool, Vec<&str>)> = None;
-    for line in block.lines() {
+    for (offset, line) in block.lines().enumerate() {
+        // The opening `---` is line 1, so the block's first line is line 2.
+        let line_no = offset + 2;
         if let Some((_, lines)) = desc_block.as_mut() {
             if line.trim().is_empty() || line.starts_with(' ') || line.starts_with('\t') {
                 lines.push(line.trim());
@@ -495,26 +551,34 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
             if let Some(value) = entry.strip_prefix("- ") {
                 if value.starts_with('[') {
                     fm.tools_error = Some("nested allowed-tools lists are not tool names".into());
+                    fm.tools_error_line = Some(line_no);
                     continue;
                 }
                 match tool_list(value) {
-                    Ok(tools) if tools.len() == 1 => fm.allowed_tools.extend(tools),
+                    Ok(tools) if tools.len() == 1 => {
+                        fm.allowed_tools
+                            .extend(tools.into_iter().map(|tool| (tool, line_no)));
+                    }
                     _ => {
                         fm.tools_error = Some(
                             "allowed-tools list entries must each name one tool or pattern".into(),
-                        )
+                        );
+                        fm.tools_error_line = Some(line_no);
                     }
                 }
             } else {
                 fm.tools_error = Some("invalid allowed-tools list entry".into());
+                fm.tools_error_line = Some(line_no);
             }
             continue;
         }
         tools_block = false;
         if let Some(v) = line.strip_prefix("name:") {
             fm.name = Some(fm_value(v));
+            fm.name_line = Some(line_no);
         } else if let Some(v) = line.strip_prefix("display-name:") {
             fm.display_name = Some(fm_value(v));
+            fm.display_name_line = Some(line_no);
         } else if let Some(v) = line.strip_prefix("description:") {
             match without_yaml_comment(v).trim() {
                 "" | ">" | ">-" | ">+" => desc_block = Some((false, Vec::new())),
@@ -531,19 +595,26 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 fm.tools_error = Some(
                     "duplicate allowed-tools declaration (including allowed_tools alias)".into(),
                 );
+                fm.tools_error_line = Some(line_no);
                 continue;
             }
             tools_seen = true;
             tools_block = without_yaml_comment(v).trim().is_empty();
             match tool_list(v) {
-                Ok(tools) => fm.allowed_tools = tools,
-                Err(error) => fm.tools_error = Some(error),
+                Ok(tools) => {
+                    fm.allowed_tools = tools.into_iter().map(|tool| (tool, line_no)).collect()
+                }
+                Err(error) => {
+                    fm.tools_error = Some(error);
+                    fm.tools_error_line = Some(line_no);
+                }
             }
         } else if let Some(v) = line.strip_prefix("auto-load:") {
             if fm.auto_load != AutoLoad::Unspecified {
                 fm.auto_load = AutoLoad::Never;
                 fm.auto_load_error =
                     Some("duplicate auto-load declaration; automatic loading disabled".into());
+                fm.auto_load_error_line = Some(line_no);
             } else {
                 fm.auto_load = match fm_value(without_yaml_comment(v))
                     .to_ascii_lowercase()
@@ -551,9 +622,11 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 {
                     "debugging" => AutoLoad::Debugging,
                     "browser-use" => AutoLoad::BrowserUse,
+                    "implementation" => AutoLoad::Implementation,
                     "off" | "never" | "false" => AutoLoad::Never,
                     _ => {
-                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use or off); automatic loading disabled".into());
+                        fm.auto_load_error = Some("invalid auto-load value (expected debugging, browser-use, implementation or off); automatic loading disabled".into());
+                        fm.auto_load_error_line = Some(line_no);
                         AutoLoad::Never
                     }
                 };
@@ -578,7 +651,8 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
                 _ => {
                     fm.args_error = Some(format!(
                         "invalid args value `{value}` (expected `required`, `optional`, or `none`)"
-                    ))
+                    ));
+                    fm.args_error_line = Some(line_no);
                 }
             }
         }
@@ -586,7 +660,7 @@ fn parse_frontmatter(content: &str) -> (Frontmatter, String) {
     if let Some((literal, lines)) = desc_block {
         fm.description = block_scalar(literal, &lines);
     }
-    (fm, body.to_string())
+    (fm, body)
 }
 
 /// The value of a multi-line YAML scalar from its trimmed lines: a literal (`|`)
@@ -606,8 +680,13 @@ fn block_scalar(literal: bool, lines: &[&str]) -> String {
     text.trim().to_string()
 }
 
+/// Parsed tool grants and their one-based declaration lines for offline diagnostics.
+pub(super) fn allowed_tools_with_lines(content: &str) -> Vec<(String, usize)> {
+    parse_frontmatter(content).0.allowed_tools
+}
+
 /// Locate the closing `---`. Returns `(offset_of_close_newline, bytes_to_skip)`.
-fn find_frontmatter_close(after_open: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_frontmatter_close(after_open: &str) -> Option<(usize, usize)> {
     // Closing delimiter at EOF with no trailing newline (empty / minimal frontmatter).
     if after_open == "---" {
         return Some((0, 3));
@@ -679,12 +758,12 @@ fn make_name(base: &str, namespace: Option<&str>) -> String {
 }
 
 /// Parse a flat `name.md` skill (name = file stem unless overridden in frontmatter).
-pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, String> {
-    let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+pub(crate) fn parse_skill_file(path: &Path, namespace: Option<&str>) -> Result<Parsed, ParseError> {
+    let content = std::fs::read_to_string(path).map_err(|e| ParseError::new(e.to_string()))?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .ok_or("invalid file name")?;
+        .ok_or_else(|| ParseError::new("invalid file name"))?;
     build_skill(
         &content,
         stem,
@@ -719,12 +798,12 @@ pub(crate) fn parse_skill_dir(
     skill_dir: &Path,
     skill_md: &Path,
     namespace: Option<&str>,
-) -> Result<Parsed, String> {
-    let content = std::fs::read_to_string(skill_md).map_err(|e| e.to_string())?;
+) -> Result<Parsed, ParseError> {
+    let content = std::fs::read_to_string(skill_md).map_err(|e| ParseError::new(e.to_string()))?;
     let dir_name = skill_dir
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or("invalid directory name")?;
+        .ok_or_else(|| ParseError::new("invalid directory name"))?;
     build_skill(
         &content,
         unversioned_install_name(dir_name),
@@ -735,6 +814,54 @@ pub(crate) fn parse_skill_dir(
     )
 }
 
+/// A load failure with the one-based source line that caused it, when the
+/// failure is tied to a declaration. Errors about the file itself (unreadable,
+/// invalid file name) carry no line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParseError {
+    pub(crate) line: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl ParseError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            line: None,
+            message: message.into(),
+        }
+    }
+
+    fn at(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line: Some(line),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// A non-fatal diagnostic from a successful parse, with its source line when
+/// the problem is tied to a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedWarning {
+    pub(crate) line: Option<usize>,
+    pub(crate) message: String,
+}
+
+impl ParsedWarning {
+    fn at(line: Option<usize>, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+}
+
 /// A parsed skill plus any non-fatal diagnostic the loader should surface.
 /// Fatal problems — an unreadable file, an invalid name, a malformed
 /// `allowed-tools` declaration — are an `Err`. A bad `args:` value is a
@@ -743,8 +870,9 @@ pub(crate) fn parse_skill_dir(
 /// the command from the menu.
 #[derive(Debug)]
 pub(crate) struct Parsed {
+    pub(crate) name_line: Option<usize>,
     pub(crate) skill: Skill,
-    pub(crate) warnings: Vec<String>,
+    pub(crate) warnings: Vec<ParsedWarning>,
 }
 
 fn build_skill(
@@ -754,10 +882,10 @@ fn build_skill(
     source: &Path,
     namespace: Option<&str>,
     directory_style: bool,
-) -> Result<Parsed, String> {
+) -> Result<Parsed, ParseError> {
     let (fm, template) = parse_frontmatter(content);
     if let Some(error) = fm.tools_error {
-        return Err(error);
+        return Err(ParseError::at(fm.tools_error_line.unwrap_or(2), error));
     }
     // `allowed-tools` errors stay fatal: a malformed grant would otherwise
     // widen what the skill is allowed to touch, so it must refuse to load. An
@@ -765,10 +893,10 @@ fn build_skill(
     // here so the person can fix the typo without losing the command.
     let mut warnings = Vec::new();
     if let Some(error) = fm.auto_load_error {
-        warnings.push(error);
+        warnings.push(ParsedWarning::at(fm.auto_load_error_line, error));
     }
     if let Some(error) = fm.args_error {
-        warnings.push(error);
+        warnings.push(ParsedWarning::at(fm.args_error_line, error));
     }
     let declared_name = fm.name.as_deref().unwrap_or(default_name);
     // Some catalogs use `name` as a human-readable title. The install name
@@ -784,10 +912,10 @@ fn build_skill(
     } else {
         declared_name
     };
-    validate_skill_name(base)?;
+    validate_skill_name(base).map_err(|error| ParseError::at(fm.name_line.unwrap_or(1), error))?;
     let name = make_name(base, namespace);
     let description = if fm.description.is_empty() {
-        first_paragraph(&template)
+        first_paragraph(template)
     } else {
         fm.description
     };
@@ -806,10 +934,10 @@ fn build_skill(
                     | '\u{2060}'..='\u{206f}' | '\u{feff}')
             })
         {
-            warnings.push(
-                "invalid display-name: expected at most 128 visible characters; using skill name"
-                    .into(),
-            );
+            warnings.push(ParsedWarning::at(
+                fm.display_name_line,
+                "invalid display-name: expected at most 128 visible characters; using skill name",
+            ));
             None
         } else {
             Some(title.to_string())
@@ -819,23 +947,35 @@ fn build_skill(
         name,
         display_name,
         description,
-        template,
-        allowed_tools: fm.allowed_tools,
+        template: template.to_owned(),
+        allowed_tools: fm.allowed_tools.into_iter().map(|(name, _)| name).collect(),
         user_invocable: fm.user_invocable,
         auto_load: fm.auto_load,
         args_requirement: fm.args_requirement,
         skill_dir: skill_dir.to_path_buf(),
         source_path: source.to_path_buf(),
-        content_hash: crate::project_trust::digest(content.as_bytes()),
+        content_hash: skill_trust_hash(content, template),
         // The registry decides, knowing where the file came from.
         authority: SkillAuthority::default(),
     };
-    Ok(Parsed { skill, warnings })
+    Ok(Parsed {
+        skill,
+        warnings,
+        name_line: fm.name_line.filter(|_| base == declared_name),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_names(frontmatter: &Frontmatter) -> Vec<&str> {
+        frontmatter
+            .allowed_tools
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
 
     #[test]
     fn allowed_tools_preserves_lists_and_command_patterns() {
@@ -851,11 +991,11 @@ mod tests {
                 let declaration = declaration.replace("allowed-tools", key);
                 let (fm, _) = parse_frontmatter(&format!("---\n{declaration}\n---\nbody"));
                 assert!(fm.tools_error.is_none(), "{declaration}");
-                assert_eq!(fm.allowed_tools, ["Bash(pip3 *)", "read_file"]);
+                assert_eq!(tool_names(&fm), ["Bash(pip3 *)", "read_file"]);
             }
         }
         let (fm, _) = parse_frontmatter("---\nallowed-tools:\n  - Bash\n---\nbody");
-        assert_eq!(fm.allowed_tools, ["Bash"]);
+        assert_eq!(tool_names(&fm), ["Bash"]);
     }
 
     #[test]
@@ -903,7 +1043,7 @@ mod tests {
                         true,
                     )
                     .unwrap_err();
-                    assert!(error.contains("duplicate allowed-tools"), "{error}");
+                    assert!(error.message.contains("duplicate allowed-tools"), "{error}");
                 }
             }
         }
@@ -1086,8 +1226,8 @@ mod tests {
             .next()
             .expect("the typo must be reported");
         assert!(
-            warning.contains("bogus"),
-            "diagnostic names the bad value: {warning}"
+            warning.message.contains("bogus"),
+            "diagnostic names the bad value: {warning:?}"
         );
     }
 
@@ -1149,6 +1289,59 @@ mod tests {
     }
 
     #[test]
+    fn markdown_examples_stay_literal_in_review_expansion_and_auto_load() {
+        let template = r#"Use `//!` at crate roots and `#!` for shebangs.
+Show the syntax as `` !`echo example` `` or escape it as \!`echo escaped`.
+
+```sh
+!`echo fenced`
+```
+
+> ~~~sh
+> !`echo quoted-fence`
+> ~~~
+
+    !`echo indented`
+"#;
+        let examples = skill(template);
+        assert!(!examples.wants_authority());
+        assert!(examples.shell_snippets().is_empty());
+        assert_eq!(examples.expand("", ""), template);
+        assert!(examples
+            .expand_static_for_injection("")
+            .unwrap()
+            .ends_with(template));
+
+        let mixed = skill(&format!("{template}\nRun !`echo actual` now."));
+        assert_eq!(mixed.shell_snippets(), ["echo actual"]);
+        assert_eq!(mixed.expand("", ""), format!("{template}\nRun actual now."));
+        assert_eq!(mixed.expand_static_for_injection(""), Err("dynamic_shell"));
+    }
+
+    #[test]
+    fn variable_values_do_not_introduce_shell_snippets() {
+        let skill = skill("Session: ${CLAUDE_SESSION_ID}");
+        assert_eq!(skill.expand("", "!`echo plain`"), "Session: !`echo plain`");
+    }
+
+    #[test]
+    fn only_commands_missing_from_the_old_preview_require_review_again() {
+        let newly_visible = "Use `//!` and then run !`echo actual`.";
+        assert_eq!(skill(newly_visible).shell_snippets(), ["echo actual"]);
+        assert_ne!(
+            skill_trust_hash(newly_visible, newly_visible),
+            crate::project_trust::digest(newly_visible.as_bytes())
+        );
+
+        let already_visible = "Run !`echo actual`. Example: `//!` or `#!`.";
+        assert_eq!(skill(already_visible).shell_snippets(), ["echo actual"]);
+        assert_eq!(
+            skill_trust_hash(already_visible, already_visible),
+            crate::project_trust::digest(already_visible.as_bytes())
+        );
+    }
+
+    #[test]
     fn argument_shell_injection_is_not_executed() {
         // SECURITY: an argument containing a `!`…`` shell token must be emitted as
         // LITERAL text, never executed (args are untrusted data). If it ran, the token
@@ -1192,7 +1385,7 @@ mod tests {
         assert_eq!(fm.name.as_deref(), Some("my-skill"));
         assert_eq!(fm.description, "does X");
         assert_eq!(
-            fm.allowed_tools,
+            tool_names(&fm),
             vec!["read_file".to_string(), "bash".to_string()]
         );
         assert_eq!(body.trim(), "body here");
@@ -1261,7 +1454,7 @@ mod tests {
         );
         assert_eq!(fm.name.as_deref(), Some("my-skill"));
         assert_eq!(
-            fm.allowed_tools,
+            tool_names(&fm),
             vec![
                 "read_file".to_string(),
                 "bash".to_string(),

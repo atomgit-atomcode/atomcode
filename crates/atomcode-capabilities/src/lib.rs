@@ -50,6 +50,9 @@ pub mod datalog;
 /// Dependency-free, so it is always available regardless of capability features.
 pub mod reminder;
 
+/// Extract user-authored text from IDE prompts with inline attachments.
+pub mod attachment_prompt;
+
 /// JSONC comment stripping shared by the hand-edited JSON configs (`.mcp.json`,
 /// `.hooks.json`). Dependency-free, so it is always available.
 pub mod jsonc;
@@ -79,14 +82,22 @@ pub mod compaction;
 pub mod product_dirs;
 pub use product_dirs::ProductDirs;
 
+pub mod process_env;
 /// Shared L1 process utilities (console-window suppression, `shell_command`,
 /// UTF-8 locale, `is_running_as_admin`) — used here and by the CLI/TUI drivers, so
 /// `capabilities` owns them without depending on `core`. `shell_command` +
 /// `is_running_as_admin` mirror core's copies until core is retired (see module doc).
 pub mod process_utils;
 
+/// Multiplexed transport for the optional Node DSH host.
+#[cfg(feature = "dsh")]
+pub mod dsh;
+
 /// Bounded symbolic Git HEAD lookup for frontend display.
 pub mod git_branch;
+
+#[cfg(any(feature = "tools", feature = "session"))]
+pub mod workspace_vcs;
 
 /// ONE home for Windows path normalization (native-canonical internally,
 /// forward-slash at the LLM/UI boundary). `pub` so native drivers and L2 crates
@@ -112,6 +123,20 @@ pub(crate) mod proxy;
 /// [`pathutil`]. Free of any feature `cfg` because `codeintel` is independent of `tools`.
 pub(crate) mod pathutil;
 
+/// Example skills that ship inside the binary, for a host with no setup wizard.
+///
+/// The same `assets/setup-seeds/skills/` files the desktop wizard installs, embedded
+/// directly (no tarball, so no `zstd`/`tar` in a phone build) and seeded only when the
+/// directory is absent — an edited or deleted example stays that way.
+pub mod example_skills;
+
+/// A worked MCP server that ships inside the binary (stdlib-only Python over stdio),
+/// seeded with its `mcp.json` entry so a fresh install has a callable server instead
+/// of an empty `/mcp/status`. Opt-in `mcp` feature — it writes through the same merge
+/// the CLI's `mcp add` uses.
+#[cfg(feature = "mcp")]
+pub mod example_mcp;
+
 /// Cross-platform atomic file write (tempfile → fsync → persist → parent-dir fsync).
 /// Ported from `atomcode-core`'s `fs_atomic` for the `plugin` feature (trust store).
 /// Opt-in behind `feature = "plugin"` or `feature = "mcp"` (the mcp trust store
@@ -119,11 +144,24 @@ pub(crate) mod pathutil;
 #[cfg(any(feature = "plugin", feature = "mcp"))]
 pub mod fs;
 
+/// The shared "drop a wildcard `.gitignore` into a machine-local dir" helper.
+/// Its callers sit behind `setup`, `tools` and `memory` respectively, so it is
+/// compiled whenever any of those is on. Uses `tempfile`, which all three of
+/// those features already pull — no new feature dependency.
+#[cfg(any(feature = "setup", feature = "tools", feature = "memory"))]
+pub mod gitignore_sentinel;
+
 /// The execution world: the seam every world-touching tool goes through, so
 /// "read-only" or "in a sandbox" is a property of the world rather than a rule
 /// each tool is asked to respect. See [`world`] for what deliberately does not
 /// route through it.
 pub mod world;
+
+/// A [`world::FileSystem`] over Android's Storage Access Framework — the world a
+/// Play-distributable build uses instead of all-files access. The platform half
+/// is a trait ([`saf::SafBackend`]) the host installs, so containment and error
+/// mapping are tested on the build machine and nothing here names Android.
+pub mod saf;
 
 /// What the person's own checkout looks like right now, as git sees it — the
 /// other half of `/diff`. Distinct from [`session::rewind`]'s shadow repository

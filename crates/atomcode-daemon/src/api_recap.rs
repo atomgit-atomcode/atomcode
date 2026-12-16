@@ -90,7 +90,7 @@ fn read_turn(request: RecapRequest) -> Option<RecapTurn> {
     }
     let dirs = atomcode_coding::config::product_dirs_from_env();
     let manager = NativeSessionManager::with_root(
-        NativeSessionManager::sessions_root(dirs.user()).join(session.project_hash),
+        NativeSessionManager::sessions_root(&dirs).join(session.project_hash),
     );
     read_committed_turn(&manager, &request.session_id, request.turn_id)
 }

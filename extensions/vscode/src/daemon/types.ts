@@ -8,6 +8,8 @@ export interface ChatRequest {
   session_id?: string;
   images?: ImageInput[];
   approval_mode?: ApprovalMode;
+  /** Capability declaration: this client implements `/chat/user-input`. */
+  interactive_user_input?: boolean;
 }
 
 export interface ImageInput {
@@ -42,6 +44,7 @@ export type ChatEvent =
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'mode'; mode: ApprovalMode }
   | { type: 'text'; content: string }
+  | { type: 'reasoning'; content: string }
   | { type: 'tool_batch'; calls: Array<{ id: string; name: string; arguments: string }> }
   | { type: 'tool_start'; id?: string; name: string; arguments: string }
   | { type: 'tool_progress'; id: string; progress: string }
@@ -51,6 +54,8 @@ export type ChatEvent =
   | { type: 'artifact_content'; id: string; content: string }
   | { type: 'artifact_end'; id: string }
   | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string }
+  | ({ type: 'user_input_request'; session_id: string; request_id: number } & UserInputPayload)
+  | { type: 'user_input_resolved'; request_id: number }
   | { type: 'warning'; message: string }
   | { type: 'persistence_warning'; message: string }
   | { type: 'rate_limited'; message: string; retry_after_seconds?: number; attempt?: number; max_attempts?: number }
@@ -59,6 +64,23 @@ export type ChatEvent =
   | { type: 'error'; message: string };
 
 export type PermissionDecision = 'allow' | 'deny' | 'always_allow' | 'allow_persist';
+
+/** Mirrors the `request_user_input` tool arguments, flattened into the event payload. */
+export interface UserInputPayload {
+  header?: string;
+  question?: string;
+  mode?: 'single' | 'multiple' | 'text';
+  options?: Array<{ label: string; description?: string }>;
+  questions?: UserInputPayload[];
+  question_call_id?: string;
+  /** Legacy switch; the daemon normalizes it to true so free text stays available. */
+  custom?: boolean;
+}
+
+export interface UserInputAnswerResponse {
+  accepted: boolean;
+  error?: string;
+}
 
 export interface PermissionDecisionResponse {
   success: boolean;
@@ -322,6 +344,9 @@ export interface ChatStreamCallbacks {
   onRuntimeInfo?: (provider: string, model: string) => void;
   onMode?: (mode: ApprovalMode) => void;
   onText: (content: string) => void;
+  onUserInputRequest?: (request: { sessionId: string; requestId: number; payload: UserInputPayload }) => void;
+  onUserInputResolved?: (requestId: number) => void;
+  onReasoning?: (content: string) => void;
   onToolBatch: (calls: Array<{ id: string; name: string; args: string }>) => void;
   onToolStart: (id: string | undefined, name: string, args: string) => void;
   onToolProgress: (id: string, progress: string) => void;

@@ -2,7 +2,7 @@
 // had focus. The composer must not collapse out from under that tap, or the
 // selector's click is dispatched to a display:none button and the menu never
 // opens. Real browser + local fixtures; no daemon or provider calls.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -55,7 +55,7 @@ const server = createServer(async (req, res) => {
   if (path === '/sessions' || path === '/projects/fixture/sessions') return json([meta]);
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(root + '/')) throw Error('path');
+    if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw Error('path');
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream');
     res.end(await readFile(file));
   } catch { res.writeHead(404); res.end(); }
@@ -63,7 +63,7 @@ const server = createServer(async (req, res) => {
 
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({
+const browser = await e2eLaunch({
   executablePath: process.env.MOBILE_COLLAPSE_BROWSER
     ?? (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),
   headless: true,

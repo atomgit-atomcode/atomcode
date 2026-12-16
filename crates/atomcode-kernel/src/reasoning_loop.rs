@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const REASONING_LOOP_CODE: &str = "reasoning_loop_detected";
 pub const RETRY_NOTICE: &str = "检测到推理复读，正在重新生成（1/1）...";
 pub const STOP_NOTICE: &str = "再次检测到推理复读，已停止生成。请调整提示或模型后重试。";
+const MIN_TAIL_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,6 +30,7 @@ impl Default for ReasoningLoopConfig {
 pub struct ReasoningLoopDetector {
     config: ReasoningLoopConfig,
     tail: std::collections::VecDeque<char>,
+    tail_capacity: usize,
     since_scan: usize,
 }
 impl ReasoningLoopDetector {
@@ -38,9 +40,15 @@ impl ReasoningLoopDetector {
         config.max_period = config.max_period.clamp(config.min_period, 1024);
         config.min_repeats = config.min_repeats.clamp(3, 16);
         config.min_repeated_chars = config.min_repeated_chars.clamp(512, 4096);
+        // Leave room to round the threshold up to a whole number of periods
+        // and to satisfy the repeat count at the longest configured period.
+        let tail_capacity = MIN_TAIL_CAPACITY
+            .max(config.min_repeated_chars + config.max_period - 1)
+            .max(config.min_repeats * config.max_period);
         Self {
             config,
             tail: Default::default(),
+            tail_capacity,
             since_scan: 0,
         }
     }
@@ -73,7 +81,7 @@ impl ReasoningLoopDetector {
         // Scan at fixed scalar boundaries even for one huge provider chunk.
         for c in delta.chars() {
             self.tail.push_back(c);
-            if self.tail.len() > 4096 {
+            if self.tail.len() > self.tail_capacity {
                 self.tail.pop_front();
             }
             self.since_scan += 1;
@@ -136,6 +144,20 @@ mod tests {
                 .any(|part| detector.push(&part.iter().collect::<String>())));
             assert!(detector.tail.len() <= 4096);
         }
+    }
+
+    #[test]
+    fn maximum_threshold_can_round_up_to_a_complete_period() {
+        let mut detector = ReasoningLoopDetector::new(ReasoningLoopConfig {
+            min_period: 33,
+            max_period: 33,
+            min_repeated_chars: 4096,
+            ..Default::default()
+        });
+        let period = format!("a{}", "b".repeat(32));
+        assert!(!detector.push(&format!("prefix{}", period.repeat(124))));
+        assert!(!detector.repeated());
+        assert!(detector.push(&period) || detector.repeated());
     }
     #[test]
     fn spares_short_reconsiderations_numbers_and_new_facts() {

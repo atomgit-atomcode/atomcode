@@ -97,6 +97,32 @@ test('unified navigation uses timestamps, retains undone history and adds unfini
   assert.deepEqual(mergeTurnNavigation(records, items).map(e => [e.record?.turn_id ?? null, e.live]),
     [[1, -1], [2, 1], [3, -1], [null, 2]]);
 });
+
+test('server turn IDs merge completed live turns despite clock differences and repeated prompts', async () => {
+  const { mergeTurnNavigation } = await import('./turnNavigation.ts');
+  const items = deriveTurnNavigation([
+    message('user', '你好', { ts: 10_000, turnId: 1 }),
+    message('assistant', 'first reply'),
+    message('user', '你好', { ts: 11_000, turnId: 2 }),
+    message('assistant', 'second reply'),
+    message('user', '你好', { ts: 12_000 }),
+  ]);
+  const records = [
+    { turn_id: 1, user: '你好', started_at: 11_000, undone: false },
+    { turn_id: 2, user: '你好', started_at: 12_000, undone: false },
+  ];
+  assert.deepEqual(mergeTurnNavigation(records, items).map(e => [e.record?.turn_id ?? null, e.live]),
+    [[1, 0], [2, 1], [null, 2]]);
+});
+
+test('a historical timestamp cannot claim a live prompt identified as a different turn', async () => {
+  const { mergeTurnNavigation } = await import('./turnNavigation.ts');
+  const items = deriveTurnNavigation([message('user', 'repeat', { ts: 1000, turnId: 2 })]);
+  const records = [{ turn_id: 1, user: 'repeat', started_at: 1000, undone: false }];
+  assert.deepEqual(mergeTurnNavigation(records, items).map(e => [e.record?.turn_id ?? null, e.live]),
+    [[1, -1], [null, 0]]);
+});
+
 test('unified navigation never maps repeated or truncated legacy previews onto the wrong current message', async () => {
   const { mergeTurnNavigation } = await import('./turnNavigation.ts');
   const items = deriveTurnNavigation([message('user', 'repeat')]);

@@ -7,6 +7,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  certify-dsh-runtime:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/dsh-compat.yml
+    with:
+      pinned_only: true
+
   build-macos:
     runs-on: macos-latest
 

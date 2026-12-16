@@ -12,6 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use atomcode_kernel::agent::AgentDescription;
 use atomcode_kernel::event::{AgentEvent, CommandError};
 use atomcode_plexus::{Context, Disposable};
 use tokio::sync::mpsc;
@@ -31,19 +32,34 @@ struct Subscription {
     /// are reported on, so a member is never heard of before it is added or
     /// after it is removed, and never added twice.
     members: HashSet<String>,
-    /// Whether the subscriber has been told what it follows (`Described`).
-    /// `false` for one asked for before any App had the session — see
-    /// [`Feed::expect`] — and nothing about it is pushed until an agent for it
-    /// arrives and it is opened.
-    open: bool,
+    phase: Phase,
+    /// Identifies this particular subscription across an unlocked description.
+    identity: Arc<()>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Waiting,
+    Opening,
+    Open,
+}
+
+impl Subscription {
+    fn new(from: SeqNo, phase: Phase) -> Self {
+        Self {
+            high: from.saturating_sub(1),
+            members: HashSet::new(),
+            phase,
+            identity: Arc::new(()),
+        }
+    }
 }
 
 /// Sessions pushed into one event channel.
 pub struct Feed {
     events: mpsc::UnboundedSender<AgentEvent>,
-    /// Held across a subscription's catch-up, and by every listener while it
-    /// decides: a fact committed, a member added or a status moved during the
-    /// catch-up waits here and then compares against what was recorded.
+    /// Channel sends are ordered with the state changes that authorize them.
+    /// Describing agents calls plugin code and always runs outside this lock.
     subscriptions: Mutex<HashMap<String, Subscription>>,
 }
 
@@ -65,15 +81,14 @@ impl Feed {
     /// whatever the listeners [`attach`](Self::attach)ed hear about it.
     pub fn subscribe(&self, ctx: &Context, agent: &Agent, from: SeqNo) {
         let session = agent.session_id().to_string();
-        let mut subscribed = self.subscriptions.lock().expect("subscriptions poisoned");
-        let mut subscription = Subscription {
-            high: from.saturating_sub(1),
-            members: HashSet::new(),
-            open: false,
-        };
+        let subscription = Subscription::new(from, Phase::Opening);
+        let identity = subscription.identity.clone();
+        self.subscriptions
+            .lock()
+            .expect("subscriptions poisoned")
+            .insert(session, subscription);
         let agents = ctx.service::<AgentsSvc>();
-        self.open(&mut subscription, agent, agents.as_deref());
-        subscribed.insert(session, subscription);
+        self.open(agent, agents.as_deref(), &identity);
     }
 
     /// Follow `session` from `from` on, though no App has it yet.
@@ -91,11 +106,7 @@ impl Feed {
             .lock()
             .expect("subscriptions poisoned")
             .entry(session.to_string())
-            .or_insert(Subscription {
-                high: from.saturating_sub(1),
-                members: HashSet::new(),
-                open: false,
-            });
+            .or_insert_with(|| Subscription::new(from, Phase::Waiting));
     }
 
     /// Open an [`expect`](Self::expect)ed subscription to `session` now, if
@@ -110,35 +121,53 @@ impl Feed {
             return;
         };
         let agents = ctx.service::<AgentsSvc>();
-        let mut subscribed = self.subscriptions.lock().expect("subscriptions poisoned");
-        if let Some(subscription) = subscribed.get_mut(session).filter(|s| !s.open) {
-            self.open(subscription, &agent, agents.as_deref());
-        }
+        self.open_or_catch_up(&agent, agents.as_deref(), false);
     }
 
     /// Tell the subscriber what it follows: the agent described, where it
     /// stands, each member, then every fact after `high`.
-    fn open(
-        &self,
-        subscription: &mut Subscription,
-        agent: &Agent,
-        agents: Option<&crate::agent::Agents>,
-    ) {
-        let session = agent.session_id().to_string();
-        subscription.open = true;
-        let _ = self.events.send(AgentEvent::Described {
-            description: Box::new(agent.describe()),
-        });
-        let _ = self.events.send(AgentEvent::StatusChanged {
-            session: session.clone(),
-            status: agent.status(),
-        });
-        for member in agents.iter().flat_map(|a| a.list()) {
-            if member.parent() == Some(session.as_str()) {
-                self.announce(subscription, &member);
+    fn open(&self, agent: &Agent, agents: Option<&crate::agent::Agents>, identity: &Arc<()>) {
+        let session = agent.session_id();
+        let description = agent.describe();
+        let mut descriptions = HashMap::new();
+        loop {
+            let mut subscribed = self.subscriptions.lock().expect("subscriptions poisoned");
+            let Some(subscription) = subscribed
+                .get_mut(session)
+                .filter(|s| Arc::ptr_eq(&s.identity, identity))
+            else {
+                return;
+            };
+            let members: Vec<_> = agents
+                .into_iter()
+                .flat_map(|agents| agents.list())
+                .filter(|member| member.parent() == Some(session))
+                .collect();
+            let pending: Vec<_> = members
+                .iter()
+                .filter(|member| !descriptions.contains_key(&member.id()))
+                .collect();
+            if !pending.is_empty() {
+                // A member can join during a description. Check the live set
+                // again before publishing the opening batch.
+                drop(subscribed);
+                for member in pending {
+                    descriptions.insert(member.id(), member.describe());
+                }
+                continue;
             }
+            let _ = self.events.send(AgentEvent::Described {
+                description: Box::new(description),
+            });
+            self.send_status(agent);
+            for member in members {
+                let description = descriptions.remove(&member.id()).expect("member described");
+                self.announce(subscription, &member, description);
+            }
+            self.catch_up(subscription, agent);
+            subscription.phase = Phase::Open;
+            return;
         }
-        self.catch_up(subscription, agent);
     }
 
     /// [`find`](Self::find), then [`subscribe`](Self::subscribe).
@@ -223,13 +252,41 @@ impl Feed {
     /// Describe each subscribed session's agent again: something it is
     /// described by changed.
     pub fn redescribe(&self, ctx: &Context) {
-        let sessions = self.subscriptions.lock().expect("subscriptions poisoned");
-        for session in sessions.keys() {
-            if let Some(agent) = Self::find(ctx, session) {
-                let _ = self.events.send(AgentEvent::Described {
-                    description: Box::new(agent.describe()),
-                });
+        let Some(agents) = ctx.service::<AgentsSvc>() else {
+            return;
+        };
+        let sessions: Vec<_> = self
+            .subscriptions
+            .lock()
+            .expect("subscriptions poisoned")
+            .iter()
+            .filter(|(_, s)| s.phase == Phase::Open)
+            .map(|(session, s)| (session.clone(), s.identity.clone()))
+            .collect();
+        for (session, identity) in sessions {
+            if let Some(agent) = agents.by_session(&session) {
+                self.describe_if_subscribed(&agents, &agent, &session, &identity);
             }
+        }
+    }
+
+    fn describe_if_subscribed(
+        &self,
+        agents: &crate::agent::Agents,
+        agent: &Agent,
+        session: &str,
+        identity: &Arc<()>,
+    ) {
+        let description = agent.describe();
+        let subscriptions = self.subscriptions.lock().expect("subscriptions poisoned");
+        if subscriptions.get(session).is_some_and(|s| {
+            Arc::ptr_eq(&s.identity, identity)
+                && (session == agent.session_id() || s.members.contains(agent.session_id()))
+                && agents.get(agent.id()).is_some()
+        }) {
+            let _ = self.events.send(AgentEvent::Described {
+                description: Box::new(description),
+            });
         }
     }
 
@@ -243,7 +300,7 @@ impl Feed {
             ctx.on_emit::<SessionEventCommitted>(move |committed: &Committed| {
                 let mut sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
                 if let Some(subscription) = sessions.get_mut(&committed.session) {
-                    if subscription.open && committed.seq > subscription.high {
+                    if subscription.phase == Phase::Open && committed.seq > subscription.high {
                         subscription.high = committed.seq;
                         let _ = feed
                             .events
@@ -253,31 +310,63 @@ impl Feed {
             }),
         );
 
-        if let Some(registry) = ctx.service::<AgentsSvc>() {
+        let registry = ctx.service::<AgentsSvc>();
+        if let Some(registry) = &registry {
             let feed = self.clone();
             let agents = registry.clone();
             listening.push(ctx.on_emit::<AgentCreated>(move |info: &AgentInfo| {
                 let Some(created) = agents.get(info.id) else {
                     return;
                 };
-                let mut sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
-                if let Some(subscription) = sessions.get_mut(created.session_id()) {
-                    feed.catch_up_or_open(subscription, &created, &agents);
-                }
+                feed.open_or_catch_up(&created, Some(&agents), true);
                 let Some(parent) = created.parent() else {
                     return;
                 };
-                if let Some(subscription) = sessions.get_mut(parent).filter(|s| s.open) {
-                    feed.announce(subscription, &created);
+                let identity = {
+                    let sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
+                    sessions
+                        .get(parent)
+                        .filter(|s| {
+                            s.phase == Phase::Open && !s.members.contains(created.session_id())
+                        })
+                        .map(|s| s.identity.clone())
+                };
+                let Some(identity) = identity else {
+                    return;
+                };
+                let description = created.describe();
+                let mut sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
+                if let Some(subscription) = sessions.get_mut(parent).filter(|s| {
+                    Arc::ptr_eq(&s.identity, &identity) && agents.get(info.id).is_some()
+                }) {
+                    feed.announce(subscription, &created, description);
                 }
             }));
-            // An agent this App already had when the feed attached.
-            let mut sessions = self.subscriptions.lock().expect("subscriptions poisoned");
-            for agent in registry.list() {
-                if let Some(subscription) = sessions.get_mut(agent.session_id()) {
-                    self.catch_up_or_open(subscription, &agent, &registry);
-                }
-            }
+            let feed = self.clone();
+            let agents = registry.clone();
+            listening.push(ctx.on_emit::<crate::events::AgentCommandsChanged>(
+                move |info: &AgentInfo| {
+                    let Some(agent) = agents.get(info.id) else {
+                        return;
+                    };
+                    let subscription = {
+                        let sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
+                        [Some(agent.session_id()), agent.parent()]
+                            .into_iter()
+                            .flatten()
+                            .find_map(|session| {
+                                let s = sessions.get(session)?;
+                                (s.phase == Phase::Open
+                                    && (session == agent.session_id()
+                                        || s.members.contains(agent.session_id())))
+                                .then(|| (session, s.identity.clone()))
+                            })
+                    };
+                    if let Some((session, identity)) = subscription {
+                        feed.describe_if_subscribed(&agents, &agent, session, &identity);
+                    }
+                },
+            ));
         }
 
         let feed = self.clone();
@@ -301,7 +390,7 @@ impl Feed {
                 let sessions = feed.subscriptions.lock().expect("subscriptions poisoned");
                 let subscribed = sessions
                     .get(&change.session)
-                    .is_some_and(|subscription| subscription.open)
+                    .is_some_and(|subscription| subscription.phase == Phase::Open)
                     || change
                         .parent
                         .as_ref()
@@ -316,22 +405,38 @@ impl Feed {
             }),
         );
 
+        if let Some(registry) = registry {
+            for agent in registry.list() {
+                self.open_or_catch_up(&agent, Some(&registry), true);
+            }
+        }
         listening
     }
 
     /// [`catch_up`](Self::catch_up) an open subscription, [`open`](Self::open)
     /// one that was only [`expect`](Self::expect)ed.
-    fn catch_up_or_open(
+    fn open_or_catch_up(
         &self,
-        subscription: &mut Subscription,
         agent: &Agent,
-        agents: &crate::agent::Agents,
+        agents: Option<&crate::agent::Agents>,
+        catch_up: bool,
     ) {
-        if subscription.open {
-            self.catch_up(subscription, agent);
-        } else {
-            self.open(subscription, agent, Some(agents));
-        }
+        let identity = {
+            let mut sessions = self.subscriptions.lock().expect("subscriptions poisoned");
+            let Some(subscription) = sessions.get_mut(agent.session_id()) else {
+                return;
+            };
+            match subscription.phase {
+                Phase::Waiting => subscription.phase = Phase::Opening,
+                // A replacement App can attach while its predecessor is still
+                // describing. Its log has the tail we need to replay now.
+                Phase::Opening if catch_up => subscription.identity = Arc::new(()),
+                Phase::Open if catch_up => return self.catch_up(subscription, agent),
+                Phase::Opening | Phase::Open => return,
+            }
+            subscription.identity.clone()
+        };
+        self.open(agent, agents, &identity);
     }
 
     /// The facts of a subscribed session that an App brought with it and nobody
@@ -357,15 +462,24 @@ impl Feed {
     }
 
     /// A member, described and then where it stands — once.
-    fn announce(&self, subscription: &mut Subscription, member: &Agent) {
+    fn announce(
+        &self,
+        subscription: &mut Subscription,
+        member: &Agent,
+        description: AgentDescription,
+    ) {
         if subscription.members.insert(member.session_id().to_string()) {
             let _ = self.events.send(AgentEvent::AgentAdded {
-                description: Box::new(member.describe()),
+                description: Box::new(description),
             });
-            let _ = self.events.send(AgentEvent::StatusChanged {
-                session: member.session_id().to_string(),
-                status: member.status(),
-            });
+            self.send_status(member);
         }
+    }
+
+    fn send_status(&self, agent: &Agent) {
+        let _ = self.events.send(AgentEvent::StatusChanged {
+            session: agent.session_id().to_string(),
+            status: agent.status(),
+        });
     }
 }

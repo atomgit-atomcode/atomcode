@@ -18,10 +18,12 @@ use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::{Conversation, Message, SessionSnapshot};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
+use tokio_util::sync::CancellationToken;
 
 use super::rewind::{
-    FileChangeSummary, MissingRewindPoint, RewindLedger, RewindPoint, RewindTransactionJournal,
-    WorkspaceRestorePlan, LEDGER_VERSION, TRANSACTION_VERSION,
+    CaptureBudget, FileChangeSummary, MissingRewindPoint, RewindLedger, RewindPoint,
+    RewindTransactionJournal, WorkspaceRestorePlan, LEDGER_VERSION, TRANSACTION_VERSION,
+    TURN_CAPTURE_TIMEOUT,
 };
 use super::{
     now_ms, ModelUsageStat, PresentationFile, SessionLease, SessionManager, SessionMeta,
@@ -122,6 +124,7 @@ struct RewindState {
     /// Retain the same job through finalization so parallel terminal listeners
     /// can still publish the baseline after the pending point is consumed.
     capture_job: Option<PendingCapture>,
+    capture_cancel: CancellationToken,
     // Kept through finalization, including cancellation of a checkpoint waiter.
     capture_pin: Option<Arc<super::rewind::WorkspaceCapturePin>>,
     points: Vec<RewindPoint>,
@@ -271,10 +274,7 @@ impl SnapshotHook {
             match checkpoint {
                 Ok(cp) => {
                     // Each session has its own store; bound them all as one opens.
-                    super::rewind_retention::sweep_in_background(
-                        dirs.user().to_path_buf(),
-                        session_id.clone(),
-                    );
+                    super::rewind_retention::sweep_in_background(dirs.clone(), session_id.clone());
                     (Some(Arc::new(cp)), None)
                 }
                 Err(e) => (
@@ -1104,6 +1104,11 @@ impl LifecycleHooks for SnapshotHook {
     /// requested tools execute, so persisting them could restore dangling tool
     /// calls without their results.
     async fn turn_start(&self, convo: &mut Conversation) {
+        self.turn_start_with_cancel(convo, &CancellationToken::new())
+            .await;
+    }
+
+    async fn turn_start_with_cancel(&self, convo: &mut Conversation, cancel: &CancellationToken) {
         // Drain any prior job before replacing its pending point.
         self.wait_for_checkpoint().await;
         let prompt_number = convo
@@ -1122,20 +1127,29 @@ impl LifecycleHooks for SnapshotHook {
             })
             .map(|message| message.text.chars().take(120).collect())
             .unwrap_or_default();
-        let checkpoint = self
-            .rewind
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .checkpoint
-            .clone();
+        let (checkpoint, previous_pin) = {
+            let mut rewind = self
+                .rewind
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            (rewind.checkpoint.clone(), rewind.capture_pin.take())
+        };
         let capture_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());
         let capture = capture_pin.clone().map(|pin| {
+            let cancel = cancel.clone();
             let span = tracing::Span::current();
             let job = tokio::task::spawn_blocking(move || {
+                // Release the previous pin before the new capture takes the
+                // same store lock, without blocking the async runtime.
+                drop(previous_pin);
                 let started = std::time::Instant::now();
-                let result = pin.capture().map_err(|error| error.to_string());
+                let budget = CaptureBudget::new(&cancel, TURN_CAPTURE_TIMEOUT);
+                let result = match pin.capture_with_budget(Some(&budget)) {
+                    Err(WorkspaceCheckpointError::CaptureCancelled) => Ok(None),
+                    result => result.map_err(|error| error.to_string()),
+                };
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 span.in_scope(|| {
                     if let Err(error) = &result {
@@ -1180,6 +1194,7 @@ impl LifecycleHooks for SnapshotHook {
                 .unwrap_or_else(|error| error.into_inner());
             rewind.capture_pin = capture_pin;
             rewind.capture_job = capture.clone();
+            rewind.capture_cancel = cancel.clone();
             rewind.pending = Some(PendingRewindPoint {
                 prompt_number,
                 prompt_preview,
@@ -1252,12 +1267,16 @@ impl LifecycleHooks for SnapshotHook {
     /// Both are best-effort — an IO failure must never panic or break the turn.
     async fn turn_complete(&self, convo: &Conversation, reason: &StopReason, ctx: &TurnCtx) {
         self.wait_for_checkpoint().await;
-        let (pending, checkpoint) = {
+        let (pending, checkpoint, cancel) = {
             let mut rewind = self
                 .rewind
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            (rewind.pending.take(), rewind.checkpoint.clone())
+            (
+                rewind.pending.take(),
+                rewind.checkpoint.clone(),
+                rewind.capture_cancel.clone(),
+            )
         };
         let turn_id = ctx.turn_id;
         // The after-tree must stay pinned until retention and ledger persistence
@@ -1268,14 +1287,16 @@ impl LifecycleHooks for SnapshotHook {
         let completed_rewind = match pending {
             Some(pending) => {
                 let workspace = match (pending.before_tree, checkpoint) {
-                    (Some(before_tree), Some(checkpoint)) => {
+                    (Some(before_tree), Some(checkpoint)) if !cancel.is_cancelled() => {
                         let pin = after_pin.clone().expect("checkpoint has a capture pin");
+                        let cancel = cancel.clone();
                         tokio::task::spawn_blocking(move || {
-                            let after_tree = pin.capture()?;
+                            let budget = CaptureBudget::new(&cancel, TURN_CAPTURE_TIMEOUT);
+                            let after_tree = pin.capture_with_budget(Some(&budget))?;
                             let Some(after_tree) = after_tree else {
                                 return Ok(None);
                             };
-                            let files = checkpoint.diff(&before_tree, &after_tree)?;
+                            let files = checkpoint.diff_with_budget(&before_tree, &after_tree, Some(&budget))?;
                             Ok::<_, WorkspaceCheckpointError>(Some((before_tree, after_tree, files)))
                         })
                         .await
@@ -1284,7 +1305,9 @@ impl LifecycleHooks for SnapshotHook {
                             Ok(None)
                         })
                         .unwrap_or_else(|error| {
-                            tracing::warn!(phase = "workspace_capture_after", error = %error, "workspace checkpoint failed");
+                            if !matches!(error, WorkspaceCheckpointError::CaptureCancelled) {
+                                tracing::warn!(phase = "workspace_capture_after", error = %error, "workspace checkpoint failed");
+                            }
                             None
                         })
                     }
@@ -1304,13 +1327,6 @@ impl LifecycleHooks for SnapshotHook {
             }
             None => None,
         };
-        let mut snap = SessionSnapshot::from_conversation(convo);
-        // `from_conversation` DERIVES the id high-water marks from stored metas; a
-        // turn that died before any assistant message was stored is invisible to
-        // that derivation. We hold the authoritative live ids — stamp them so a
-        // resume seeds past THIS turn even when it stored nothing.
-        snap.turn_counter = snap.turn_counter.max(ctx.turn_id);
-        snap.request_counter = snap.request_counter.max(ctx.request_id);
         let now = now_ms();
         let (
             duration_ms,
@@ -1375,26 +1391,37 @@ impl LifecycleHooks for SnapshotHook {
                 model_usage,
             });
         };
-        let result = if let Some(lease) = &self.lease {
-            self.mgr.commit_native_runtime_mutation(
-                lease,
-                &snap,
-                |_current_snapshot, meta, _presentation| {
-                    update_meta(meta);
-                    Ok(())
-                },
-            )
-        } else {
-            if let Err(error) = self.mgr.save_snapshot(&self.session_id, &snap) {
-                // Same recoverable-loss guarantee as the leased path below: warn
-                // instead of dropping the unsaved turn silently. `save_snapshot`
-                // is a single atomic write, so it never yields an uncertain commit.
-                self.warn_turn_not_persisted(&error);
-                return;
+        let result = match &self.lease {
+            Some(lease) if self.mgr.is_event_session(lease.id()) => {
+                self.mgr.commit_event_turn_metadata(lease, update_meta)
             }
-            let fresh = SessionMeta::new(&self.session_id, &self.working_dir, now);
-            self.mgr
-                .update_meta_or_insert(&self.session_id, fresh, update_meta)
+            lease => {
+                let mut snap = SessionSnapshot::from_conversation(convo);
+                // A turn with no stored assistant message still advances the
+                // counters used when restoring a snapshot-format session.
+                snap.turn_counter = snap.turn_counter.max(ctx.turn_id);
+                snap.request_counter = snap.request_counter.max(ctx.request_id);
+                if let Some(lease) = lease {
+                    self.mgr.commit_native_runtime_mutation(
+                        lease,
+                        &snap,
+                        |_current_snapshot, meta, _presentation| {
+                            update_meta(meta);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    if let Err(error) = self.mgr.save_snapshot(&self.session_id, &snap) {
+                        // Saving the snapshot is a single atomic write and cannot
+                        // produce an UncertainCommit from an aggregate rollback.
+                        self.warn_turn_not_persisted(&error);
+                        return;
+                    }
+                    let fresh = SessionMeta::new(&self.session_id, &self.working_dir, now);
+                    self.mgr
+                        .update_meta_or_insert(&self.session_id, fresh, update_meta)
+                }
+            }
         };
         if let Err(error) = result {
             self.record_persistence_error(&error);
@@ -1408,7 +1435,15 @@ impl LifecycleHooks for SnapshotHook {
             // aggregate commit supersedes it.
             return;
         }
-        if let Some(point) = completed_rewind {
+        if let Some(mut point) = completed_rewind {
+            // Cancellation may arrive after the capture returned or while the
+            // conversation was being saved. Skip Git retention in that case.
+            if cancel.is_cancelled() {
+                point.before_tree = None;
+                point.after_tree = None;
+                point.files.clear();
+            }
+            let has_workspace = point.before_tree.is_some() && point.after_tree.is_some();
             let mut rewind = self
                 .rewind
                 .lock()
@@ -1421,7 +1456,7 @@ impl LifecycleHooks for SnapshotHook {
                 rewind.points.drain(..excess);
             }
             let mut roots_retained = true;
-            if let Some(checkpoint) = rewind.checkpoint.as_ref() {
+            if let Some(checkpoint) = rewind.checkpoint.as_ref().filter(|_| has_workspace) {
                 let protected = Self::transition_points(&previous_points, &rewind.points);
                 match checkpoint.retain_points_report(&protected) {
                     Ok(missing) => rewind.note_missing(missing),
@@ -1452,7 +1487,7 @@ impl LifecycleHooks for SnapshotHook {
                 None => self.mgr.save_rewind_ledger(&self.session_id, &ledger),
             };
             if let Err(error) = saved {
-                if let Some(checkpoint) = rewind.checkpoint.as_ref() {
+                if let Some(checkpoint) = rewind.checkpoint.as_ref().filter(|_| has_workspace) {
                     if let Ok(missing) = checkpoint.retain_points_report(&previous_points) {
                         rewind.note_missing(missing);
                     }
@@ -1463,7 +1498,7 @@ impl LifecycleHooks for SnapshotHook {
                     "this turn's rewind point could not be saved ({error}); \
                      `/rewind` will not offer it"
                 ));
-            } else if roots_retained {
+            } else if has_workspace && roots_retained {
                 self.collect_rewind_references(&mut rewind);
             }
         }
@@ -2878,6 +2913,15 @@ mod tests {
 
     #[tokio::test]
     async fn leased_turn_complete_preserves_prior_rename_and_presentation_append() {
+        turn_complete_preserves_prior_rename_and_presentation_append(false).await;
+    }
+
+    #[tokio::test]
+    async fn event_turn_complete_updates_only_the_index() {
+        turn_complete_preserves_prior_rename_and_presentation_append(true).await;
+    }
+
+    async fn turn_complete_preserves_prior_rename_and_presentation_append(event_log: bool) {
         use crate::session::{DisplayAnchor, PresentationEntry, PresentationRole};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2893,6 +2937,12 @@ mod tests {
             &meta,
         )
         .unwrap();
+        let events = event_log.then(|| {
+            mgr.open_as_events(&lease).unwrap();
+            let path = mgr.events_path(id).unwrap();
+            let before = std::fs::read(&path).unwrap();
+            (path, before)
+        });
         let hook = SnapshotHook::new(mgr.clone(), id, "/proj", &test_dirs()).with_lease(lease);
 
         mgr.rename(id, "User title").unwrap();
@@ -2915,6 +2965,10 @@ mod tests {
         let presentation = mgr.read_presentation(id).unwrap();
         assert_eq!(presentation.entries.len(), 1);
         assert_eq!(presentation.entries[0].text, "prior append");
+        if let Some((path, before)) = events {
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert!(!mgr.snapshot_path(id).unwrap().exists());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

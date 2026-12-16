@@ -242,6 +242,20 @@ pub fn parse_slash_command(text: &str) -> Option<(&'static str, &str)> {
         .map(|c| (c.name, arg))
 }
 
+/// The one gate both wires use to decide "run this locally, or send it to the
+/// kernel as text".
+///
+/// It exists so the advertisement and the execution cannot drift apart again:
+/// what `available_commands_update` names is what this returns `Some` for, on
+/// every chain. A prompt carrying attachments is never intercepted — a local
+/// handler would silently drop them.
+pub fn interceptable_slash(text: &str, has_attachments: bool) -> Option<(&'static str, &str)> {
+    if has_attachments {
+        return None;
+    }
+    parse_slash_command(text)
+}
+
 /// Parse `/cmd arg` against the **agent's** catalog — the commands this channel
 /// does not run itself.
 ///
@@ -396,16 +410,11 @@ async fn usage_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
 }
 
 async fn todo_text(sessions: &Sessions, sid: &SessionId) -> Option<String> {
-    use atomcode_capabilities::tools::todo::{reduce_todos, render_todos_text};
+    use atomcode_capabilities::tools::todo::render_todos_text;
     let todos = {
         let map = sessions.lock().await;
         let state = map.get(sid.0.as_ref())?;
-        reduce_todos(
-            state
-                .todo_calls
-                .iter()
-                .map(|(n, a)| (n.as_str(), a.as_str())),
-        )
+        state.todos.clone()
     };
     if todos.is_empty() {
         Some("no plan yet — ask the agent to outline steps with the todo tool.".to_string())
@@ -656,6 +665,48 @@ mod tests {
     }
 
     #[test]
+    fn every_advertised_command_is_interceptable_on_both_wires() {
+        // The advertisement is a promise: a name `available_commands_update`
+        // sends must be one the receiving chain runs itself. #1888 was exactly
+        // that promise broken — `compact` was advertised while the v2 chain
+        // forwarded the text to the kernel, so `/compact` became a question
+        // about compaction instead of a compaction.
+        for name in available_acp_commands_v2(&[])
+            .into_iter()
+            .map(|command| command.name)
+        {
+            assert_eq!(
+                interceptable_slash(&format!("/{name}"), false).map(|(found, _)| found.to_string()),
+                Some(name.clone()),
+                "advertised v2 `/{name}` must be run locally"
+            );
+        }
+        for name in available_acp_commands(&[])
+            .into_iter()
+            .map(|command| command.name)
+        {
+            assert_eq!(
+                interceptable_slash(&format!("/{name}"), false).map(|(found, _)| found.to_string()),
+                Some(name.clone()),
+                "advertised v1 `/{name}` must be run locally"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attachment_bearing_prompt_is_never_intercepted() {
+        // A local handler cannot deliver images/resources, so such a prompt
+        // must reach the kernel whole.
+        assert_eq!(interceptable_slash("/compact", true), None);
+        assert_eq!(
+            interceptable_slash("/compact", false),
+            Some(("compact", ""))
+        );
+        // Unknown `/…` is ordinary text for the model.
+        assert_eq!(interceptable_slash("/nope", false), None);
+    }
+
+    #[test]
     fn todos_map_to_plan_update() {
         use atomcode_capabilities::tools::todo::{TodoItem, TodoStatus};
         let todos = vec![
@@ -719,14 +770,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "n1".into(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
@@ -780,14 +830,13 @@ mod tests {
             control: host.clone(),
             events: std::sync::Arc::new(tokio::sync::Mutex::new(events)),
             _front_end: atomcode_coding::front_end::FrontEnd::new(),
-            persistence_failure: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
-            goal_ended: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            turns: None,
             native_id: "n1".into(),
             cwd: std::path::PathBuf::from("/work"),
             current_mode: RuntimeMode::Build,
             config_options: Vec::new(),
             usage: (0, 0),
-            todo_calls: Vec::new(),
+            todos: Vec::new(),
             title: None,
             additional_directories: Vec::new(),
             catalog: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),

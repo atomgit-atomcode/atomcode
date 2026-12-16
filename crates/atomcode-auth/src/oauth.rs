@@ -415,36 +415,68 @@ pub enum PollOutcome {
     Authorized,
 }
 
-/// Map an `/auth/check` HTTP result to a [`PollOutcome`]. `Authorized`
-/// only when the request succeeded AND the body parsed as `valid=true`;
-/// every other success shape ("not yet") is `Pending`. Pure decision logic,
-/// split out so it's unit-testable without a live server.
-fn interpret_check(status_success: bool, valid: bool) -> PollOutcome {
-    if status_success && valid {
+/// One blocking check. Only a successful response can report authorization.
+fn check_once(client: &reqwest::blocking::Client, url: &str, state: &str) -> Result<PollOutcome> {
+    let response = with_login_context(
+        client
+            .get(url)
+            .query(&[("state", state)])
+            .send()
+            .map_err(reqwest::Error::without_url),
+        "Failed to call /auth/check",
+    )?;
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "OAuth login check failed (HTTP {status})"
+    );
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(PollOutcome::Pending);
+    }
+    let result = response
+        .json::<PlatformCheckResponse>()
+        .map_err(reqwest::Error::without_url)
+        .context("Invalid /auth/check response")?;
+    Ok(if result.valid {
         PollOutcome::Authorized
     } else {
         PollOutcome::Pending
-    }
+    })
 }
 
-/// One blocking `/auth/check` round-trip. Shared by [`LoginSession::poll_once`]
-/// and the background poller [`LoginSession::spawn_poller`]. Errors only on
-/// transport failure; a "not yet" answer is `Ok(Pending)`.
-fn check_once(client: &reqwest::blocking::Client, state: &str) -> Result<PollOutcome> {
-    let resp = with_login_context(
-        client
-            .get(platform_check_url())
-            .query(&[("state", state)])
-            .send(),
-        "Failed to call /auth/check",
-    )?;
-    let status_success = resp.status().is_success();
-    let valid = status_success
-        && resp
-            .json::<PlatformCheckResponse>()
-            .map(|c| c.valid)
-            .unwrap_or(false);
-    Ok(interpret_check(status_success, valid))
+const MAX_CONSECUTIVE_POLL_FAILURES: usize = 3;
+
+fn drive_login_poller(
+    tx: mpsc::Sender<Result<PollOutcome>>,
+    interval: Duration,
+    mut check: impl FnMut() -> Result<PollOutcome>,
+) {
+    let mut consecutive_failures = 0;
+    loop {
+        let outcome = match check() {
+            Ok(PollOutcome::Pending) => {
+                consecutive_failures = 0;
+                Ok(PollOutcome::Pending)
+            }
+            Err(error) => {
+                consecutive_failures += 1;
+                if consecutive_failures == MAX_CONSECUTIVE_POLL_FAILURES {
+                    Err(error.context(format!(
+                        "OAuth login check failed after {consecutive_failures} consecutive attempts"
+                    )))
+                } else {
+                    tracing::debug!(consecutive_failures, "Retrying OAuth login check");
+                    Ok(PollOutcome::Pending)
+                }
+            }
+            authorized => authorized,
+        };
+        let stop = !matches!(outcome, Ok(PollOutcome::Pending));
+        if tx.send(outcome).is_err() || stop {
+            return;
+        }
+        thread::sleep(interval);
+    }
 }
 
 /// In-flight OAuth session. Returned by `start_login()`. The caller
@@ -482,9 +514,9 @@ impl LoginSession {
         let _ = open_browser(&self.login_url);
     }
 
-    /// One non-blocking HTTP check against `/auth/check`. Returns
+    /// One blocking HTTP check against `/auth/check`. Returns
     /// `Pending` until the user finishes the browser flow, then
-    /// `Authorized`. Errors only on transport/parse failures; a
+    /// `Authorized`. Transport, HTTP, and parse failures return errors; a
     /// "not yet" answer is `Ok(Pending)`, never `Err`.
     ///
     /// NOTE: this BLOCKS the calling thread for the duration of the HTTP
@@ -499,14 +531,15 @@ impl LoginSession {
             None => return Ok(PollOutcome::Pending),
         };
         let state = self.state.clone();
-        std::thread::spawn(move || check_once(&client, &state))
+        std::thread::spawn(move || check_once(&client, &platform_check_url(), &state))
             .join()
             .map_err(|_| anyhow::anyhow!("poll_once thread panicked"))?
     }
 
     /// Spawn a DETACHED background thread that polls `/auth/check` every
     /// `interval` and streams each outcome over the returned channel until
-    /// it reports `Authorized`, hits an error, or the receiver is dropped.
+    /// it reports `Authorized`, exhausts its consecutive-failure budget,
+    /// or the receiver is dropped.
     ///
     /// This is the cancellation-safe counterpart to [`poll_once`](Self::poll_once).
     /// The caller's wait loop stays on a tight, non-blocking cadence (drain
@@ -535,21 +568,9 @@ impl LoginSession {
                 }
                 Some(c) => c,
             };
-            loop {
-                let outcome = check_once(&client, &state);
-                let stop = !matches!(outcome, Ok(PollOutcome::Pending));
-                // A send error means the caller dropped the receiver
-                // (cancelled or finished) — stop polling and let the thread
-                // exit. If the last request wedged, this thread is already
-                // detached, so no one is blocked on it.
-                if tx.send(outcome).is_err() {
-                    return;
-                }
-                if stop {
-                    return;
-                }
-                std::thread::sleep(interval);
-            }
+            drive_login_poller(tx, interval, || {
+                check_once(&client, &platform_check_url(), &state)
+            });
         });
         rx
     }
@@ -789,6 +810,7 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+// Termux ships `xdg-open` (termux-tools), handing the URL to Android.
 #[cfg(target_os = "linux")]
 pub fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
@@ -800,13 +822,35 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// An app process cannot launch another app's activity: that needs an Intent
+/// owned by the Kotlin shell.
+///
+/// The `xdg-open` arm above describes **Termux** — a terminal emulator that may
+/// start other apps — not this product, which runs inside an app process where
+/// `xdg-open` does not exist at all. Spawning it there would fail with a
+/// "No such file or directory" that says nothing useful, so the refusal names
+/// the actual situation instead. The caller has already put the URL on screen,
+/// so the person can open it from there.
+#[cfg(target_os = "android")]
+pub fn open_browser(_url: &str) -> Result<()> {
+    anyhow::bail!("Android: open the authorization URL shown on screen in a browser")
+}
+
 #[cfg(target_os = "windows")]
 pub fn open_browser(url: &str) -> Result<()> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // Only web URLs reach the opener below: ShellExecuteW would otherwise treat
+    // any other string as a file or a command to run, and the login URL arrives
+    // from the platform server's `/auth/login` response (remote-supplied). Same
+    // rule the MCP OAuth opener enforces.
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        anyhow::bail!("refusing to open a non-web authorization URL");
+    }
 
     // NUL-terminated UTF-16 for the Win32 `W` API.
     fn wide(s: &str) -> Vec<u16> {
@@ -838,26 +882,29 @@ pub fn open_browser(url: &str) -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
+    // An instance handle above 32 is success; anything lower is an SE_ERR_* code.
+    // No explorer/cmd fallback: a URL quoted into `cmd /C start` is still shell
+    // text — a `"` ends the quote and the remainder is parsed as arguments, and a
+    // `%` pair expands inside the quotes (the exact breakout the MCP opener
+    // dropped). ShellExecuteW failing is rare, and the URL stays on screen for
+    // the person to open by hand.
     if rc as isize > 32 {
         return Ok(());
     }
-
-    // ShellExecute failed (rare). Fall back to the legacy launchers.
-    if std::process::Command::new("explorer")
-        .arg(url)
-        .spawn()
-        .is_ok()
-    {
-        return Ok(());
-    }
-    std::process::Command::new("cmd")
-        .raw_arg(format!("/C start \"\" \"{}\"", url))
-        .spawn()
-        .context("Failed to open browser")?;
-    Ok(())
+    // `rc` is an HINSTANCE (`*mut c_void`) in this crate's windows-sys — the
+    // same reason the success check above casts it; pointers carry no Display.
+    anyhow::bail!(
+        "could not open the browser: ShellExecuteW returned {}",
+        rc as isize
+    );
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+)))]
 pub fn open_browser(_url: &str) -> Result<()> {
     anyhow::bail!("Unsupported platform for browser auto-open");
 }
@@ -1072,6 +1119,13 @@ fn refresh_auth_if_current(
     })
 }
 
+fn token_needs_refresh(created_at: i64, expires_in: i64, now: i64) -> bool {
+    expires_in <= 0
+        || created_at
+            .checked_add(expires_in)
+            .is_none_or(|expires_at| now.saturating_add(300) >= expires_at)
+}
+
 fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
     let auth = get_stored_auth(user_dir).context("Not logged in — please use /login first")?;
 
@@ -1083,11 +1137,11 @@ fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
         // (now = i64::MAX) so it force-refreshes instead of crashing (#45).
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
             .unwrap_or(i64::MAX);
-        let expires_at = auth.created_at + expires_in;
 
-        if now >= expires_at - 300 {
+        if token_needs_refresh(auth.created_at, expires_in, now) {
             // Token expired or about to expire — serialize refresh-token
             // consumption and re-check auth.toml after taking the lock.
             match refresh_auth_if_current(user_dir, &auth.access_token, None) {
@@ -1293,19 +1347,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn interpret_check_only_authorizes_on_success_and_valid() {
-        assert_eq!(interpret_check(true, true), PollOutcome::Authorized);
+    fn login_check_distinguishes_pending_authorized_and_http_failure() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/auth/check", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for (status, body) in [
+                ("503 Service Unavailable", r#"{"valid":true}"#),
+                ("200 OK", r#"{"valid":false}"#),
+                ("200 OK", r#"{"valid":true}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let error = check_once(&client, &url, "private-state").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("HTTP 503"));
+        assert!(!message.contains("private-state"));
         assert_eq!(
-            interpret_check(true, false),
-            PollOutcome::Pending,
-            "2xx but valid=false is 'not yet', not authorized"
+            check_once(&client, &url, "state").unwrap(),
+            PollOutcome::Pending
         );
         assert_eq!(
-            interpret_check(false, true),
-            PollOutcome::Pending,
-            "non-2xx never authorizes even if a stale body said valid"
+            check_once(&client, &url, "state").unwrap(),
+            PollOutcome::Authorized
         );
-        assert_eq!(interpret_check(false, false), PollOutcome::Pending);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn login_poller_recovers_and_resets_its_failure_budget() {
+        let unavailable = || anyhow::anyhow!("transient error");
+        let mut responses = [
+            Err(unavailable()),
+            Err(unavailable()),
+            Ok(PollOutcome::Pending),
+            Err(unavailable()),
+            Ok(PollOutcome::Authorized),
+        ]
+        .into_iter();
+        let (tx, rx) = mpsc::channel();
+        drive_login_poller(tx, Duration::ZERO, || responses.next().unwrap());
+        let outcomes: Vec<_> = rx.into_iter().collect::<Result<_>>().unwrap();
+        assert_eq!(outcomes[..4], [PollOutcome::Pending; 4]);
+        assert_eq!(outcomes[4..], [PollOutcome::Authorized]);
+    }
+
+    #[test]
+    fn login_poller_stops_after_consecutive_failures() {
+        let (tx, rx) = mpsc::channel();
+        let mut attempts = 0;
+        drive_login_poller(tx, Duration::ZERO, || {
+            attempts += 1;
+            Err(anyhow::anyhow!("OAuth login check failed (HTTP 503)"))
+        });
+        let mut outcomes = rx.into_iter();
+        for _ in 1..MAX_CONSECUTIVE_POLL_FAILURES {
+            assert_eq!(outcomes.next().unwrap().unwrap(), PollOutcome::Pending);
+        }
+        let error = outcomes.next().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("HTTP 503"));
+        assert!(outcomes.next().is_none());
+        assert_eq!(attempts, MAX_CONSECUTIVE_POLL_FAILURES);
+    }
+
+    #[test]
+    fn token_expiry_arithmetic_refreshes_invalid_and_near_expiry_values() {
+        assert!(token_needs_refresh(1, i64::MAX, 1));
+        assert!(token_needs_refresh(i64::MIN, 1, 0));
+        assert!(token_needs_refresh(1000, i64::MIN, 1000));
+        assert!(token_needs_refresh(1000, 0, 1000));
+        assert!(token_needs_refresh(1000, 600, 1300));
+        assert!(!token_needs_refresh(1000, 600, 1299));
+        assert!(token_needs_refresh(i64::MAX - 1, 1, i64::MAX));
     }
 
     /// A session with no client (degraded/test) must not spin: the poller

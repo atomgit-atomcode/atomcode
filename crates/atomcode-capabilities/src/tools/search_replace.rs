@@ -234,10 +234,25 @@ impl Tool for SearchReplaceTool {
         })
         .await
         {
-            Ok(Ok(edits)) => edits
-                .iter()
-                .map(|edit| format!("  {} ({} replacements)", crate::pathnorm::to_display(&edit.path), edit.count))
-                .collect::<Vec<_>>(),
+            Ok(Ok(edits)) => {
+                // Show at most 8 diffs, and stop judging after 32 files so a
+                // tree of mostly sensitive matches costs no more than that.
+                let sensitive = super::SensitivePaths::of(&self.dirs);
+                let mut shown = 0;
+                for edit in edits.iter().take(32) {
+                    if shown == 8 || ctx.progress.file_edit_budget(&edit.path, "").is_none() {
+                        break;
+                    }
+                    let raw = edit.path.to_string_lossy();
+                    if sensitive.allows_file_diff(&edit.path, &raw, &ctx.working_dir, &*self.world).await {
+                        ctx.progress.report_file_edit(&edit.path, &edit.before, &edit.after);
+                        shown += 1;
+                    }
+                }
+                edits.iter()
+                    .map(|edit| format!("  {} ({} replacements)", crate::pathnorm::to_display(&edit.path), edit.count))
+                    .collect::<Vec<_>>()
+            }
             Ok(Err(error)) => return err(error),
             Err(error) => return err(format!("search_replace: commit task failed ({error}); file states are unknown. Inspect the workspace before retrying.")),
         };
@@ -690,6 +705,14 @@ mod tests {
         }
         async fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, FsError> {
             self.inner.read_bytes(path).await
+        }
+        async fn read_byte_range(
+            &self,
+            path: &Path,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, FsError> {
+            self.inner.read_byte_range(path, offset, length).await
         }
         async fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
             if matches!(self.fault, Fault::PauseDuringWrite) && path.ends_with("a.txt") {
@@ -1157,6 +1180,32 @@ mod tests {
             progress: atomcode_kernel::tool::ProgressSink::noop(),
             requester: None,
         }
+    }
+
+    #[tokio::test]
+    async fn file_diffs_never_carry_a_sensitive_file() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::write(root.join("key.pem"), "foo").unwrap();
+        std::fs::write(root.join("a.txt"), "foo").unwrap();
+        let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = edits.clone();
+        let mut context = ctx(&root);
+        context.progress = context.progress.with_file_edits(Arc::new(move |edit| {
+            captured.lock().unwrap().push(edit);
+        }));
+        let r = SearchReplaceTool::default()
+            .execute(r#"{"search":"foo","replace":"bar"}"#, &context)
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("key.pem")).unwrap(),
+            "bar"
+        );
+        let edits = edits.lock().unwrap();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].path, root.join("a.txt"));
+        assert_eq!(edits[0].after, "bar");
     }
 
     #[tokio::test]

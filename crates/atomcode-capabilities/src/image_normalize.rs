@@ -76,21 +76,29 @@ pub fn sendable_image(raw: &[u8]) -> Result<(String, Vec<u8>), &'static str> {
     if let Some(shrunk) = normalize_image_raw(raw) {
         return Ok(shrunk);
     }
-    Ok((check_image(raw)?.to_string(), raw.to_vec()))
+    Ok((check_image(raw)?.0.to_string(), raw.to_vec()))
 }
 
 /// The media type base64 image data really is, if [`sendable_image`] would
 /// accept it as it is; `None` when it is not an image a model can be sent.
 pub fn base64_image_media_type(data_b64: &str) -> Option<&'static str> {
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(data_b64.as_bytes())
-        .ok()?;
-    check_image(&raw).ok()
+    base64_image_metadata(data_b64)
+        .ok()
+        .map(|(media_type, _, _, _)| media_type)
 }
 
-/// Decode `raw` in full under the decode limits; its media type if it is an image
-/// a model accepts and decodes cleanly.
-fn check_image(raw: &[u8]) -> Result<&'static str, &'static str> {
+/// Media type, encoded byte length and intrinsic dimensions of a verified image.
+pub fn base64_image_metadata(
+    data_b64: &str,
+) -> Result<(&'static str, usize, u32, u32), &'static str> {
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|_| "invalid image base64")?;
+    let (media_type, width, height) = check_image(&raw)?;
+    Ok((media_type, raw.len(), width, height))
+}
+
+fn check_image(raw: &[u8]) -> Result<(&'static str, u32, u32), &'static str> {
     let format = image::guess_format(raw).map_err(|_| "not a recognised image encoding")?;
     let media_type = match format {
         image::ImageFormat::Png => "image/png",
@@ -114,7 +122,7 @@ fn check_image(raw: &[u8]) -> Result<&'static str, &'static str> {
     reader
         .decode()
         .map_err(|_| "the image data is corrupt or incomplete")?;
-    Ok(media_type)
+    Ok((media_type, w, h))
 }
 
 /// Normalize raw image bytes. `Some((media_type, bytes))` when the image was resized /

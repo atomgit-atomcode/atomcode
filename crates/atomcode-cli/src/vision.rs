@@ -9,13 +9,51 @@
 // Restores the TUI's VL image recognition that was dropped when the legacy
 // `atomcode-bridge` (which did this in its turn handler) was retired.
 
+use anyhow::{bail, Context, Result};
+use atomcode_capabilities::image_normalize::sendable_image;
 use atomcode_coding::vision::{run_vl_caption, should_skip, vl_model_display, PreprocessOutcome};
 use atomcode_coding::{
     derive_tier_config, CodingAgentConfig, CodingProviderFactory, ImageContent, ImagePreprocessor,
     UserInput, VisionNotice,
 };
 use atomcode_config::config::Config;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+
+pub(crate) fn load_headless_image(path: &Path) -> Result<ImageContent> {
+    const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+    let read_error = || format!("cannot read image {}", path.display());
+    let metadata = fs::metadata(path).with_context(read_error)?;
+    if !metadata.is_file() {
+        bail!(
+            "cannot read image {}: expected a regular file",
+            path.display()
+        );
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        bail!("image {} exceeds 20 MiB", path.display());
+    }
+    let mut raw = Vec::new();
+    File::open(path)
+        .with_context(read_error)?
+        .take(MAX_IMAGE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(read_error)?;
+    if raw.len() as u64 > MAX_IMAGE_BYTES {
+        bail!("image {} exceeds 20 MiB", path.display());
+    }
+
+    let (media_type, bytes) = sendable_image(&raw)
+        .map_err(|reason| anyhow::anyhow!("invalid image {}: {reason}", path.display()))?;
+    Ok(ImageContent {
+        media_type,
+        data: STANDARD.encode(bytes),
+    })
+}
 
 /// VL preprocessing for the local TUI runtime. Carries the provider factory and
 /// a base agent config (the runtime's main config) so it can build a one-off VL

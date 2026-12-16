@@ -40,7 +40,10 @@ const vscodeMock = {
       };
     },
   },
-  window: { onDidChangeWindowState: () => ({ dispose() {} }) },
+  window: {
+    onDidChangeWindowState: () => ({ dispose() {} }),
+    showInformationMessage: (_message: string) => {},
+  },
   env: { language: 'en' },
   commands: {},
   l10n: { t: (value: string) => value },
@@ -2001,8 +2004,14 @@ async function testConcurrentPreparationQueuesTheSecondPromptInsteadOfStartingTw
     localResolvers.push(resolve);
   });
 
-  const first = unsafeProvider._handleSend('first', undefined, undefined, undefined, 'session-a', 'build');
-  const second = unsafeProvider._handleSend('second', undefined, undefined, undefined, 'session-a', 'build');
+  const confirmed: string[] = [];
+  Object.assign(provider, {
+    _postMessageForSession: (_sid: string, msg: { type: string; id: string }) => {
+      if (msg.type === 'queuedMessageSent') confirmed.push(msg.id);
+    },
+  });
+  const first = unsafeProvider._handleSend('first', undefined, undefined, 'id-1', 'session-a', 'build');
+  const second = unsafeProvider._handleSend('second', undefined, undefined, 'id-2', 'session-a', 'build');
   await Promise.resolve();
   assert.equal(localResolvers.length, 2);
 
@@ -2011,11 +2020,26 @@ async function testConcurrentPreparationQueuesTheSecondPromptInsteadOfStartingTw
   localResolvers[1](false);
   await second;
 
+  assert.deepEqual(confirmed, ['id-1'], 'the requeued message must remain editable');
   assert.deepEqual(requests.map((request) => request.message), ['first']);
   assert.deepEqual(
     unsafeProvider._sessionRuntimes.get('session-a')?.queuedMessages.map((message) => message.text),
     ['second'],
   );
+}
+
+function testQueueEditorWaitsForHostConfirmation() {
+  const bridge = readSource(join(process.cwd(), 'webview-ui/src/state/ChatProvider.tsx'));
+  for (const name of ['editQueuedMessage', 'removeQueuedMessage']) {
+    const callback = bridge.match(new RegExp('const ' + name + ' = useCallback[\\s\\S]*?\\n  }'))?.[0] ?? '';
+    assert.ok(callback.includes(`postMessage({ type: '${name}'`));
+    assert.doesNotMatch(callback, /dispatch\(/, 'do not change the bubble before the host confirms');
+  }
+  const editor = readSource(join(process.cwd(), 'webview-ui/src/components/UserMessage.tsx'));
+  const input = editor.match(/<textarea[\s\S]*?autoFocus/)?.[0] ?? '';
+  assert.match(input, /if \(e.nativeEvent.isComposing \|\| e.keyCode === 229\) return;[\s\S]*?e.key === 'Enter'/);
+  assert.match(editor, /disabled=\{!draft.trim\(\)\}/);
+  assert.match(editor, /if \(!next\) return;/);
 }
 
 function testWebviewBridgeClearsQueuedMessagesOnHostInstruction() {
@@ -2460,6 +2484,73 @@ async function testPanelDisposePreservesQueuedMessagesForReopen() {
     'isGenerating should be reset to false after dispose');
 }
 
+async function testQueueChangesRespectDequeueOrder() {
+  for (const timing of ['queued', 'recovering', 'sent']) {
+    const late = timing === 'sent';
+    for (const edit of [false, true]) {
+      const sent: string[] = [];
+      let finishRecovery!: (sessions: string[]) => void;
+      const recovery = new Promise<string[]>((resolve) => { finishRecovery = resolve; });
+      const provider = new ChatViewProvider({ fsPath: '/extension' } as never, {
+        activeSessions: () => recovery,
+        streamChat: ({ message }: { message: string }) => {
+          sent.push(message);
+          return new AbortController();
+        },
+      } as never);
+      let receive!: (message: unknown) => Promise<void>;
+      const webview = {
+        onDidReceiveMessage(listener: typeof receive) { receive = listener; },
+      };
+      const panel = { webview };
+      const host = provider as unknown as {
+        _webviewPanels: Map<typeof webview, typeof panel>;
+        _panels: Map<string, typeof panel>;
+        _getRuntime(sid: string): { isGenerating: boolean; recoveryLocked?: boolean };
+        _setupWebviewMessageHandler(view: typeof webview, mode: string): void;
+        _sendNextQueuedMessage(sid: string): Promise<void>;
+        _postMessageForSession(sid: string, message: unknown): void;
+      };
+      const events: unknown[] = [];
+      const notices: string[] = [];
+      const previous = vscodeMock.window.showInformationMessage;
+      vscodeMock.window.showInformationMessage = (message) => { notices.push(message); };
+      try {
+        host._webviewPanels.set(webview, panel);
+        host._panels.set('a', panel);
+        host._setupWebviewMessageHandler(webview, 'tab');
+        host._postMessageForSession = (sid, message) => {
+          assert.equal(sid, 'a');
+          events.push(message);
+        };
+        const rt = host._getRuntime('a');
+        rt.isGenerating = true;
+        const id = 'client-1';
+        let state = chatReducer(initialState, { type: 'ADD_QUEUED_MESSAGE', id, text: 'original' });
+        await receive({ type: 'send', clientMessageId: id, text: 'original' });
+        assert.deepEqual(events, []);
+        rt.isGenerating = false;
+        // Hold host notifications until after the click, just like a busy webview.
+        rt.recoveryLocked = timing === 'recovering';
+        const drain = rt.recoveryLocked ? host._sendNextQueuedMessage('a') : undefined;
+        if (late) await host._sendNextQueuedMessage('a');
+        await receive({ type: edit ? 'editQueuedMessage' : 'removeQueuedMessage', id, text: 'edited' });
+        finishRecovery([]);
+        if (drain) await drain;
+        else if (!late) await host._sendNextQueuedMessage('a');
+        for (const event of events) state = chatReducer(state, event);
+        assert.deepEqual(sent, late ? ['original'] : edit ? ['edited'] : []);
+        assert.deepEqual(state.messages.map((m: { text: string }) => m.text), sent);
+        assert.deepEqual(state.queuedMessages, []);
+        assert.equal(notices.length, late ? 1 : 0);
+      } finally {
+        vscodeMock.window.showInformationMessage = previous;
+        provider.dispose();
+      }
+    }
+  }
+}
+
 async function testRecoveryCheckQueuesMessageInsteadOfDroppingIt() {
   const client = {
     activeSessions: async () => ['session-a'],  // 旧回合仍活
@@ -2501,10 +2592,7 @@ async function testRecoveryCheckQueuesMessageInsteadOfDroppingIt() {
   assert.equal(rt.queuedMessages[0].text, 'queued message');
   assert.equal(rt.queuedMessages[0].clientMessageId, 'client-1');
 
-  // 应通知前端消息已排队
-  const queuedNotifications = posted.filter((msg) => msg.type === 'queuedMessageSent');
-  assert.equal(queuedNotifications.length, 1, 'should notify frontend of queued message');
-  assert.equal(queuedNotifications[0].id, 'client-1');
+  assert.ok(!posted.some((msg) => msg.type === 'queuedMessageSent'), 'queued is not sent');
 
   // 不应有 error 消息
   const errorMessages = posted.filter((msg) => msg.type === 'error');
@@ -2544,11 +2632,12 @@ async function testRecoveryCheckQueuesMessageWhenDaemonUnreachable() {
   });
 
   // daemon 不可达：应入队等待重试，而非报错丢弃
-  await unsafeProvider._handleSend('retry later', undefined, undefined, undefined, 'session-a', 'build');
+  await unsafeProvider._handleSend('retry later', undefined, undefined, 'retry-id', 'session-a', 'build');
 
   const rt = unsafeProvider._sessionRuntimes.get('session-a')!;
   assert.equal(rt.queuedMessages.length, 1, 'message should be queued when daemon unreachable');
   assert.equal(rt.queuedMessages[0].text, 'retry later');
+  assert.ok(!posted.some((msg) => msg.type === 'queuedMessageSent'));
 
   // 不应有 error 消息
   const errorMessages = posted.filter((msg) => msg.type === 'error');
@@ -2839,6 +2928,8 @@ Promise.resolve()
   .then(testLoadSessionsForDisplayFallsBackToGlobalWhenWorkspaceRequestFails)
   .then(testRefreshSessionsOnlyPrependsSyntheticPanelsForCurrentWorkspace)
   .then(testPanelDisposePreservesQueuedMessagesForReopen)
+  .then(testQueueEditorWaitsForHostConfirmation)
+  .then(testQueueChangesRespectDequeueOrder)
   .then(testRecoveryCheckQueuesMessageInsteadOfDroppingIt)
   .then(testRecoveryCheckQueuesMessageWhenDaemonUnreachable)
   .then(testPollActiveSessionRecoveryResetsWhenTurnEnds)

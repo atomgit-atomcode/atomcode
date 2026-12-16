@@ -146,7 +146,8 @@ impl Launch {
                         "a selection id (see `atomcode` config)",
                     )?;
                     self.overlays.push(format!(
-                        "[[patch]]\nid = \"llm\"\nconfig = {{ model = {name:?} }}\n"
+                        "[[patch]]\nid = \"llm\"\nconfig = {{ model = {} }}\n",
+                        bundle::toml_string(&name)
                     ));
                 }
                 // How hard the model should think. A row of its own rather than
@@ -532,6 +533,17 @@ mod tests {
         assert_eq!(shared("--model").err(), Some(ExitCode::from(2)));
         assert_eq!(shared("--effort").err(), Some(ExitCode::from(2)));
         assert_eq!(shared("--ui nope").err(), Some(ExitCode::from(2)));
+    }
+
+    #[test]
+    fn the_model_flag_preserves_control_characters_in_its_layer() {
+        let id = "chosen\u{7f}";
+        let launch = shared(&format!("--model {id}")).unwrap();
+        let layer = atomcode_plexus::Layer::from_toml(&launch.overlays[0]).unwrap();
+        assert!(matches!(
+            layer.ops.as_slice(),
+            [atomcode_plexus::Op::Patch { config: Some(config), .. }] if config["model"] == id
+        ));
     }
 
     /// Still true under `docs/adr/0022` §3, and for a stronger reason than when

@@ -91,6 +91,9 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() {
+                // The poll ran its course and the tty had nothing: only now may
+                // an unterminated paste give up waiting for its end marker.
+                self.parser.idle();
                 if let Some(event) = self.parser.next() {
                     return Ok(Some(event));
                 }

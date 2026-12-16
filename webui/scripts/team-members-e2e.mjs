@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 
 const dist = resolve(import.meta.dirname, '../dist');
 const id = 'team-lead-fixture';
@@ -56,7 +56,7 @@ const server = createServer(async (req, res) => {
   if (['/chat/active', '/projects', '/skills'].includes(route)) return json([]);
   try {
     const file = resolve(dist, route === '/' ? 'index.html' : '.' + route);
-    if (!file.startsWith(dist + '/')) throw new Error('Outside dist');
+    if (!file.split('\\').join('/').startsWith(dist.split('\\').join('/') + '/')) throw new Error('Outside dist');
     const contents = await readFile(file);
     res.setHeader('Content-Type', ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' })[extname(file)] ?? 'application/octet-stream');
     res.end(contents);
@@ -67,7 +67,7 @@ const server = createServer(async (req, res) => {
 
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({
+const browser = await e2eLaunch({
   executablePath: process.env.TEAM_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   headless: true,
 });

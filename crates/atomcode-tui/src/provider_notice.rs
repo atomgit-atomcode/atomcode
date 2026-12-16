@@ -70,7 +70,9 @@ pub(crate) fn reason(error: &str) -> String {
         None if partial_reply_preserved(error) => Msg::ProviderPartialReply,
         None if system_proxy_refresh_failed(error) => Msg::ProviderSystemProxyReadFailed,
         None if lower.contains("without sending tls close_notify") => Msg::ProviderTlsInterrupted,
+        // i18n-exempt: protocol marker, classified not shown
         None if error.contains("等待模型服务响应头") => Msg::ProviderResponseTimeout,
+        // i18n-exempt: protocol marker, classified not shown
         None if lower.contains("connection timed out") || error.contains("等待首字节超过") => {
             Msg::ProviderConnectionTimeout
         }
@@ -105,6 +107,7 @@ fn partial_reply_preserved(error: &str) -> bool {
         .trim()
         .strip_prefix("provider error: ")
         .unwrap_or(error.trim());
+    // i18n-exempt: protocol marker, classified not shown
     error.starts_with("响应中断:为避免重复输出或工具执行,未自动重放;已保留可安全保存的部分回复。")
 }
 

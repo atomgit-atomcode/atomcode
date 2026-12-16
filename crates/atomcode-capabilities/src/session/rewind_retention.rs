@@ -408,9 +408,14 @@ fn evict(
 /// least recently used until all stores fit `total_budget_bytes`. `keep` (the
 /// session starting now) and any session another runtime holds are never
 /// removed. Returns the bytes freed.
-pub(crate) fn sweep_with(user_dir: &Path, keep: &str, now: SystemTime, policy: &Policy) -> u64 {
-    let rewind_root = user_dir.join("rewind");
-    let sessions_root = SessionManager::sessions_root(user_dir);
+pub(crate) fn sweep_with(
+    dirs: &crate::ProductDirs,
+    keep: &str,
+    now: SystemTime,
+    policy: &Policy,
+) -> u64 {
+    let rewind_root = dirs.user().join("rewind");
+    let sessions_root = SessionManager::sessions_root(dirs);
     empty_trash(&rewind_root);
     let mut stores = list_stores(&rewind_root);
     // Newest first, so a project's first `keep_per_project` are its newest.
@@ -448,7 +453,7 @@ static SWEEPING: AtomicBool = AtomicBool::new(false);
 /// [`sweep_with`] the default policy on a background thread, at most one at a
 /// time per process. Called when a session opens its rewind store; walking
 /// every store must not delay that.
-pub(crate) fn sweep_in_background(user_dir: PathBuf, keep: String) {
+pub(crate) fn sweep_in_background(dirs: crate::ProductDirs, keep: String) {
     if SWEEPING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -456,7 +461,7 @@ pub(crate) fn sweep_in_background(user_dir: PathBuf, keep: String) {
         .name("rewind-retention".into())
         .spawn(move || {
             let started = std::time::Instant::now();
-            let freed = sweep_with(&user_dir, &keep, SystemTime::now(), &Policy::default());
+            let freed = sweep_with(&dirs, &keep, SystemTime::now(), &Policy::default());
             if freed > 0 {
                 tracing::info!(
                     freed_bytes = freed,
@@ -475,6 +480,20 @@ pub(crate) fn sweep_in_background(user_dir: PathBuf, keep: String) {
 mod tests {
     use super::*;
 
+    /// The dirs a test's temp tree stands for.
+    ///
+    /// The sessions root is a host choice, so it is read through
+    /// [`ProductDirs`] rather than assumed to be `<user>/sessions` — the same
+    /// way production resolves it.
+    fn dirs(user: &Path) -> crate::ProductDirs {
+        crate::ProductDirs::new(user.to_path_buf(), ".atomcode")
+    }
+
+    /// [`sweep_with`] over a test tree.
+    fn sweep(user: &Path, keep: &str, now: SystemTime, policy: &Policy) -> u64 {
+        sweep_with(&dirs(user), keep, now, policy)
+    }
+
     fn store(user: &Path, bucket: &str, id: &str, bytes: usize, age: Duration) -> PathBuf {
         let dir = user.join("rewind").join(bucket).join(id);
         fs::create_dir_all(&dir).unwrap();
@@ -483,19 +502,26 @@ mod tests {
         let index = dir.join("index");
         fs::write(&index, b"").unwrap();
         let when = SystemTime::now() - age;
-        fs::File::options()
-            .write(true)
-            .open(&index)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
+        set_mtime(&index, when);
         // The directory's own mtime moved when its files were written.
-        fs::File::open(&dir).unwrap().set_modified(when).unwrap();
+        set_mtime(&dir, when);
         dir
     }
 
+    /// Set a path's modification time, on a file or a directory.
+    ///
+    /// `File::set_modified` cannot do a directory, and on Windows
+    /// `File::open` on a directory is refused outright (ERROR_ACCESS_DENIED) —
+    /// so the store's age could not be given on that platform at all.
+    /// `filetime` opens a directory with `FILE_FLAG_BACKUP_SEMANTICS`, which is
+    /// what that takes, and it works the same on Unix.
+    fn set_mtime(path: &Path, when: SystemTime) {
+        let when = filetime::FileTime::from_system_time(when);
+        filetime::set_file_mtime(path, when).unwrap();
+    }
+
     fn session(user: &Path, bucket: &str, id: &str) {
-        let dir = SessionManager::sessions_root(user).join(bucket);
+        let dir = SessionManager::sessions_root(&dirs(user)).join(bucket);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{id}.index")), b"{}").unwrap();
     }
@@ -521,7 +547,7 @@ mod tests {
         }
         session(user, "s2", "other");
         let other = store(user, "p2", "other", 10, HOUR * 9);
-        sweep_with(user, "", SystemTime::now(), &policy(2, u64::MAX));
+        sweep(user, "", SystemTime::now(), &policy(2, u64::MAX));
         assert!(dirs[0].exists() && dirs[1].exists(), "the two newest stay");
         assert!(!dirs[2].exists(), "the oldest of the project goes");
         assert!(other.exists(), "another project counts on its own");
@@ -538,7 +564,7 @@ mod tests {
         let mid = store(user, "p2", "mid", 100, HOUR * 2);
         let old = store(user, "p3", "old", 100, HOUR * 3);
         // Each store also holds its marker and index, so 250 fits two.
-        sweep_with(user, "", SystemTime::now(), &policy(20, 250));
+        sweep(user, "", SystemTime::now(), &policy(20, 250));
         assert!(new.exists() && mid.exists());
         assert!(!old.exists());
     }
@@ -551,13 +577,14 @@ mod tests {
         session(user, "s", "current");
         let open = store(user, "p", "open", 10, HOUR * 5);
         let current = store(user, "p", "current", 10, HOUR * 6);
-        let manager = SessionManager::with_root(SessionManager::sessions_root(user).join("s"));
+        let manager =
+            SessionManager::with_root(SessionManager::sessions_root(&dirs(user)).join("s"));
         let lease = manager.acquire_lease("open").unwrap();
-        sweep_with(user, "current", SystemTime::now(), &policy(0, 0));
+        sweep(user, "current", SystemTime::now(), &policy(0, 0));
         assert!(open.exists(), "a session some runtime holds is never swept");
         assert!(current.exists(), "nor the one opening now");
         drop(lease);
-        sweep_with(user, "current", SystemTime::now(), &policy(0, 0));
+        sweep(user, "current", SystemTime::now(), &policy(0, 0));
         assert!(!open.exists());
     }
 
@@ -567,7 +594,7 @@ mod tests {
         let user = user.path();
         let young = store(user, "p", "young", 10, Duration::from_secs(60));
         let stale = store(user, "p", "stale", 10, HOUR * 2);
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert!(young.exists(), "a store may precede its session's files");
         assert!(!stale.exists());
     }
@@ -579,7 +606,7 @@ mod tests {
         let foreign = user.join("rewind").join("p").join("not-a-store");
         fs::create_dir_all(&foreign).unwrap();
         fs::write(foreign.join("file"), b"x").unwrap();
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert_eq!(
             remove_session_stores(&user.join("rewind"), "not-a-store"),
             0
@@ -604,7 +631,7 @@ mod tests {
         // A restore stopped part way: the journal sits beside the session.
         session(user, "s", "journal");
         fs::write(
-            SessionManager::sessions_root(user)
+            SessionManager::sessions_root(&dirs(user))
                 .join("s")
                 .join("journal.rewind.txn"),
             b"{}",
@@ -622,7 +649,7 @@ mod tests {
             b"0000 refs/atomcode/recovery/current\n",
         )
         .unwrap();
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert!(journal.exists() && pinned.exists() && packed.exists());
     }
 
@@ -637,7 +664,7 @@ mod tests {
         fs::write(victim.join(STORE_MARKER), "atomcode-rewind-v1").unwrap();
         fs::create_dir_all(user.join("rewind")).unwrap();
         std::os::unix::fs::symlink(outside.path(), user.join("rewind").join("link")).unwrap();
-        sweep_with(user, "", SystemTime::now() + HOUR * 48, &policy(0, 0));
+        sweep(user, "", SystemTime::now() + HOUR * 48, &policy(0, 0));
         assert_eq!(remove_session_stores(&user.join("rewind"), "id"), 0);
         assert!(victim.exists());
     }
@@ -664,7 +691,7 @@ mod tests {
         let leftover = user.join("rewind").join(".trash").join("p-old-1");
         fs::create_dir_all(&leftover).unwrap();
         fs::write(leftover.join(STORE_MARKER), "atomcode-rewind-v1").unwrap();
-        sweep_with(user, "", SystemTime::now(), &policy(20, u64::MAX));
+        sweep(user, "", SystemTime::now(), &policy(20, u64::MAX));
         assert!(!leftover.exists());
     }
 
@@ -680,7 +707,7 @@ mod tests {
         fs::write(outside.path().join("file"), b"x").unwrap();
         let old = store(user, "p", "old", 10, HOUR * 48);
         std::os::unix::fs::symlink(outside.path(), user.join("rewind").join(".trash")).unwrap();
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert!(marked.exists() && outside.path().join("file").exists());
         assert!(
             old.exists(),
@@ -696,7 +723,7 @@ mod tests {
         let unmarked = user.join("rewind").join(".trash").join("someone-elses");
         fs::create_dir_all(&unmarked).unwrap();
         fs::write(unmarked.join("file"), b"x").unwrap();
-        sweep_with(user, "", SystemTime::now(), &policy(20, u64::MAX));
+        sweep(user, "", SystemTime::now(), &policy(20, u64::MAX));
         assert!(unmarked.exists());
     }
 
@@ -726,7 +753,7 @@ mod tests {
         let Some(_restore) = unreadable(&refs) else {
             return;
         };
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert!(orphan.exists(), "unreadable is not the same as absent");
     }
 
@@ -737,10 +764,11 @@ mod tests {
         let user = user.path();
         session(user, "s", "hidden");
         let hidden = store(user, "p", "hidden", 10, HOUR * 48);
-        let Some(_restore) = unreadable(&SessionManager::sessions_root(user).join("s")) else {
+        let Some(_restore) = unreadable(&SessionManager::sessions_root(&dirs(user)).join("s"))
+        else {
             return;
         };
-        sweep_with(user, "", SystemTime::now(), &policy(0, 0));
+        sweep(user, "", SystemTime::now(), &policy(0, 0));
         assert!(hidden.exists(), "its session may still owe a recovery");
     }
 
@@ -752,7 +780,7 @@ mod tests {
         let resumed = store(user, "p", "resumed", 10, HOUR * 48);
         let orphan = store(user, "p", "orphan", 10, HOUR * 48);
         let rewind_root = user.join("rewind");
-        let sessions_root = SessionManager::sessions_root(user);
+        let sessions_root = SessionManager::sessions_root(&dirs(user));
         let scanned = list_stores(&rewind_root);
         // Between the scan and the eviction both were written again.
         for dir in [&resumed, &orphan] {
@@ -776,7 +804,7 @@ mod tests {
         }
         assert!(resumed.exists() && orphan.exists());
         // Ranked again, the resumed session's store is judged on what it is now.
-        sweep_with(user, "", SystemTime::now(), &policy);
+        sweep(user, "", SystemTime::now(), &policy);
         assert!(!resumed.exists(), "nothing protects it once ranked afresh");
     }
 

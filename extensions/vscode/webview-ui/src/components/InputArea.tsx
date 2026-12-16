@@ -6,6 +6,7 @@ import { SlashPicker } from './SlashPicker';
 import { ModelSelector } from './ModelSelector';
 import { ModeSelector } from './ModeSelector';
 import { TodoPanel } from './TodoPanel';
+import { mountChatInputFocus, restoreChatInput } from '../utils/chatInputFocus';
 import { postMessage } from '../vscode';
 import { ImageData, SkillInfo } from '../state/types';
 import { useT } from '../i18n';
@@ -97,10 +98,7 @@ export function InputArea() {
   useEffect(() => {
     function handleMessage(e: MessageEvent) {
       if (e.data?.type === 'focusInput') textareaRef.current?.focus();
-      if (e.data?.type === 'restoreChatInput'
-          && (document.activeElement === document.body || document.activeElement === textareaRef.current)) {
-        textareaRef.current?.focus();
-      }
+      if (e.data?.type === 'restoreChatInput') restoreChatInput(document, textareaRef.current);
       if (e.data?.type === 'workspaceFiles') {
         setWorkspaceFiles(e.data.files || []);
       }
@@ -157,48 +155,7 @@ export function InputArea() {
     };
   }, []);
 
-  // A Windows webview can lose focus before the workbench reports its window
-  // blur. Remember a bare Alt held by the textarea to correlate that ordering.
-  useEffect(() => {
-    const windowsClient = /Windows/i.test(navigator.userAgent);
-    if (!windowsClient) return;
-    let altHeld = false;
-    const isInputAlt = (event: KeyboardEvent) =>
-      event.target === textareaRef.current
-      && !event.ctrlKey && !event.shiftKey && !event.metaKey
-      && !event.getModifierState('AltGraph');
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Alt') {
-        altHeld = isInputAlt(event);
-        if (altHeld) event.preventDefault();
-      } else if (event.key !== 'Tab') {
-        altHeld = false;
-      }
-    };
-    const onKeyUp = (event: KeyboardEvent) => {
-      if (event.key === 'Alt') {
-        if (isInputAlt(event)) event.preventDefault();
-        altHeld = false;
-      }
-    };
-    const reportBlur = () => {
-      postMessage({
-        type: 'chatInputFocusState',
-        focused: document.activeElement === textareaRef.current,
-        windowsClient,
-        altHeld,
-      });
-      altHeld = false;
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    window.addEventListener('blur', reportBlur);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-      window.removeEventListener('blur', reportBlur);
-    };
-  }, []);
+  useEffect(() => mountChatInputFocus(window, textareaRef, postMessage), []);
 
   // Close pickers when clicking outside their relevant areas
   // Capture phase so no child handler can stop this from firing

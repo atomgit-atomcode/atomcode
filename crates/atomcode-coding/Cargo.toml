@@ -11,6 +11,7 @@ atomgit = ["atomcode-capabilities/atomgit"]
 grape = ["atomcode-capabilities/grape"]
 
 [dependencies]
+anyhow = "1"
 # Project permission settings use an advisory writer lock and atomic replacement.
 fs2 = "0.4"
 sha2 = "0.10"
@@ -29,7 +30,7 @@ atomcode-config = { path = "../atomcode-config" }
 # with web/skills/mcp/session/memory wired (the leaner features exist for other
 # embedders, not for this crate).
 atomcode-capabilities = { path = "../atomcode-capabilities", features = [
-    "provider", "tools", "web", "codeintel", "lsp", "skills", "mcp", "session", "memory",
+    "dsh", "provider", "tools", "web", "codeintel", "lsp", "skills", "mcp", "session", "memory",
     # CC-compatible external hooks (hooks.json): production parity with the legacy
     # core engine, which always ran them. Zero overhead when no hooks.json exists
     # (prepare skips registration — see CCExternalHooks::is_empty).

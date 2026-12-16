@@ -46,6 +46,12 @@ pub struct SetupLock {
     pub(super) sentinel_path: PathBuf,
 }
 
+/// Keep shared project writes exclusive with releases using either lock location.
+pub struct ProjectSetupLock {
+    _legacy: SetupLock,
+    _local: SetupLock,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Sentinel {
     pid: u32,
@@ -104,7 +110,7 @@ fn process_alive_at(pid: u32, start_time_nanos: u128) -> bool {
 }
 
 impl SetupLock {
-    /// Lock the project whose own dir is `project_dir` (`<root>/.atomcode`).
+    /// Lock a directory using the setup lock file and PID sentinel.
     pub fn acquire(project_dir: &Path, force: bool) -> Result<Self, LockError> {
         let dir = project_dir;
         std::fs::create_dir_all(dir)?;
@@ -205,6 +211,58 @@ impl SetupLock {
             sentinel_path,
         })
     }
+}
+
+/// Lock setup state owned only by this release under the project's local directory.
+pub fn acquire_local(local_dir: &Path, force: bool) -> Result<SetupLock, LockError> {
+    std::fs::create_dir_all(local_dir)?;
+    crate::gitignore_sentinel::require_wildcard(local_dir)?;
+    SetupLock::acquire(local_dir, force)
+}
+
+/// Lock writes to project files shared by older and newer versions.
+pub fn acquire_project_change(
+    project_dir: &Path,
+    force: bool,
+) -> Result<ProjectSetupLock, LockError> {
+    let local = acquire_local(&project_dir.join("local"), force)?;
+    protect_legacy_lock(project_dir)?;
+    let legacy = SetupLock::acquire(project_dir, force)?;
+    Ok(ProjectSetupLock {
+        _legacy: legacy,
+        _local: local,
+    })
+}
+
+/// Guard just the legacy lock files. Call under the local lock so newer
+/// processes cannot race one another while updating the product directory's rules.
+fn protect_legacy_lock(project_dir: &Path) -> std::io::Result<()> {
+    let path = project_dir.join(".gitignore");
+    let mut rules = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => std::fs::read(&path)?,
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} must be a regular file to protect setup locks",
+                    path.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => b"/.gitignore\n".to_vec(),
+        Err(e) => return Err(e),
+    };
+    let lock_rules = format!("/{LOCK_FILE}\n/{SENTINEL_FILE}\n");
+    if let Some(prefix) = rules.strip_suffix(lock_rules.as_bytes()) {
+        if prefix.is_empty() || prefix.ends_with(b"\n") {
+            return Ok(());
+        }
+    }
+    if !rules.is_empty() && !rules.ends_with(b"\n") {
+        rules.push(b'\n');
+    }
+    rules.extend_from_slice(lock_rules.as_bytes());
+    super::fs_atomic::atomic_write(&path, &rules, 0o644).map_err(std::io::Error::other)
 }
 
 impl Drop for SetupLock {

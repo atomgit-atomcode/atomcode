@@ -39,6 +39,59 @@ pub fn t_with(locale: Locale, msg: Msg<'_>) -> Cow<'static, str> {
     substitute_placeholders(raw)
 }
 
+/// Translate a message for variants that carry free-form text (model output,
+/// user-supplied paths): the table renders the sentence, but the `{…}`
+/// placeholder substitution is skipped so literal braces in the carried text
+/// survive verbatim.
+pub fn t_verbatim(msg: Msg<'_>) -> Cow<'static, str> {
+    match current_locale() {
+        Locale::En => en::en(msg),
+        Locale::ZhCn => zh_cn::zh_cn(msg),
+    }
+}
+
+/// Split a user message into what the person typed and the VL caption the
+/// runtime folded in, when there is one. `None` for an ordinary message.
+///
+/// Locale-robust: the marker's fixed parts are read from the very i18n string
+/// that wrote it ([`Msg::VisionRecognised`]), so a translated marker still
+/// splits — there is no hardcoded `[图片内容` prefix to drift.
+///
+/// It lives here, beside the sentence it parses, because a host translating a
+/// stored prompt into display text needs it and a front end's `content` module
+/// is not something a host should have to depend on.
+#[allow(
+    clippy::string_slice,
+    reason = "`start` is an `rfind(pre)` on `text`, and `start + pre.len()` is the end of that same match: both char boundaries"
+)]
+pub fn split_vl_caption(text: &str) -> Option<(String, String, String)> {
+    const MODEL: &str = "\u{1}";
+    const BODY: &str = "\u{2}";
+    let tmpl = t(Msg::VisionRecognised {
+        model: MODEL,
+        text: BODY,
+    })
+    .into_owned();
+    let (pre, rest) = tmpl.split_once(MODEL)?;
+    let (mid, suf) = rest.split_once(BODY)?;
+    // A marker with no fixed prefix or separator could match anything.
+    if pre.is_empty() || mid.is_empty() {
+        return None;
+    }
+    // `rfind`, not `find`: the runtime APPENDS the marker to the end of the
+    // message, so the last occurrence is the real one — a person who typed the
+    // prefix themselves earlier does not steal the split.
+    let start = text.rfind(pre)?;
+    let after_pre = &text[start + pre.len()..];
+    let (model, after_model) = after_pre.split_once(mid)?;
+    let caption = after_model.strip_suffix(suf).unwrap_or(after_model);
+    Some((
+        text[..start].trim_end().to_string(),
+        model.to_string(),
+        caption.to_string(),
+    ))
+}
+
 /// Format the localized marker shown after a committed compaction.
 pub fn format_compaction_mark(
     removed_messages: usize,
@@ -96,6 +149,11 @@ pub fn format_compaction_diagnostic(
     after: usize,
     committed: bool,
 ) -> String {
+    // Retrying cannot change this verdict and there is nothing for the user to
+    // fix, and with nothing committed the byte counts are equal by construction.
+    if code == "not_smaller" && !committed {
+        return t(Msg::CompactNotSmallerRetained).into_owned();
+    }
     let reason = t(match code {
         "summary_timed_out" => Msg::CompactSummaryTimedOut,
         "summary_context_exceeded" => Msg::CompactSummaryContextExceeded,
@@ -167,6 +225,8 @@ mod tests {
             assert_ne!(failed, reduced);
             assert_ne!(failed, format_compaction_noop(25, 25, false));
             assert!(failed.contains("100 → 100"));
+            assert!(!refused.contains("100 → 100"), "{refused}");
+            assert!(!refused.contains("/compact"), "{refused}");
             assert!(reduced.contains("100 → 50"));
         }
     }

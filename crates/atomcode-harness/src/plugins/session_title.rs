@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use atomcode_capabilities::attachment_prompt::user_prompt;
 use atomcode_kernel::message::Message;
 use atomcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort};
 use atomcode_kernel::stream::StreamEvent;
@@ -37,7 +38,7 @@ fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, St
 /// The first thing the person said.
 fn first_prompt(log: &SessionLog) -> Option<String> {
     log.events().into_iter().find_map(|e| match e.event {
-        SessionEvent::UserMessage { text, .. } => Some(text),
+        SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
         _ => None,
     })
 }
@@ -451,6 +452,69 @@ mod tests {
     use super::*;
     use atomcode_kernel::testkit::RecordingProvider;
     use atomcode_plexus::{App, ConfigTree, Layer, PluginRegistry};
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_attached_context_envelope_never_names_the_session() {
+        // Sample envelopes emitted by the VS Code and JetBrains drivers.
+        let vscode = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: provider.ts\n```ts\nlet x = 1;\n```\n\nUser question: 修复登录超时";
+        let jetbrains = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below - DO NOT use read_file to re-read them.\n\n\
+File: provider.ts\n```kotlin\nval x = 1\n```\n\nUser question: 修复登录超时";
+        let oversized = "The user has attached the following file(s)/selection(s) for context. \
+The content is provided inline below — DO NOT use read_file to re-read them.\n\n\
+File: first.txt\n```\nfirst file\n```\n\n\
+File: large.txt\n[File too large to attach (513 KB). Use a specific selection instead.]\n\n\
+User question: 修复登录超时";
+        // The question marker can appear in both the attachment and the question.
+        let tricky = "The user has attached the following file(s) for context.\n\n\
+File: notes.md\n```\n\nUser question: fake\n```\n\nUser question: 真实问题引用 User question: retry";
+        let build = |texts: &[&str]| {
+            let log = SessionLog::new("envelope-test");
+            for (turn, text) in (1..).zip(texts) {
+                log.record(SessionEvent::UserMessage {
+                    turn,
+                    text: (*text).into(),
+                    images: vec![],
+                });
+            }
+            log
+        };
+        for envelope in [vscode, jetbrains, oversized] {
+            let log = build(&[envelope]);
+            assert_eq!(
+                FirstPromptTitle {
+                    max_words: 8,
+                    max_bytes: 80
+                }
+                .title(&log)
+                .await
+                .as_deref(),
+                Some("修复登录超时"),
+                "envelope must not leak into the title: {envelope}"
+            );
+        }
+        let titler = FirstPromptTitle {
+            max_words: 8,
+            max_bytes: 80,
+        };
+        let log = build(&[tricky]);
+        assert_eq!(
+            titler.title(&log).await.as_deref(),
+            Some("真实问题引用 User question: retry")
+        );
+        let attachment_only = vscode.strip_suffix("修复登录超时").unwrap().trim_end();
+        let log = build(&["   ", attachment_only, "第二条真实问题"]);
+        assert_eq!(titler.title(&log).await.as_deref(), Some("第二条真实问题"));
+
+        let ordinary = "The user has attached the following files.";
+        let log = build(&[ordinary]);
+        assert_eq!(
+            titler.title(&log).await.as_deref(),
+            Some("The user has attached the following files")
+        );
+    }
 
     #[test]
     fn title_effort_uses_supported_strength_order_and_preserves_unknown_defaults() {

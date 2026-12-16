@@ -10,7 +10,7 @@
 
 use crate::bg::{BgView, Group, Panel};
 use crate::frame::{Line, Span, Style};
-use crate::i18n::{t, Msg};
+use crate::i18n::{t, t_verbatim, Msg};
 use crate::module::{Height, View};
 use crate::modules::chrome::{box_edge, caret_spans, pad_to, panel_edge};
 use crate::moment::{Moment, Viewport};
@@ -44,7 +44,7 @@ impl View for Bg {
             return Vec::new();
         }
         let view = &vp.moment.bg;
-        layout(view, panel)
+        layout(view, panel, usize::from(vp.rect.h))
             .into_iter()
             .map(|row| draw(view, panel, row, w, vp.moment.caps))
             .collect()
@@ -57,7 +57,11 @@ impl View for Bg {
         if width == 0 {
             return Height::Hug(0);
         }
-        Height::Hug(layout(&moment.bg, panel).len().min(u16::MAX as usize) as u16)
+        Height::Hug(
+            layout(&moment.bg, panel, usize::MAX)
+                .len()
+                .min(u16::MAX as usize) as u16,
+        )
     }
 }
 
@@ -81,51 +85,67 @@ enum Row {
     Legend,
 }
 
-fn layout(view: &BgView, panel: &Panel) -> Vec<Row> {
-    let mut rows = vec![Row::Rule, Row::Top, Row::Blank];
-    if view.is_empty() {
-        rows.push(Row::Nothing);
-    } else {
-        let mut listed = Vec::new();
-        for group in Group::ALL {
-            let members: Vec<usize> = view
-                .sessions()
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.group == group)
-                .map(|(at, _)| at)
-                .collect();
-            if members.is_empty() {
-                continue;
-            }
+fn layout(view: &BgView, panel: &Panel, h: usize) -> Vec<Row> {
+    if h == 0 {
+        return Vec::new();
+    }
+    let mut listed = Vec::new();
+    for group in Group::ALL {
+        let members: Vec<usize> = view
+            .sessions()
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| session.group == group)
+            .map(|(at, _)| at)
+            .collect();
+        if !members.is_empty() {
             listed.push(Row::Heading(group));
             listed.extend(members.into_iter().map(Row::Session));
         }
-        if listed.len() > MOST {
-            // 让光标那一行留在视野里。
-            let here = listed
-                .iter()
-                .position(|row| *row == Row::Session(panel.cursor))
-                .unwrap_or(0);
-            let room = MOST - 1;
-            let from = here.saturating_sub(room / 2).min(listed.len() - room);
-            let to = from + room;
-            rows.push(Row::Scroll {
-                above: from,
-                below: listed.len() - to,
-            });
-            rows.extend_from_slice(&listed[from..to]);
-        } else {
-            rows.extend(listed);
-        }
     }
-    rows.extend([
+    let header = [Row::Rule, Row::Top, Row::Blank];
+    let footer = [
         Row::Blank,
         Row::BoxTop,
         Row::Input,
         Row::BoxBottom,
         Row::Legend,
-    ]);
+    ];
+    let full_height = header.len() + listed.len().clamp(1, MOST) + footer.len();
+    let (mut rows, footer) = if h >= full_height {
+        (header.to_vec(), &footer[..])
+    } else {
+        // Keep the input and give the remaining rows to the session list.
+        listed.retain(|row| matches!(row, Row::Session(_)));
+        (
+            if h >= 3 { vec![Row::Top] } else { Vec::new() },
+            &[Row::Input][..],
+        )
+    };
+    let budget = (h - rows.len() - footer.len()).min(MOST);
+    if budget > 0 {
+        if listed.is_empty() {
+            rows.push(Row::Nothing);
+        } else if listed.len() <= budget {
+            rows.extend(listed);
+        } else {
+            let here = listed
+                .iter()
+                .position(|row| *row == Row::Session(panel.cursor))
+                .unwrap_or(0);
+            let room = if budget > 1 { budget - 1 } else { 1 };
+            let from = here.saturating_sub(room / 2).min(listed.len() - room);
+            let to = from + room;
+            if budget > 1 {
+                rows.push(Row::Scroll {
+                    above: from,
+                    below: listed.len() - to,
+                });
+            }
+            rows.extend_from_slice(&listed[from..to]);
+        }
+    }
+    rows.extend_from_slice(footer);
     rows
 }
 
@@ -283,7 +303,7 @@ fn input_line(view: &BgView, panel: &Panel, w: usize, caps: crate::caps::Caps) -
         let left = w.saturating_sub(spans.iter().map(Span::width).sum());
         spans.push(Span::styled(
             width::take_width(
-                &format!("{} ", t(Msg::BgReplyTo { title: &title })),
+                &format!("{} ", t_verbatim(Msg::BgReplyTo { title: &title })),
                 left.saturating_sub(8),
             ),
             theme::fg(Role::Warning),
@@ -319,12 +339,12 @@ impl Geometry {
 }
 
 /// 和 `render` 同一份布局,所以点到的就是画在那儿的。
-pub fn geometry(moment: &Moment) -> Geometry {
+pub fn geometry(moment: &Moment, h: usize) -> Geometry {
     let Some(panel) = moment.bg_panel.as_ref() else {
         return Geometry { rows: Vec::new() };
     };
     Geometry {
-        rows: layout(&moment.bg, panel)
+        rows: layout(&moment.bg, panel, h)
             .into_iter()
             .map(|row| match row {
                 Row::Session(at) => Some(at),
@@ -353,7 +373,7 @@ mod tests {
     }
 
     fn text(view: &BgView, panel: &Panel, w: usize) -> Vec<String> {
-        layout(view, panel)
+        layout(view, panel, usize::MAX)
             .into_iter()
             .map(|row| draw(view, panel, row, w, crate::caps::Caps::default()).plain())
             .collect()
@@ -396,6 +416,35 @@ mod tests {
         let shown = text(&view, &panel, 80).join("\n");
         assert!(!shown.contains(&*t(Msg::BgPlaceholder)), "{shown}");
         assert!(shown.contains("跑一遍测试"), "{shown}");
+    }
+
+    #[test]
+    fn short_background_panels_keep_the_input_and_selected_session() {
+        let view = BgView::new(
+            (0..30)
+                .map(|at| session(&at.to_string(), "task", Group::Working, "running"))
+                .collect(),
+        );
+        let mut panel = Panel::new(None);
+        panel.cursor = 24;
+        let moment = Moment {
+            bg: view,
+            bg_panel: Some(panel),
+            ..Moment::default()
+        };
+        let panel = moment.bg_panel.as_ref().unwrap();
+        for height in 1..=24 {
+            let rows = layout(&moment.bg, panel, height);
+            assert!(rows.len() <= height);
+            assert!(rows.contains(&Row::Input));
+            if height >= 2 {
+                let at = rows
+                    .iter()
+                    .position(|row| *row == Row::Session(panel.cursor))
+                    .unwrap();
+                assert_eq!(geometry(&moment, height).session_at(at), Some(panel.cursor));
+            }
+        }
     }
 
     #[test]

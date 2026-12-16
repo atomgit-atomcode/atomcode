@@ -37,6 +37,7 @@ pub mod launch;
 pub mod model_source;
 pub mod plugins;
 pub mod profile;
+pub mod result_presentation;
 pub mod seam_map;
 pub mod seams;
 pub mod session;

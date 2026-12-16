@@ -428,6 +428,7 @@ mod tests {
             turn_count: 1,
             presence: crate::session::CatalogPresence::NativeOnly,
             needs_newer_version: false,
+            unindexed_conversation: false,
             origin: Default::default(),
         };
         assert!(session_overlaps_day(&e, 150, 300));

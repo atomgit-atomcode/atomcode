@@ -165,7 +165,7 @@ pub(crate) fn choose_tips(
     };
 
     let mut tips: Vec<(String, String)> = Vec::new();
-    if let Some(pinned) = find(PINNED) {
+    if let Some(pinned) = find(PINNED).filter(|_| !words.already_done(PINNED)) {
         tips.push((format!("/{PINNED}"), describe(PINNED, pinned)));
     }
 
@@ -173,7 +173,7 @@ pub(crate) fn choose_tips(
     let mut seen: Vec<&str> = Vec::new();
     let mut rest: Vec<(&str, &Command)> = CANDIDATES
         .iter()
-        .filter(|name| **name != PINNED)
+        .filter(|name| **name != PINNED && !words.already_done(name))
         .filter_map(|name| find(name).map(|command| (*name, command)))
         .filter(|(_, command)| {
             let fresh = !seen.contains(&command.name.as_ref());
@@ -323,6 +323,37 @@ mod tests {
         );
         let with = choose_tips(&commands(&["login", "resume", "help"]), &words(), "~/proj");
         assert_eq!(with[0].0, "/login", "and it leads when it does exist");
+    }
+
+    /// A person already signed in is not told to sign in: the launcher says the
+    /// tip's work is done, and its slot goes to another tip.
+    #[test]
+    fn a_tip_whose_work_is_done_is_left_out() {
+        struct SignedIn;
+        impl WelcomeWords for SignedIn {
+            fn heading(&self) -> String {
+                ShippedWords.heading()
+            }
+            fn about(&self, command: &str) -> Option<String> {
+                ShippedWords.about(command)
+            }
+            fn already_done(&self, command: &str) -> bool {
+                command == "login"
+            }
+        }
+        let names = commands(&[
+            "login", "resume", "help", "model", "provider", "init", "mcp",
+        ]);
+        let signed_in = choose_tips(&names, &SignedIn, "~/proj");
+        assert!(
+            !signed_in.iter().any(|(c, _)| c == "/login"),
+            "{signed_in:?}"
+        );
+        assert_eq!(
+            signed_in.len(),
+            choose_tips(&names, &words(), "~/proj").len(),
+            "the slot is given to another tip, not left empty"
+        );
     }
 
     #[test]

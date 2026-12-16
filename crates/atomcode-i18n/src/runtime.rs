@@ -56,28 +56,57 @@ pub fn set_brand(brand: &str, oauth: &str) {
 /// ([`set_dirs`]) — this crate spells neither, so a renamed build's help text
 /// and panels name its own directories, and a person who moved the tree reads
 /// where it really is.
-static USER_DIR: RwLock<String> = RwLock::new(String::new());
-static PROJECT_DIR: RwLock<String> = RwLock::new(String::new());
+///
+/// **One lock for both.** They are read and written together, and a reader
+/// that took them one at a time could see a pair that never existed — the
+/// new user directory with the old project directory.
+static DIRS: RwLock<Dirs> = RwLock::new(Dirs {
+    user: String::new(),
+    project: String::new(),
+});
+
+#[derive(Clone, Default)]
+struct Dirs {
+    user: String,
+    project: String,
+}
 
 /// Settle `{user_dir}` / `{project_dir}`. `user_dir` is shown as given — pass
 /// `~/…` for a tree under the home. Called by the host next to [`set_brand`].
 pub fn set_dirs(user_dir: &str, project_dir: &str) {
-    if let Ok(mut guard) = USER_DIR.write() {
-        *guard = user_dir.to_string();
+    if let Ok(mut guard) = DIRS.write() {
+        guard.user = user_dir.to_string();
+        guard.project = project_dir.to_string();
     }
-    if let Ok(mut guard) = PROJECT_DIR.write() {
-        *guard = project_dir.to_string();
-    }
+}
+
+/// The directories as they are now, so a caller that changed them can put
+/// them back.
+///
+/// Restoring is not the same as clearing: `""` is itself a value — the host
+/// that never said — and overwriting a real directory with it would change
+/// what the next reader sees.
+pub fn dirs() -> (String, String) {
+    // A poisoned lock means a writer panicked while holding it — not that the
+    // value inside is invalid. So the value is read out of the poison rather
+    // than downgraded to "": `""` is itself a value (the host that never
+    // said), and handing that back would let a caller overwrite a real
+    // directory with nothing.
+    let dirs = DIRS
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+    (dirs.user, dirs.project)
 }
 
 /// Unset (a host that never said) reads as a description rather than a raw
 /// `{user_dir}` token — visible, and wrong in an obvious way.
-fn settled(slot: &RwLock<String>, unset: &str) -> String {
-    slot.read()
-        .map(|g| g.clone())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| unset.to_string())
+fn settled(value: &str, unset: &str) -> String {
+    if value.is_empty() {
+        unset.to_string()
+    } else {
+        value.to_string()
+    }
 }
 
 fn brand() -> String {
@@ -110,11 +139,12 @@ pub fn substitute_placeholders<'a>(raw: Cow<'a, str>) -> Cow<'a, str> {
     if !raw.contains('{') {
         return raw;
     }
+    let (user_dir, project_dir) = dirs();
     let owned = raw
         .replace("{brand}", &brand())
         .replace("{oauth}", &oauth())
-        .replace("{user_dir}", &settled(&USER_DIR, "<config dir>"))
-        .replace("{project_dir}", &settled(&PROJECT_DIR, "<project dir>"));
+        .replace("{user_dir}", &settled(&user_dir, "<config dir>"))
+        .replace("{project_dir}", &settled(&project_dir, "<project dir>"));
     Cow::Owned(owned)
 }
 

@@ -582,7 +582,11 @@ mod tests {
 
     #[test]
     fn background_verification_requires_a_known_successful_terminal_receipt() {
+        let note =
+            atomcode_capabilities::tools::bash::BashPollTool::wait_clamp_notice(u64::MAX).unwrap();
+        let clamped = format!("{note}status: exited (code 0)");
         for (status, failed_read, passed) in [
+            (clamped.as_str(), false, true),
             ("status: exited (code 0)", false, true),
             ("status: exited (code 1)", false, false),
             ("status: exited (code -1)", false, false),

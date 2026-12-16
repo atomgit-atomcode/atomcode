@@ -45,6 +45,20 @@ pub fn write(port: u16, pid: u32, token: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// 读回 token 文件的内容。
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DaemonTokenFile {
+    pub pid: u32,
+    pub port: u16,
+    pub token: String,
+}
+
+/// 读 `port` 的 token 文件；不存在或内容无法解析时返回 `None`。
+pub fn read(port: u16) -> Option<DaemonTokenFile> {
+    let raw = std::fs::read_to_string(token_file_path(port)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 /// best-effort 删除 token 文件（退出时调用；忽略错误）。
 pub fn remove(port: u16) {
     let _ = std::fs::remove_file(token_file_path(port));
@@ -75,6 +89,11 @@ mod tests {
         assert_eq!(v["pid"], 4242);
         assert_eq!(v["port"], 19999);
         assert_eq!(v["token"], "tok-abc");
+        let back = read(19999).expect("written file reads back");
+        assert_eq!(
+            (back.pid, back.port, back.token.as_str()),
+            (4242, 19999, "tok-abc")
+        );
 
         #[cfg(unix)]
         {

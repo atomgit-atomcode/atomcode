@@ -1,6 +1,6 @@
 // Synthetic overnight history, real browser/IndexedDB, no provider or user data.
 // Run after npm run build. TIMELINE_BROWSER can override the Chrome executable.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -48,7 +48,7 @@ const server = createServer(async (req, res) => {
   if (path === '/projects' || path === '/skills') return json([]);
   try {
     const file = resolve(root, path === '/' ? 'index.html' : '.' + path);
-    if (!file.startsWith(root + '/')) throw new Error('path');
+    if (!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
     const data = await readFile(file);
     const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
     res.setHeader('Content-Type', types[extname(file)] ?? 'application/octet-stream'); res.end(data);
@@ -57,7 +57,7 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 const heartbeat = setInterval(() => { for (const client of clients) client.write(': ping\n\n'); }, 15000);
-const browser = await chromium.launch({ executablePath: process.env.TIMELINE_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+const browser = await e2eLaunch({ executablePath: process.env.TIMELINE_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
 const errors = [];
 async function until(check) {
   const deadline = Date.now() + 20000;

@@ -12,7 +12,7 @@
 ---
 name: investigate-project
 description: Diagnose failed tests and investigate regressions
-# 仅支持此类别；多个同优先级候选会跳过自动选择。
+# 可选 debugging / browser-use / implementation / off；多个同优先级候选会跳过自动选择。
 auto-load: debugging
 ---
 先复现问题，收集证据，再定位根因并验证最小修复。
@@ -27,6 +27,28 @@ auto-load: debugging
 以及只出现在引用、代码块中的报错，不应触发。该规则不试图识别所有隐含需求。
 
 ## 关闭与安全边界
+
+## 开始实现：`auto-load: implementation`
+
+多轮讨论设计后说“开干”，模型常按默认方式直接动手，跳过已写好的功能开发技能。
+在该技能 frontmatter 声明 `auto-load: implementation` 后，用户明确说开始实现的那个
+回合（如“按这个方案开始实现”“开干”“照方案做吧”“按计划执行”“start implementing”
+“go ahead and implement”“implement the plan”）会先注入它的正文。每个真实用户回合
+都会判断，不限首回合。
+
+只认显式声明，不按技能名称猜测；没有声明的技能、未安装此类技能时行为与之前完全
+一致。按句判断：至少有一句明确开工才加载，其他句子里的问题或安排不影响
+（“开始实现。缓存放哪？先沿用原目录。”会加载）；句点只在其后是空白或结尾时断句，
+`v1.2`、`docs/plan.md` 不会被拆开。限制开工时机的条件作用于整句，
+不论在开工前后（“等我确认后，再开始实现”“开始实现，等我确认后再动手”“Start
+implementing, but only after I approve”不触发）；只限定测试、文档等旁支工作的要求
+不拦开工（“不用写测试，开始实现”会加载）；问号作用于整句。只提到方案而没有紧跟执行动作的
+不算（“按这个方案继续评审”“按方案写评审意见”），开工本身是问句（“可以开始了吗”）、
+暂缓（“不开始实现，先讨论设计”“Don't begin implementing until I approve”）、开工对象
+是翻译/改名/总结，或评审（“开始做翻译”“开始做代码评审”“按这个方案做一次评审”；“开始实现重命名功能”是功能，仍算开工）都不
+触发；只出现在引用或代码块里的文字、“实现登录功能”这类没说开始的普通请求也不触发。
+同一提示同时是故障报告时按调试处理。已声明此类技能而被跳过时，日志原因是
+`not_yet`、`question` 或 `simple_task`。
 
 当前用户消息中写 `[no-auto-skills]` 或明确说“不要使用技能”即可跳过该次自动加载；
 引用或代码中的拒绝文字不作为指令。“直接改”本身不等于拒绝技能。
@@ -87,6 +109,10 @@ use_skill、list_skills；系统指令限定只读诊断，不修改文件，不
 The existing skills row may supply one eligible static debugging workflow before
 its first request for a real user turn. Opt in with `auto-load: debugging`, opt out
 with `auto-load: off`, or put `[no-auto-skills]` in the current user request.
+A skill declaring `auto-load: implementation` is supplied on the turn the user
+explicitly says to start building ("开干", "start implementing", "implement the
+plan"); questions, "not yet" and simple edits never trigger it, and nothing changes
+for skills that do not declare it.
 Only narrow English/Chinese debugging patterns participate; ambiguous candidates
 and simple or quoted-only tasks are skipped. No embeddings or tool-denial loop is
 used. Automatic loading never executes shell expansions or grants allowed-tools.

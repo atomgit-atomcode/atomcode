@@ -16,6 +16,10 @@ fn small_text(path: &Path) -> Option<String> {
 }
 
 pub fn read(cwd: &Path) -> Option<String> {
+    worktree_branch(cwd).map(|(_, branch)| branch)
+}
+
+pub fn worktree_branch(cwd: &Path) -> Option<(std::path::PathBuf, String)> {
     // Git walks from the physical directory when entered through a symlink.
     let cwd = cwd.canonicalize().ok()?;
     if !cwd.is_dir() {
@@ -35,7 +39,7 @@ pub fn read(cwd: &Path) -> Option<String> {
         let head = small_text(&git.join("HEAD"))?;
         let branch = head.trim().strip_prefix("ref: refs/heads/")?;
         return (!branch.is_empty() && !branch.chars().any(char::is_control))
-            .then(|| branch.to_string());
+            .then(|| (dir.to_owned(), branch.to_string()));
     }
     None
 }

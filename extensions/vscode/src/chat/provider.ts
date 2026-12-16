@@ -120,8 +120,13 @@ interface SessionRuntime {
   messages?: MessageInfo[];
   // 进行中的活跃会话轮询句柄，用于去重避免双重轮询
   pollHandle?: { cancelled: boolean };
+  /// Reasoning placement for the settled turn's persisted history, keyed by
+  /// the raw message index. Reasoning never enters the persisted transcript, so
+  /// it is carried alongside every history post instead of being replayed as a
+  /// live stream event (which would rebuild it as a new trailing message).
+  reasoningRestores?: Array<{ index: number; content: string }>;
   eventBuffer: Array<{
-    type: 'userMessage' | 'text' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
+    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
     data: any;
   }>;
 }
@@ -693,6 +698,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId,
           );
           break;
+        case 'editQueuedMessage':
+        case 'removeQueuedMessage': {
+          const sid = mode === 'tab' ? this._sessionIdForWebview(webview) : msg.sessionId;
+          if (!sid || typeof msg.id !== 'string' || !msg.id) break;
+          const queue = this._sessionRuntimes.get(sid)?.queuedMessages;
+          const index = queue?.findIndex((q) => q.clientMessageId === msg.id) ?? -1;
+          // Dequeue and mutation are synchronous. Only acknowledge a committed change.
+          if (!queue || index < 0) {
+            void vscode.window.showInformationMessage(
+              vscode.l10n.t('This message is no longer queued. Your change was not applied.'),
+            );
+          } else if (msg.type === 'editQueuedMessage') {
+            const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+            if (!text) break;
+            queue[index].text = text;
+            this._postMessageForSession(sid, { type: 'queuedMessageEdited', id: msg.id, text });
+          } else {
+            queue.splice(index, 1);
+            this._postMessageForSession(sid, { type: 'queuedMessageRemoved', id: msg.id });
+          }
+          break;
+        }
         case 'newConversation':
           await this.newConversation();
           break;
@@ -716,6 +743,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'permissionResponse':
           await this._handlePermissionResponse(msg);
+          break;
+        case 'userInputResponse':
+          await this._handleUserInputResponse(msg);
           break;
         case 'authLoginStart':
           await this._startLogin();
@@ -1210,9 +1240,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             clientMessageId,
             approvalMode,
           });
-          if (clientMessageId) {
-            this._postMessageForSession(sid, { type: 'queuedMessageSent', id: clientMessageId });
-          }
           return;
         }
         rt.recoveryLocked = false;
@@ -1225,9 +1252,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           clientMessageId,
           approvalMode,
         });
-        if (clientMessageId) {
-          this._postMessageForSession(sid, { type: 'queuedMessageSent', id: clientMessageId });
-        }
         return;
       }
     }
@@ -1236,12 +1260,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       rt.queuedMessages.push({ text: trimmed, context, images: attachedImages, clientMessageId, approvalMode });
       return;
     }
-
-    if (clientMessageId) {
-      this._postMessageForSession(sid, { type: 'queuedMessageSent', id: clientMessageId });
-    }
-
-    if (!attachedImages && await this._handleLocalCommand(trimmed, sid)) {
+    const confirmSent = () => {
+      if (clientMessageId) {
+        this._postMessageForSession(sid, { type: 'queuedMessageSent', id: clientMessageId, text: trimmed });
+      }
+    };
+    if (!attachedImages && await this._handleLocalCommand(trimmed, sid, confirmSent)) {
       return;
     }
     if (!ownerStillBound()) return;
@@ -1255,11 +1279,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
 
     rt.isGenerating = true;
+    confirmSent();
     rt.terminalSeen = false;
     rt.terminal = undefined;
     rt.streamGeneration = (rt.streamGeneration ?? 0) + 1;
     const turnGeneration = rt.streamGeneration;
     rt.recoveryLocked = false;
+    rt.reasoningRestores = undefined;
     rt.eventBuffer = [];  // Start a fresh buffer for this turn
     rt.eventBuffer.push({ type: 'userMessage', data: { text: trimmed, images: attachedImages } });
     const pending = this._pendingMessages.get(sid);
@@ -1315,6 +1341,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       session_id: sid,
       images: attachedImages,
       approval_mode: approvalMode ?? this._approvalModeState.confirmedMode,
+      // Declare the `/chat/user-input` answer capability so the daemon mounts
+      // a structured question responder instead of degrading to Null.
+      interactive_user_input: true,
     };
 
     // Capture session ID so callbacks always reference the correct session
@@ -1358,6 +1387,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         srt.eventBuffer.push({ type: 'text', data: { content } });
         this._postStreamEventIfReady(streamSessionId, { type: 'text', content });
       },
+      onReasoning: (content) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        srt.eventBuffer.push({ type: 'reasoning', data: { content } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'reasoning', content });
+      },
       onToolBatch: (calls) => {
         const srt = runtimeForStream();
         if (!srt) return;
@@ -1396,6 +1431,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         };
         srt.eventBuffer.push({ type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });
+      },
+      onUserInputRequest: (request) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        const msg = {
+          sessionId: request.sessionId,
+          requestId: request.requestId,
+          payload: request.payload,
+        };
+        srt.eventBuffer.push({ type: 'userInputRequest', data: msg });
+        this._postStreamEventIfReady(streamSessionId, { type: 'userInputRequest', ...msg });
+      },
+      onUserInputResolved: (requestId) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        srt.eventBuffer.push({ type: 'userInputResolved', data: { requestId } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'userInputResolved', requestId });
       },
       onTokens: (prompt, completion, total) => {
         const srt = runtimeForStream();
@@ -1565,7 +1617,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const sid = sessionId ?? this._focusedPanelId;
     if (!sid) return;
     const rt = this._sessionRuntimes.get(sid);
-    if (!rt || rt.isGenerating) return;
+    if (!rt || rt.isGenerating || !rt.queuedMessages.length) return;
+    if (rt.recoveryLocked) {
+      // Keep the queue editable while checking the daemon. Dequeuing first
+      // would rotate the queue and retry indefinitely if recovery is blocked.
+      const generation = rt.streamGeneration ?? 0;
+      await this._reconcileInterruptedSession(sid, generation);
+      if (this._sessionRuntimes.get(sid) !== rt || (rt.streamGeneration ?? 0) !== generation
+          || rt.recoveryLocked || rt.isGenerating || this._approvalModeState.pendingMode) return;
+    }
     const next = rt.queuedMessages.shift();
     if (!next) return;
     await this._handleSend(next.text, next.context, next.images, next.clientMessageId, sid, next.approvalMode);
@@ -1585,10 +1645,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async _reconcileInterruptedSession(sessionId: string, generation: number) {
+    const rt = this._sessionRuntimes.get(sessionId);
+    if (!rt || !rt.recoveryLocked) return;
     try {
       const activeSessions = await this._client.activeSessions();
-      const rt = this._sessionRuntimes.get(sessionId);
-      if (!rt || rt.streamGeneration !== generation || !rt.recoveryLocked) return;
+      if (this._sessionRuntimes.get(sessionId) !== rt
+          || (rt.streamGeneration ?? 0) !== generation || !rt.recoveryLocked) return;
       if (!activeSessions.includes(sessionId)) {
         rt.recoveryLocked = false;
         this._postTerminalForSession(sessionId, { type: 'recoveryCleared' }, generation);
@@ -1706,6 +1768,76 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async _handleUserInputResponse(msg: {
+    sessionId?: string;
+    requestId?: number;
+    declined?: boolean;
+    selected?: unknown;
+    text?: unknown;
+    responses?: unknown;
+  }) {
+    if (!msg.sessionId) return;
+    if (typeof msg.requestId !== 'number') {
+      // Tell the webview so its (optimistically submitted) question card can
+      // recover, mirroring the permission-response behavior above.
+      this._postMessageForSession(msg.sessionId, {
+        type: 'userInputResponseResult',
+        requestId: -1,
+        success: false,
+        message: 'Malformed user input response: requestId is missing',
+      });
+      return;
+    }
+    const selected = Array.isArray(msg.selected)
+      ? msg.selected.filter((s): s is string => typeof s === 'string')
+      : [];
+    const text = typeof msg.text === 'string' ? msg.text : null;
+    // Multi-question batch: pass the per-question response array through so the
+    // daemon answers `{ "responses": [...] }` instead of the flat single shape.
+    const responses = Array.isArray(msg.responses)
+      ? msg.responses
+        .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+        .map((r) => ({
+          declined: r.declined === true,
+          selected: Array.isArray(r.selected) ? r.selected.filter((s): s is string => typeof s === 'string') : [],
+          text: typeof r.text === 'string' ? r.text : null,
+        }))
+      : undefined;
+    try {
+      const result = await this._client.sendUserInputAnswer(msg.sessionId, {
+        requestId: msg.requestId,
+        declined: msg.declined,
+        selected,
+        text,
+        responses,
+      });
+      // An unaccepted answer means the question is gone on the daemon (no
+      // responder was mounted, or it was already settled) — a terminal state
+      // the webview must not offer for retry, unlike a transient failure.
+      this._postMessageForSession(msg.sessionId, {
+        type: 'userInputResponseResult',
+        requestId: msg.requestId,
+        success: result.accepted,
+        ...(result.accepted ? {} : { expired: true }),
+        message: result.error,
+      });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      // HTTP 404/405 means the daemon predates the `/chat/user-input` endpoint
+      // entirely — the answer can never be delivered.
+      const unsupported = /^HTTP (404|405):/.test(error);
+      this._postMessageForSession(msg.sessionId, {
+        type: 'userInputResponseResult',
+        requestId: msg.requestId,
+        success: false,
+        ...(unsupported ? { expired: true } : {}),
+        message: unsupported
+          ? 'This daemon does not support structured user input answers.'
+          : this._messageFromError(e),
+      });
+    }
+  }
+
   private async _reloadFinishedSessionHistory(sessionId: string, generation: number) {
     const info = this._panelSessions.get(sessionId);
     const projectHash = info?.projectHash ?? this._sessionRuntimes.get(sessionId)?.projectHash;
@@ -1729,12 +1861,69 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         });
       }
       rt.messages = messages;
-      rt.eventBuffer = [];
+      // Reasoning and structured-question events never become part of the
+      // persisted history the daemon returns, so a plain reload would wipe
+      // those blocks. Reasoning placement is computed from the buffer and
+      // delivered inside the reload payload: replaying it as live events
+      // would append to the tail of the last message (after the answer) and
+      // re-mark the stream as active after the turn already ended.
+      // Reasoning is delivered inside the reload payload below, so it must not
+      // stay in the buffer: a later panel re-init replays the buffer through
+      // the live path, which would rebuild the reasoning as a NEW trailing
+      // message after the answer instead of placing it with its round.
+      const fullBuffer = rt.eventBuffer;
+      const unpersisted = fullBuffer.filter((evt) =>
+        evt.type === 'userInputRequest'
+        || evt.type === 'userInputResolved');
+      rt.eventBuffer = unpersisted;
+      // Stream rounds map 1:1 onto persisted assistant messages: a round ends
+      // at its tool results, so each reasoning chunk belongs to the round it
+      // arrived in — not to whichever message happens to be last.
+      const rounds: string[][] = [[]];
+      let afterToolResult = false;
+      for (const evt of fullBuffer) {
+        if (evt.type === 'reasoning') {
+          if (afterToolResult) { rounds.push([]); afterToolResult = false; }
+          rounds[rounds.length - 1].push(evt.data.content ?? '');
+        } else if (evt.type === 'toolResult') {
+          afterToolResult = true;
+        } else if (evt.type === 'text' || evt.type === 'toolStart' || evt.type === 'toolBatchStart') {
+          afterToolResult = false;
+        }
+      }
+      const assistantIndexes: number[] = [];
+      let turnStarted = false;
+      messages.forEach((m, i) => {
+        if (m.role === 'user') { turnStarted = true; assistantIndexes.length = 0; } else if (m.role === 'assistant' && turnStarted) assistantIndexes.push(i);
+      });
+      const restoredReasoning: Array<{ index: number; content: string }> = [];
+      if (rounds.length === assistantIndexes.length) {
+        rounds.forEach((chunks, i) => {
+          const content = chunks.join('');
+          if (content) restoredReasoning.push({ index: assistantIndexes[i], content });
+        });
+      } else if (assistantIndexes.length > 0) {
+        // The persisted segmentation differs from the stream's rounds; the
+        // last assistant message owns all buffered reasoning.
+        const content = rounds.flat().join('');
+        if (content) restoredReasoning.push({ index: assistantIndexes[assistantIndexes.length - 1], content });
+      }
+      // Remember the placement for later history posts (panel re-init, session
+      // switch): the buffer no longer carries reasoning to replay.
+      rt.reasoningRestores = restoredReasoning;
       this._postOrQueueToPanel(sessionId, {
         type: 'sessionMessages',
         messages,
+        restoredReasoning,
         terminal: this._terminalForWebview(rt.terminal),
       }, generation);
+      for (const evt of unpersisted) {
+        if (evt.type === 'userInputRequest') {
+          this._postOrQueueToPanel(sessionId, { type: 'userInputRequest', ...evt.data }, generation);
+        } else if (evt.type === 'userInputResolved') {
+          this._postOrQueueToPanel(sessionId, { type: 'userInputResolved', requestId: evt.data.requestId }, generation);
+        }
+      }
     } catch {
       // The already-delivered stream remains visible if history refresh fails.
     }
@@ -1871,6 +2060,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this._postMessage({
           type: 'sessionMessages',
           messages: messagesToLoad,
+          restoredReasoning: rt.reasoningRestores,
           terminal: this._terminalForWebview(terminal),
         }, webview);
         historyGeneration = streamGeneration;
@@ -2420,6 +2610,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         case 'text':
           post({ type: 'text', content: evt.data.content });
           break;
+        case 'reasoning':
+          post({ type: 'reasoning', content: evt.data.content });
+          break;
         case 'toolBatchStart':
           post({ type: 'toolBatchStart', calls: evt.data.calls });
           break;
@@ -2434,6 +2627,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'permissionRequest':
           post({ type: 'permissionRequest', ...evt.data });
+          break;
+        case 'userInputRequest':
+          post({ type: 'userInputRequest', ...evt.data });
+          break;
+        case 'userInputResolved':
+          post({ type: 'userInputResolved', requestId: evt.data.requestId });
           break;
         case 'artifactStart':
           post({ type: 'artifactStart', id: evt.data.id, artifactType: evt.data.artifactType, language: evt.data.language, title: evt.data.title });
@@ -2697,10 +2896,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this._handleLocalCommand(command.trim(), sid);
   }
 
-  private async _handleLocalCommand(text: string, sessionId?: string): Promise<boolean> {
+  private async _handleLocalCommand(text: string, sessionId: string, confirmSent?: () => void): Promise<boolean> {
     const [command] = text.split(/\s+/, 1);
     switch (command.toLowerCase()) {
       case '/login':
+        confirmSent?.();
         {
           const result = await this._setupCodingPlan({ loginIfNeeded: true, announceInChat: true });
           if (result) {
@@ -2709,6 +2909,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         return true;
       case '/logout':
+        confirmSent?.();
         try {
           const auth = await this._client.logout();
           this._broadcastMessage({ type: 'authStatus', auth });
@@ -2718,6 +2919,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         return true;
       case '/whoami':
+        confirmSent?.();
         try {
           const auth = await this._client.authStatus();
           const authState = classifyAuthDisplayState(auth);
@@ -2748,6 +2950,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         return true;
       case '/status':
+        confirmSent?.();
         try {
           const [health, auth, providers] = await Promise.all([
             this._client.health(),
@@ -2771,6 +2974,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         return true;
       case '/config':
+        confirmSent?.();
         try {
           const config = await this._client.getConfig();
           const provider = config.providers.find((p) => p.name === config.default_provider || p.is_default);
@@ -2799,6 +3003,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         return true;
       case '/reload':
+        confirmSent?.();
         try {
           const config = await this._client.reloadConfig();
           const provider = config.providers.find((p) => p.name === config.default_provider || p.is_default);

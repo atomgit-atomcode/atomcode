@@ -86,14 +86,16 @@ export type SSEEvent =
   | { type: 'context_compacting'; active: boolean; diagnostic?: string }
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
+  | { type: 'turn_started' }
   | { type: 'session_assigned'; session_id: string }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'tool_start'; id: string; name: string; arguments: unknown }
   | { type: 'tool_output'; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
-  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[] }
+  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
+  | { type: 'permission_resolved'; call_id: string; approval_id: string }
   | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: unknown; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -291,18 +293,32 @@ export async function streamChat(
   onEvent: (event: SSEEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await apiFetch('/chat', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeaders(),
-    },
-    body: encodeChatBody(body),
-    signal,
-  });
-
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  // The daemon sends a keepalive every 15s, including while tools are running.
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 45000);
+  };
+  resetIdleTimer();
   let terminalSeen = false;
   try {
+    const resp = await apiFetch('/chat', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+      },
+      body: encodeChatBody(body),
+      signal: controller.signal,
+    });
     await readEventStream<SSEEvent>(resp, event => {
       // Preserve /chat's existing callback isolation; /live dispatch errors
       // propagate so its caller can reconnect rather than appear healthy.
@@ -312,13 +328,17 @@ export async function streamChat(
         }
         onEvent(event);
       } catch { /* legacy /chat dispatch isolation */ }
-    }, { flushTrailing: true, signal });
+    }, { flushTrailing: true, signal: controller.signal, onActivity: resetIdleTimer });
   } catch (error) {
-    // An authoritative terminal has already settled the turn. A later
-    // transport or framing error cannot put the chat back into recovery.
-    if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
+    // A terminal already delivered to the UI wins over a later stream failure.
+    if (timedOut && !signal?.aborted) {
+      if (!terminalSeen) throw new ApiStreamInterruptedError();
+    } else if (!terminalSeen || !(error instanceof ApiStreamInterruptedError || error instanceof SseEventTooLargeError)) {
       throw error;
     }
+  } finally {
+    clearTimeout(idleTimer);
+    signal?.removeEventListener('abort', abort);
   }
 
   if (signal?.aborted) {
@@ -327,7 +347,7 @@ export async function streamChat(
     throw error;
   }
   if (!terminalSeen) {
-    throw new Error('chat stream ended before an authoritative terminal event');
+    throw new ApiStreamInterruptedError();
   }
 }
 
@@ -412,12 +432,21 @@ export interface ToolCallInfo {
   display: string;
 }
 
+/** `+N -M` of a successful `edit_file` result, counted by the daemon from the
+ *  diff the result carries. `partial` when that diff was cut for length. */
+export interface DiffStats {
+  additions: number;
+  deletions: number;
+  partial?: boolean;
+}
+
 export interface ToolResultInfo {
   call_id: string;
   success: boolean;
   summary: string;
   line_count: number;
   images?: ImageData[];
+  diff_stats?: DiffStats;
 }
 
 export interface SessionMessage {
@@ -456,7 +485,11 @@ export async function getTodoSources(project: string, session: string, signal: A
 
 export interface DisplayHistoryCursor { session: string; before: number; digest: string }
 
-export interface SessionDetail {
+export interface TodoSnapshot {
+  todo_state?: import('./lib/todoState').TodoItem[];
+}
+
+export interface SessionDetail extends TodoSnapshot {
   history_seed?: SessionMessage[];
   history_older?: DisplayHistoryCursor;
   summary_count?: number;
@@ -768,7 +801,12 @@ export async function getProject(): Promise<ProjectState> {
 }
 
 
-export interface GitBranchState { working_dir: string; branch: string | null }
+export interface GitBranchState {
+  working_dir: string;
+  branch: string | null;
+  vcs?: 'jj';
+  label?: string;
+}
 
 export async function getGitBranch(dir: string, signal?: AbortSignal): Promise<GitBranchState> {
   const response = await apiFetch(`/project/git-branch?dir=${encodeURIComponent(dir)}`, {
@@ -1162,7 +1200,12 @@ export function getSessionPage(projectHash: string, sessionId: string, signal?: 
 export interface TranscriptStep {
   text: string;
   reasoning: string;
-  tools: { id: string; name: string; args: string; result: string | null; is_error: boolean | null }[];
+  tools: { id: string; name: string; args: string; result: string | null; is_error: boolean | null; dsh_presentation?: DshPresentation }[];
+}
+interface LogPosition { seq: number; at: number }
+export interface DshPresentation {
+  owner: string; digest: string; meta: unknown;
+  window?: { round: number; start: LogPosition; asked: LogPosition; result: LogPosition; end: LogPosition & {stop: string} } | null;
 }
 export interface TranscriptTurn {
   user_images?: ImageData[];
@@ -1178,8 +1221,9 @@ export interface TranscriptTurn {
   undone: boolean;
 }
 
-export async function getSessionTranscript(projectHash: string, sessionId: string, signal?: AbortSignal, detail?: { turnId?: number; turnIds?: number[]; all?: boolean; index?: boolean }): Promise<{ session_id: string; turns: TranscriptTurn[] }> {
+export async function getSessionTranscript(projectHash: string, sessionId: string, signal?: AbortSignal, detail?: { callId?: string; turnId?: number; turnIds?: number[]; all?: boolean; index?: boolean }): Promise<{ session_id: string; turns: TranscriptTurn[] }> {
   const query = new URLSearchParams();
+  if (detail?.callId) query.set('tool_call_id', detail.callId);
   if (detail?.turnId != null) query.set('turn_id', String(detail.turnId));
   if (detail?.turnIds) query.set('turn_ids', detail.turnIds.join(','));
   if (detail?.all) query.set('detail', 'true');
@@ -1254,21 +1298,21 @@ export interface LiveLoopProgress {
 export type LiveWireEvent =
   | { type: 'context_compacting'; active: boolean; diagnostic?: string }
   | { type: 'context_summary'; count: number; record: boolean }
-  | { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null }
+  | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null })
   | ({ type: 'goal_changed' } & LiveGoalProgress)
   | ({ type: 'loop_changed' } & LiveLoopProgress)
   | { type: 'provider'; provider: string; model?: string | null }
   | { type: 'provider_selection_pending'; current: {provider:string;model:string}|null }
   | { type: 'model'; model: string | null }
-  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean }
+  | { type: 'reasoning_effort'; provider: string; effort: string | null; applicable: boolean; transition?: { previous: string | null; next_turn: boolean } }
   | { type: 'mode'; mode: ApprovalMode }
-  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string }
+  | { type: 'user'; text: string; images?: ImageData[]; client_input_id?: string; turn_id?: number }
   | { type: 'text'; content: string }
   | { type: 'reasoning'; content: string }
   | { type: 'tool_start'; id: string; name: string; arguments: string }
   | { type: 'tool_output'; chunk: string }
   | { type: 'tool_progress'; id: string; progress: string }
-  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[] }
+  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number; images?: ImageData[]; diff_stats?: DiffStats }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'state'; running: boolean; stop_reason?: string; message?: string; stats?: TurnStats }
   | { type: 'error'; message: string }
@@ -1276,7 +1320,8 @@ export type LiveWireEvent =
   | { type: 'provider_retry'; message: string }
   | { type: 'persistence_warning'; message: string }
   | { type: 'rate_limited'; reset_at_display: string; reset_label: string; secs_until_reset: number | null; auto_resuming: boolean; server_message?: string | null }
-  | { type: 'permission_request'; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
+  | { type: 'permission_resolved'; request_id: number }
+  | { type: 'permission_request'; request_id?: number; session_scoped?: boolean; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: string; allow_all_bash?: boolean; project_rule?: { rule: string; file: string } }
   | { type: 'user_input_request'; request_id: number; header: string; question: string; mode: 'single' | 'multiple' | 'text'; options: { label: string; description?: string }[] }
   | { type: 'user_input_resolved'; request_id: number }
   | PolicyInterventionEvent
@@ -1309,6 +1354,7 @@ export async function postLiveMessage(
   clientInputId?: string,
 ): Promise<{
   disposition: 'started' | 'steered';
+  binding_id?: string;
   generation: number;
   turn_id: number;
   provider?: string;
@@ -1328,6 +1374,7 @@ export async function postLiveMessage(
   const body = await readJson(resp) as {
     accepted?: boolean;
     disposition?: 'started' | 'steered';
+    binding_id?: string;
     generation?: number;
     turn_id?: number;
     provider?: string;
@@ -1352,6 +1399,7 @@ export async function postLiveMessage(
     disposition: body.disposition,
     generation: body.generation,
     turn_id: body.turn_id,
+    ...(typeof body.binding_id === 'string' && body.binding_id.length > 0 && { binding_id: body.binding_id }),
     ...(typeof body.provider === 'string' ? { provider: body.provider } : {}),
     ...(typeof body.provider_change_applied === 'boolean'
       ? { providerChangeApplied: body.provider_change_applied }
@@ -1359,13 +1407,40 @@ export async function postLiveMessage(
   };
 }
 
-export async function postLiveStop(): Promise<void> {
-  const resp = await apiFetch('/live/stop', {
+export interface LiveTurnTarget {
+  binding_id: string;
+  generation: number;
+  turn_id: number;
+}
+
+export async function getStoppableTurn(session: string, signal: AbortSignal): Promise<LiveTurnTarget | null> {
+  const response = await apiFetch('/live/stop-turn?' + new URLSearchParams({ session_id: session }), {
+    headers: authHeaders(), signal, cache: 'no-store',
+  });
+  if (!response.ok) throw await failure(response);
+  const turn = await readJson(response) as LiveTurnTarget | null;
+  return turn && typeof turn.binding_id === 'string' && turn.binding_id.length > 0 &&
+    Number.isSafeInteger(turn.generation) && Number.isSafeInteger(turn.turn_id) && turn.turn_id > 0 ? turn : null;
+}
+
+export async function postLiveStop(sessionId?: string | null, turn?: LiveTurnTarget): Promise<void> {
+  const resp = await apiFetch(turn ? '/live/stop-turn' : '/live/stop', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(turn ? { ...turn, session_id: sessionId } : sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   if (!body.accepted) throw new Error('live runtime rejected the stop request');
+}
+
+export async function postLiveGoalStart(sessionId: string, condition: string): Promise<void> {
+  const resp = await apiFetch('/live/goal/start', {
+    method: 'POST',
+    headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, condition }),
+  });
+  const body = await readJson<{ accepted?: boolean; error?: string }>(resp);
+  if (body.accepted !== true) throw new Error(body.error ?? 'Goal start rejected');
 }
 
 export async function postLiveGoalAction(sessionId: string, controlId: string, action: 'pause' | 'remove'): Promise<void> {
@@ -1380,10 +1455,11 @@ export async function postLiveGoalAction(sessionId: string, controlId: string, a
 
 /** Sync-mode manual compaction: dispatch a compaction against the shared live
  *  runtime. `accepted:false` means no live runtime is bound (nothing to compact). */
-export async function postLiveCompact(): Promise<{ accepted: boolean }> {
+export async function postLiveCompact(sessionId?: string): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/compact', {
     method: 'POST',
     headers: authHeaders(),
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });
   const body = await readJson(resp) as { accepted?: boolean };
   return { accepted: body.accepted === true };
@@ -1545,11 +1621,18 @@ export async function postLivePermission(
   toolName?: string,
   callId?: string,
   approvalId?: string,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/permission', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ decision, tool_name: toolName, call_id: callId, approval_id: approvalId }),
+    body: JSON.stringify({
+      decision,
+      tool_name: toolName,
+      call_id: callId,
+      approval_id: approvalId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   return readJson(resp);
 }
@@ -1602,11 +1685,12 @@ export type UserInputAnswer =
 
 export async function postLiveUserInput(
   body: UserInputAnswer,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
+    body: JSON.stringify(sessionId ? { ...body, session_id: sessionId } : body),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {
@@ -1662,7 +1746,614 @@ export function postUserInputAnswer(
     }
     return postChatUserInput(req.session_id, body);
   }
-  return postLiveUserInput(body);
+  return postLiveUserInput(body, req.session_id);
+}
+
+// --- Git panel (source control) ---
+//
+// The daemon asks git on every call and caches nothing, so a refresh is just
+// another `gitStatus()`. There is no second repository store on this side.
+
+/** One changed path. `status` is git's two-character porcelain code. */
+export interface GitChange {
+  path: string;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  conflicted: boolean;
+  untracked: boolean;
+  /** Source path of a rename / copy. */
+  orig_path?: string;
+}
+
+/** A configured remote. Never carries userinfo. */
+export interface GitRemote {
+  name: string;
+  url: string;
+}
+
+export interface GitStatus {
+  repo: boolean;
+  root?: string;
+  branch: string;
+  upstream: string;
+  ahead: number;
+  behind: number;
+  has_commits: boolean;
+  changes: GitChange[];
+  remotes: GitRemote[];
+  /** Present when `repo` is false: why (not a repository / git unavailable). */
+  error?: string;
+}
+
+export type GitDiffKind = 'staged' | 'worktree' | 'untracked' | 'conflict';
+
+export interface GitDiffResult {
+  path: string;
+  kind: GitDiffKind;
+  patch: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+export interface GitCommandResult {
+  output: string;
+}
+
+export interface GitInitResult extends GitCommandResult {
+  root: string;
+}
+
+export interface GitCommitResult extends GitCommandResult {
+  commit: string;
+}
+
+export interface GitPushResult extends GitCommandResult {
+  upstream: string;
+}
+
+export interface GitCloneResult extends GitCommandResult {
+  dir: string;
+  root: string;
+}
+
+/** A stored credential. The token itself is never returned. */
+export interface GitCredential {
+  /** `https` (normal) or `http` — the latter means the token may travel in cleartext. */
+  scheme: string;
+  host: string;
+  username: string;
+}
+
+async function postJson<T>(path: string, body?: unknown): Promise<T> {
+  const resp = await apiFetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return readJson<T>(resp);
+}
+
+export async function gitStatus(): Promise<GitStatus> {
+  const resp = await apiFetch('/git/status', { headers: authHeaders() });
+  return readJson<GitStatus>(resp);
+}
+
+export async function gitDiff(path: string, kind: GitDiffKind): Promise<GitDiffResult> {
+  const resp = await apiFetch(`/git/diff?path=${encodeURIComponent(path)}&kind=${kind}`, {
+    headers: authHeaders(),
+  });
+  return readJson<GitDiffResult>(resp);
+}
+
+export function gitInit(): Promise<GitInitResult> {
+  return postJson<GitInitResult>('/git/init');
+}
+
+export function gitStage(paths: string[]): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/stage', { paths });
+}
+
+export function gitUnstage(paths: string[]): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/unstage', { paths });
+}
+
+export function gitCommit(message: string): Promise<GitCommitResult> {
+  return postJson<GitCommitResult>('/git/commit', { message });
+}
+
+export function gitPull(remote?: string, branch?: string): Promise<GitCommandResult> {
+  return postJson<GitCommandResult>('/git/pull', { remote, branch });
+}
+
+export function gitPush(remote?: string, branch?: string): Promise<GitPushResult> {
+  return postJson<GitPushResult>('/git/push', { remote, branch });
+}
+
+export function gitClone(url: string, dir?: string): Promise<GitCloneResult> {
+  return postJson<GitCloneResult>('/git/clone', { url, dir });
+}
+
+export async function listGitCredentials(): Promise<GitCredential[]> {
+  const resp = await apiFetch('/git/credentials', { headers: authHeaders() });
+  const body = await readJson<{ credentials?: GitCredential[] }>(resp);
+  return body.credentials ?? [];
+}
+
+export function storeGitCredential(
+  host: string,
+  username: string,
+  token: string,
+  scheme: string = 'https',
+): Promise<{ success: boolean; host: string }> {
+  return postJson<{ success: boolean; host: string }>('/git/credentials', {
+    host,
+    username,
+    token,
+    // git's store helper matches the stored prefix, so this is the decision that
+    // lets a token be sent to a plaintext remote. Default stays `https`.
+    scheme,
+  });
+}
+
+export async function removeGitCredential(host: string): Promise<boolean> {
+  const resp = await apiFetch(`/git/credentials/${encodeURIComponent(host)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  const body = await readJson<{ removed?: boolean }>(resp);
+  return body.removed === true;
+}
+
+/** A runtime package installed on this device — an interpreter or toolchain
+ *  that is not in the APK. Android forbids executing such a package directly,
+ *  so it ships as a library and runs through `pluginhost`. */
+export interface PackageRecord {
+  name: string;
+  version: string;
+  description: string;
+  /** Library inside the package that the launcher loads. */
+  entry: string;
+  symbol: string;
+  /** Command names it answers to: its own name plus aliases. */
+  commands: string[];
+  /** The version kept beside this one; present means a rollback is possible. */
+  previous_version?: string;
+  size_bytes: number;
+  /** Packages this one cannot work without (the data bundle beside a provider). */
+  requires?: string[];
+  /** Declared requirements that are not installed: installed but not usable. */
+  missing_requires?: string[];
+}
+
+export async function listPackages(): Promise<PackageRecord[]> {
+  const resp = await apiFetch('/packages', { headers: authHeaders() });
+  const body = await readJson<{ packages?: PackageRecord[] }>(resp);
+  return body.packages ?? [];
+}
+
+/** What transcription can fall back to when the phone has no recogniser. */
+export interface VoiceCapabilities {
+  /** Installed package that turns audio into text, by command name. */
+  plugin: string | null;
+  /** A provider that offers `/audio/transcriptions`. */
+  model: { provider: string; model: string } | null;
+}
+
+export async function voiceCapabilities(): Promise<VoiceCapabilities> {
+  const resp = await apiFetch('/voice/capabilities', { headers: authHeaders() });
+  const body = await readJson<Partial<VoiceCapabilities>>(resp);
+  return { plugin: body.plugin ?? null, model: body.model ?? null };
+}
+
+export interface VoiceTranscript {
+  text: string;
+  engine: 'plugin' | 'model';
+}
+
+/**
+ * Transcribe a recording the app just made.
+ *
+ * The daemon picks the engine — an installed local package first, a model
+ * provider second — because only it knows what is available, and because a local
+ * engine is free and private where a network call is neither. Throws the
+ * daemon's own words on failure: "no transcription engine" and "the provider
+ * answered 404" call for different fixes.
+ */
+export async function transcribeRecording(path: string): Promise<VoiceTranscript> {
+  const body = await postJson<{
+    success?: boolean;
+    text?: string;
+    engine?: string;
+    error?: string;
+  }>('/voice/transcribe', { path });
+  if (body.success !== true || !body.text) {
+    throw new Error(body.error || 'the transcription returned no text');
+  }
+  return { text: body.text, engine: body.engine === 'plugin' ? 'plugin' : 'model' };
+}
+
+/** Install from a URL or a local bundle path. `sha256` is verified when given. */
+export async function installPackage(source: {
+  url?: string;
+  path?: string;
+  sha256?: string;
+}): Promise<PackageRecord> {
+  const body = await postJson<{ package: PackageRecord }>('/packages/install', source);
+  return body.package;
+}
+
+export async function removePackage(name: string): Promise<boolean> {
+  const resp = await apiFetch(`/packages/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  const body = await readJson<{ removed?: boolean }>(resp);
+  return body.removed === true;
+}
+
+/** Whether the optional helper APK (`com.atomcode.tools`) is installed.
+ *
+ *  It is a second APK that carries tools runtime packages cannot host — `make`
+ *  spawns a compiler, and Android forbids executing anything from this app's own
+ *  data directory. The tools show up on `PATH` only when that APK is present, so
+ *  the panel surfaces it instead of leaving `make` unexplained. */
+export interface HelperStatus {
+  installed: boolean;
+  /** Command names it contributed (`make`, `cc`, `tcc`). */
+  tools: string[];
+}
+
+export async function listHelperStatus(): Promise<HelperStatus> {
+  const resp = await apiFetch('/packages/helper', { headers: authHeaders() });
+  const body = await readJson<{ installed?: boolean; tools?: string[] }>(resp);
+  return { installed: body.installed === true, tools: body.tools ?? [] };
+}
+
+/** A provider APK as the market repository publishes it.
+ *
+ *  It is **not** a plugin: it is a second app carrying binaries that have to
+ *  spawn children or run as a program (`make` runs a compiler, `zig` *is* the
+ *  program), and Android forbids executing anything from this app's own data
+ *  directory. Publishing it is what lets the panel offer a download instead of
+ *  only an `adb install` line.
+ *
+ *  There is more than one: the tools helper holds `make`/`tcc`/the CLI, and zig
+ *  alone is 141 MB and ships in its own APK. Go, clang and the rest would follow
+ *  the same route, so the market publishes a list. */
+export interface MarketHelper {
+  name: string;
+  /** Android package id (`com.atomcode.tools.zig`) — what install state is keyed on. */
+  package?: string;
+  title: string;
+  summary: string;
+  version: string;
+  size_bytes: number;
+  sha256: string;
+  download_url?: string | null;
+  download_path?: string | null;
+}
+
+/**
+ * Download one provider APK into this app's storage.
+ *
+ * The daemon fetches it from the same base the plugins come from and checks the
+ * published hash, then writes it where the app can find it. The returned path
+ * is inside the app's own storage — installing it is still the person's
+ * decision, which is why this only prepares the file.
+ *
+ * `name` is the provider's manifest id (or its Android package id). Omit it for
+ * the first one, which is what a market with a single provider means.
+ */
+export async function downloadHelperApk(
+  name?: string,
+): Promise<{ path: string; version: string; packageId: string | null }> {
+  const query = name ? `?name=${encodeURIComponent(name)}` : '';
+  const resp = await apiFetch(`/packages/market/helper${query}`, { headers: authHeaders() });
+  const body = await readJson<{ path?: string; version?: string; package?: string }>(resp);
+  if (!body.path) throw new Error('the daemon did not return a provider file');
+  return { path: body.path, version: body.version ?? '', packageId: body.package ?? null };
+}
+
+/**
+ * Swap back to the version kept beside the installed one.
+ *
+ * An upgrade can install cleanly and still be wrong to run, so the replaced
+ * version is kept for exactly this. The swap also makes the *current* version
+ * the new previous one, so a rollback can be undone by rolling back again.
+ */
+export async function rollbackPackage(name: string): Promise<PackageRecord> {
+  const body = await postJson<{ package: PackageRecord }>(
+    `/packages/${encodeURIComponent(name)}/rollback`,
+  );
+  return body.package;
+}
+
+/** Whether an installed package would actually run, and why not when it would not. */
+export interface PackageHealth {
+  name: string;
+  ok: boolean;
+  /** The version when healthy, the loader's complaint when broken. */
+  detail: string;
+}
+
+/**
+ * Probe every installed package through the launcher.
+ *
+ * An install can succeed and still be useless — a wrong-architecture `.so`, a
+ * missing symbol, a library that needs something the phone does not have. This
+ * is how the panel finds out without the person running it in a shell first.
+ */
+export async function listPackageHealth(): Promise<PackageHealth[]> {
+  const resp = await apiFetch('/packages/health', { headers: authHeaders() });
+  const body = await readJson<{ packages?: PackageHealth[] }>(resp);
+  return body.packages ?? [];
+}
+
+/** A valid package bundle found on the device's local storage. */
+export interface LocalPackage {
+  path: string;
+  name: string;
+  version: string;
+  description: string;
+  size_bytes: number;
+}
+
+export type PackageDiscoveryEvent =
+  | { type: 'progress'; directories: number; archives: number; skipped: number }
+  | { type: 'found'; package: LocalPackage }
+  | {
+      type: 'done';
+      directories: number;
+      archives: number;
+      skipped: number;
+      truncated: boolean;
+      /** False when the scan root could not be listed, so "0 packages" means
+       * "not allowed to look", not "there are none". */
+      root_readable?: boolean;
+    }
+  | { type: 'error'; message: string };
+
+/**
+ * Scan local storage for valid runtime-package bundles.
+ *
+ * Results arrive one at a time because a full phone-storage scan can be slow.
+ * Aborting the signal closes the stream and stops the daemon's directory walk.
+ */
+export async function discoverLocalPackages(
+  onEvent: (event: PackageDiscoveryEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const resp = await apiFetch('/packages/discover/stream', {
+    headers: authHeaders(),
+    signal,
+  });
+  if (!resp.ok) throw await failure(resp);
+  const reader = resp.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finished = false;
+  let streamError: string | null = null;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      const line = part.split('\n').find((candidate) => candidate.startsWith('data:'));
+      if (!line) continue;
+      const json = line.slice('data:'.length).trim();
+      if (!json) continue;
+      let event: PackageDiscoveryEvent;
+      try {
+        event = JSON.parse(json) as PackageDiscoveryEvent;
+      } catch {
+        continue;
+      }
+      onEvent(event);
+      if (event.type === 'done') finished = true;
+      if (event.type === 'error') streamError = event.message;
+    }
+  }
+
+  if (streamError) throw new Error(streamError);
+  if (!finished) throw new Error('package discovery stream ended without a result');
+}
+
+/** One event on the install progress stream. */
+export interface PackageProgress {
+  type: 'progress' | 'done' | 'error';
+  /** Which step is running: fetch the bytes, check the hash, unpack, link. */
+  stage?: 'download' | 'verify' | 'unpack' | 'link';
+  received?: number;
+  total?: number;
+  files?: number;
+  message?: string;
+  package?: PackageRecord;
+}
+
+/**
+ * Install while reporting progress.
+ *
+ * A 47 MB bundle takes long enough that a motionless button reads as a hang, so
+ * the panel subscribes to the daemon's event stream instead of awaiting one
+ * response. The stream always ends with exactly one `done` or `error`.
+ */
+export async function installPackageStreaming(
+  source: { url?: string; path?: string; sha256?: string },
+  onEvent: (event: PackageProgress) => void,
+  signal?: AbortSignal,
+): Promise<PackageRecord> {
+  const resp = await apiFetch('/packages/install/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(source),
+    signal,
+  });
+  if (!resp.ok) {
+    throw await failure(resp);
+  }
+
+  const reader = resp.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let installed: PackageRecord | null = null;
+  let streamError: string | null = null;
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    // SSE frames are separated by a blank line; the tail may be incomplete.
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() ?? '';
+    for (const part of parts) {
+      const line = part.split('\n').find((candidate) => candidate.startsWith('data:'));
+      if (!line) continue;
+      const json = line.slice('data:'.length).trim();
+      if (!json) continue;
+      let event: PackageProgress;
+      try {
+        event = JSON.parse(json) as PackageProgress;
+      } catch {
+        continue; // keepalive comment or partial frame
+      }
+      onEvent(event);
+      if (event.type === 'done' && event.package) installed = event.package;
+      if (event.type === 'error') streamError = event.message ?? 'install failed';
+    }
+  }
+
+  if (streamError) throw new Error(streamError);
+  if (!installed) throw new Error('install stream ended without a result');
+  return installed;
+}
+
+/** Runtime data that outlived its package. */
+export interface RuntimeLeftover {
+  name: string;
+  path: string;
+  bytes: number;
+}
+
+export interface LeftoverReport {
+  leftovers: RuntimeLeftover[];
+  totalBytes: number;
+}
+
+/** What an uninstalled runtime left behind (`python-packages`, `.local`).
+ *
+ *  The daemon reports these only when no interpreter is installed any more —
+ *  while one is, those directories are live and worth their space. */
+export async function listLeftovers(): Promise<LeftoverReport> {
+  const resp = await apiFetch('/packages/leftovers', { headers: authHeaders() });
+  const body = await readJson<{ leftovers?: RuntimeLeftover[]; total_bytes?: number }>(resp);
+  return { leftovers: body.leftovers ?? [], totalBytes: body.total_bytes ?? 0 };
+}
+
+/** Delete those leftovers. Returns the bytes actually reclaimed. */
+export async function cleanLeftovers(): Promise<number> {
+  const resp = await apiFetch('/packages/leftovers', {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  const body = await readJson<{ freed_bytes?: number }>(resp);
+  return body.freed_bytes ?? 0;
+}
+
+/** One sidebar section of the plugin market. */
+export interface MarketCategory {
+  id: string;
+  title: string;
+  blurb?: string;
+}
+
+/** One plugin as the market repository describes it.
+ *
+ *  `download_url` and `download_path` are resolved by the daemon from the
+ *  entry's `artifact` field, so this page never has to know whether the bundle
+ *  lives in Git LFS, a release asset or an object store. */
+/** 市场里的一个具体版本（可装回旧版）。 */
+export interface MarketPluginVersion {
+  version: string;
+  size_bytes: number;
+  sha256: string;
+  download_url?: string | null;
+  download_path?: string | null;
+}
+
+export interface MarketPlugin {
+  name: string;
+  title: string;
+  summary: string;
+  category: string;
+  tags: string[];
+  version: string;
+  size_bytes: number;
+  sha256: string;
+  artifact_kind?: string;
+  download_url?: string | null;
+  download_path?: string | null;
+  /** 全部可装版本，最新的在最后；老仓库可能没有这一项。 */
+  versions?: MarketPluginVersion[];
+  installed: boolean;
+  installed_version?: string | null;
+}
+
+export interface MarketIndex {
+  success: boolean;
+  error?: string;
+  hint?: string;
+  base?: string;
+  default_base?: string | null;
+  storage?: string;
+  generated_at?: string;
+  from_cache?: boolean;
+  categories: MarketCategory[];
+  plugins: MarketPlugin[];
+  /** The first provider APK, when the repository publishes one (old servers). */
+  helper?: MarketHelper | null;
+  /** Every provider APK the repository publishes, in publication order. */
+  helpers?: MarketHelper[];
+}
+
+/** The market index, from the separate plugin repository.
+ *
+ *  `refresh` skips the daemon's cache — the person pressed the refresh button. */
+export async function listMarket(refresh = false): Promise<MarketIndex> {
+  const query = refresh ? '?refresh=1' : '';
+  const resp = await apiFetch(`/packages/market${query}`, { headers: authHeaders() });
+  const body = await readJson<Partial<MarketIndex>>(resp);
+  return {
+    success: body.success ?? false,
+    error: body.error,
+    hint: body.hint,
+    base: body.base,
+    default_base: body.default_base,
+    storage: body.storage,
+    generated_at: body.generated_at,
+    from_cache: body.from_cache,
+    categories: body.categories ?? [],
+    plugins: body.plugins ?? [],
+    helper: body.helper ?? null,
+    helpers: body.helpers ?? (body.helper ? [body.helper] : []),
+  };
+}
+
+/** Point the market at another repository (or a local directory).
+ *
+ *  Written into `config.toml`'s `[market] base` by the daemon, so it survives a
+ *  restart — that is the whole reason this is not just frontend state. */
+export async function setMarketBase(base: string): Promise<{ success: boolean; error?: string }> {
+  const resp = await apiFetch('/packages/market/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ base }),
+  });
+  const body = await readJson<{ success?: boolean; error?: string }>(resp);
+  return { success: body.success ?? false, error: body.error };
 }
 
 // User-driven workspace pane. These calls never invoke an agent.
@@ -1760,6 +2451,59 @@ export async function importPatchFile(session: string, file: File, signal?: Abor
   return value.reference;
 }
 
+export interface PluginCommand { name: string; description: string; usage?: string; instance: string; definitionId?: string; acceptsAttachments?: boolean }
+
+export async function listPluginCommands(session: string, signal: AbortSignal, sync: boolean, menuId?:string | null): Promise<PluginCommand[]> {
+  const query = new URLSearchParams({session_id:session});
+  if (!sync) query.set('target','chat');
+  if (menuId) query.set('menu_id',menuId);
+  const response = await apiFetch('/live/plugin-commands?' + query, {headers: authHeaders(), signal});
+  return readJson<PluginCommand[]>(response);
+}
+
+export async function openPluginCommandMenu(session: string, approvalMode: ApprovalMode, signal:AbortSignal): Promise<{menu_id: string | null; commands: PluginCommand[]}> {
+  const response = await apiFetch('/chat/plugin-command-menu', {method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({session_id:session, approval_mode:approvalMode}), signal});
+  return readJson(response);
+}
+
+export async function closePluginCommandMenu(session: string, menu: string, signal?:AbortSignal): Promise<void> {
+  await apiFetch('/chat/plugin-command-menu', {method:'DELETE', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({session_id:session, menu_id:menu}), signal});
+}
+
+export type MenuApproval = {type:'approval'; approval_id:string; tool_name:string; reason:string; call_id:string; arguments:string};
+export type MenuPrompt = MenuApproval | {type:'question'; approval_id:string; request_id:number; payload:Omit<UserInputRequestEvent,'type'|'request_id'>};
+type MenuInteractionEvent = MenuPrompt | {type:'resolved'; approval_id:string};
+type MenuEvent = MenuInteractionEvent | {type:'result'; text:string} | {type:'error'; error:string};
+
+export async function answerMenuPrompt(session:string, menu:string, approval:string, reply:{allow:boolean} | {question:UserInputAnswer}):Promise<boolean> {
+  const response = await apiFetch('/chat/plugin-command-menu/answer', {
+    method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'},
+    body:JSON.stringify({session_id:session,menu_id:menu,approval_id:approval,...reply}),
+  });
+  if (response.status === 409) return false;
+  return (await readJson<{accepted:boolean}>(response)).accepted;
+}
+
+export async function runPluginCommand(session: string, command: PluginCommand, args: string, sync: boolean, menu?: string, interaction?: {signal:AbortSignal; onEvent:(event:MenuInteractionEvent)=>void}, images:readonly ImageData[] = []): Promise<string> {
+  const response = await apiFetch('/live/plugin-commands', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'},
+    signal:interaction?.signal,
+    body: JSON.stringify({...(sync ? {} : {target: 'chat'}), interactive: Boolean(interaction), menu_id: menu, session_id: session, name: command.name, instance: command.instance, args,
+      ...(images.length && {submittedAttachments:images.map(image => ({type:'image',mediaType:image.media_type,data:image.data}))})}),
+  });
+  if (interaction) {
+    let result: string | undefined;
+    await readEventStream<MenuEvent>(response, event => {
+      if (event.type === 'error') throw new Error(event.error);
+      if (event.type === 'result') result = event.text;
+      else interaction.onEvent(event);
+    }, {signal:interaction.signal});
+    if (result === undefined) throw new ApiStreamInterruptedError();
+    return result;
+  }
+  return (await readJson<{text: string}>(response)).text;
+}
+
 export interface TaskSpecItem { seq:number; turn:number; at:number; bytes:number; preview:string; pinned:boolean }
 export interface TaskSpecView { session_id?:string; items?:TaskSpecItem[]; next_before?:number|null; pinned_count?:number; pinned_bytes:number; budget_bytes:number; seq?:number; text?:string; pinned?:boolean; bytes?:number }
 /** Explicit user action; the server validates bound session and idle mutations. */
@@ -1830,4 +2574,85 @@ export async function getHooks(signal?: AbortSignal): Promise<HookCatalogue> {
 }
 export async function testHook(id: string): Promise<{ item: HookEntry; result: HookTestResult }> {
   return readJson(await apiFetch('/hooks/test', { method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify({id}) }));
+}
+
+export interface DshPackage { name: string; installed_digest: string | null; trusted_digest: string | null; model_allowed: boolean; has_web_client: boolean; missing_runtime: boolean; trusted: boolean; error: string | null; runtime: string[] }
+
+export interface DshMarketTarget { name: string; version: string; spec: string; registry: string | null }
+export async function readDshIndex(url: string): Promise<DshMarketTarget[]> {
+  return readJson(await apiFetch('/plugins/dsh/index', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body: JSON.stringify({url}),
+  }));
+}
+export async function listDshPackages(): Promise<DshPackage[]> {
+  return readJson(await apiFetch('/plugins/dsh', { headers: authHeaders() }));
+}
+export interface DshBrowserModules {
+  generation?: string;
+  modules: { name: string; source: string; digest?: string }[];
+  script: string;
+  style: string;
+}
+
+export async function callDshBrowserCommand(binding: {session:string; generation:string; packageName:string; digest:string}, action:unknown, signal:AbortSignal) {
+  const res = await apiFetch('/plugins/dsh/browser/command',{
+    method:'POST', headers:{...authHeaders(),'Content-Type':'application/json'}, signal,
+    body:JSON.stringify({...binding,action}),
+  });
+  return readJson<unknown>(res);
+}
+
+export async function openDshCommandHistory(binding: Parameters<typeof callDshBrowserCommand>[0], query: {
+  operation:'page'|'follow'; maxMessages?:number; beforeSeq?:number; throughSeq?:number;
+  turnWindow?:{minMessages:number; minTurns:number};
+}, signal:AbortSignal) {
+  const response = await apiFetch('/plugins/dsh/browser/session',{
+    method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},signal,
+    body:JSON.stringify({...query,...binding}),
+  });
+  if (!response.ok) throw await failure(response);
+  return response;
+}
+
+export async function openDshRoute(request: {session:string; generation:string; packageName:string; digest:string; method:string; path:string; headers:[string,string][]; body?:string}, signal:AbortSignal) {
+  const response = await apiFetch('/plugins/dsh/browser/exchange', {
+    method:'POST', headers:{...authHeaders(), 'Content-Type':'application/json'}, body:JSON.stringify(request), signal,
+  });
+  if (!response.ok) throw await failure(response);
+  return response;
+}
+
+export async function fetchDshBrowserModules(session: string, signal: AbortSignal): Promise<DshBrowserModules> {
+  return readJson(await apiFetch('/plugins/dsh/browser?session=' + encodeURIComponent(session), {
+    signal, headers: authHeaders(), cache: 'no-store',
+  }));
+}
+export async function installDshRuntime(): Promise<void> {
+  const response = await apiFetch('/plugins/dsh/runtime', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'}, body: 'null',
+  });
+  if (!response.ok) throw await failure(response);
+  window.dispatchEvent(new Event('dsh-packages-changed'));
+}
+
+export async function changeDshModelAccess(row: DshPackage): Promise<void> {
+  return postDshChange({operation:row.model_allowed ? 'deny-model' : 'allow-model', package:row.name, digest:row.trusted_digest});
+}
+
+export async function trustDshPackage(row: DshPackage): Promise<void> {
+  if (!row.installed_digest) throw new Error('Missing installed package digest');
+  return postDshChange({ operation: 'trust', package: row.name, digest: row.installed_digest });
+}
+
+export async function changeDshPackage(operation: 'install' | 'uninstall' | 'untrust', name: string, approvedBuilds: string[] = [], registry?: string): Promise<void> {
+  return postDshChange({ operation, package: name, approved_builds: approvedBuilds, registry });
+}
+
+async function postDshChange(change: object): Promise<void> {
+  const response = await apiFetch('/plugins/dsh', {
+    method: 'POST', headers: {...authHeaders(), 'Content-Type':'application/json'},
+    body: JSON.stringify(change),
+  });
+  if (!response.ok) throw await failure(response);
+  window.dispatchEvent(new Event('dsh-packages-changed'));
 }

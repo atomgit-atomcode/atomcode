@@ -4,11 +4,25 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use atomcode_capabilities::tools::git_index;
+use atomcode_capabilities::tools::git_index::ReviewRefusal;
 use atomcode_harness::events::{Authorization, ToolExec, ToolsExecute};
 use atomcode_harness::seams::{ApprovalSvc, Decision, ShellSvc, ToolsSvc, NEVER_GRANT};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolContext, ToolResult};
-use atomcode_plexus::{Context, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Plugin};
 use serde_json::Value;
+
+/// Only show known operation names. Even a short command can contain a
+/// credential in a URL, message, comment or environment assignment.
+fn review_hint(reason: ReviewRefusal) -> &'static str {
+    match reason {
+        ReviewRefusal::Compound => "Git index review requires a standalone literal git command. Run each requested git command as a separate standalone invocation. If both staging and committing were requested, run git add with explicit paths first, then git commit. Use git -C <directory> instead of cd && git.",
+        ReviewRefusal::StageOptions => "Git index review cannot preview these git add options. Use a single reviewable git command with explicit paths. If partial staging is required, ask the user to stage the intended changes manually.",
+        ReviewRefusal::CommitOptions => "Git index review cannot preview these git commit arguments. Check that the staged changes match the requested scope before committing the index separately. If the scope differs, ask the user how to proceed.",
+        ReviewRefusal::Dynamic => "Git index review requires a literal git command without dynamic expansion.",
+        ReviewRefusal::Standalone => "Git index review requires a standalone literal git command. Use git -C <directory> instead of cd && git, or -F <file> instead of a heredoc.",
+        ReviewRefusal::Unsupported(reason) => reason,
+    }
+}
 
 struct ReviewTool {
     inner: Arc<dyn Tool>,
@@ -43,24 +57,18 @@ struct GitIndexGate {
     ctx: Context,
 }
 #[async_trait]
-impl Waterfall<ToolsExecute> for GitIndexGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
-        let refuse = |reason: &str| ToolResult {
-            call_id: exec.call.id.clone(),
-            content: format!("Refused: {reason}"),
-            is_error: true,
-            images: vec![],
-        };
+impl BeforeWaterfall<ToolsExecute> for GitIndexGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let powershell =
             atomcode_capabilities::tools::powershell::is_powershell_tool(&exec.call.name);
         if !matches!(exec.call.name.as_str(), "bash" | "bash_start") && !powershell {
-            return next.run(exec).await;
+            return None;
         }
         let Ok(value) = serde_json::from_str::<Value>(&exec.call.arguments) else {
-            return next.run(exec).await;
+            return None;
         };
         let Some(command) = value.get("command").and_then(Value::as_str) else {
-            return next.run(exec).await;
+            return None;
         };
         let world = self.ctx.service::<ShellSvc>();
         let dialect = if powershell {
@@ -71,10 +79,18 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
                 .map(|shell| shell.dialect())
                 .unwrap_or(atomcode_capabilities::world::ShellDialect::Bash)
         };
-        let plan = match git_index::classify_in(command, dialect) {
-            Ok(None) => return next.run(exec).await,
+        let refuse = |reason: &str| {
+            Some(ToolResult {
+                call_id: exec.call.id.clone(),
+                content: format!("Refused: {reason}"),
+                is_error: true,
+                images: vec![],
+            })
+        };
+        let plan = match git_index::classify_for_review(command, dialect) {
+            Ok(None) => return None,
             Ok(Some(plan)) => plan,
-            Err(reason) => return refuse(&reason),
+            Err(reason) => return refuse(&format!("{}: {}", exec.call.name, review_hint(reason))),
         };
         let Some(mut shell) = world else {
             return refuse("Git index inspection is unavailable; no command was executed.");
@@ -86,7 +102,7 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
             shell = native;
         }
         let review = match git_index::inspect(&*shell, &plan, &exec.working_dir).await {
-            Ok(None) => return next.run(exec).await,
+            Ok(None) => return None,
             Ok(Some(review)) => review,
             Err(reason) => return refuse(&reason),
         };
@@ -113,7 +129,7 @@ impl Waterfall<ToolsExecute> for GitIndexGate {
             _ => return refuse("Git index or staging candidates changed during review. Inspect the changes and retry for fresh approval."),
         }
         exec.authorization = Authorization::ByPerson;
-        next.run(exec).await
+        None
     }
 }
 
@@ -133,7 +149,8 @@ impl Plugin for GitIndexPlugin {
         "review bulk staging and the current Git index before committing"
     }
     async fn apply(&self, ctx: &Context, _: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(GitIndexGate { ctx: ctx.clone() }), true);
+        let _ = ctx
+            .on_before_waterfall::<ToolsExecute>(Arc::new(GitIndexGate { ctx: ctx.clone() }), true);
         Ok(())
     }
 }
@@ -234,7 +251,11 @@ mod tests {
             authorization,
             working_dir: root.into(),
         };
-        ctx.waterfall::<ToolsExecute, _>(&mut exec, |_| {
+        ctx.waterfall_with_result_wrappers::<ToolsExecute, _>(&mut exec, |_, wraps_result| {
+            assert!(
+                !wraps_result,
+                "Git index approval must finish before the terminal"
+            );
             Box::pin(async {
                 ToolResult {
                     content: "executed".into(),
@@ -351,6 +372,7 @@ mod tests {
             });
             let result = run(root.path(), "git commit -m fix", auth, Some(policy.clone())).await;
             assert!(result.is_error);
+            assert_eq!(result.content, "Refused: user denied");
             assert!(policy.seen.lock().unwrap()[0].contains("user.txt"));
         }
         let policy = Arc::new(Policy {
@@ -406,5 +428,102 @@ mod tests {
         )
         .await;
         assert_eq!(result.content, "executed");
+    }
+    #[tokio::test]
+    async fn review_guidance_excludes_shell_arguments_and_comments() {
+        let root = tempfile::tempdir().unwrap();
+        for command in [
+            r#"git add --patch "a;b""#,
+            r"git add --patch a\;b",
+            "git add --patch a;",
+            "git add --patch a 2>&1 | tail -5",
+            "git add --patch a # FAKE_SECRET",
+            "git add --patch 'FAKE_SECRET\n&& git commit'",
+        ] {
+            let result = run(root.path(), command, Authorization::No, None).await;
+            assert!(result.is_error, "{command}");
+            assert!(
+                result
+                    .content
+                    .contains("bash: Git index review cannot preview these git add options"),
+                "{}",
+                result.content
+            );
+            assert!(!result.content.contains("separate standalone invocation"));
+            assert!(!result.content.contains("FAKE_SECRET"));
+        }
+        let long = format!("git add --patch FAKE_SECRET{}", "x".repeat(4096));
+        let result = run(root.path(), &long, Authorization::No, None).await;
+        assert!(result.is_error && result.content.len() < 350);
+        assert!(!result.content.contains("FAKE_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn compound_instructions_follow_the_review_and_do_not_repeat_arguments() {
+        use atomcode_capabilities::world::ShellDialect;
+        let root = tempfile::tempdir().unwrap();
+        for (tool, command) in [
+            ("bash", "git add a && git commit -m FAKE_SECRET"),
+            ("bash_start", "cd FAKE_SECRET && git commit -m fix"),
+            ("bash", "git add a\ngit commit -m FAKE_SECRET"),
+            ("pwsh", "& git add a && git commit -m FAKE_SECRET"),
+        ] {
+            let result = run_in(
+                root.path(),
+                command,
+                Authorization::No,
+                None,
+                ShellDialect::Bash,
+                tool,
+            )
+            .await;
+            assert!(result.is_error);
+            assert!(result.content.contains(&format!("{tool}: ")));
+            assert!(
+                result.content.contains("separate standalone invocation"),
+                "{}",
+                result.content
+            );
+            assert!(!result.content.contains("FAKE_SECRET"));
+        }
+        let dynamic = run(
+            root.path(),
+            r#"git add "$FAKE_SECRET""#,
+            Authorization::No,
+            None,
+        )
+        .await;
+        assert!(dynamic.is_error);
+        assert!(dynamic.content.contains("without dynamic expansion"));
+        assert!(!dynamic.content.contains("FAKE_SECRET"));
+    }
+
+    #[tokio::test]
+    async fn approval_and_index_changes_do_not_suggest_rewriting_the_command() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "-q"]);
+        std::fs::write(root.path().join("user.txt"), "original").unwrap();
+        let no_policy = run(root.path(), "git add -A", Authorization::No, None).await;
+        assert!(no_policy.is_error);
+        assert_eq!(
+            no_policy.content,
+            "Refused: Git index review requires an approval policy."
+        );
+        git(root.path(), &["add", "--", "user.txt"]);
+        let change_policy = Arc::new(Policy {
+            seen: Mutex::new(vec![]),
+            change: Some(root.path().into()),
+            deny: false,
+        });
+        let drifted = run(
+            root.path(),
+            "git commit -m fix",
+            Authorization::No,
+            Some(change_policy),
+        )
+        .await;
+        assert!(drifted.is_error);
+        assert!(drifted.content.contains("changed during review"));
+        assert!(!drifted.content.contains("git commit -m fix"));
     }
 }

@@ -404,6 +404,7 @@ fn applies_of(policy: atomcode_config::settings::ApplyPolicy) -> Applies {
         Policy::AgentReassemble => Applies::Reload,
         Policy::CapabilityReprepare => Applies::Reprepare,
         Policy::NextStartup => Applies::Restart,
+        Policy::NextWebuiStart => Applies::NextWebuiStart,
     }
 }
 
@@ -428,6 +429,29 @@ mod tests {
                 .value,
             "exa"
         );
+    }
+
+    #[test]
+    fn webui_settings_panel_persists_binding_and_can_restore_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let settings = super::ConfigSettings::new(path.clone());
+        assert!(settings.set("webui.port", "65536").is_err());
+        settings.set("webui.port", "20000").unwrap();
+        let view = settings.set("webui.host", "::1").unwrap();
+        for (id, value) in [("webui.port", "20000"), ("webui.host", "::1")] {
+            let row = view.rows().iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.value, value);
+            assert_eq!(row.applies, Applies::NextWebuiStart);
+        }
+        let config = super::super::webui_relay::load_config(&path, true).unwrap();
+        assert_eq!(config.webui.port, Some(20000));
+        assert_eq!(config.webui.host.as_deref(), Some("::1"));
+        settings.reset("webui.port").unwrap();
+        settings.reset("webui.host").unwrap();
+        let config = super::super::webui_relay::load_config(&path, true).unwrap();
+        assert_eq!(config.webui.port, None);
+        assert_eq!(config.webui.host, None);
     }
 
     #[test]

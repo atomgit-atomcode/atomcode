@@ -11,7 +11,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Barrier;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -336,6 +338,11 @@ pub struct CatalogEntry {
     pub needs_newer_version: bool,
     /// How the session was created. Legacy-only sessions read as `Manual`.
     pub origin: SessionOrigin,
+    /// The index counts no message and no turn, but the event log records a
+    /// prompt: a first turn cut off before it committed (#1851). The
+    /// conversation is in the log; only the count, written when a turn
+    /// commits, is missing.
+    pub unindexed_conversation: bool,
 }
 
 /// A preview of a native event session and the delegated sessions it owns.
@@ -343,18 +350,28 @@ pub struct CatalogEntry {
 pub struct SessionGcCandidate {
     root: PathBuf,
     members: Vec<GcMember>,
+    delegated_root: bool,
     pub bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct GcMember {
     id: String,
+    parent: Option<String>,
     updated_at: i64,
     log_bytes: u64,
     log_modified: Option<std::time::SystemTime>,
 }
 
 impl CatalogEntry {
+    /// Whether there is a conversation to go back to: the index counted one,
+    /// or the log holds one the index never counted. Every list, switch and
+    /// `--continue` asks this, not `message_count`, so a session whose first
+    /// turn was cut off is found and opened like any other.
+    pub fn has_conversation(&self) -> bool {
+        self.message_count > 0 || self.unindexed_conversation
+    }
+
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
@@ -510,7 +527,7 @@ pub struct SessionMeta {
     pub name: String,
     #[serde(default)]
     pub user_renamed: bool,
-    /// True once the AI session namer has assigned `name`. Kept separate from
+    /// True once the session titler has assigned `name`. Kept separate from
     /// `user_renamed` so a resumed session does not run the one-shot namer again.
     #[serde(default)]
     pub ai_named: bool,
@@ -670,8 +687,9 @@ impl SessionMeta {
                     && !message.synthetic
                     && !crate::reminder::is_system_reminder(&message.text)
             })
-            .map(|message| strip_leading_image_markers(message.text.trim()))
-            .find(|text| !text.is_empty())
+            .find_map(|message| {
+                crate::attachment_prompt::user_prompt(strip_leading_image_markers(&message.text))
+            })
         else {
             return;
         };
@@ -910,6 +928,7 @@ struct LegacyCatalogMeta {
 struct CatalogAggregate {
     native: Option<SessionMeta>,
     legacy: Option<LegacyCatalogMeta>,
+    unindexed_conversation: bool,
 }
 
 /// One completed turn's stats — drives a resume-time `✓ … tokens` divider.
@@ -1140,15 +1159,72 @@ pub fn aggregate_session_cost(meta: &SessionMeta) -> SessionCostReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MetaFingerprint {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    modified: (i64, i64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    owner: (u32, u32),
+    #[cfg(unix)]
+    len: u64,
+}
+
+impl MetaFingerprint {
+    #[cfg(unix)]
+    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            mode: metadata.mode(),
+            owner: (metadata.uid(), metadata.gid()),
+            len: metadata.len(),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(_metadata: &fs::Metadata) -> Option<Self> {
+        // Portable metadata cannot distinguish equal-size replacements or
+        // access control changes. Reopen and parse these files on each scan.
+        None
+    }
+}
+
+/// One parsed catalog [`SessionMeta`] plus the identity of the file it came from.
+struct CachedMeta {
+    fingerprint: MetaFingerprint,
+    meta: SessionMeta,
+}
+
 /// The per-project session store at `$ATOMCODE_HOME/sessions/<project_hash>/`.
 pub struct SessionManager {
     root: PathBuf,
+    /// Parsed `.meta` / `.index` files, keyed by path. See [`CachedMeta`].
+    meta_cache: Mutex<HashMap<PathBuf, CachedMeta>>,
     #[cfg(test)]
     meta_read_pause: Mutex<Option<Arc<MetaReadPause>>>,
+    /// Pauses list-time reads right after the bytes are parsed, before the
+    /// parse is cached. Test-only; exercises a rename between read and insert.
+    #[cfg(test)]
+    meta_scan_pause: Mutex<Option<Arc<MetaReadPause>>>,
     #[cfg(test)]
     commit_write_faults: Mutex<VecDeque<CommitWriteFault>>,
     #[cfg(test)]
     commit_write_log: Mutex<Vec<CommitArtifact>>,
+    /// Counts list-time meta reads that missed the cache. Test-only.
+    #[cfg(test)]
+    meta_scan_reads: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1201,15 +1277,44 @@ impl fmt::Debug for SessionLease {
     }
 }
 
+/// How an acquired lease keeps other runtimes out.
+///
+/// `flock` is the natural choice: the kernel drops it when the process dies, so
+/// a crash leaves nothing to clean up. Android's shared storage (FUSE) does not
+/// implement it and answers `ENOSYS` — and because the Android host pins the
+/// session root to the shared workspace, that made *every* session creation
+/// fail outright the moment all-files access was granted.
+///
+/// The directory fallback keeps the same guarantee using a primitive every
+/// filesystem has: `mkdir` is atomic, and the owner pid written inside lets a
+/// later runtime take over a lock whose owner is gone.
+enum LeaseLock {
+    Flock(File),
+    Dir(PathBuf),
+}
+
 struct SessionLeaseInner {
     id: String,
     path: PathBuf,
-    file: File,
+    lock: LeaseLock,
+    deleted: AtomicBool,
 }
 
 impl Drop for SessionLeaseInner {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        // No clone can still use this lease. Unlink before unlocking, so
+        // another owner can never have its lock file removed by this drop.
+        if *self.deleted.get_mut() {
+            remove_session_lock(&self.path);
+        }
+        match &self.lock {
+            LeaseLock::Flock(file) => {
+                let _ = fs2::FileExt::unlock(file);
+            }
+            LeaseLock::Dir(dir) => {
+                release_lock_dir(dir);
+            }
+        }
     }
 }
 
@@ -1271,14 +1376,19 @@ impl SessionManager {
                 || (record.contains_key("event") && record.contains_key("seq")))
     }
 
-    /// `<user tree>/sessions` — every project's buckets.
-    pub fn sessions_root(user_dir: &Path) -> PathBuf {
-        user_dir.join("sessions")
+    /// Where session history lives: `<user tree>/sessions`, or the root the host
+    /// pinned on its [`ProductDirs`].
+    ///
+    /// This used to read a process-global pinned by whichever host started first,
+    /// so one Android host could move the sessions root of every runtime in the
+    /// process. It is host-supplied data now, like the rest of the tree.
+    pub fn sessions_root(dirs: &ProductDirs) -> PathBuf {
+        dirs.sessions_root()
     }
 
     /// Copy the pre-v4.16 macOS session tree into the canonical sessions root.
     /// An initialized canonical root is never modified.
-    pub fn migrate_from_legacy(user_dir: &Path) -> SessionResult<usize> {
+    pub fn migrate_from_legacy(dirs: &ProductDirs) -> SessionResult<usize> {
         #[cfg(target_os = "macos")]
         {
             let Some(legacy_root) =
@@ -1286,11 +1396,11 @@ impl SessionManager {
             else {
                 return Ok(0);
             };
-            migrate_sessions_from(&legacy_root, &Self::sessions_root(user_dir))
+            migrate_sessions_from(&legacy_root, &Self::sessions_root(dirs))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = user_dir;
+            let _ = dirs;
             Ok(0)
         }
     }
@@ -1299,15 +1409,20 @@ impl SessionManager {
     /// the SAME bucket production uses (so old `<id>.json` and new `<id>.snapshot`
     /// sessions of the same project land together).
     pub fn for_project(working_dir: &Path, dirs: &ProductDirs) -> Self {
-        let root = Self::sessions_root(dirs.user()).join(Self::project_hash(working_dir, dirs));
+        let root = Self::sessions_root(dirs).join(Self::project_hash(working_dir, dirs));
         Self {
             root,
+            meta_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             meta_read_pause: Mutex::new(None),
+            #[cfg(test)]
+            meta_scan_pause: Mutex::new(None),
             #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             commit_write_log: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            meta_scan_reads: AtomicUsize::new(0),
         }
     }
 
@@ -1315,12 +1430,17 @@ impl SessionManager {
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            meta_cache: Mutex::new(HashMap::new()),
             #[cfg(test)]
             meta_read_pause: Mutex::new(None),
+            #[cfg(test)]
+            meta_scan_pause: Mutex::new(None),
             #[cfg(test)]
             commit_write_faults: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             commit_write_log: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            meta_scan_reads: AtomicUsize::new(0),
         }
     }
 
@@ -1552,6 +1672,126 @@ impl SessionManager {
         let value = super::presentation::DisplayImages::new(text, images);
         let bytes = serialize_bounded(&value, "display images", MAX_SNAPSHOT_BYTES)?;
         atomic_write(&path, &bytes)
+    }
+
+    /// The pictures one tool call produced, kept beside the log.
+    ///
+    /// The log records the FACT (a tool produced pictures) and the count; the
+    /// bytes live here, one bounded file per committed sequence. A screenshot
+    /// is hundreds of kilobytes of base64 — keeping it in the log put tens of
+    /// megabytes in every session that looked at a few dozen pictures, and the
+    /// same bytes again in every copy of the log a process held.
+    ///
+    /// Read back when the conversation is projected: unlike a user's picture
+    /// (display-only, the model sees a caption) a tool's picture IS shown to
+    /// the model, so the projection needs the bytes again.
+    ///
+    /// The active session lease is the sole writer.
+    pub fn write_tool_images(
+        &self,
+        lease: &SessionLease,
+        seq: u64,
+        images: Vec<atomcode_kernel::message::ImageContent>,
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let dir = self.path_for(lease.id(), "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && images.is_empty() => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_at(&dir, e)),
+            _ => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        if images.is_empty() {
+            return match fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(io_at(&path, e)),
+            };
+        }
+        fs::create_dir_all(&dir).map_err(|e| io_at(&dir, e))?;
+        let value = super::presentation::ToolImages::new(images);
+        let bytes = serialize_bounded(&value, "tool images", MAX_SNAPSHOT_BYTES)?;
+        atomic_write(&path, &bytes)
+    }
+
+    /// The pictures one committed tool result carried, if any.
+    ///
+    /// `None` when nothing is kept beside the log at that sequence. Which logs
+    /// keep pictures here is decided by their header, not by this file being
+    /// there: a v16 log moves a tool result's pictures beside it and records
+    /// `image_count` on the line; a log whose header is 15 or older keeps them
+    /// inline, in the fact itself, and never asks. A line that records a count
+    /// and finds `None` (or a count that does not match) has lost its pictures;
+    /// the reader keeps the fact and says so in its text rather than refusing
+    /// the session (`read_event_log_bounded`).
+    pub fn read_tool_images(
+        &self,
+        id: &str,
+        seq: u64,
+    ) -> SessionResult<Option<super::presentation::ToolImages>> {
+        let dir = self.path_for(id, "tool-images")?;
+        match fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&dir, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "tool images",
+                    message: "tool attachment directory is not a regular directory".into(),
+                })
+            }
+            Ok(_) => {}
+        }
+        let path = dir.join(format!("{seq}.image"));
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_at(&path, e)),
+            Ok(_) => {}
+        }
+        let bytes = read_regular_file_bounded(&path, "tool images", MAX_SNAPSHOT_BYTES)?;
+        deserialize(&bytes, "tool images").map(Some)
+    }
+
+    /// Drop the pictures kept beside the log for facts at or after `seq`.
+    ///
+    /// Used when the log is cut back to `seq` (a rollback): the pictures belong
+    /// to the facts that were just removed, and leaving them behind would leave
+    /// bytes no fact accounts for — and the next append at those sequence
+    /// numbers would read them back.
+    ///
+    /// Best-effort, like the todo sidecar's rebuild beside it: the log
+    /// rollback has already landed, and a sidecar that could not be cleaned is a
+    /// cache problem, not a reason to report the rollback as failed.
+    pub(crate) fn drop_tool_images_after(&self, id: &str, seq: u64) {
+        let Ok(dir) = self.path_for(id, "tool-images") else {
+            return;
+        };
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(number) = name.strip_suffix(".image") else {
+                continue;
+            };
+            let Ok(number) = number.parse::<u64>() else {
+                continue;
+            };
+            if number >= seq {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Todo-list sidecar path: `<root>/<id>.todos.json` (sibling of meta/snapshot),
@@ -2376,17 +2616,17 @@ impl SessionManager {
         let path = self.lease_path(id)?;
         reject_existing_non_regular(&path)?;
         let file = open_session_lock_file(id, &path)?;
+        // Both halves matter here. The probe loop is upstream's: a lease held
+        // for an instant (a reader probing it) must not read as "in use".
+        // The directory fallback is this branch's: Android's shared storage
+        // (FUSE) refuses advisory locks altogether and answers ENOSYS, which
+        // used to fail every session creation outright.
         let mut probes_waited_out = 0;
-        loop {
+        let lock = loop {
             match fs2::FileExt::try_lock_exclusive(&file) {
                 Ok(()) => {
-                    return Ok(SessionLease {
-                        inner: Arc::new(SessionLeaseInner {
-                            id: id.to_string(),
-                            path,
-                            file,
-                        }),
-                    })
+                    verify_session_lock(id, &path, &file)?;
+                    break LeaseLock::Flock(file);
                 }
                 Err(error)
                     if is_file_lock_contention(&error)
@@ -2401,9 +2641,23 @@ impl SessionManager {
                         path,
                     })
                 }
+                // A filesystem that refuses advisory locks altogether (Android
+                // FUSE answers ENOSYS): use the atomic directory instead of
+                // failing the session outright.
+                Err(error) if lock_unsupported(&error) => {
+                    break LeaseLock::Dir(take_lock_dir(id, &path)?)
+                }
                 Err(error) => return Err(io_at(&path, error)),
             }
-        }
+        };
+        Ok(SessionLease {
+            inner: Arc::new(SessionLeaseInner {
+                id: id.to_string(),
+                path,
+                lock,
+                deleted: AtomicBool::new(false),
+            }),
+        })
     }
 
     /// Whether some runtime — in this process or another — holds `id`'s lease
@@ -2490,9 +2744,22 @@ impl SessionManager {
     }
 
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
+        let mut kept;
+        let meta = if self.is_event_session(&meta.id) {
+            kept = meta.clone();
+            kept.format_version = kept
+                .format_version
+                .max(self.read_meta(&meta.id)?.format_version);
+            &kept
+        } else {
+            meta
+        };
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
-        atomic_write(&self.meta_path(&meta.id)?, &bytes)
+        let path = self.meta_path(&meta.id)?;
+        let result = atomic_write(&path, &bytes);
+        self.invalidate_meta_cache_path(&path);
+        result
     }
 
     /// Atomically mutate an existing meta across threads and processes. The advisory
@@ -2562,16 +2829,20 @@ impl SessionManager {
         let lock_path = self.meta_lock_path(id)?;
         reject_existing_non_regular(&lock_path)?;
         let lock = open_session_lock_file(id, &lock_path)?;
-        acquire_file_lock_until(&lock, META_LOCK_WAIT_TIMEOUT).map_err(|error| {
-            if is_file_lock_contention(&error) {
-                SessionStoreError::SessionInUse {
-                    id: id.to_string(),
-                    path: lock_path.clone(),
+        let _held =
+            lock_session_file(&lock, &lock_path, META_LOCK_WAIT_TIMEOUT).map_err(|error| {
+                if is_file_lock_contention(&error) {
+                    SessionStoreError::SessionInUse {
+                        id: id.to_string(),
+                        path: lock_path.clone(),
+                    }
+                } else {
+                    io_at(&lock_path, error)
                 }
-            } else {
-                io_at(&lock_path, error)
-            }
-        })?;
+            })?;
+        if matches!(_held, SessionLock::Flock) {
+            verify_session_lock(id, &lock_path, &lock)?;
+        }
         operation()
     }
 
@@ -2581,14 +2852,14 @@ impl SessionManager {
     /// target untouched, `AfterReplace` fires once the real rename has committed.
     fn commit_atomic_write_tracked(
         &self,
-        _artifact: CommitArtifact,
+        artifact: CommitArtifact,
         path: &Path,
         bytes: &[u8],
     ) -> Result<(), AtomicWriteFailure> {
         #[cfg(test)]
         {
-            self.commit_write_log.lock().unwrap().push(_artifact);
-            if self.take_commit_write_fault(_artifact, CommitFaultTiming::BeforeReplace) {
+            self.commit_write_log.lock().unwrap().push(artifact);
+            if self.take_commit_write_fault(artifact, CommitFaultTiming::BeforeReplace) {
                 return Err(AtomicWriteFailure {
                     error: io_at(
                         path,
@@ -2598,9 +2869,21 @@ impl SessionManager {
                 });
             }
         }
+        // A meta replacement must drop the cached parse even when a fault after
+        // the rename makes this commit report failure: the bytes on disk are the
+        // new ones until the rollback (which invalidates again).
+        if artifact == CommitArtifact::Meta {
+            self.invalidate_meta_cache_path(path);
+        }
         atomic_write_tracked(path, bytes)?;
+        // A concurrent list can re-cache the pre-rename bytes between the
+        // invalidation above and the rename. Drop that again now that the new
+        // bytes are on disk.
+        if artifact == CommitArtifact::Meta {
+            self.invalidate_meta_cache_path(path);
+        }
         #[cfg(test)]
-        if self.take_commit_write_fault(_artifact, CommitFaultTiming::AfterReplace) {
+        if self.take_commit_write_fault(artifact, CommitFaultTiming::AfterReplace) {
             return Err(AtomicWriteFailure {
                 error: io_at(
                     path,
@@ -2692,16 +2975,19 @@ impl SessionManager {
         Ok(())
     }
 
-    fn commit_atomic_remove(&self, _artifact: CommitArtifact, path: &Path) -> SessionResult<()> {
+    fn commit_atomic_remove(&self, artifact: CommitArtifact, path: &Path) -> SessionResult<()> {
         #[cfg(test)]
         {
-            self.commit_write_log.lock().unwrap().push(_artifact);
-            if self.take_commit_write_fault(_artifact, CommitFaultTiming::BeforeReplace) {
+            self.commit_write_log.lock().unwrap().push(artifact);
+            if self.take_commit_write_fault(artifact, CommitFaultTiming::BeforeReplace) {
                 return Err(io_at(
                     path,
                     io::Error::other("injected commit failure before removal"),
                 ));
             }
+        }
+        if artifact == CommitArtifact::Meta {
+            self.invalidate_meta_cache_path(path);
         }
         match fs::remove_file(path) {
             Ok(()) => {}
@@ -2715,7 +3001,7 @@ impl SessionManager {
                 .map_err(|error| io_at(parent, error))?;
         }
         #[cfg(test)]
-        if self.take_commit_write_fault(_artifact, CommitFaultTiming::AfterReplace) {
+        if self.take_commit_write_fault(artifact, CommitFaultTiming::AfterReplace) {
             return Err(io_at(
                 path,
                 io::Error::other("injected commit failure after removal"),
@@ -3673,7 +3959,10 @@ impl SessionManager {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            atomic_write(&self.meta_path(lease.id())?, &meta_bytes)
+            let path = self.meta_path(lease.id())?;
+            let result = atomic_write(&path, &meta_bytes);
+            self.invalidate_meta_cache_path(&path);
+            result
         })
     }
 
@@ -3787,9 +4076,75 @@ impl SessionManager {
                 return Ok(false);
             }
             if &current_meta != repaired_meta {
-                atomic_write(&self.meta_path(lease.id())?, &repaired_meta_bytes)?;
+                let path = self.meta_path(lease.id())?;
+                atomic_write(&path, &repaired_meta_bytes)?;
+                self.invalidate_meta_cache_path(&path);
             }
             Ok(true)
+        })
+    }
+
+    /// Update the index after a live event session settles a turn. The runtime
+    /// has already committed the turn's facts under this lease. Replay validates
+    /// the body when opening a session; a stats update only needs its header and
+    /// the latest index, and does not replace any other artifact.
+    pub(super) fn commit_event_turn_metadata(
+        &self,
+        lease: &SessionLease,
+        update: impl FnOnce(&mut SessionMeta),
+    ) -> SessionResult<()> {
+        self.validate_active_lease(lease)?;
+        let id = lease.id();
+        self.with_meta_lock(id, || {
+            let (mut meta, before) = self.read_meta_artifact(id)?;
+            if meta.owner != StorageOwner::Native {
+                return Err(SessionStoreError::OwnershipConflict {
+                    id: id.to_owned(),
+                    owner: meta.owner,
+                    operation: "commit event turn metadata",
+                });
+            }
+            if meta.needs_newer_version() {
+                return Err(SessionStoreError::FutureSchema {
+                    kind: "session events",
+                    found: meta.format_version,
+                    supported: atomcode_kernel::session::SESSION_FORMAT_VERSION,
+                });
+            }
+            let path = self.events_path(id)?;
+            ensure_size("session events", regular_file_len(&path)?, MAX_JSONL_BYTES)?;
+            let header = self.read_event_header(id)?;
+            if super::events::storage_id(&header.id) != id {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}: header belongs to a different session", path.display()),
+                });
+            }
+            let version = meta
+                .format_version
+                .max(header.version)
+                .max(super::events::INLINE_TOOL_IMAGE_VERSION);
+            update(&mut meta);
+            meta.format_version = meta.format_version.max(version);
+            ensure_meta_id(id, &meta)?;
+            if meta.owner != StorageOwner::Native {
+                return Err(SessionStoreError::OwnershipConflict {
+                    id: id.to_owned(),
+                    owner: meta.owner,
+                    operation: "commit event turn metadata",
+                });
+            }
+            validate_meta(&meta)?;
+            let after = serialize_pretty_bounded(&meta, "session meta", MAX_META_BYTES)?;
+            self.commit_replacements_with_rollback(
+                id,
+                &[CommitReplacement {
+                    artifact: CommitArtifact::Meta,
+                    path: self.meta_path(id)?,
+                    before: Some(before),
+                    after,
+                }],
+            )
         })
     }
 
@@ -3818,10 +4173,20 @@ impl SessionManager {
             // An event session's content is its log, committed fact by fact as it
             // happens: what is mutated here is only what sits beside it. Taking
             // conversation back is a `Rewound` fact, never a rewritten snapshot.
-            let (current_snapshot, original_snapshot_bytes) = if events {
-                (self.project_snapshot(lease.id())?, Vec::new())
+            let (current_snapshot, original_snapshot_bytes, event_version) = if events {
+                let (header, facts) = self.read_event_log_bounded(lease.id(), MAX_JSONL_BYTES)?;
+                let header = header.ok_or_else(|| SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("{}: missing header", lease.id()),
+                })?;
+                (
+                    super::events::snapshot_of(&facts),
+                    Vec::new(),
+                    Some(header.version),
+                )
             } else {
-                self.read_snapshot_artifact(lease.id())?
+                let (snapshot, bytes) = self.read_snapshot_artifact(lease.id())?;
+                (snapshot, bytes, None)
             };
             let (mut meta, original_meta_bytes) = self.read_meta_artifact(lease.id())?;
             if meta.owner != StorageOwner::Native {
@@ -3843,10 +4208,14 @@ impl SessionManager {
             let original_meta = meta.clone();
             let original_presentation = presentation.clone();
             let result = mutate(&current_snapshot, &mut meta, &mut presentation)?;
-            if events {
+            if let Some(version) = event_version {
+                // Current event kinds can require v15 even in a log whose
+                // original header is older. Only v16 headers enable sidecars.
                 meta.format_version = meta
                     .format_version
-                    .max(atomcode_kernel::session::SESSION_FORMAT_VERSION);
+                    .max(original_meta.format_version)
+                    .max(version)
+                    .max(super::events::INLINE_TOOL_IMAGE_VERSION);
             }
             ensure_meta_id(lease.id(), &meta)?;
             if meta.owner != StorageOwner::Native {
@@ -3893,7 +4262,7 @@ impl SessionManager {
 
     fn validate_lease(&self, lease: &SessionLease) -> SessionResult<()> {
         let expected = self.lease_path(lease.id())?;
-        if lease.inner.path == expected {
+        if lease.inner.path == expected && !lease.inner.deleted.load(Ordering::Acquire) {
             Ok(())
         } else {
             Err(SessionStoreError::LeaseMismatch {
@@ -4057,6 +4426,16 @@ impl SessionManager {
         pause
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_next_meta_scan(&self) -> Arc<MetaReadPause> {
+        let pause = Arc::new(MetaReadPause {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        *self.meta_scan_pause.lock().unwrap() = Some(pause.clone());
+        pause
+    }
+
     /// Scan every project bucket below an explicit sessions root. Missing roots are
     /// an empty catalog; malformed individual entries become diagnostics.
     pub fn scan_catalog(sessions_root: &Path) -> CatalogScan {
@@ -4087,8 +4466,8 @@ impl SessionManager {
         });
     }
 
-    pub fn scan_all(user_dir: &Path) -> CatalogScan {
-        Self::scan_catalog(&Self::sessions_root(user_dir))
+    pub fn scan_all(dirs: &ProductDirs) -> CatalogScan {
+        Self::scan_catalog(&Self::sessions_root(dirs))
     }
 
     /// List all sessions in this project bucket, NEWEST FIRST. Reads ONLY `*.meta`
@@ -4116,6 +4495,10 @@ impl SessionManager {
         let Ok(rd) = fs::read_dir(&self.root) else {
             return out;
         };
+
+        // Phase 1: stat each candidate and take cache hits. The cache lock is
+        // held only for map access, never across a file read.
+        let mut candidates = Vec::new();
         for entry in rd.flatten() {
             let path = entry.path();
             if !matches!(
@@ -4124,22 +4507,102 @@ impl SessionManager {
             ) {
                 continue;
             }
-            if let Ok(bytes) = read_regular_file_bounded(&path, "session meta", MAX_META_BYTES) {
-                if let Ok(meta) = deserialize::<SessionMeta>(&bytes, "session meta") {
-                    // Future-schema metas are skipped like malformed ones (reader-
-                    // enforced version bound; see read_meta).
-                    let file_id = path.file_stem().and_then(|stem| stem.to_str());
-                    if meta.v <= META_VERSION
-                        && validate_meta(&meta).is_ok()
-                        && file_id == Some(meta.id.as_str())
-                    {
-                        out.push(meta);
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !metadata.file_type().is_file() || metadata.len() > MAX_META_BYTES as u64 {
+                continue;
+            }
+            candidates.push((path, MetaFingerprint::from_metadata(&metadata)));
+        }
+
+        let mut misses = Vec::new();
+        {
+            let mut cache = self
+                .meta_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (path, fingerprint) in &candidates {
+                let hit = fingerprint.and_then(|fingerprint| {
+                    cache
+                        .get(path)
+                        .filter(|cached| cached.fingerprint == fingerprint)
+                });
+                match hit {
+                    Some(cached) => out.push(cached.meta.clone()),
+                    None => {
+                        cache.remove(path);
+                        misses.push(path);
                     }
                 }
             }
+            // Files that disappeared since the last list must not keep their
+            // parse (and must not keep memory) forever.
+            let live: std::collections::HashSet<&Path> =
+                candidates.iter().map(|(path, _)| path.as_path()).collect();
+            cache.retain(|path, _| live.contains(path.as_path()));
         }
+
+        // Phase 2: read misses outside the cache lock. The identity comes from
+        // the opened file so a rename cannot associate its bytes with another file.
+        let mut inserts = Vec::new();
+        for path in misses {
+            #[cfg(test)]
+            self.meta_scan_reads.fetch_add(1, Ordering::Relaxed);
+            let Some((meta, fingerprint)) = read_listed_meta(path) else {
+                continue;
+            };
+            #[cfg(test)]
+            if let Some(pause) = self.meta_scan_pause.lock().unwrap().take() {
+                pause.entered.wait();
+                pause.resume.wait();
+            }
+            if let Some(fingerprint) = fingerprint {
+                inserts.push((
+                    path.clone(),
+                    CachedMeta {
+                        fingerprint,
+                        meta: meta.clone(),
+                    },
+                ));
+            }
+            out.push(meta);
+        }
+        if !inserts.is_empty() {
+            let mut cache = self
+                .meta_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (path, cached) in inserts {
+                cache.insert(path, cached);
+            }
+        }
+
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
+    }
+
+    /// Drop the cached parse for `path`, so the next list re-reads it.
+    pub(super) fn invalidate_meta_cache_path(&self, path: &Path) {
+        self.meta_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(path);
+    }
+
+    /// Drop both files a session id can be stored as (`.meta` and `.index`).
+    fn invalidate_meta_cache_for_id(&self, id: &str) {
+        if let Ok(path) = self.path_for(id, "meta") {
+            self.invalidate_meta_cache_path(&path);
+        }
+        if let Ok(path) = self.path_for(id, "index") {
+            self.invalidate_meta_cache_path(&path);
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn meta_scan_read_count(&self) -> usize {
+        self.meta_scan_reads.load(Ordering::Relaxed)
     }
 
     /// Sessions for normal pickers: includes automation conversations, excludes
@@ -4180,10 +4643,13 @@ impl SessionManager {
     }
 
     /// Remove native data plus the corresponding historical core JSON. The caller
-    /// must already hold this exact bucket's active-session lease. Lock files remain
-    /// persistent so no second inode can be locked while an old descriptor exists.
+    /// must hold this bucket's active-session lease. Deletion retires the
+    /// lease, but keeps its lock until the last clone is dropped.
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
+        if lease.inner.deleted.load(Ordering::Acquire) && lease.inner.path == self.lease_path(id)? {
+            return Ok(());
+        }
         self.validate_lease(lease)?;
         // What was delegated from it goes first: nothing would ever offer those
         // sessions again once it is gone. One another runtime holds is left.
@@ -4232,10 +4698,22 @@ impl SessionManager {
     fn delete_session_files(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
+        self.with_meta_lock(id, || {
+            self.delete_contents(id)?;
+            lease.inner.deleted.store(true, Ordering::Release);
+            remove_session_lock(&self.meta_lock_path(id)?);
+            Ok(())
+        })
+    }
+
+    fn delete_contents(&self, id: &str) -> SessionResult<()> {
         let targets = self.delete_file_targets(id)?;
         for path in &targets {
             validate_delete_target(path)?;
         }
+        // A failed delete may leave the meta in place; invalidating first makes
+        // the next list re-read it instead of trusting a cached parse.
+        self.invalidate_meta_cache_for_id(id);
         for p in targets {
             match fs::remove_file(&p) {
                 Ok(()) => {}
@@ -4249,17 +4727,26 @@ impl SessionManager {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_at(&images, e)),
         }
+        let tool_images = self.path_for(id, "tool-images")?;
+        match fs::remove_dir_all(&tool_images) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_at(&tool_images, e)),
+        }
         if let Ok(dir) = self.artifacts_dir(id) {
             let _ = fs::remove_dir_all(&dir); // best-effort; absent dir is fine
         }
         Ok(())
     }
 
-    fn gc_children(&self) -> BTreeMap<String, Vec<String>> {
+    fn gc_children(metas: &[SessionMeta]) -> BTreeMap<String, Vec<String>> {
         let mut children = BTreeMap::<_, Vec<_>>::new();
-        for meta in self.every_meta() {
-            if let Some(parent) = meta.parent {
-                children.entry(parent).or_default().push(meta.id);
+        for meta in metas {
+            if let Some(parent) = &meta.parent {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(meta.id.clone());
             }
         }
         for ids in children.values_mut() {
@@ -4274,6 +4761,7 @@ impl SessionManager {
         &self,
         id: &str,
         children: &BTreeMap<String, Vec<String>>,
+        allow_delegated_root: bool,
     ) -> SessionResult<Option<Vec<GcMember>>> {
         let mut ids = vec![id.to_owned()];
         let mut seen = BTreeSet::from([id.to_owned()]);
@@ -4284,9 +4772,12 @@ impl SessionManager {
                 return Ok(None);
             }
             let meta = self.read_meta(id)?;
-            if meta.owner != StorageOwner::Native
-                || meta.needs_newer_version()
-                || (index == 0 && (meta.parent.is_some() || meta.origin != SessionOrigin::Manual))
+            if meta.owner != StorageOwner::Native || meta.needs_newer_version() {
+                return Ok(None);
+            }
+            if index == 0
+                && !allow_delegated_root
+                && (meta.parent.is_some() || meta.origin != SessionOrigin::Manual)
             {
                 return Ok(None);
             }
@@ -4299,8 +4790,24 @@ impl SessionManager {
             let path = self.events_path(id)?;
             let metadata = fs::symlink_metadata(&path).map_err(|error| io_at(&path, error))?;
             let header = self.read_event_header(id)?;
+            // Hidden children historically use Manual, just like visible
+            // sessions. Only an index parent confirmed by the journal denotes
+            // delegation. Forks also have a journal parent.
+            if allow_delegated_root
+                && (meta.parent.is_none()
+                    || meta.parent != header.parent
+                    || meta.origin == SessionOrigin::Scheduled
+                    || meta.fork_info.is_some()
+                    || header.inherited != 0
+                    || header.member.is_some())
+            {
+                // A retained lead may still restore a team member. Collect
+                // those logs only together with their lead.
+                return Ok(None);
+            }
             members.push(GcMember {
                 id: id.clone(),
+                parent: meta.parent,
                 updated_at: meta.updated_at,
                 log_bytes: metadata.len(),
                 log_modified: metadata.modified().ok(),
@@ -4316,6 +4823,56 @@ impl SessionManager {
         Ok(Some(members))
     }
 
+    /// Include projects with only hidden logs. They produce no catalog entries.
+    pub fn gc_buckets(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(valid_project_bucket)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// A parent plan already owns all its descendants. Only schedule
+    /// independent tasks if their lead was kept or could not be collected.
+    pub fn preview_gc_with_delegated(
+        &self,
+        sessions: &[(String, i64)],
+        cutoff: std::time::SystemTime,
+    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
+        // Build the index once even when the bucket has many historical tasks.
+        let metas = self.every_meta();
+        let children = Self::gc_children(&metas);
+        let mut plans: Vec<_> = sessions
+            .iter()
+            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
+            .collect();
+        let covered: BTreeSet<_> = plans
+            .iter()
+            .filter_map(|p| p.as_ref().ok()?.as_ref())
+            .flat_map(|p| p.members.iter().map(|m| m.id.clone()))
+            .collect();
+        let delegated: BTreeSet<_> = metas
+            .iter()
+            .filter(|m| m.parent.is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        for meta in &metas {
+            let Some(parent) = &meta.parent else { continue };
+            if covered.contains(&meta.id)
+                || delegated.contains(super::events::storage_id(parent).as_str())
+            {
+                continue;
+            }
+            plans.push(self.preview_gc_tree(&meta.id, meta.updated_at, cutoff, &children, true));
+        }
+        plans
+    }
+
     /// Preview one project's candidates with a shared child index and without
     /// creating lease files. Results follow input order. A `None` result means
     /// the session tree is busy or no longer eligible.
@@ -4324,11 +4881,23 @@ impl SessionManager {
         sessions: &[(String, i64)],
         cutoff: std::time::SystemTime,
     ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
-        let children = self.gc_children();
+        let children = Self::gc_children(&self.every_meta());
         sessions
             .iter()
-            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children))
+            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
             .collect()
+    }
+
+    /// Preview hidden task sessions whose own tree is idle and untouched
+    /// since `cutoff`. Team members stay with their lead. These children never
+    /// appear in the catalog, so a catalog-driven cleanup cannot see them.
+    /// Only roots whose parent is not itself delegated in this bucket are
+    /// returned; a nested child comes with its root's tree.
+    pub fn preview_delegated_gc(
+        &self,
+        cutoff: std::time::SystemTime,
+    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
+        self.preview_gc_with_delegated(&[], cutoff)
     }
 
     fn preview_gc_tree(
@@ -4337,17 +4906,22 @@ impl SessionManager {
         updated_at: i64,
         cutoff: std::time::SystemTime,
         children: &BTreeMap<String, Vec<String>>,
+        allow_delegated_root: bool,
     ) -> SessionResult<Option<SessionGcCandidate>> {
         if self.lease_is_held(id)? {
             return Ok(None);
         }
-        let Some(members) = self.gc_tree(id, children)? else {
+        let Some(members) = self.gc_tree(id, children, allow_delegated_root)? else {
             return Ok(None);
         };
+        let cutoff_ms = cutoff
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
         if members[0].updated_at != updated_at
-            || members
-                .iter()
-                .any(|member| member.log_modified.is_none_or(|time| time > cutoff))
+            || members.iter().any(|member| {
+                member.updated_at >= cutoff_ms
+                    || member.log_modified.is_none_or(|time| time > cutoff)
+            })
         {
             return Ok(None);
         }
@@ -4360,6 +4934,7 @@ impl SessionManager {
         }
         Ok(Some(SessionGcCandidate {
             root: self.root.clone(),
+            delegated_root: allow_delegated_root,
             members,
             bytes,
         }))
@@ -4368,6 +4943,7 @@ impl SessionManager {
     fn gc_size(&self, id: &str) -> SessionResult<u64> {
         let paths = self.delete_file_targets(id)?.into_iter().chain([
             self.path_for(id, "display-images")?,
+            self.path_for(id, "tool-images")?,
             self.artifacts_dir(id)?,
         ]);
         Ok(paths.map(directory_bytes).fold(0, u64::saturating_add))
@@ -4383,6 +4959,11 @@ impl SessionManager {
         }
         let mut leases = Vec::with_capacity(candidate.members.len());
         for member in &candidate.members {
+            // A previous cleanup may have removed the tree since preview.
+            // Opening a lease first would recreate the very file we reclaimed.
+            if !self.is_event_session(&member.id) {
+                return Ok(None);
+            }
             match self.acquire_lease(&member.id) {
                 Ok(lease) => leases.push(lease),
                 Err(
@@ -4394,7 +4975,15 @@ impl SessionManager {
             }
         }
         let id = leases[0].id();
-        if self.gc_tree(id, &self.gc_children())?.as_ref() != Some(&candidate.members) {
+        if self
+            .gc_tree(
+                id,
+                &Self::gc_children(&self.every_meta()),
+                candidate.delegated_root,
+            )?
+            .as_ref()
+            != Some(&candidate.members)
+        {
             return Ok(None);
         }
         for lease in &leases {
@@ -4635,7 +5224,12 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
         }
     }
     // Miss: the lock is intentionally NOT held across the (slow) scan.
-    let scan = scan_catalog_root(sessions_root);
+    let (scan, uncertain) = scan_catalog_root_checked(sessions_root);
+    // A log read failed just now: the next scan must read it again, and the
+    // file it could not read may not change to say so.
+    if uncertain {
+        return scan;
+    }
     let arc = Arc::new(scan.clone());
     catalog_cache()
         .lock()
@@ -4666,6 +5260,9 @@ struct BucketPartial {
     native_meta_ids: BTreeSet<(String, String)>,
     native_sidecars: BTreeMap<(String, String), PathBuf>,
     diagnostics: Vec<CatalogDiagnostic>,
+    /// A log could not be read just now (its writer held it, a read failed),
+    /// so an answer in this scan is a guess that must not be cached.
+    uncertain: bool,
 }
 
 /// Read + parse one project bucket's session files into `out`. This is the expensive
@@ -4830,7 +5427,29 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
         } else {
             out.native_meta_ids.insert(key.clone());
             match manager.read_meta(id) {
-                Ok(meta) => out.sessions.entry(key).or_default().native = Some(meta),
+                Ok(meta) => {
+                    // Only a session whose index never saw a turn commit is
+                    // read further. A log that cannot be read now (a writer
+                    // holds it) is not listed this time and marks the scan
+                    // uncertain, so the next one reads it again; a damaged or
+                    // newer log is a settled "no".
+                    let unindexed = meta.message_count == 0
+                        && meta.turn_count == 0
+                        && meta.parent.is_none()
+                        && !meta.needs_newer_version()
+                        && manager.is_event_session(id)
+                        && match manager.logs_a_prompt(id) {
+                            Ok(found) => found,
+                            Err(SessionStoreError::Io { .. }) => {
+                                out.uncertain = true;
+                                false
+                            }
+                            Err(_) => false,
+                        };
+                    let slot = out.sessions.entry(key).or_default();
+                    slot.native = Some(meta);
+                    slot.unindexed_conversation = unindexed;
+                }
                 Err(error) => out.diagnostics.push(catalog_diagnostic_from_error(
                     Some(bucket.to_string()),
                     path,
@@ -4841,7 +5460,15 @@ fn scan_bucket_into(bucket: &str, bucket_path: &Path, out: &mut BucketPartial) {
     }
 }
 
+#[cfg(test)]
 pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
+    scan_catalog_root_checked(sessions_root).0
+}
+
+/// Scan every bucket under `sessions_root`, and say whether any answer in the
+/// scan is uncertain (see [`BucketPartial::uncertain`]) and so must not be
+/// cached.
+fn scan_catalog_root_checked(sessions_root: &Path) -> (CatalogScan, bool) {
     let mut scan = CatalogScan::default();
     // Phase 1 (serial, cheap): enumerate valid bucket directories. Bucket-level
     // validation diagnostics are produced here; the expensive per-file read + JSON
@@ -4849,14 +5476,14 @@ pub(super) fn scan_catalog_root(sessions_root: &Path) -> CatalogScan {
     let mut valid_buckets: Vec<(String, PathBuf)> = Vec::new();
     let buckets = match fs::read_dir(sessions_root) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return scan,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (scan, false),
         Err(error) => {
             scan.diagnostics.push(io_catalog_diagnostic(
                 None,
                 sessions_root.to_path_buf(),
                 error,
             ));
-            return scan;
+            return (scan, false);
         }
     };
 
@@ -4988,7 +5615,7 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
     }
     let mut partial = BucketPartial::default();
     scan_bucket_into(bucket, &bucket_path, &mut partial);
-    finalize_catalog_scan(vec![partial], scan)
+    finalize_catalog_scan(vec![partial], scan).0
 }
 
 /// Phase 3 of a catalog scan: fold per-bucket partials into sorted entries and
@@ -4997,7 +5624,11 @@ fn scan_catalog_single_bucket(sessions_root: &Path, bucket: &str) -> CatalogScan
 /// `or_insert`/field-set never actually conflict; the combine is defensive. The
 /// single deterministic sort fixes ordering. Shared by the full-root and
 /// single-bucket scanners so both produce identical `CatalogEntry` shapes.
-fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) -> CatalogScan {
+fn finalize_catalog_scan(
+    partials: Vec<BucketPartial>,
+    mut scan: CatalogScan,
+) -> (CatalogScan, bool) {
+    let uncertain = partials.iter().any(|partial| partial.uncertain);
     let mut sessions: BTreeMap<(String, String), CatalogAggregate> = BTreeMap::new();
     let mut native_meta_ids: BTreeSet<(String, String)> = BTreeSet::new();
     let mut native_sidecars: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
@@ -5006,6 +5637,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             let slot = sessions.entry(key).or_default();
             if let Some(native) = sources.native {
                 slot.native = Some(native);
+                slot.unindexed_conversation = sources.unindexed_conversation;
             }
             if let Some(legacy) = sources.legacy {
                 slot.legacy = Some(legacy);
@@ -5045,7 +5677,7 @@ fn finalize_catalog_scan(partials: Vec<BucketPartial>, mut scan: CatalogScan) ->
             .then_with(|| a.project_bucket.cmp(&b.project_bucket))
     });
     scan.diagnostics.sort_by(|a, b| a.path.cmp(&b.path));
-    scan
+    (scan, uncertain)
 }
 
 fn directory_bytes(path: PathBuf) -> u64 {
@@ -5193,6 +5825,7 @@ fn catalog_entry(
                 CatalogPresence::NativeOnly
             },
             origin: native.origin,
+            unindexed_conversation: sources.unindexed_conversation,
         }),
         (None, Some(legacy)) => Some(CatalogEntry {
             id,
@@ -5207,6 +5840,7 @@ fn catalog_entry(
             presence: CatalogPresence::LegacyOnly,
             needs_newer_version: false,
             origin: SessionOrigin::Manual,
+            unindexed_conversation: false,
         }),
         (None, None) => None,
     }
@@ -5269,6 +5903,31 @@ fn io_catalog_diagnostic(
         path,
         kind: CatalogDiagnosticKind::Io,
         message: error.to_string(),
+    }
+}
+
+// A waiter can open the old file before deletion and acquire its lock
+// after unlink. Never give that waiter access to a replacement session.
+fn verify_session_lock(id: &str, path: &Path, file: &File) -> SessionResult<()> {
+    let opened = file
+        .try_clone()
+        .and_then(same_file::Handle::from_file)
+        .map_err(|e| io_at(path, e))?;
+    match same_file::Handle::from_path(path) {
+        Ok(current) if opened == current => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_at(path, e)),
+        _ => Err(SessionStoreError::SessionInUse {
+            id: id.into(),
+            path: path.into(),
+        }),
+    }
+}
+
+fn remove_session_lock(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::debug!(path = %path.display(), %error, "could not remove a session lock file");
+        }
     }
 }
 
@@ -5554,6 +6213,31 @@ fn ensure_size(kind: &'static str, actual: usize, limit: usize) -> SessionResult
     }
 }
 
+/// Parse one `*.meta` / `*.index` file for the catalog.
+///
+/// Invalid, future-schema, and id-mismatched files return `None`. `every_meta`
+/// has always skipped them rather than failing the whole list.
+fn read_listed_meta(path: &Path) -> Option<(SessionMeta, Option<MetaFingerprint>)> {
+    let (file, metadata) = open_read_file_with_metadata(path).ok()?;
+    let size = usize::try_from(metadata.len()).ok()?;
+    ensure_size("session meta", size, MAX_META_BYTES).ok()?;
+    let fingerprint = MetaFingerprint::from_metadata(&metadata);
+    let bytes = read_opened_file_bounded(&file, path, "session meta", size, MAX_META_BYTES).ok()?;
+    // An in-place edit during the read may still produce parseable bytes. Let
+    // the next scan read them again when the file has settled.
+    let fingerprint = fingerprint.filter(|before| {
+        file.metadata()
+            .ok()
+            .and_then(|after| MetaFingerprint::from_metadata(&after))
+            .as_ref()
+            == Some(before)
+    });
+    let meta: SessionMeta = deserialize(&bytes, "session meta").ok()?;
+    let file_id = path.file_stem().and_then(|stem| stem.to_str());
+    (meta.v <= META_VERSION && validate_meta(&meta).is_ok() && file_id == Some(meta.id.as_str()))
+        .then_some((meta, fingerprint))
+}
+
 pub(crate) fn regular_file_len(path: &Path) -> SessionResult<usize> {
     let metadata = fs::symlink_metadata(path).map_err(|e| io_at(path, e))?;
     if !metadata.file_type().is_file() {
@@ -5582,32 +6266,57 @@ fn reject_existing_non_regular(path: &Path) -> SessionResult<()> {
 }
 
 pub(super) fn open_read_file(path: &Path) -> SessionResult<File> {
+    open_read_file_with_metadata(path).map(|(file, _)| file)
+}
+
+fn open_read_file_with_metadata(path: &Path) -> SessionResult<(File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path replaced with a FIFO must not block before the type check.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
     no_follow(&mut options);
     let file = options.open(path).map_err(|e| io_at(path, e))?;
-    ensure_opened_regular(path, &file)?;
-    Ok(file)
+    let metadata = opened_regular_metadata(path, &file)?;
+    Ok((file, metadata))
 }
 
 pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
     let mut options = OpenOptions::new();
-    // Windows: `append(true)` alone grants only FILE_APPEND_DATA, which is not
-    // enough for LockFileEx (requires GENERIC_READ or GENERIC_WRITE) — the
-    // transcript append below would fail with ERROR_ACCESS_DENIED (os error 5).
-    // Note: `write(true)` is IGNORED when `append(true)` is set (Rust std), so
-    // GENERIC_READ via `read(true)` is what satisfies LockFileEx here.
-    options.create(true).append(true).read(true);
+    #[cfg(not(windows))]
+    {
+        // Unix: `append(true)` is `O_APPEND`, which appends **atomically** — every
+        // write lands at the end even if another writer moved the file. The
+        // kernel does the positioning, so it cannot be got wrong.
+        options.create(true).append(true).read(true);
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        // `append(true)` alone grants only FILE_APPEND_DATA, which can write at
-        // the end of the file but cannot truncate it; cutting off a torn tail
-        // (`set_len`) needs write access as well.
-        options.access_mode(0x8000_0000 | 0x4000_0000); // GENERIC_READ | GENERIC_WRITE
+        // Windows cannot do both at once. `append(true)` grants only
+        // FILE_APPEND_DATA, which cannot truncate (so a torn tail could not be
+        // cut off) and is not enough for LockFileEx (so the lock failed with
+        // ERROR_ACCESS_DENIED); overriding `access_mode` to add GENERIC_READ and
+        // GENERIC_WRITE — as this used to — silently dropped FILE_APPEND_DATA
+        // again, and every write landed at the **start** of the file instead of
+        // the end. Measured on Windows: with the override the log became
+        // "BBBB\n" where it should have been "AAAA\nBBBB".
+        //
+        // So on Windows the handle is opened for plain read+write and the
+        // position is the handle's business: it is **parked at the end**, which
+        // is where FILE_APPEND_DATA would have put every write anyway. The
+        // caller can still seek elsewhere — the callers that cut a tail off do
+        // exactly that — and the handle keeps the two rights it needs:
+        // truncating (`set_len`) and locking.
+        options.create(true).write(true).read(true);
     }
     set_private_create_mode(&mut options);
     no_follow(&mut options);
+    // Only the Windows branch below needs `mut` (it seeks); on unix the handle
+    // is used immutably, so a `mut` here would be an unused_mut warning there.
     let file = options.open(path).map_err(|e| io_at(path, e))?;
     ensure_opened_regular(path, &file)?;
     ensure_private_file_permissions(path, &file)?;
@@ -5629,7 +6338,7 @@ pub(super) fn open_append_file(path: &Path) -> SessionResult<File> {
 }
 
 const TRANSIENT_FILE_ACCESS_RETRY_DELAYS_MS: [u64; 3] = [10, 30, 60];
-const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const META_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const META_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 
 fn is_file_lock_contention(error: &io::Error) -> bool {
@@ -5640,15 +6349,342 @@ fn is_file_lock_contention(error: &io::Error) -> bool {
         || cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-fn acquire_file_lock_until(file: &File, timeout: std::time::Duration) -> io::Result<()> {
+/// Whether the filesystem refused advisory locks outright, as opposed to
+/// another process holding one.
+///
+/// Android's shared storage is FUSE and answers `ENOSYS` (38) to `flock`;
+/// some network filesystems answer `EOPNOTSUPP` (95). Both mean "this
+/// filesystem has no advisory locks", not "someone else owns the session".
+fn lock_unsupported(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || matches!(error.raw_os_error(), Some(38) | Some(95))
+}
+
+/// Take over a lock directory whose owner is gone, without two takers racing.
+///
+/// Deleting the stale directory directly is the obvious implementation and it is
+/// wrong: two runtimes can both decide the owner is dead, and the second
+/// `remove_dir_all` then deletes the directory the first has just re-created — so
+/// both walk away believing they hold the session. (Measured by a reviewer:
+/// "first owner still alive, second acquire succeeded".)
+///
+/// Takeover is therefore serialized by a marker file created with `create_new`, and
+/// the owner is re-checked *after* winning it. By then the directory can only be
+/// the stale one or a live owner's, so a re-check is enough to decide.
+///
+/// Returns `true` when the directory was stale and has been removed, meaning the
+/// caller may retry `create_dir`.
+fn take_over_stale_lock_dir(dir: &Path) -> bool {
+    let Some(marker) = StaleClaim::take(dir) else {
+        // Another runtime is taking over right now; let the caller retry.
+        return false;
+    };
+    let stale = !lock_dir_owner_alive(dir);
+    if stale {
+        let _ = fs::remove_dir_all(dir);
+    }
+    drop(marker);
+    stale
+}
+
+/// The marker that serializes takeovers, and removes itself on every exit path —
+/// including a panic, so a failed takeover cannot wedge the session forever.
+struct StaleClaim(PathBuf);
+
+impl StaleClaim {
+    /// `None` means someone else holds the claim (or holds a claim whose owner is
+    /// gone and could not be cleared).
+    fn take(dir: &Path) -> Option<Self> {
+        let mut marker = dir.as_os_str().to_os_string();
+        marker.push(".takeover");
+        let path = PathBuf::from(marker);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let _ = std::io::Write::write_all(&mut file, owner_record().as_bytes());
+                Some(Self(path))
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // A taker that crashed leaves the marker behind. Clear it only when
+                // its owner is gone; otherwise it is a live takeover to wait on.
+                // Same identity as the lock itself: a recycled pid must not keep a
+                // dead taker's marker alive forever.
+                let recorded = fs::read_to_string(&path).unwrap_or_default();
+                if !recorded.trim().is_empty() && !owner_record_alive(&recorded) {
+                    let _ = fs::remove_file(&path);
+                    return Self::take(dir);
+                }
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for StaleClaim {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Take the directory-shaped lease lock, taking over one whose owner is gone.
+fn take_lock_dir(id: &str, lease: &Path) -> SessionResult<PathBuf> {
+    let dir = lease.with_extension("lease.d");
+    match create_lock_dir(&dir) {
+        Ok(()) => Ok(dir),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if lock_dir_owner_alive(&dir) {
+                return Err(SessionStoreError::SessionInUse {
+                    id: id.to_string(),
+                    path: lease.to_path_buf(),
+                });
+            }
+            // The owner died without releasing (hard kill, or a crash that
+            // skipped `Drop`). Take over through the serialized path so a second
+            // taker cannot delete the lock this one is about to create.
+            if !take_over_stale_lock_dir(&dir) {
+                return Err(SessionStoreError::SessionInUse {
+                    id: id.to_string(),
+                    path: lease.to_path_buf(),
+                });
+            }
+            match create_lock_dir(&dir) {
+                Ok(()) => Ok(dir),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // Another runtime won the re-create race: it owns the lease.
+                    Err(SessionStoreError::SessionInUse {
+                        id: id.to_string(),
+                        path: lease.to_path_buf(),
+                    })
+                }
+                Err(error) => Err(io_at(&dir, error)),
+            }
+        }
+        Err(error) => Err(io_at(&dir, error)),
+    }
+}
+
+fn create_lock_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)?;
+    // Written after the directory exists: an owner file that lags the lock is
+    // read as "owner unknown", which is treated as held, never as free.
+    let _ = fs::write(dir.join("owner"), owner_record());
+    Ok(())
+}
+
+/// What this process writes into a lock directory's `owner` file.
+///
+/// The pid **plus the instant that pid started**. A bare pid is not an identity:
+/// Android reuses numbers quickly, so a lock left by a killed instance reads as
+/// "alive" the moment the number comes back — and since the directory lock is
+/// the *only* lock on Android, that session can never be opened again. The start
+/// time turns the pair into an identity that a recycled pid cannot fake.
+fn owner_record() -> String {
+    match pid_start_time(std::process::id()) {
+        Some(started) => format!("{} {}", std::process::id(), started),
+        // No way to read it here (macOS, Windows): the record degrades to what
+        // it used to be, and `owner_record_alive` treats that as "cannot tell".
+        None => std::process::id().to_string(),
+    }
+}
+
+/// Whether the owner recorded in `text` is still that same live process.
+///
+/// "Cannot tell" always answers **alive**: stealing a lock from a running
+/// runtime corrupts a session, while refusing to take over a leftover only
+/// costs the person a retry.
+fn owner_record_alive(text: &str) -> bool {
+    let mut parts = text.split_whitespace();
+    let Some(pid) = parts.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+        return true;
+    };
+    if !pid_alive(pid) {
+        return false;
+    }
+    match parts.next().and_then(|started| started.parse::<u64>().ok()) {
+        Some(recorded) if recorded != 0 => match pid_start_time(pid) {
+            Some(actual) => actual == recorded,
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+/// Remove a lock directory this process owns — and only one it owns.
+///
+/// `Drop` used to remove the directory unconditionally. After a takeover that
+/// directory belongs to whoever took over, so the old owner would delete the new
+/// owner's lock and two runtimes would hold the same artifact. An unreadable
+/// owner file is treated as "not ours": a leftover lock is recovered by the
+/// takeover path, a wrongly deleted one is not.
+fn release_lock_dir(dir: &Path) {
+    let Ok(recorded) = fs::read_to_string(dir.join("owner")) else {
+        return;
+    };
+    if recorded.trim() != owner_record() {
+        return;
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// When `pid` started, in clock ticks since boot — `/proc/<pid>/stat` field 22.
+///
+/// Used only as an identity for pid-reuse detection, so any stable, comparable
+/// value will do; the parsing stops at the last `)` because the command name in
+/// field 2 may itself contain spaces and parentheses.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pid_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // Field 3 is the first one after the command name, so field 22 is index 19.
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn pid_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Whether the owner recorded in the lock directory is still running.
+///
+/// Unknown owner (missing or unparsable) counts as held: "I cannot tell" must
+/// never be turned into "steal it".
+fn lock_dir_owner_alive(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("owner")) else {
+        return true;
+    };
+    owner_record_alive(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// macOS has no `/proc`. `kill(pid, 0)` only probes for the process: `0` means it
+/// exists, `EPERM` means it exists but belongs to someone else — both alive.
+/// Anything else (`ESRCH`) means gone. Reading `/proc` here (the previous
+/// behaviour) answered "gone" for every pid, which turned a *live* owner's lock
+/// into a stealable one.
+#[cfg(target_os = "macos")]
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it is a pure existence probe.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Android has a `/proc`, but an app may only read the processes of its own
+/// uid — a *live* owner from another uid answers "gone" there, and reading it
+/// would turn that owner's lock into a stealable one. The signal probe does
+/// not have that blind spot: `0` means it exists, `EPERM` means it exists but
+/// belongs to someone else (still alive), and only `ESRCH` means gone.
+///
+/// This matters on Android because the directory lock is the **only** lock
+/// path there: shared storage is FUSE and answers `ENOSYS` to `flock`. With
+/// the probe answering "alive" for everything, a session killed by the system
+/// could never be taken over again — the lease directory would outlive every
+/// restart.
+#[cfg(target_os = "android")]
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 delivers nothing; it is a pure existence probe.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "android"))
+))]
+fn pid_alive(_pid: u32) -> bool {
+    // No `/proc` and no cheap probe: treat the owner as alive. Stealing a lock from
+    // a running runtime corrupts a session; refusing to take over one leftovers
+    // only makes the user retry.
+    true
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    // Only reached on a filesystem without advisory locks; other platforms take
+    // the `flock` path, which the kernel releases on its own.
+    true
+}
+
+/// A held exclusive lock over one session artifact.
+///
+/// The `Flock` case is released by the caller's `File` going out of scope, so
+/// the guard itself has nothing to do. `Dir` exists for filesystems that have no
+/// advisory locks at all — Android's shared storage is FUSE and answers ENOSYS
+/// to `flock`, which used to make every session write fail on the device.
+pub(crate) enum SessionLock {
+    Flock,
+    Dir(PathBuf),
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if let SessionLock::Dir(dir) = self {
+            release_lock_dir(dir);
+        }
+    }
+}
+
+/// Take the artifact lock, waiting up to `timeout` for a holder to finish.
+///
+/// Falls back to an atomic directory when the filesystem refuses advisory locks
+/// outright. A directory whose owner is gone is taken over, so a killed process
+/// cannot wedge a session forever.
+pub(crate) fn lock_session_file(
+    file: &File,
+    path: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<SessionLock> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match fs2::FileExt::try_lock_exclusive(file) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(SessionLock::Flock),
+            Err(error) if lock_unsupported(&error) => return lock_session_dir(path, deadline),
             Err(error) if is_file_lock_contention(&error) => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
                     return Err(error);
+                }
+                std::thread::sleep(
+                    META_LOCK_RETRY_DELAY.min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn lock_session_dir(path: &Path, deadline: std::time::Instant) -> io::Result<SessionLock> {
+    let mut dir = path.as_os_str().to_os_string();
+    dir.push(".d");
+    let dir = PathBuf::from(dir);
+    loop {
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                let _ = fs::write(dir.join("owner"), owner_record());
+                return Ok(SessionLock::Dir(dir));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if take_over_stale_lock_dir(&dir) {
+                    // Owner died without releasing: the artifact is free now.
+                    continue;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "session lock is held by another runtime",
+                    ));
                 }
                 std::thread::sleep(
                     META_LOCK_RETRY_DELAY.min(deadline.saturating_duration_since(now)),
@@ -5739,9 +6775,13 @@ fn ensure_private_file_permissions(path: &Path, file: &File) -> SessionResult<()
 }
 
 fn ensure_opened_regular(path: &Path, file: &File) -> SessionResult<()> {
+    opened_regular_metadata(path, file).map(|_| ())
+}
+
+fn opened_regular_metadata(path: &Path, file: &File) -> SessionResult<fs::Metadata> {
     let metadata = file.metadata().map_err(|e| io_at(path, e))?;
     if metadata.file_type().is_file() {
-        Ok(())
+        Ok(metadata)
     } else {
         Err(SessionStoreError::UnsafeFile {
             path: path.to_path_buf(),
@@ -5775,6 +6815,16 @@ pub(super) fn read_regular_file_bounded(
     let size = regular_file_len(path)?;
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
+    read_opened_file_bounded(&file, path, kind, size, limit)
+}
+
+fn read_opened_file_bounded(
+    file: &File,
+    path: &Path,
+    kind: &'static str,
+    size: usize,
+    limit: usize,
+) -> SessionResult<Vec<u8>> {
     let take_limit = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::with_capacity(size.min(limit));
     file.take(take_limit)
@@ -5794,15 +6844,19 @@ pub(crate) fn for_each_jsonl_line(
 pub(super) fn for_each_jsonl_line_limited(
     path: &Path,
     limit: usize,
-    shared: bool,
+    event_log: bool,
     mut visit: impl FnMut(&[u8]) -> SessionResult<()>,
 ) -> SessionResult<(usize, usize)> {
     let limit = limit.min(MAX_JSONL_BYTES);
-    let kind = if shared { "session scan" } else { "transcript" };
+    let kind = if event_log {
+        "session scan"
+    } else {
+        "transcript"
+    };
     let size = regular_file_len(path)?;
     ensure_size(kind, size, limit)?;
     let file = open_read_file(path)?;
-    if shared {
+    if event_log {
         retry_transient_file_access(|| {
             fs2::FileExt::try_lock_shared(&file).map_err(|e| io_at(path, e))
         })?;
@@ -5846,6 +6900,10 @@ pub(super) fn for_each_jsonl_line_limited(
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
+        } else if event_log {
+            // The writer commits a fact with its newline. The fragment still
+            // counts against the read budgets, but must not reach the parser.
+            break;
         }
         visit(&line)?;
     }
@@ -6027,12 +7085,38 @@ fn atomic_write_tracked(path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteFail
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sessions_root_follows_the_dirs_the_host_handed_out() {
+        // 桌面默认是 <user tree>/sessions；宿主钉了别处就完全照它来（Android 把会话
+        // 放进共享工作目录，好让外部 daemon 与 App 读同一份历史）。这是**这一份**
+        // 产品目录的性质，不是进程级全局：同进程里另一个 runtime 的目录不受影响。
+        let user = Path::new("/data/user/0/com.atomcode.app/files/atomcode");
+        let desktop = ProductDirs::new(user, ".atomcode");
+        assert_eq!(
+            SessionManager::sessions_root(&desktop),
+            PathBuf::from("/data/user/0/com.atomcode.app/files/atomcode/sessions")
+        );
+
+        let android = ProductDirs::new(user, ".atomcode").with_sessions_root(Some(PathBuf::from(
+            "/storage/emulated/0/AtomCode/.sessions",
+        )));
+        assert_eq!(
+            SessionManager::sessions_root(&android),
+            PathBuf::from("/storage/emulated/0/AtomCode/.sessions")
+        );
+        // The desktop dirs are untouched by the Android host's choice.
+        assert_eq!(
+            SessionManager::sessions_root(&desktop),
+            PathBuf::from("/data/user/0/com.atomcode.app/files/atomcode/sessions")
+        );
+    }
+
     use super::super::presentation::{
         DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole,
         MAX_PRESENTATION_BYTES, PRESENTATION_VERSION,
     };
-    use super::*;
-
     use crate::product_dirs::test_dirs;
     use atomcode_kernel::message::Message;
     use std::collections::BTreeSet;
@@ -7241,8 +8325,8 @@ mod tests {
 
         assert!(!mgr.meta_path("unused").unwrap().exists());
         assert!(!mgr.snapshot_path("unused").unwrap().exists());
-        assert!(mgr.lease_path("unused").unwrap().exists());
-        assert!(mgr.meta_lock_path("unused").unwrap().exists());
+        assert!(!mgr.lease_path("unused").unwrap().exists());
+        assert!(!mgr.meta_lock_path("unused").unwrap().exists());
         assert!(mgr.meta_path("used").unwrap().exists());
     }
 
@@ -7737,6 +8821,254 @@ mod tests {
 
         let ids: Vec<_> = mgr.list().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec!["s1"], "only *.meta is a session; got {ids:?}");
+    }
+
+    /// The list reuses a cached parse while the file identity is unchanged.
+    /// `meta_scan_read_count` is the direct measure: a second list must not
+    /// touch the file again.
+    #[cfg(unix)]
+    #[test]
+    fn list_reuses_a_cached_meta_until_the_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        mgr.write_meta(&meta).unwrap();
+
+        assert_eq!(mgr.list().len(), 1);
+        let reads = mgr.meta_scan_read_count();
+        assert_eq!(mgr.list().len(), 1);
+        assert_eq!(
+            mgr.meta_scan_read_count(),
+            reads,
+            "an unchanged meta must come from the cache"
+        );
+
+        mgr.rename("s1", "a rewritten title").unwrap();
+        let listed = mgr.list();
+        assert_eq!(listed[0].name, "a rewritten title");
+        assert!(
+            mgr.meta_scan_read_count() > reads,
+            "a rewrite must drop the cached parse"
+        );
+    }
+
+    /// A warm list over a large bucket must not re-read a single meta.
+    #[cfg(unix)]
+    #[test]
+    fn list_reuses_every_cached_parse_for_a_large_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        for n in 0..100 {
+            let mut meta = SessionMeta::new(format!("s{n}"), "/p", n);
+            meta.owner = StorageOwner::Native;
+            mgr.write_meta(&meta).unwrap();
+        }
+
+        assert_eq!(mgr.list().len(), 100);
+        let reads = mgr.meta_scan_read_count();
+        assert_eq!(reads, 100);
+        assert_eq!(mgr.list().len(), 100);
+        assert_eq!(
+            mgr.meta_scan_read_count(),
+            reads,
+            "a warm list reads no meta"
+        );
+    }
+
+    /// A meta written by another `SessionManager` (or another process) is seen
+    /// on the next list because the cache key includes the file identity.
+    #[test]
+    fn list_sees_a_meta_written_by_another_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = SessionManager::with_root(dir.path());
+        let writer = SessionManager::with_root(dir.path());
+
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        writer.write_meta(&meta).unwrap();
+        let first = reader.list();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].parent.is_none());
+
+        // A same-parent rewrite with a different name length must be re-read.
+        meta.name = "a title with a different length".into();
+        writer.write_meta(&meta).unwrap();
+        let second = reader.list();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].name, "a title with a different length");
+        assert!(second[0].parent.is_none());
+
+        // Now the session becomes delegated. `list()` excludes children, so a
+        // cached `parent: None` would make it wrongly reappear there.
+        meta.parent = Some("lead".into());
+        writer.write_meta(&meta).unwrap();
+        assert!(
+            reader.list().is_empty(),
+            "a cached parent must not survive the rewrite"
+        );
+        assert_eq!(
+            reader
+                .children("lead")
+                .into_iter()
+                .map(|meta| meta.id)
+                .collect::<Vec<_>>(),
+            vec!["s1"],
+        );
+        assert!(
+            reader.children("stale").is_empty(),
+            "no cached entry may claim the old parent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn children_sees_an_equal_length_replacement_with_unchanged_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = SessionManager::with_root(dir.path());
+        let writer = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.parent = Some("lead-a".into());
+        writer.write_meta(&meta).unwrap();
+        let path = writer.meta_path("s1").unwrap();
+        let before = fs::metadata(&path).unwrap();
+        assert_eq!(reader.children("lead-a").len(), 1);
+
+        meta.parent = Some("lead-b".into());
+        writer.write_meta(&meta).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert!(reader.children("lead-a").is_empty());
+        assert_eq!(reader.children("lead-b").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_rechecks_read_access_after_meta_permissions_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(dir.path());
+        manager
+            .write_meta(&SessionMeta::new("s1", "/p", 1))
+            .unwrap();
+        assert_eq!(manager.list().len(), 1);
+        let reads = manager.meta_scan_read_count();
+        let path = manager.meta_path("s1").unwrap();
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still open a file with mode 000.
+        let readable = open_read_file(&path).is_ok();
+        assert_eq!(manager.list().len(), usize::from(readable));
+        assert_eq!(manager.meta_scan_read_count(), reads + 1);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(manager.list().len(), 1);
+    }
+
+    /// A rename that lands between the read and the cache insert must not be
+    /// cached under the new file identity. The old entry would keep serving the
+    /// pre-rename `parent: None` until the file is rewritten again.
+    #[test]
+    fn a_rename_between_the_read_and_the_insert_does_not_poison_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Arc::new(SessionManager::with_root(dir.path()));
+        let writer = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        meta.name = "old".into();
+        writer.write_meta(&meta).unwrap();
+
+        let pause = reader.pause_next_meta_scan();
+        let reader_thread = {
+            let reader = Arc::clone(&reader);
+            std::thread::spawn(move || reader.list())
+        };
+        // The reader has parsed the old bytes but has not cached them yet.
+        pause.wait_until_read();
+
+        let mut updated = meta.clone();
+        updated.name = "a much longer new name".into();
+        updated.parent = Some("lead".into());
+        writer.write_meta(&updated).unwrap();
+        pause.resume();
+
+        let first_seen = reader_thread.join().unwrap();
+        assert_eq!(first_seen.len(), 1, "the first list read the old bytes");
+
+        assert!(
+            reader.list().is_empty(),
+            "the delegated session must not come back through a stale cache"
+        );
+        let children = reader.children("lead");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "a much longer new name");
+    }
+
+    #[test]
+    fn list_drops_a_session_deleted_through_another_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = SessionManager::with_root(dir.path());
+        let owner = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        owner.write_meta(&meta).unwrap();
+        assert_eq!(reader.list().len(), 1);
+
+        let lease = owner.acquire_lease("s1").unwrap();
+        owner.delete(&lease).unwrap();
+        assert!(reader.list().is_empty());
+    }
+
+    /// A reader must never serve a parse older than one it already observed
+    /// while another manager atomically replaces the file.
+    #[test]
+    fn concurrent_meta_writes_and_lists_never_go_backwards() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Arc::new(SessionManager::with_root(dir.path()));
+        let writer = SessionManager::with_root(dir.path());
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        meta.name = "name-0".into();
+        writer.write_meta(&meta).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let writer_thread = std::thread::spawn(move || {
+            let mut n = 1u32;
+            while !writer_stop.load(Ordering::Relaxed) {
+                writer
+                    .update_meta("s1", |meta| {
+                        meta.name = format!("name-{n}");
+                    })
+                    .unwrap();
+                n = n.saturating_add(1);
+            }
+        });
+
+        let mut last = 0u32;
+        for _ in 0..100 {
+            let listed = reader.list();
+            assert_eq!(listed.len(), 1);
+            let seen: u32 = listed[0]
+                .name
+                .strip_prefix("name-")
+                .expect("writer names every update")
+                .parse()
+                .expect("writer names carry a counter");
+            assert!(seen >= last, "list went backwards: {seen} < {last}");
+            last = seen;
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer_thread.join().unwrap();
     }
 
     #[test]
@@ -8605,7 +9937,7 @@ mod tests {
     }
 
     #[test]
-    fn logical_delete_requires_the_same_bucket_lease_and_keeps_lock_files() {
+    fn logical_delete_requires_the_same_bucket_lease_and_removes_lock_files() {
         let root = tempfile::tempdir().unwrap();
         let bucket_a = root.path().join("aaaaaaaaaaaaaaaa");
         let bucket_b = root.path().join("bbbbbbbbbbbbbbbb");
@@ -8633,10 +9965,17 @@ mod tests {
         assert!(!mgr_b.jsonl_path("s1").unwrap().exists());
         assert!(!mgr_b.presentation_path("s1").unwrap().exists());
         assert!(!bucket_b.join("s1.json").exists());
-        assert!(bucket_b.join("s1.lease").exists());
-        assert!(bucket_b.join("s1.meta.lock").exists());
-
+        assert!(!bucket_b.join("s1.meta.lock").exists());
+        let last = lease.clone();
         mgr_b.delete(&lease).unwrap();
+        drop(lease);
+        assert!(mgr_b.validate_active_lease(&last).is_err());
+        assert!(matches!(
+            mgr_b.acquire_lease("s1"),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+        drop(last);
+        assert!(!bucket_b.join("s1.lease").exists());
         let scan = SessionManager::scan_catalog(root.path());
         assert!(scan.entries.is_empty());
         assert!(scan.diagnostics.is_empty());
@@ -8729,6 +10068,146 @@ mod tests {
         assert!(!mgr.rewind_transaction_path("s1").unwrap().exists());
         // Idempotent: deleting again is fine.
         mgr.delete(&lease).unwrap();
+    }
+
+    #[test]
+    fn gc_plans_each_child_once_and_reapplying_does_not_recreate_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        for (id, parent) in [
+            ("lead", None),
+            ("sub-one", Some("lead")),
+            ("sub-two", Some("sub-one")),
+        ] {
+            let lease = mgr.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/workspace", 1);
+            meta.owner = StorageOwner::Native;
+            meta.parent = parent.map(str::to_owned);
+            let mut header = atomcode_kernel::session::SessionHeader::new(id);
+            header.parent = meta.parent.clone();
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
+        }
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let child = mgr
+            .preview_delegated_gc(cutoff)
+            .pop()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.members.len(), 2);
+        let mut plans = mgr.preview_gc_with_delegated(&[("lead".into(), 1)], cutoff);
+        assert_eq!(plans.len(), 1);
+        let tree = plans.pop().unwrap().unwrap().unwrap();
+        assert_eq!(tree.members.len(), 3);
+        assert!(mgr.apply_gc(&tree).unwrap().is_some());
+        assert!(mgr.apply_gc(&child).unwrap().is_none());
+        assert!(!mgr.lease_path("sub-one").unwrap().exists());
+    }
+
+    #[test]
+    fn delegated_gc_preserves_members_forks_and_standalone_background_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        for id in ["member", "fork", "background", "mismatch"] {
+            let lease = mgr.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/workspace", 1);
+            meta.owner = StorageOwner::Native;
+            let mut header = atomcode_kernel::session::SessionHeader::new(id);
+            match id {
+                "fork" => {
+                    header.parent = Some("lead".into());
+                    header.inherited = 1;
+                }
+                "member" => {
+                    header.parent = Some("lead".into());
+                    meta.parent = header.parent.clone();
+                    header.member = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "name":"worker","role":"scout","task":"inspect"
+                        }))
+                        .unwrap(),
+                    );
+                }
+                "mismatch" => meta.parent = Some("lead".into()),
+                _ => meta.origin = SessionOrigin::Delegated,
+            }
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
+        }
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert!(mgr
+            .preview_delegated_gc(cutoff)
+            .into_iter()
+            .all(|p| p.unwrap().is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_that_opened_a_retired_lock_cannot_own_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let lease = mgr.acquire_lease("reuse").unwrap();
+        let path = mgr.lease_path("reuse").unwrap();
+        let waiter = open_session_lock_file("reuse", &path).unwrap();
+        mgr.delete(&lease).unwrap();
+        assert!(mgr.acquire_lease("reuse").is_err());
+        drop(lease);
+        let replacement = mgr.acquire_lease("reuse").unwrap();
+        fs2::FileExt::try_lock_exclusive(&waiter).unwrap();
+        assert!(verify_session_lock("reuse", &path, &waiter).is_err());
+        assert!(mgr.validate_active_lease(&replacement).is_ok());
+    }
+
+    #[test]
+    fn delegated_gc_reclaims_an_old_child_and_spares_its_parent_and_a_busy_sibling() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(31 * 24 * 60 * 60);
+        let old_ms = i64::try_from(old.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap();
+        let create = |id: &str, header_id: &str, parent: Option<&str>, updated_at: i64| {
+            let lease = mgr.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/workspace", updated_at);
+            meta.owner = StorageOwner::Native;
+            meta.parent = parent.map(str::to_string);
+            // Store::keep records the parent but leaves origin at Manual.
+            let mut header = atomcode_kernel::session::SessionHeader::new(header_id);
+            header.parent = parent.map(str::to_string);
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
+            File::options()
+                .write(true)
+                .open(mgr.events_path(id).unwrap())
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(old))
+                .unwrap();
+            lease
+        };
+        let lead = create("lead", "lead", None, old_ms);
+        drop(create("lead~scout", "lead/scout", Some("lead"), old_ms - 1));
+        let busy = create("lead~busy", "lead/busy", Some("lead"), old_ms - 2);
+
+        let cutoff = now - Duration::from_secs(30 * 24 * 60 * 60);
+        let preview = mgr.preview_delegated_gc(cutoff);
+        let candidates: Vec<_> = preview
+            .into_iter()
+            .filter_map(Result::ok)
+            .flatten()
+            .collect();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].members[0].id, "lead~scout");
+
+        let removed = mgr.apply_gc(&candidates[0]).unwrap();
+        assert!(removed.is_some());
+        assert!(!mgr.is_event_session("lead~scout"));
+        assert!(!mgr.root().join("lead~scout.lease").exists());
+        assert!(!mgr.root().join("lead~scout.meta.lock").exists());
+        assert!(mgr.is_event_session("lead"));
+        assert!(mgr.is_event_session("lead~busy"));
+        assert!(mgr.is_event_session(&lead.id()));
+        drop(busy);
+        drop(lead);
     }
 
     #[test]
@@ -9104,7 +10583,8 @@ mod tests {
         let contender = super::open_lock_file(&path).unwrap();
 
         let started = Instant::now();
-        let error = super::acquire_file_lock_until(&contender, Duration::from_millis(40))
+        let error = super::lock_session_file(&contender, &path, Duration::from_millis(40))
+            .map(|_| ())
             .expect_err("contended lock must stop at its deadline");
         assert!(super::is_file_lock_contention(&error));
         assert!(started.elapsed() < Duration::from_secs(1));
@@ -9499,6 +10979,74 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_lock_rejects_a_live_owner_and_takes_over_a_dead_one() {
+        // The path filesystems without advisory locks take (Android FUSE):
+        // exclusive create for mutual exclusion, the owner pid to tell a
+        // crashed runtime's leftover from a running one.
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("s1.lease");
+        let lock = take_lock_dir("s1", &lease).expect("the first owner takes the lock");
+        assert!(lock.is_dir(), "the fallback lock is a directory");
+        assert!(matches!(
+            take_lock_dir("s1", &lease),
+            Err(SessionStoreError::SessionInUse { ref id, .. }) if id == "s1"
+        ));
+
+        // A live owner keeps it.
+        fs::write(lock.join("owner"), std::process::id().to_string()).unwrap();
+        assert!(matches!(
+            take_lock_dir("s1", &lease),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+
+        // Use a positive pid: u32::MAX casts to -1 (all processes) on macOS.
+        // A pid that is gone does not: the session is free again. Only a
+        // platform that can ask (unix: `/proc`) can tell a dead owner from a
+        // live one; elsewhere `pid_alive` answers "alive" on purpose, because
+        // the filesystems those platforms run on support `flock` and never take
+        // this path at all. Asserting it there would test a road the platform
+        // does not drive on.
+        #[cfg(unix)]
+        {
+            fs::write(lock.join("owner"), i32::MAX.to_string()).unwrap();
+            let taken = take_lock_dir("s1", &lease).expect("a dead owner's lock is taken over");
+            assert!(taken.is_dir());
+            let _ = fs::remove_dir_all(&taken);
+        }
+    }
+
+    #[test]
+    fn a_takeover_in_flight_stops_the_second_taker_from_deleting_the_new_lock() {
+        // The bug being pinned: both takers see a dead owner, and the slower one's
+        // `remove_dir_all` deletes the directory the faster one has just created —
+        // so both believe they hold the session.
+        let dir = tempfile::tempdir().unwrap();
+        let lease = dir.path().join("s1.lease");
+        let lock = take_lock_dir("s1", &lease).expect("the first owner takes the lock");
+
+        let mut marker = lock.as_os_str().to_os_string();
+        marker.push(".takeover");
+        let marker = PathBuf::from(marker);
+
+        // A takeover is in flight (its claim belongs to this live process), so a
+        // second taker must decline rather than delete the directory under it.
+        fs::write(&marker, std::process::id().to_string()).unwrap();
+        assert!(!take_over_stale_lock_dir(&lock));
+        assert!(lock.is_dir(), "the in-flight recipient's lock is untouched");
+        fs::remove_file(&marker).unwrap();
+
+        // The claim's owner died: the marker is reclaimed and the takeover proceeds.
+        #[cfg(unix)]
+        {
+            fs::write(&marker, i32::MAX.to_string()).unwrap();
+            fs::write(lock.join("owner"), i32::MAX.to_string()).unwrap();
+            assert!(take_over_stale_lock_dir(&lock));
+            assert!(!lock.exists(), "the stale lock is gone");
+            assert!(!marker.exists(), "the reclaimed marker is cleaned up");
+        }
+    }
+
+    #[test]
     fn delete_requires_the_active_session_lease() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = SessionManager::with_root(dir.path());
@@ -9570,7 +11118,8 @@ mod tests {
         use atomcode_kernel::session::SessionHeader;
 
         let user = tempfile::tempdir().unwrap();
-        let sessions = SessionManager::sessions_root(user.path());
+        let sessions =
+            SessionManager::sessions_root(&crate::ProductDirs::new(user.path(), ".atomcode"));
         let first = SessionManager::with_root(sessions.join("0123456789abcdef"));
         let second = SessionManager::with_root(sessions.join("fedcba9876543210"));
         let create = |manager: &SessionManager| {
@@ -9655,7 +11204,8 @@ mod tests {
     #[test]
     fn delete_removes_the_sessions_rewind_store_in_any_bucket() {
         let user = tempfile::tempdir().unwrap();
-        let mgr = SessionManager::with_root(SessionManager::sessions_root(user.path()).join("cwd"));
+        let dirs = ProductDirs::new(user.path().to_path_buf(), ".atomcode");
+        let mgr = SessionManager::with_root(SessionManager::sessions_root(&dirs).join("cwd"));
         mgr.save_snapshot("s1", &snap(&["keep"])).unwrap();
         // A session started in a subdirectory keeps its store under the
         // worktree root's bucket, not its own.

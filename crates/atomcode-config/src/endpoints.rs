@@ -36,6 +36,7 @@ pub const CODINGPLAN_API_BASE_ENV: &str = "ATOMCODE_CODINGPLAN_API_BASE";
 pub const CODINGPLAN_LLM_BASE_URL_ENV: &str = "ATOMCODE_CODINGPLAN_LLM_BASE_URL";
 pub const UPDATE_MANIFEST_URL_ENV: &str = "ATOMCODE_UPDATE_MANIFEST_URL";
 pub const UPDATE_DOWNLOAD_BASE_ENV: &str = "ATOMCODE_UPDATE_DOWNLOAD_BASE";
+pub const DSH_RUNTIME_BASE_ENV: &str = "ATOMCODE_DSH_RUNTIME_BASE";
 pub const DESKTOP_DOWNLOAD_URL_ENV: &str = "ATOMCODE_DESKTOP_DOWNLOAD_URL";
 pub const RELAY_URL_ENV: &str = "ATOMCODE_APP_RELAY";
 
@@ -72,6 +73,8 @@ const HOSTED_UPDATE_MANIFEST_URL: &str =
     "https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/latest.json";
 const HOSTED_UPDATE_DOWNLOAD_BASE: &str =
     "https://atomgit.com/atomgit_atomcode/atomcode/releases/download";
+const HOSTED_DSH_RUNTIME_BASE: &str =
+    "https://atomgit.com/atomgit_atomcode/dsh-runtime/releases/download";
 const HOSTED_DESKTOP_DOWNLOAD_URL: &str =
     "https://atomgit.com/atomgit_atomcode/atomCode-air-releases/releases";
 const HOSTED_RELAY_URL: &str = "https://relay-atomcode.atomgit.com";
@@ -215,6 +218,14 @@ pub fn update_manifest_url() -> &'static str {
 pub fn update_download_base() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
     URL.get_or_init(|| resolve(UPDATE_DOWNLOAD_BASE_ENV, HOSTED_UPDATE_DOWNLOAD_BASE))
+}
+
+/// Base for the pinned DSH runtime archive; the installer appends
+/// `/<runtime tag>/dsh-runtime.tar.gz`. Separate from
+/// [`update_download_base`] so pointing one at a mirror leaves the other alone.
+pub fn dsh_runtime_download_base() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| resolve(DSH_RUNTIME_BASE_ENV, HOSTED_DSH_RUNTIME_BASE))
 }
 
 /// Landing page the `/desktop` command points users at.
@@ -371,6 +382,7 @@ mod tests {
         assert_eq!(codingplan_llm_base_url(), HOSTED_CODINGPLAN_LLM_BASE_URL);
         assert_eq!(update_manifest_url(), HOSTED_UPDATE_MANIFEST_URL);
         assert_eq!(update_download_base(), HOSTED_UPDATE_DOWNLOAD_BASE);
+        assert_eq!(dsh_runtime_download_base(), HOSTED_DSH_RUNTIME_BASE);
         assert_eq!(desktop_download_url(), HOSTED_DESKTOP_DOWNLOAD_URL);
         assert_eq!(relay_url(), HOSTED_RELAY_URL);
         assert_eq!(plugin_marketplaces(), HOSTED_MARKETPLACES);

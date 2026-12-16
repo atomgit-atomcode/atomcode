@@ -28,6 +28,13 @@ offline_mode = "off"
 # 让模型知道哪些私服可用（如 npm 私服），避免过度保守。留空则不拼接。
 # offline_note = "npm 私服 registry=http://nexus.internal:8081（可正常 npm install）；Maven 走内部仓库；pip index 已配"
 
+# ---- WebUI 监听（也可在 TUI /config 修改，下次启动 WebUI 生效）----
+# 命令行参数优先。未配置端口时从 13457 开始找空闲端口，0 让系统分配。
+# 配置中的非零端口是固定端口，不可用时启动报错。
+# [webui]
+# host = "127.0.0.1"
+# port = 20000
+
 # =============================================================================
 # Provider 示例
 # =============================================================================
@@ -263,6 +270,12 @@ mode = "follow_system"
 # 约 5 分钟开始软提醒收尾，不会因此终止；deep 与 verify 共用同一时间预算。
 # 工具返回的截断阈值见下方 [tools.output]；环境变量优先于配置文件：
 #   ATOMCODE_TOOL_OUTPUT_THRESHOLD_BYTES=204800
+# open_file（打开产物/文件）在桌面端用哪个程序打开。不设置时按平台默认：
+# macOS `open`、Windows `explorer.exe`、Linux `xdg-open`；SSH / CI 会话拒绝打开
+# 并给出路径。设置后优先生效（SSH/CI 也照用，指向远端查看器时才有意义）：
+# 文件路径（或 URL）作为最后一个参数追加，不经过 shell；含空格的路径用双引号：
+#   ATOMCODE_OPEN_COMMAND=code -r
+#   ATOMCODE_OPEN_COMMAND="C:\Program Files\Viewer\view.exe" --new
 [coding]
 # true 保留默认评审指导；false 明确要求仅在用户提出评审请求时调用 code_review。
 # /config 中的“任务完成前自动评审”可修改此项；显式 /review 和其他工具不受影响。

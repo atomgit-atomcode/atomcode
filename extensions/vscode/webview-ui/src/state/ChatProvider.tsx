@@ -12,6 +12,8 @@ interface ChatContextValue {
   state: ChatState;
   dispatch: React.Dispatch<ChatAction>;
   send: (text: string, images?: ImageData[]) => void;
+  editQueuedMessage: (id: string, text: string) => void;
+  removeQueuedMessage: (id: string) => void;
   stop: () => void;
   newConversation: () => void;
   selectModel: (provider: string, model?: string) => void;
@@ -102,7 +104,9 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
           dispatch({ type: 'ADD_USER_MESSAGE', text: msg.text, images: msg.images });
           break;
         case 'queuedMessageSent':
-          dispatch({ type: 'SEND_QUEUED_MESSAGE', id: msg.id });
+        case 'queuedMessageEdited':
+        case 'queuedMessageRemoved':
+          dispatch(msg);
           break;
         case 'clearQueuedMessages':
           dispatch({ type: 'CLEAR_QUEUED_MESSAGES' });
@@ -117,6 +121,10 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         case 'text':
           markStreamActivity();
           dispatch({ type: 'APPEND_TEXT', content: msg.content });
+          break;
+        case 'reasoning':
+          markStreamActivity();
+          dispatch({ type: 'APPEND_REASONING', content: msg.content });
           break;
         case 'toolBatchStart':
           markStreamActivity();
@@ -293,6 +301,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             messages: msg.messages,
             terminal: msg.terminal,
             todos: msg.todos,
+            restoredReasoning: msg.restoredReasoning,
           });
           break;
         case 'context':
@@ -329,6 +338,35 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
             approvalId: msg.approvalId,
             expired: msg.expired,
             success: msg.success,
+            message: msg.message,
+          });
+          break;
+        case 'userInputRequest':
+          markStreamActivity();
+          dispatch({
+            type: 'USER_INPUT_REQUEST',
+            request: {
+              sessionId: msg.sessionId,
+              requestId: msg.requestId,
+              header: msg.payload.header,
+              question: msg.payload.question,
+              mode: msg.payload.mode,
+              options: msg.payload.options,
+              questions: msg.payload.questions,
+              custom: msg.payload.custom,
+              status: 'pending',
+            },
+          });
+          break;
+        case 'userInputResolved':
+          dispatch({ type: 'USER_INPUT_RESOLVED', requestId: msg.requestId, status: 'answered' });
+          break;
+        case 'userInputResponseResult':
+          dispatch({
+            type: 'USER_INPUT_RESULT',
+            requestId: msg.requestId,
+            success: msg.success,
+            expired: msg.expired,
             message: msg.message,
           });
           break;
@@ -412,6 +450,14 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
 
   const stop = useCallback(() => {
     postMessage({ type: 'stop', sessionId: stateRef.current.activeSessionId });
+  }, []);
+
+  const editQueuedMessage = useCallback((id: string, text: string) => {
+    postMessage({ type: 'editQueuedMessage', id, text, sessionId: stateRef.current.activeSessionId });
+  }, []);
+
+  const removeQueuedMessage = useCallback((id: string) => {
+    postMessage({ type: 'removeQueuedMessage', id, sessionId: stateRef.current.activeSessionId });
   }, []);
 
   const newConversation = useCallback(() => {
@@ -498,6 +544,8 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     state,
     dispatch,
     send,
+    editQueuedMessage,
+    removeQueuedMessage,
     stop,
     openSidebar,
     newConversation,

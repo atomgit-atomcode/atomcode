@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-5.2.10-blue" alt="version">
+  <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows-lightgrey" alt="platform">
@@ -108,6 +108,7 @@ Connect to any LLM that supports OpenAI's function-calling API:
 ### Sessions & Login
 
 - **Persistent sessions** — every conversation is saved; continue the last session with `atomcode --continue` / `-c`, or resume/switch inside the TUI with `/resume`
+- **Session storage cleanup** — AtomCode stores sessions under `~/.atomcode/sessions/<project>/`. Completed `task` children are removed when their agents exit. Run `/gc` to preview sessions idle for over 30 days, including hidden tasks from older versions. Review the estimate before running `/gc --apply`. Active leases protect open sessions, and team logs stay with their lead for resume.
 - **AtomGit OAuth login** — `/login` (or `atomcode login`) pairs your CLI with your AtomGit account
 - **SSO login** — `/login-with-sso` for GitCode internal users
 - **Headless mode** — `atomcode -p "..."` runs a single prompt non-interactively and streams the reply on stdout (Claude Code `-p` style); approval-required `bash` calls are auto-approved, while other approval-required tools are denied
@@ -403,7 +404,13 @@ atomcode -p "Explain the agent loop in this repo"
 
 # Read prompt from file
 atomcode --prompt-file task.md
+
+# Attach images to -p or --prompt-file
+atomcode -p "Compare these screenshots" --image before.png --image after.png
 ```
+
+PNG, JPEG, GIF, and WebP images can be up to 20 MiB each.
+Relative paths are resolved from the directory where you invoke AtomCode.
 
 Run one preset after a task normally finishes with
 `atomcode -p "Implement the fix" --follow-up "Review the changes and run relevant tests"`.
@@ -509,6 +516,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 | `/resume`            | Resume or switch session                                                                   |
 | `/session`           | Start a new session                                                                        |
 | `/rename <name>`     | Rename the current session                                                                 |
+| `/gc`                | Preview cleanup of idle sessions older than 30 days; `/gc --apply` deletes them             |
 | `/clear`             | Start a new conversation (clears context + screen)                                         |
 | `/bg`                | Background current session; subcommands: `/bg list`, `/bg <N>`, `/bg drop <N>`, `/bg help` |
 | `/background <task>` | Compatibility alias: start a one-shot task in a `/bg` slot                                 |
@@ -598,6 +606,8 @@ WebUI automatically pages history near the top or bottom and stops at the histor
 > its built-in `atomgit_issue` tool. Reading issues is automatic; creating an
 > issue or adding, editing, or deleting comments still requires approval.
 >
+For DSH-enabled builds, see [how to install and trust a DSH package in the WebUI or CLI](site/docs/en/plugins.html#dsh-plugins).
+
 > **Plugin commands.** Beyond the built-ins above, plugins can register their own slash commands. For example, install the official channel plugin to get `/wechat` (shows the AtomCode WeChat community group QR code):
 >
 > ```text
@@ -795,30 +805,7 @@ Contributions are welcome! AtomCode is in active development.
 
 ### How to Contribute
 
-1. **Fork** the repository on AtomGit
-2. **Clone** your fork locally:
-   ```bash
-   git clone https://atomgit.com/<your-username>/atomcode.git
-   cd atomcode
-   ```
-3. **Create a branch** for your change:
-   ```bash
-   git checkout -b feat/your-feature
-   # or
-   git checkout -b fix/your-bugfix
-   ```
-4. **Make your changes**, ensure the project builds and tests pass:
-   ```bash
-   cargo fmt --all -- --check
-   bash gates/compile.sh
-   cargo nextest run -p atomcode-capabilities # replace with the affected crate
-   cargo clippy
-   ```
-5. **Commit** with a clear message:
-   ```bash
-   git commit -m "feat: add xxx support"
-   ```
-6. **Push** and open a **Pull Request** against `main`
+See the [contribution guide](CONTRIBUTING.md#english) for setup and checks. Create your working branch from the latest upstream `release/vX.X.X` and open your PR against that same release branch.
 
 ### Branch Naming
 

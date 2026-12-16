@@ -1,12 +1,6 @@
-//! The providers panel: the accounts and models this build can talk to, listed
-//! and edited where the composer was.
+//! The accounts and models this build can talk to.
 //!
-//! Pulled up from the bottom over the composer, the way the settings panel and a
-//! question are, and for the same reason: a panel a person is working *in* is a
-//! turn of its own, so it asks for the composer's rows and the composer asks for
-//! none. tuix drew this one as a modal in the middle of the screen
-//! (`modals/provider_panel.rs`); here it rides the tail with its sibling, so the
-//! two panels a person edits their configuration in are the same shape.
+//! The host places this panel below the transcript or first-run welcome.
 //!
 //! What lives here is the *drawing*. What a provider **is** arrives as data
 //! ([`crate::providers::ProvidersView`]) and a change goes back over
@@ -81,13 +75,7 @@ impl View for Providers {
             .collect()
     }
 
-    /// What the panel needs, at this width.
-    ///
-    /// Counted from the *unfiltered* list, whatever is typed, for the reason the
-    /// settings panel does it: the panel is the newest thing on the tail, so its
-    /// bottom edge is the fixed one and a height that followed the filter would
-    /// slide the search box down the screen under the person's fingers as the
-    /// list narrowed.
+    /// Size the panel for its current page and filter.
     fn height(_state: &State, moment: &Moment, width: u16) -> Height {
         let Some(panel) = moment.providers_panel.as_ref() else {
             return Height::Hug(0);
@@ -95,10 +83,8 @@ impl View for Providers {
         if width == 0 {
             return Height::Hug(0);
         }
-        let mut open = panel.clone();
-        open.query.clear();
         Height::Hug(
-            layout(&moment.providers, &open, usize::MAX, width as usize)
+            layout(&moment.providers, panel, usize::MAX, width as usize)
                 .len()
                 .min(u16::MAX as usize) as u16,
         )
@@ -1762,6 +1748,25 @@ mod tests {
             panic!("a panel hugs");
         };
         assert_eq!(lines(&m, 60, asked).len(), asked as usize);
+    }
+
+    #[test]
+    fn provider_search_sizes_the_filtered_list() {
+        let many = (0..40).map(|i| account(&format!("a{i}"), 0)).collect();
+        let mut m = Moment {
+            providers: ProvidersView::new(many, Vec::new(), Vec::new(), Vec::new()),
+            providers_panel: Some(Panel::new()),
+            ..Moment::default()
+        };
+        let Height::Hug(all) = Providers::height(&State, &m, 80) else {
+            panic!("a panel hugs");
+        };
+        m.providers_panel.as_mut().unwrap().query = "no matching provider".into();
+        let Height::Hug(filtered) = Providers::height(&State, &m, 80) else {
+            panic!("a panel hugs");
+        };
+        assert!(filtered < all);
+        assert_eq!(lines(&m, 80, filtered).len(), usize::from(filtered));
     }
 
     /// OpenRouter ids run past thirty columns before they say which model they

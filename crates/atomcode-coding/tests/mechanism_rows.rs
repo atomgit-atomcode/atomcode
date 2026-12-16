@@ -613,7 +613,10 @@ async fn an_answer_nobody_offered_is_a_refusal() {
     app.start().await.unwrap();
     run_turn(&app, "write it").await.unwrap();
     assert!(!dir.join("a.txt").exists(), "unrecognised is not consent");
-    assert!(transcript(&app).contains("the user declined"));
+    assert!(
+        transcript(&app).contains("not one of the values this approval offered"),
+        "an unoffered word is refused as unoffered, not put in the person's mouth"
+    );
 }
 
 // ---- open_file workspace pre-approval -----------------------------------

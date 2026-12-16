@@ -71,7 +71,7 @@ use atomcode_harness::session::{
 use atomcode_kernel::agent::CommandDescription;
 use atomcode_kernel::hook::{LifecycleHooks, TurnCtx};
 use atomcode_kernel::message::{Conversation, Message, MessageMeta, Role, SessionSnapshot};
-use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Listener, Next, Plugin, Waterfall};
 use serde_json::Value;
 
 /// The session a tree's own agent is created with.
@@ -537,7 +537,9 @@ impl Waterfall<AgentRequest> for Bridge {
         if first {
             let mut convo = self.conversation(&agent);
             let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("hook_turn_start");
-            self.hook.turn_start(&mut convo).await;
+            self.hook
+                .turn_start_with_cancel(&mut convo, &agent.cancel_token())
+                .await;
             timing.returned();
             drop(timing);
             // Which checkpoint this turn started from, in the log beside it:
@@ -832,34 +834,35 @@ impl PlanModeLive {
 }
 
 #[async_trait]
-impl Waterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
-    async fn handle(
+impl BeforeWaterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
+    async fn before(
         &self,
         exec: &mut atomcode_harness::events::ToolExec,
-        next: Next<'_, atomcode_harness::events::ToolsExecute>,
-    ) -> atomcode_kernel::tool::ToolResult {
+    ) -> Option<atomcode_kernel::tool::ToolResult> {
         use crate::plan_mode::{plan_mcp_denied, plan_verdict, PlanVerdict};
         let Some(tool) = self
             .ctx
             .service::<atomcode_harness::seams::ToolsSvc>()
             .and_then(|tools| tools.get(&exec.call.name))
         else {
-            return next.run(exec).await;
+            return None;
         };
-        let refuse = |call_id: String, content: String| atomcode_kernel::tool::ToolResult {
-            call_id,
-            content,
-            is_error: true,
-            images: vec![],
+        let refuse = |call_id: String, content: String| {
+            Some(atomcode_kernel::tool::ToolResult {
+                call_id,
+                content,
+                is_error: true,
+                images: vec![],
+            })
         };
         match plan_verdict(self.active(), &exec.call, &tool, self.mcp_grants.as_ref()) {
-            PlanVerdict::Proceed => next.run(exec).await,
+            PlanVerdict::Proceed => None,
             PlanVerdict::Blocked(message) => refuse(exec.call.id.clone(), message),
             PlanVerdict::Granted => {
                 // The person allowed this one in plan mode: their own answer,
                 // so a boundary below honors it.
                 exec.authorization = atomcode_harness::events::Authorization::ByPerson;
-                next.run(exec).await
+                None
             }
             PlanVerdict::AskMcp => {
                 let Some(policy) = self.ctx.service::<atomcode_harness::seams::ApprovalSvc>()
@@ -872,7 +875,7 @@ impl Waterfall<atomcode_harness::events::ToolsExecute> for PlanModeLive {
                 match policy.decide(&exec.call, &asking).await {
                     atomcode_harness::seams::Decision::Allow => {
                         exec.authorization = atomcode_harness::events::Authorization::ByPerson;
-                        next.run(exec).await
+                        None
                     }
                     atomcode_harness::seams::Decision::Deny(_) => {
                         refuse(exec.call.id.clone(), plan_mcp_denied(&exec.call.name))
@@ -950,7 +953,8 @@ impl Plugin for PlanModeLivePlugin {
             ctx: ctx.clone(),
             mcp_grants: self.0.clone(),
         });
-        let _ = ctx.on_waterfall::<atomcode_harness::events::ToolsExecute>(live.clone(), true);
+        let _ =
+            ctx.on_before_waterfall::<atomcode_harness::events::ToolsExecute>(live.clone(), true);
         let _ = ctx.on_waterfall::<AgentRequest>(live, false);
         Ok(())
     }
@@ -1472,7 +1476,7 @@ atomcode_plexus::plexus_service!(LoadedContextSvc => atomcode_capabilities::sess
 /// registry — so the block is a fragment, under the id the harness's
 /// `project-instructions` row uses: this block already carries the instructions,
 /// and two copies of AGENTS.md is worse than either. A continued session keeps
-/// the git section it started with (see
+/// its session-start VCS section while the detected VCS stays the same (see
 /// [`SessionContextHook::block`](atomcode_capabilities::session::SessionContextHook::block)).
 pub(crate) struct SessionContextPlugin {
     pub(crate) hook: Arc<atomcode_capabilities::session::SessionContextHook>,
@@ -1496,7 +1500,7 @@ impl Plugin for SessionContextPlugin {
         &["agents"]
     }
     fn description(&self) -> &'static str {
-        "environment, project instructions and a session-start git snapshot, in the system prompt"
+        "environment, project instructions and a session-start VCS snapshot, in the system prompt"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
         let block = self.hook.block(self.stored.as_deref());
@@ -1537,7 +1541,12 @@ impl Waterfall<PreStep> for TaskWorktreeContext {
                 .and_then(|session| self.ctx.service::<AgentsSvc>()?.by_session(session.id()))
                 .is_some_and(|agent| agent.parent().is_none());
             if root {
-                if let Some(reminder) = self.hook.task_worktree_status().await.reminder(step.turn) {
+                if let Some(reminder) = self
+                    .hook
+                    .task_worktree_status()
+                    .await
+                    .and_then(|status| status.reminder(step.turn))
+                {
                     step.injections.push((reminder, InjectionOrigin::Reminder));
                 }
             }
@@ -3267,9 +3276,9 @@ impl Plugin for WorklogPlugin {
             Arc::new(WorklogCommand {
                 language: self.language,
                 product: self.identity.name().to_string(),
-                sessions_root: SessionManager::sessions_root(
-                    atomcode_harness::product_dirs(ctx)?.user(),
-                ),
+                sessions_root: SessionManager::sessions_root(&*atomcode_harness::product_dirs(
+                    ctx,
+                )?),
             }),
         )
     }
@@ -3656,6 +3665,58 @@ impl PolicyCommand {
             _ => "?",
         }
     }
+
+    /// The command body, apart from the agent it is reached through: `how`
+    /// reads the pending intervention and must not resolve it.
+    async fn execute(&self, word: &str) -> Result<String, String> {
+        let pending = self
+            .0
+            .pending_policy()
+            .await
+            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
+        match policy_step(&pending, word)? {
+            PolicyStep::Instructions => Ok(t(Msg::PolicyRecoverySafeInstructions).into_owned()),
+            PolicyStep::Choices(text) => Ok(text),
+            PolicyStep::Resolve(action) => {
+                self.0.resolve_policy(pending.id, action).await?;
+                Ok(format!("按 `{word}` 往下走。"))
+            }
+        }
+    }
+}
+
+/// What a typed policy word does without touching the pending intervention.
+#[derive(Debug, PartialEq, Eq)]
+enum PolicyStep {
+    /// Show the fixed safe path; the intervention stays pending.
+    Instructions,
+    /// No word was typed: list the intervention's ways out.
+    Choices(String),
+    /// Resolve the intervention with this action.
+    Resolve(atomcode_kernel::event::PolicyRecoveryAction),
+}
+
+fn policy_step(
+    pending: &atomcode_kernel::event::PolicyIntervention,
+    word: &str,
+) -> Result<PolicyStep, String> {
+    let choices = pending
+        .actions
+        .iter()
+        .map(PolicyCommand::word)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if word.is_empty() {
+        return Ok(PolicyStep::Choices(format!("可以怎么走:{choices}")));
+    }
+    let action = PolicyCommand::action(word)
+        .filter(|action| pending.actions.contains(action))
+        .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
+    if action == atomcode_kernel::event::PolicyRecoveryAction::ViewSafeInstructions {
+        Ok(PolicyStep::Instructions)
+    } else {
+        Ok(PolicyStep::Resolve(action))
+    }
 }
 
 #[async_trait]
@@ -3677,28 +3738,7 @@ impl atomcode_harness::commands::CatalogCommand for PolicyCommand {
         _agent: Arc<atomcode_harness::agent::Agent>,
         args: &str,
     ) -> Result<String, String> {
-        // Both judgements are this row's (`docs/adr/0021` §8): whether anything
-        // is waiting, and whether this is one of its ways out.
-        let pending = self
-            .0
-            .pending_policy()
-            .await
-            .ok_or_else(|| "现在没有卡住的策略边界要你决定。".to_string())?;
-        let choices = pending
-            .actions
-            .iter()
-            .map(Self::word)
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let word = args.trim();
-        if word.is_empty() {
-            return Ok(format!("可以怎么走:{choices}"));
-        }
-        let action = Self::action(word)
-            .filter(|action| pending.actions.contains(action))
-            .ok_or_else(|| format!("`{word}` 不是这次的走法;可以选:{choices}"))?;
-        self.0.resolve_policy(pending.id, action).await?;
-        Ok(format!("按 `{word}` 往下走。"))
+        self.execute(args.trim()).await
     }
 }
 
@@ -4912,6 +4952,8 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                omitted_reasoning_rounds: Vec::new(),
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let error = ctx
@@ -4959,6 +5001,8 @@ mod goal_rate_limit_classification_tests {
                 turn: 1,
                 round: 1,
                 answering_a_nudge: false,
+                omitted_reasoning_rounds: Vec::new(),
+                empty_bad_requests: 0,
                 images: Default::default(),
             };
             let seen = std::sync::atomic::AtomicU32::new(0);
@@ -5038,5 +5082,103 @@ impl atomcode_harness::commands::CatalogCommand for QualityCommand {
         self.0
             .quality_for_session(agent.session_id().into(), args.into())
             .await
+    }
+}
+
+#[cfg(test)]
+mod policy_step_tests {
+    use super::{policy_step, t, Msg, PolicyCommand, PolicyStep};
+    use async_trait::async_trait;
+    use atomcode_kernel::event::{PolicyIntervention, PolicyRecoveryAction as A};
+    use std::sync::Arc;
+
+    /// Only answers what is pending; resolving is the bug this test guards.
+    struct PendingOnly(Option<PolicyIntervention>);
+
+    #[async_trait]
+    impl crate::runtime::RuntimeCommands for PendingOnly {
+        async fn start_goal(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pause_goal(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn start_loop(&self, _: String, _: Option<u32>) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn stop_loop(&self) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn queue_local_context(&self, _: String) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+        async fn pending_policy(&self) -> Option<PolicyIntervention> {
+            self.0.clone()
+        }
+        async fn resolve_policy(&self, _: u64, _: A) -> Result<(), String> {
+            unreachable!("how must not resolve the intervention")
+        }
+        async fn change_directory(&self, _: std::path::PathBuf) -> Result<(), String> {
+            unreachable!("not this command")
+        }
+    }
+
+    #[tokio::test]
+    async fn how_returns_the_safe_path_without_resolving() {
+        let command = PolicyCommand(Arc::new(PendingOnly(Some(
+            PolicyIntervention::credential_shell_blocked(),
+        ))));
+        let text = command.execute("how").await.unwrap();
+        assert_eq!(text, t(Msg::PolicyRecoverySafeInstructions));
+    }
+
+    #[test]
+    fn policy_step_returns_instructions_for_how() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(policy_step(&pending, "how"), Ok(PolicyStep::Instructions));
+    }
+
+    #[test]
+    fn other_words_resolve_with_their_action() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        assert_eq!(
+            policy_step(&pending, "done"),
+            Ok(PolicyStep::Resolve(A::CompleteExternally))
+        );
+        assert_eq!(
+            policy_step(&pending, "skip"),
+            Ok(PolicyStep::Resolve(A::SkipStep))
+        );
+        assert_eq!(
+            policy_step(&pending, "end"),
+            Ok(PolicyStep::Resolve(A::EndTask))
+        );
+    }
+
+    #[test]
+    fn a_word_outside_the_intervention_is_refused() {
+        let mut pending = PolicyIntervention::credential_shell_blocked();
+        pending.actions.retain(|action| *action != A::EndTask);
+        assert!(policy_step(&pending, "end").is_err());
+    }
+
+    #[test]
+    fn empty_word_lists_the_choices() {
+        let pending = PolicyIntervention::credential_shell_blocked();
+        match policy_step(&pending, "") {
+            Ok(PolicyStep::Choices(text)) => assert!(text.contains("done")),
+            other => panic!("expected choices, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_words_map_to_their_actions() {
+        assert_eq!(PolicyCommand::action("done"), Some(A::CompleteExternally));
+        assert_eq!(PolicyCommand::action("skip"), Some(A::SkipStep));
+        assert_eq!(PolicyCommand::action("how"), Some(A::ViewSafeInstructions));
+        assert_eq!(PolicyCommand::action("end"), Some(A::EndTask));
     }
 }

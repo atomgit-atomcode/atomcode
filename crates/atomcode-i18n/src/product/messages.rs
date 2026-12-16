@@ -194,6 +194,10 @@ pub enum Msg<'a> {
     CpModelsFailed {
         error: &'a str,
     },
+    CpPlanStatusAuthExpired,
+    CpPlanStatusUnavailable,
+    CpPlanNotActive,
+    CpPlanUnknownTier,
     CpStatusHeader,
     CpPlanPending {
         plan: &'a str,
@@ -1857,6 +1861,9 @@ pub enum Msg<'a> {
     CompactSummaryRequestRejected,
     CompactSummaryRateLimited,
     CompactNotSmaller,
+    /// `not_smaller` with nothing committed: says why nothing changed without
+    /// asking the user to fix a cause they cannot act on.
+    CompactNotSmallerRetained,
     CompactDiagnosticRetained {
         reason: &'a str,
         before: usize,
@@ -2175,6 +2182,7 @@ pub enum Msg<'a> {
     CliHelpDir,
     CliHelpPrompt,
     CliHelpPromptFile,
+    CliHelpImage,
     CliHelpVerbose,
     CliHelpDev,
     CliHelpNoTelemetry,
@@ -2354,6 +2362,7 @@ pub enum Msg<'a> {
     AppliesAgentReassemble,
     AppliesCapabilityReprepare,
     AppliesNextStartup,
+    AppliesNextWebuiStart,
     NoSuchSettingCli {
         id: &'a str,
     },
@@ -2453,6 +2462,25 @@ pub enum Msg<'a> {
     CmdCatalogRememberUsage,
     CmdCatalogForget,
     CmdCatalogForgetUsage,
+    /// The QR line for WebUI access through the relay: the URL, then whatever
+    /// the launcher already said about the local address.
+    RelayQrHint {
+        url: &'a str,
+        detail: &'a str,
+    },
+    /// The relay did not come up; the local address still works.
+    RelayNotStarted {
+        error: &'a str,
+    },
+    RelayInvalidAddress,
+    RelayHttpsRequired,
+    RelayStartCancelled,
+    RelayConnectTimeout,
+    RelayInitFailed,
+    RelayUnreachable,
+    RelayWebuiNotEnabled,
+    RelayClientStartFailed,
+    RelayClientExited,
     // External-agent asset migration (see
     // docs/plans/2026-11-17-external-agent-asset-migration-design.md).
     MigrationSkillActive,
@@ -2585,4 +2613,388 @@ pub enum Msg<'a> {
         destination: &'a str,
         source: &'a str,
     },
+
+    // ── `atomcode webui --install-service` and its siblings ──
+    //
+    // Terminal output for the resident WebUI service. It lives here rather than
+    // as literals in `cli/webui_service.rs` because the same switch behind
+    // `/language` decides what a terminal prints, and the gate that keeps the
+    // screen honest counts the launcher too.
+    WebuiResidentNoRelay,
+    WebuiForegroundHint,
+    WebuiLegacyItemUnreadable {
+        name: &'a str,
+    },
+    WebuiLockBusy,
+    WebuiResidentRunning {
+        url: &'a str,
+    },
+    WebuiResidentOpened {
+        url: &'a str,
+    },
+    WebuiResidentRunningManually {
+        url: &'a str,
+    },
+    WebuiCannotStopProcess {
+        binary: &'a str,
+        pids: &'a str,
+    },
+    WebuiCannotReplace {
+        target: &'a str,
+    },
+    WebuiRolledBack,
+    WebuiRestoredPort {
+        port: u16,
+    },
+    WebuiRestoredNotStarted {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiRollbackFailed {
+        error: &'a str,
+    },
+    WebuiFixedPortRequired,
+    WebuiPortInUse {
+        port: u16,
+    },
+    WebuiReadLoginItemFailed,
+    WebuiReadLegacyItemFailed,
+    WebuiInstallFailed {
+        note: &'a str,
+    },
+    WebuiNotListening {
+        port: u16,
+        log: &'a str,
+    },
+    WebuiInstalled {
+        opened: &'a str,
+    },
+    WebuiStillRunning {
+        dir: &'a str,
+        login_item: &'a str,
+    },
+    WebuiLoginItemUnregistered,
+    WebuiLoginItemNotUnregistered,
+    WebuiCannotRemoveDir {
+        dir: &'a str,
+    },
+    WebuiUnregisterFailed,
+    WebuiUninstalled,
+    WebuiStateRegistered,
+    WebuiStateMissing,
+    WebuiStateUnknown {
+        why: &'a str,
+    },
+    WebuiStatusRunning {
+        version: &'a str,
+        url: &'a str,
+    },
+    WebuiVersionUnknown,
+    WebuiStatusNotRunning,
+    WebuiStatusWithLegacyItem {
+        registered: &'a str,
+    },
+    WebuiStatusLegacyUnreadable {
+        registered: &'a str,
+        error: &'a str,
+    },
+    WebuiStatus {
+        registered: &'a str,
+        port: u16,
+        running: &'a str,
+        binary: &'a str,
+        log: &'a str,
+    },
+    WebuiServiceLoopbackOnly,
+    UninstallAborted {
+        error: &'a str,
+    },
+    // ── CLI subcommands: cloud / git-auth / telemetry / review / grape ──
+    CloudEnabled,
+    CloudDisabled,
+    CloudDoctorChecksOk,
+    CloudDoctorBundledOk,
+    CloudNpmMissing,
+    CloudNodeMissing,
+    CloudNpmUnavailable,
+    CloudNodeTooOld,
+    CloudDepsIncomplete,
+    CloudNpmRunFailed,
+    CloudDepsInstallFailed,
+    CloudNotEnabled,
+    /// The dependencies fragment of the `cloud status` output, already localized.
+    CloudDependencies {
+        dependencies: &'a str,
+    },
+    CloudStatus {
+        state: &'a str,
+        approval: &'a str,
+        bundled: &'a str,
+    },
+    CloudStateNotEnabled,
+    CloudStateDisabled,
+    CloudStateEnabled,
+    CloudDepsReady,
+    CloudDepsNotReady,
+    CloudApprovalGranted,
+    CloudApprovalNone,
+
+    GitAuthRemembered,
+    GitAuthLoaded {
+        count: usize,
+    },
+    GitAuthForgotten,
+    GitAuthPassphrasePrompt,
+    /// Shown when `git-auth remember` is driven through a pipe instead of a
+    /// real terminal — the passphrase is never accepted that way.
+    GitAuthRememberTerminalOnly,
+    GitAuthSshAgent {
+        agent: &'a str,
+    },
+    GitAuthRegistered {
+        registered: usize,
+        pending_cleanup: usize,
+    },
+    GitAuthSockInherited {
+        inherited: &'a str,
+    },
+    GitAuthCredHelper {
+        helper: &'a str,
+    },
+    GitAuthLocalOnly,
+    GitAuthHelperCaveat,
+    GitAuthUnattendedSsh,
+    GitAuthHttpsAdvice,
+
+    TelemetryTracked {
+        events: u64,
+    },
+    TelemetryDropped {
+        mpsc: u64,
+        disk: u64,
+    },
+    TelemetryStatusEnabled,
+    TelemetryStatusDisabled {
+        reason: &'a str,
+    },
+    TelemetryStatusConfig {
+        enabled: &'a str,
+        path: &'a str,
+    },
+    TelemetryStatusQueue {
+        events: u64,
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusPartial {
+        segments: usize,
+        kb: &'a str,
+    },
+    TelemetryStatusQueueEmpty,
+    TelemetryStatusEndpoint {
+        endpoint: &'a str,
+    },
+    TelemetryStatusSchema {
+        version: u32,
+    },
+    TelemetryStatusSent {
+        segments: u64,
+        kb: &'a str,
+        last: &'a str,
+    },
+    TelemetryEnabled,
+    TelemetryDisabled,
+    TelemetryQueueEmpty,
+    TelemetryQueueAlreadyEmpty,
+    TelemetryClearedSkipped {
+        removed: usize,
+        skipped: usize,
+    },
+    TelemetryCleared {
+        removed: usize,
+    },
+    TelemetryNoLegacy,
+    TelemetryRecovered {
+        recovered: usize,
+    },
+
+    ReviewNoChanges,
+    ReviewTrace {
+        label: &'a str,
+        model: &'a str,
+    },
+    ReviewTraceSummary {
+        calls: usize,
+        profile: &'a str,
+    },
+    ReviewIncomplete,
+    ReviewClean,
+    ReviewerSummary {
+        text: &'a str,
+    },
+
+    GrapeDisconnected,
+
+    // ── atomcode uninstall (interactive flow) ──
+    UninstallFound {
+        count: usize,
+    },
+    UninstallKillPrompt,
+    UninstallKillFailed {
+        pid: u32,
+        error: &'a str,
+    },
+    UninstallKillFailedContinuing {
+        pid: u32,
+        error: &'a str,
+    },
+    UninstallDryRun,
+    UninstallGroupBinaryLabel,
+    UninstallGroupCredentialsLabel,
+    UninstallGroupStateLabel,
+    UninstallGroupBinaryQ,
+    UninstallGroupCredentialsQ,
+    UninstallGroupStateQ,
+    UninstallWillRemove,
+    UninstallKeep,
+    UninstallGroupDeclined,
+    UninstallBanner,
+    UninstallNoTty,
+    UninstallBinaryRequired,
+    UninstallAbortedProcesses,
+    UninstallLockFailed {
+        error: &'a str,
+    },
+    ReviewTokens {
+        prompt: u32,
+        completion: u32,
+        cached: u32,
+    },
+    TelemetryLastNever,
+    TelemetryLastSeconds {
+        secs: u64,
+    },
+    TelemetryLastMinutes {
+        mins: u64,
+    },
+    TelemetryLastHours {
+        hours: u64,
+    },
+    CloudNonRegularFile {
+        path: &'a str,
+    },
+    CloudReadFailed {
+        path: &'a str,
+    },
+    CloudMcpInvalidJson,
+    CloudMcpServerExists,
+    CloudMissingParentDir,
+    CloudPathNotUtf8,
+    CloudMcpChangedDuringPreinstall,
+    CloudDepsNotInstalled,
+    CloudCacheNotDirectory,
+    UninstallProceed {
+        suffix: &'a str,
+    },
+    UninstallSummaryHeader,
+    UninstallContinuePrompt,
+    UninstallSummaryLine {
+        action: &'a str,
+        count: usize,
+        label: &'a str,
+    },
+    UninstallActionRemove,
+    UninstallActionKeep,
+    UninstallLabelBinary,
+    UninstallLabelCredentials,
+    UninstallLabelState,
+    UninstallRemoved,
+    UninstallKeptPurge,
+    UninstallFailed,
+    UninstallBackups,
+
+    // ── plugin hook trust (CLI) ──
+    UntrustedHooksHeader,
+    UntrustedHooksInvalid {
+        plugin: &'a str,
+        hash: &'a str,
+    },
+    UntrustedHooksLine {
+        plugin: &'a str,
+        count: usize,
+        events: &'a str,
+    },
+    UntrustedHooksUntrusted {
+        name: &'a str,
+    },
+    UninstallPurgeConflict,
+    ForkSessionIdentityMissing,
+    PluginHooksTrusted {
+        hooks: usize,
+        name: &'a str,
+        events: &'a str,
+    },
+    PluginDshTrustRevoked {
+        package: &'a str,
+    },
+    CloudCacheModified,
+    CloudSkillExists,
+    CloudMcpChangedDuringInstall,
+    CloudSkillChanged,
+    UninstallWebuiServiceFailed {
+        error: &'a str,
+    },
+    ReviewCoverageTrace {
+        calls: usize,
+        profile: &'a str,
+    },
+    CloudCacheDepsMissing,
+    PluginDshModelRevoked {
+        package: &'a str,
+    },
+    PluginDshModelAllowed {
+        package: &'a str,
+    },
+    TelemetryStatusDefaultTrue,
+    DaemonSessionNotFound {
+        id: &'a str,
+    },
+    DaemonListening {
+        addr: &'a str,
+    },
+    DaemonApiEndpoints,
+    TelemetryTomlInvalid {
+        path: &'a str,
+        error: &'a str,
+    },
+    ReviewStdinConflict {
+        names: &'a str,
+    },
+    PluginDshTrusted {
+        package: &'a str,
+        digest: &'a str,
+    },
+    ReviewDidNotComplete {
+        why: &'a str,
+    },
+    ReviewEndedEarly {
+        why: &'a str,
+        findings: usize,
+    },
+
+    // ── daemon startup / fork ──
+    IdleTimeoutMinutes {
+        minutes: usize,
+    },
+    IdleTimeoutDisabled,
+    ForkProjectionWarning,
+    ForkUsage,
+    ForkSessionIdRequired,
+    ForkBusy,
+    ForkStaleBinding,
+    ForkRejected {
+        reason: &'a str,
+    },
+    ForkUnavailable,
+    ForkSessionNotFound,
 }

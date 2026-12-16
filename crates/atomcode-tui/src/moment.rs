@@ -229,6 +229,9 @@ pub struct Notice {
     /// are drawn by different modules — so the module reads this rather than the
     /// wording to decide whether the line is its to draw.
     pub below: bool,
+    /// It is about the conversation on screen, so leaving that conversation
+    /// takes it down (see [`Notice::about_view`]).
+    pub about_view: bool,
 }
 
 impl Notice {
@@ -239,7 +242,16 @@ impl Notice {
             until: Timestamp::millis(now.0.saturating_add(for_ms)),
             refused,
             below: false,
+            about_view: false,
         }
+    }
+
+    /// The same notice, scoped to the conversation on screen: a switch to
+    /// another one (`/clear`, `/resume`, a member) clears it rather than
+    /// letting it read as said about the arriving one.
+    pub fn about_view(mut self) -> Self {
+        self.about_view = true;
+        self
     }
 
     /// The same notice, drawn below the box rather than in the tip row above.
@@ -459,6 +471,8 @@ pub struct HeldGoalEnd {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
+    /// Running shell jobs reported by the same host that answers `/work`.
+    pub running_shell_jobs: usize,
     pub activity: Activity,
     /// A turn has started but its opening line is not on screen yet. The working
     /// status ("正在等待模型") waits on this: it is armed when the turn starts and
@@ -603,6 +617,8 @@ pub struct Moment {
     /// Travels the road [`Moment::ctx_window`] does, and for the same reason:
     /// the thinking level is the agent's, not a fact the conversation records.
     pub effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+    /// Frame snapshot of the transcript's reasoning visibility.
+    pub reasoning_open: bool,
     /// What the last fold left, as the compaction measured it: the model's view
     /// in bytes when the reading the row holds was measured, and now. A
     /// compaction is not a request, so nothing else can say the context just
@@ -820,10 +836,14 @@ pub struct Moment {
     ///
     /// Polled rather than pushed, and that is forced: an allowance moves on the
     /// account's clock, not on anything this session does, so there is nothing
-    /// to subscribe to. The check is made after a turn ends and no more often
-    /// than [`crate::plugin::ALLOWANCE_EVERY`] — a question asked on the
-    /// account costs a round trip, and the answer only matters at the rate a
-    /// person can spend it.
+    /// to subscribe to. The check fires after a turn ends, and on the idle
+    /// beat while a badge is actually on the row, held to no more often than
+    /// [`crate::plugin::ALLOWANCE_EVERY`] — a question asked on the account
+    /// costs a round trip. The throttle is reset — the next ask fires at
+    /// once — by the model/_provider switch (`AgentEvent::Described`'s
+    /// refresh: the cached figure is dropped as no longer about this
+    /// provider), and one immediate recheck is allowed while the row's 100%
+    /// badge signals an early reset.
     ///
     /// Kept whatever the figure is, so the decision about *when it is worth
     /// saying* stays in the drawing, where it can be judged without a network
@@ -850,6 +870,13 @@ pub struct Moment {
     /// The session on screen — the lead, or one of its members the person
     /// switched to (`docs/adr/0023` §3). Everything drawn is this one's.
     pub viewing: String,
+    /// Bumped whenever what is on screen becomes something else: every switch
+    /// (`Host::switch_view`, under the same lock that clears the view) and every
+    /// turn opening. An async answer about what was on screen carries the
+    /// reading from then and lands only if it still matches — `viewing` alone
+    /// cannot say, since a switch clears the old view before it learns the new
+    /// session's id, and a next turn in the same view keeps it.
+    pub screen_epoch: u64,
     /// Navigation back to the conversation that opened this background
     /// session through the team strip. This is deliberately presentation
     /// state: both conversations remain ordinary top-level sessions and the

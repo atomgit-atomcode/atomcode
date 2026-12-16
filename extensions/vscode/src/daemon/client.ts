@@ -20,6 +20,7 @@ import {
   PatchThinkingRequest,
   PermissionDecision,
   PermissionDecisionResponse,
+  UserInputAnswerResponse,
   ProjectState,
   ProviderInfo,
   ProvidersResponse,
@@ -345,6 +346,27 @@ export class DaemonClient {
     });
   }
 
+  sendUserInputAnswer(
+    sessionId: string,
+    answer: {
+      requestId: number;
+      declined?: boolean;
+      selected?: string[];
+      text?: string | null;
+      /** Multi-question batch: one response per sub-question; the daemon answers `{ "responses": [...] }`. */
+      responses?: Array<{ declined: boolean; selected: string[]; text: string | null }>;
+    },
+  ): Promise<UserInputAnswerResponse> {
+    return this.post<UserInputAnswerResponse>('/chat/user-input', {
+      session_id: sessionId,
+      request_id: answer.requestId,
+      declined: answer.declined ?? false,
+      selected: answer.selected ?? [],
+      text: answer.text ?? null,
+      ...(answer.responses ? { responses: answer.responses } : {}),
+    });
+  }
+
   // ── Skills ───────────────────────────────────────────────────
 
   listSkills(): Promise<SkillInfo[]> {
@@ -634,6 +656,9 @@ export class DaemonClient {
       case 'text':
         callbacks.onText(event.content);
         break;
+      case 'reasoning':
+        callbacks.onReasoning?.(event.content);
+        break;
       case 'tool_batch':
         callbacks.onToolBatch(
           event.calls.map((c) => ({ id: c.id, name: c.name, args: c.arguments })),
@@ -657,6 +682,21 @@ export class DaemonClient {
           ...(event.approval_id ? { approvalId: event.approval_id } : {}),
           args: event.arguments,
         });
+        break;
+      case 'user_input_request': {
+        // The daemon flattens the question fields onto the event itself
+        // (question/header/mode/options/questions at top level, no nested
+        // payload); `questions` carries the multi-question batch form.
+        const { session_id, request_id, ...payload } = event;
+        callbacks.onUserInputRequest?.({
+          sessionId: session_id,
+          requestId: request_id,
+          payload,
+        });
+        break;
+      }
+      case 'user_input_resolved':
+        callbacks.onUserInputResolved?.(event.request_id);
         break;
       case 'tokens':
         callbacks.onTokens(event.prompt, event.completion, event.total);

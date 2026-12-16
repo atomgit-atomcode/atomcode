@@ -11,7 +11,7 @@
 // daemon will attempt to re-attach to the parent console for stderr output.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use atomcode_daemon::{run_server, ServerOpts};
+use atomcode_daemon::{run_standalone_server, ServerOpts};
 use atomcode_telemetry::{CliOverride, SessionMode};
 
 /// Default idle timeout in seconds (30 minutes) before the daemon self-shuts
@@ -166,7 +166,7 @@ async fn main() {
     // Ensure legacy sessions (macOS pre-v4.16 ~/Library/Application Support/atomcode/sessions)
     // are migrated to the canonical location ($ATOMCODE_HOME/sessions) before any handler reads it.
     if let Err(error) = atomcode_capabilities::session::SessionManager::migrate_from_legacy(
-        atomcode_coding::config::product_dirs_from_env().user(),
+        &atomcode_coding::config::product_dirs_from_env(),
     ) {
         tracing::warn!("[session] Failed to migrate legacy sessions: {error}");
     }
@@ -181,7 +181,7 @@ async fn main() {
         );
     }
 
-    if let Err(e) = run_server(ServerOpts {
+    if let Err(e) = run_standalone_server(ServerOpts {
         host,
         port,
         cli_override,

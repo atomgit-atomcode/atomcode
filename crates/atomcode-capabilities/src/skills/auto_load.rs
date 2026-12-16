@@ -67,14 +67,23 @@ fn task_text_inner(prompt: &str, preserve_urls: bool) -> String {
 }
 
 fn action_phrase(text: &str, phrase: &str) -> bool {
-    text.match_indices(phrase).any(|(at, _)| {
-        !phrase.is_ascii()
-            || at == 0
-            || !text[..at]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    })
+    phrase_end(text, phrase).is_some()
+}
+
+/// Byte offset just past the first occurrence of `phrase` that starts a word
+/// (an ASCII phrase must not continue an identifier), so the words after a
+/// start phrase can be inspected.
+fn phrase_end(text: &str, phrase: &str) -> Option<usize> {
+    text.match_indices(phrase)
+        .find(|(at, _)| {
+            !phrase.is_ascii()
+                || *at == 0
+                || !text[..*at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+        .map(|(at, _)| at + phrase.len())
 }
 
 fn opted_out(text: &str) -> bool {
@@ -413,17 +422,262 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Sentences of the request, each with whether it ended in a question mark.
+/// A dot ends a sentence only before whitespace or the end, so `v1.2` and
+/// `docs/plan.md` stay whole.
+fn sentences(text: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let ends = match ch {
+            '。' | '！' | '!' | '；' | ';' | '?' | '？' | '\n' => true,
+            '.' => chars.peek().is_none_or(|(_, next)| next.is_whitespace()),
+            _ => false,
+        };
+        if ends {
+            out.push((&text[from..at], matches!(ch, '?' | '？')));
+            from = at + ch.len_utf8();
+        }
+    }
+    out.push((&text[from..], false));
+    out
+}
+
+/// Whether a clause holds the work until something happens ("等我确认后",
+/// "only after I approve"). Timing governs the whole sentence, wherever it sits.
+fn waits(clause: &str) -> bool {
+    [
+        "等一下",
+        "等我",
+        "之后再",
+        "以后再",
+        "确认后",
+        "同意后",
+        "批准后",
+    ]
+    .iter()
+    .any(|word| clause.contains(word))
+        || [
+            "until ",
+            "only after",
+            "after i ",
+            "once i ",
+            "wait",
+            "hold off",
+        ]
+        .iter()
+        .any(|word| action_phrase(clause, word))
+}
+
+/// Whether the start clause itself is refused or put before something else
+/// ("不开始实现", "开始实现前先…", "don't begin"). Only that clause: "不用写测试，
+/// 开始实现" limits side work, not the start.
+fn refused(clause: &str) -> bool {
+    [
+        "不开始",
+        "不要开始",
+        "别开始",
+        "不实现",
+        "不要实现",
+        "别实现",
+        "先别",
+        "先不",
+        "暂时不",
+        "还不",
+        "之前",
+        "以前",
+        "前先",
+    ]
+    .iter()
+    .any(|word| clause.contains(word))
+        || ["don't", "do not", "not ", "never ", "before "]
+            .iter()
+            .any(|word| action_phrase(clause, word))
+}
+
+fn asks(clause: &str) -> bool {
+    ["吗", "如何", "怎么", "是否", "能否", "会不会"]
+        .iter()
+        .any(|word| clause.contains(word))
+        || ["how ", "why ", "what "]
+            .iter()
+            .any(|word| action_phrase(clause, word))
+}
+
+/// What follows the clause's start instruction, if it has one. A reference to
+/// the plan alone ("按这个方案继续评审") is not a start: it needs a verb after it.
+fn start_instruction(clause: &str) -> Option<&str> {
+    for phrase in [
+        "开始实现",
+        "开始开发",
+        "开始编码",
+        "开始写代码",
+        "开始动手",
+        "开始做",
+        "开始干",
+        "开干",
+        "动手吧",
+        "动手实现",
+        "进入实现",
+        "进入开发",
+        "start implementing",
+        "start the implementation",
+        "begin implementing",
+        "begin the implementation",
+        "go ahead and implement",
+        "go ahead with the implementation",
+        "proceed with the implementation",
+        "implement the plan",
+        "implement this plan",
+        "implement the design",
+        "execute the plan",
+        "start coding",
+        "start building",
+    ] {
+        if let Some(end) = phrase_end(clause, phrase) {
+            return Some(&clause[end..]);
+        }
+    }
+    for plan in [
+        "按照这个方案",
+        "按照方案",
+        "按这个方案",
+        "按方案",
+        "照这个方案",
+        "照方案",
+        "按设计文档",
+        "按设计",
+        "按这个计划",
+        "按计划",
+    ] {
+        let Some(end) = clause.find(plan).map(|at| at + plan.len()) else {
+            continue;
+        };
+        let mut rest = clause[end..].trim_start();
+        for filler in ["来", "去", "直接", "就"] {
+            rest = rest.strip_prefix(filler).unwrap_or(rest).trim_start();
+        }
+        if let Some(verb) = ["实现", "开发", "执行", "开始", "动手", "做", "写代码"]
+            .iter()
+            .find(|verb| rest.starts_with(*verb))
+        {
+            return Some(&rest[verb.len()..]);
+        }
+    }
+    None
+}
+
+/// Whether what a start applies to is a simple edit or a review rather than
+/// building something: "开始做翻译" is, but "开始实现重命名功能" names a feature.
+fn simple_object(after: &str) -> bool {
+    const FEATURE: [&str; 12] = [
+        "功能", "特性", "支持", "模块", "逻辑", "工具", "命令", "接口", "feature", "support",
+        "tool", "command",
+    ];
+    let names_a_feature = |rest: &str| {
+        FEATURE
+            .iter()
+            .any(|noun| rest.trim_start().starts_with(noun))
+    };
+    let after = after.trim_start();
+    // An edit is the action only when it comes first: "开始实现文档翻译导出" builds.
+    let edit = [
+        "翻译",
+        "总结",
+        "格式化",
+        "重命名",
+        "改名",
+        "改错别字",
+        "错别字",
+        "typo",
+        "translation",
+        "translate",
+        "summary",
+        "summarize",
+        "formatting",
+        "format",
+        "renaming",
+        "rename",
+    ]
+    .iter()
+    .find(|word| after.starts_with(*word))
+    .is_some_and(|word| !names_a_feature(&after[word.len()..]));
+    // A review is usually qualified first ("代码评审", "一次评审"), so it counts
+    // anywhere in what the start applies to.
+    edit || ["评审", "审查", "review"].iter().any(|word| {
+        after
+            .match_indices(word)
+            .any(|(at, _)| !names_a_feature(&after[at + word.len()..]))
+    })
+}
+
+/// The person tells the agent to start building what was designed: the turn
+/// where a multi-turn design becomes work, and where a model drops the workflow
+/// it was given and just starts. It takes one clause that is an explicit start —
+/// not negated or deferred, not a question, not a start of a simple edit.
+/// Questions and refusals elsewhere in the message do not cancel it.
+pub fn implementation_task_reason(prompt: &str) -> Result<(), &'static str> {
+    if prompt.len() > 32 * 1024 {
+        return Err("prompt_budget");
+    }
+    let text = task_text(prompt);
+    if opted_out(&text) {
+        return Err("user_opt_out");
+    }
+    // Why the first start clause was passed over, if there was one.
+    let mut passed_over = None;
+    for (sentence, asked) in sentences(&text) {
+        let clauses: Vec<&str> = sentence.split(['，', ',', '、']).collect();
+        for (at, clause) in clauses.iter().enumerate() {
+            let Some(after) = start_instruction(clause) else {
+                continue;
+            };
+            if refused(clause) || clauses.iter().any(|clause| waits(clause)) {
+                passed_over.get_or_insert("not_yet");
+                continue;
+            }
+            if asked || clauses[..=at].iter().any(|clause| asks(clause)) {
+                passed_over.get_or_insert("question");
+                continue;
+            }
+            if simple_object(after) {
+                passed_over.get_or_insert("simple_task");
+                continue;
+            }
+            return Ok(());
+        }
+    }
+    Err(passed_over.unwrap_or("no_confident_match"))
+}
+
 pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
     let browser_task = browser_task_reason(prompt).is_ok();
     let skills = registry.all();
     let browser = browser_task && skills.iter().any(|s| s.auto_load == AutoLoad::BrowserUse);
+    // Only consulted once debugging has passed on the prompt, and only when a
+    // skill opted in: without one, every skip reason stays what it was.
+    let mut implementation = false;
     if !browser {
         if let Err(reason) = task_reason(prompt) {
-            return Selection::Skip(if browser_task {
-                "no_eligible_skill"
-            } else {
-                reason
-            });
+            let opted_in = skills
+                .iter()
+                .any(|s| s.auto_load == AutoLoad::Implementation);
+            match implementation_task_reason(prompt) {
+                Ok(()) if opted_in => implementation = true,
+                // An opted-in skill was passed over for a reason of its own
+                // ("not_yet", "question"): that is the reason worth logging.
+                Err(why) if opted_in && !browser_task && why != "no_confident_match" => {
+                    return Selection::Skip(why)
+                }
+                _ => {
+                    return Selection::Skip(if browser_task {
+                        "no_eligible_skill"
+                    } else {
+                        reason
+                    })
+                }
+            }
         }
     }
     let mut candidates = Vec::new();
@@ -432,7 +686,9 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
             AutoLoad::Never => continue,
             AutoLoad::BrowserUse if browser => 2,
             AutoLoad::BrowserUse => continue,
-            _ if browser => continue,
+            AutoLoad::Implementation if implementation => 2,
+            AutoLoad::Implementation => continue,
+            _ if browser || implementation => continue,
             AutoLoad::Debugging => 2,
             AutoLoad::Unspecified => {
                 let known = skill.name.rsplit(':').next() == Some("systematic-debugging")
@@ -586,6 +842,124 @@ mod tests {
         ));
     }
 
+    /// The reported case: a design talked through over many turns, then "开干",
+    /// and the model starts in its default manner instead of the feature skill.
+    #[test]
+    fn an_explicit_start_after_design_loads_the_opted_in_implementation_skill() {
+        for text in [
+            "好，就按这个方案开始实现",
+            "设计没问题了，开干",
+            "按 docs/plans/login.md 开始开发",
+            "照方案做吧",
+            "按计划执行",
+            "OK, start implementing",
+            "Looks good. Go ahead and implement it.",
+            "Please implement the plan in docs/plan.md",
+            "start implementing the show page",
+            // A question or a decision in another clause does not cancel the start.
+            "开始实现。缓存放哪？先沿用原目录。",
+            // The feature's own name is not the request's action.
+            "开始实现自动重命名功能",
+            "按设计文档实现",
+            "就按这个方案来实现吧",
+            "开始实现重命名功能",
+            "Start implementing rename support",
+            // What follows the start does not limit it; a dot inside a name
+            // is not the end of a sentence.
+            "开始实现，不用写测试",
+            "Go ahead and implement docs/plan.md now",
+            // A limit on side work is not a limit on the start.
+            "不用写测试，开始实现。",
+            "先别管文档，开始实现",
+            "开始实现代码评审工具",
+        ] {
+            assert_eq!(implementation_task_reason(text), Ok(()), "{text}");
+        }
+        for text in [
+            "怎么开始实现这个功能",
+            "可以开始实现了吗",
+            "先别开始实现，再想想边界",
+            "暂时不要开干",
+            "How should we start implementing this?",
+            "Could you start implementing?",
+            "开始实现？",
+            "Don't start implementing yet",
+            "开始实现前先翻译这段需求",
+            "改个错别字",
+            "给按钮加个 hover 颜色",
+            "实现登录功能",
+            "> 开始实现\n这句话什么意思",
+            "[no-auto-skills] 开始实现",
+            // A reference to the plan without a start, and refusals in the
+            // start's own clause.
+            "按这个方案继续评审，先给我风险清单。",
+            "按这个方案继续评审并做风险清单",
+            "不开始实现，先讨论设计。",
+            "Don't begin implementing until I approve.",
+            "Start implementing only after I approve",
+            "开始做翻译",
+            // A condition before the comma limits the start after it.
+            "等我确认后，再开始实现。",
+            "Only after I approve, start implementing.",
+            // The question mark belongs to the whole sentence, version and all.
+            "Could you start implementing v1.2?",
+            "可以开始实现 v1.2 吗？",
+            "按方案写评审意见。",
+            "开始做评审",
+            // Timing holds the start wherever it sits in the sentence.
+            "Start implementing, but only after I approve.",
+            "开始实现，等我确认后再动手。",
+            // A review qualified first is still a review.
+            "开始做代码评审。",
+            "按这个方案做一次评审。",
+        ] {
+            assert!(implementation_task_reason(text).is_err(), "{text}");
+        }
+        let registry = SkillRegistry::new();
+        registry.register(skill("debug", AutoLoad::Debugging));
+        registry.register(skill("feature-dev", AutoLoad::Implementation));
+        assert!(
+            matches!(select(&registry, "就按这个方案开始实现"), Selection::Load(s) if s.name == "feature-dev")
+        );
+        // A failure report is still a debugging task, even phrased as a start.
+        assert!(
+            matches!(select(&registry, "测试失败了，开始修复"), Selection::Load(s) if s.name == "debug")
+        );
+        // The opted-in skill's own reason reaches the log, not a generic one.
+        assert!(matches!(
+            select(&registry, "可以开始实现了吗"),
+            Selection::Skip("question")
+        ));
+        assert!(matches!(
+            select(&registry, "不开始实现，先讨论设计"),
+            Selection::Skip("not_yet")
+        ));
+        registry.register(skill("other-feature", AutoLoad::Implementation));
+        assert!(matches!(
+            select(&registry, "开干"),
+            Selection::Skip("ambiguous_skills")
+        ));
+    }
+
+    /// Never guessed by name: a skill that did not declare the category stays
+    /// out, and the skip reason is the one debugging gave before.
+    #[test]
+    fn implementation_is_opt_in_and_changes_nothing_without_a_declared_skill() {
+        let registry = SkillRegistry::new();
+        registry.register(skill("feature-development", AutoLoad::Unspecified));
+        registry.register(skill("debug", AutoLoad::Debugging));
+        assert!(matches!(
+            select(&registry, "开始实现"),
+            Selection::Skip("no_confident_match")
+        ));
+        let off = SkillRegistry::new();
+        off.register(skill("feature-dev", AutoLoad::Never));
+        assert!(matches!(
+            select(&off, "开始实现"),
+            Selection::Skip("no_confident_match")
+        ));
+    }
+
     #[test]
     fn absent_browser_policy_keeps_existing_debug_selection() {
         let registry = SkillRegistry::new();
@@ -675,6 +1049,7 @@ mod tests {
         for (value, expected) in [
             ("debugging", AutoLoad::Debugging),
             ("browser-use", AutoLoad::BrowserUse),
+            ("implementation", AutoLoad::Implementation),
             ("off", AutoLoad::Never),
             ("typo", AutoLoad::Never),
             ("debugging\nauto-load: debugging", AutoLoad::Never),

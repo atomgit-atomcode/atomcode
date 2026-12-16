@@ -96,7 +96,7 @@ pub async fn handle_list_sessions(
             // Background work done for another conversation, not one of its own.
             continue;
         }
-        if entry.message_count == 0 {
+        if !entry.has_conversation() {
             // Opened and closed with nothing said: nothing to go back to, and
             // with no title it is a row of bare ids — the screen's `/resume`
             // leaves these out too. A live one is listed above from the table.

@@ -1,5 +1,5 @@
 // Real app with synthetic HTTP/SSE; no user session or provider calls.
-import { chromium } from 'playwright';
+import { e2eLaunch } from './e2e-launch.mjs';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -51,13 +51,13 @@ const server = createServer(async (req,res) => {
   if(path === '/projects' || path === '/skills' || path === '/chat/active') return json([]);
   try {
     const file=resolve(root,path === '/' ? 'index.html' : '.'+path);
-    if(!file.startsWith(root+'/')) throw new Error('path');
+    if(!file.split('\\').join('/').startsWith(root.split('\\').join('/') + '/')) throw new Error('path');
     res.setHeader('Content-Type',({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] ?? 'application/octet-stream');
     res.end(await readFile(file));
   }catch{res.writeHead(404);res.end();}
 });
 await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
-const browser=await chromium.launch({executablePath:process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
+const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 try {
   for(const width of [1200,390]) for(const scenario of ['reject','fork','http','busy-late']) {
     mode=scenario;current=original.id;

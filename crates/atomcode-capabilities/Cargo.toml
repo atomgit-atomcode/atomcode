@@ -17,8 +17,10 @@ zstd = "0.13"
 tar = "0.4"
 
 [dependencies]
+fs-notify = { package = "notify", version = "8.2", optional = true }
 # L0 only. NEVER add atomcode-core or any L2/L3 crate here (layering is compile-enforced).
 atomcode-kernel = { path = "../atomcode-kernel" }
+
 # Shared leaf translations for memory diagnostics; no driver/config dependency.
 atomcode-i18n = { path = "../atomcode-i18n", optional = true }
 atomcode-auth = { path = "../atomcode-auth", optional = true }
@@ -30,6 +32,7 @@ atomcode-auth = { path = "../atomcode-auth", optional = true }
 atomcode-config = { path = "../atomcode-config", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 futures = "0.3"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
@@ -118,6 +121,7 @@ url = { version = "2", optional = true }
 # dirs replaces core's home-dir helper. Optional — a non-MCP embedder pulls none of this.
 anyhow = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
+ring = { version = "0.17", optional = true }
 # base64 is non-optional: `read_file` always needs it to hand an image file to a
 # vision model (encode bytes → data URL). Also used by the `mcp` OAuth PKCE flow.
 base64 = { version = "0.22" }
@@ -137,6 +141,7 @@ chrono-tz = { version = "0.10", optional = true }
 # anyhow/sha2/chrono/serde/serde_json/tempfile are shared with other
 # capabilities (or already non-optional). Optional so a non-setup embedder skips them.
 fs2 = { version = "0.4", optional = true }
+same-file = { version = "1", optional = true }
 thiserror = { version = "1", optional = true }
 # `setup`'s fs_atomic writes via a same-dir NamedTempFile → persist. Runtime dep for
 # setup (also a dev-dep below for tests). Optional so non-setup builds skip it.
@@ -151,13 +156,15 @@ zstd = { version = "0.13", optional = true }
 tar = { version = "0.4", optional = true }
 
 [features]
+dsh = ["dep:uuid", "dep:tracing", "dep:anyhow", "dep:tokio-util", "dep:fs-notify", "tokio/fs", "tokio/process", "tokio/io-util"]
 default = ["provider", "tools"]
+
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level ATOMCODE_WIRE_DUMP.
 provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:tracing", "dep:fs2", "dep:hyper", "dep:socket2"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:tokio-util", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:tracing", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/io-util"]
+tools = ["dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:tokio-util", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:tracing", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.
@@ -194,7 +201,7 @@ notify = ["dep:atomcode-config"]
 setup = ["dep:atomcode-config", "dep:anyhow", "dep:sha2", "dep:chrono", "chrono/serde", "dep:fs2", "dep:thiserror", "dep:tempfile", "dep:sysinfo", "dep:tracing", "dep:zstd", "dep:tar"]
 # Skills: markdown/frontmatter skill loader + use_skill / list_skills tools.
 # sha2/tempfile: the project trust store that decides which project skills run commands.
-skills = ["dep:sha2", "dep:tempfile"]
+skills = ["dep:pulldown-cmark", "dep:sha2", "dep:tempfile"]
 # CC-compatible external hooks: run the user's hooks.json commands on the kernel
 # seams (LifecycleHooks + ToolMiddleware). Spawns subprocesses, so it pulls the
 # process/io tokio features; `dirs` resolves $ATOMCODE_HOME. Opt-in (NOT default).
@@ -235,7 +242,7 @@ instructions = ["dep:atomcode-config"]
 # Keyword ranking only (tokenizer + scoring). Zero dependencies; `session` needs
 # it because `recall` ranks with it.
 search = []
-session = ["dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2"]
+session = ["dep:same-file", "dep:tokio-util", "tokio/process", "tokio/io-util", "dep:dirs", "dep:chrono", "dep:fs2", "dep:atomcode-config", "instructions", "search", "dep:sha2", "dep:tempfile"]
 # User-driven persistent memory: the production memory.md store (global
 # $ATOMCODE_HOME/memory.md + per-project <root>/.atomcode/memory.md + machine-local
 # <root>/.atomcode/local/memory.md) and derived selection diagnostics.
@@ -251,6 +258,7 @@ offline = ["dep:atomcode-config"]
 # via std::process — no async runtime). Opt-in (NOT default). Enables `skills` so the
 # loader can build a SkillRegistry, plus the auth/config leaves and fs/home helpers.
 plugin = [
+    "dep:fs2", "dep:tar", "dep:ring",
     "dep:anyhow", "dep:sha2", "dep:url", "dep:toml", "dep:dirs", "dep:tempfile",
     "dep:chrono",
     "dep:atomcode-auth", "dep:atomcode-config",
@@ -295,7 +303,7 @@ zeroize = "1"
 # JOBOBJECT_EXTENDED_LIMIT_INFORMATION embeds): the Bash tool assigns each shell
 # child to a kill-on-close Job Object so timeout/cancel reaps the WHOLE process tree.
 # WinSock supports bounded loopback probes with explicit connection-error readiness.
-windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Networking_WinSock", "Win32_Storage_FileSystem"] }
 # Preserve a Windows probe socket so SO_ERROR can disambiguate polling timeouts.
 # Already present in Cargo.lock through the HTTP stack; only the provider needs it.
 socket2 = { version = "0.6", optional = true }
@@ -308,6 +316,13 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", 
 wiremock = "0.6"
 # Temp dirs for the tool tests; cancellation token construction in tests.
 tempfile = "3"
+# Setting a directory's mtime. `File::set_modified` on a directory does not
+# exist, and on Windows `File::open` on a directory is refused outright
+# (ERROR_ACCESS_DENIED) — so the tests that age a store need a way that works
+# on both platforms. `filetime` opens a directory with
+# FILE_FLAG_BACKUP_SEMANTICS, which is what that takes. Already in the lock
+# through `atomcode-telemetry`, so this adds no new package.
+filetime = "0.2"
 tokio-util = "0.7"
 # Redirect ATOMCODE_HOME to a throwaway temp dir before any test runs (via a
 # #[ctor] in the lib's #[cfg(test)] module + every tests/*.rs binary) so tests

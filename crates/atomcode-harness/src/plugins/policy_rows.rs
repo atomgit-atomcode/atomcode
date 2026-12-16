@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use atomcode_capabilities::tools::{PermissionRules, RuleDecision, TodoTool};
 use atomcode_kernel::tool::{RiskLevel, Tool, ToolResult};
-use atomcode_plexus::{Context, Listener, Next, Plugin, Waterfall};
+use atomcode_plexus::{BeforeWaterfall, Context, Listener, Plugin};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -238,7 +238,15 @@ impl crate::commands::CatalogCommand for TodoCommand {
         };
         agent
             .commit_between_turns(|log| todo_edit(log, verb, call_args, result.clone()))
-            .map_err(|_| "正在跑一个回合,等它结束再改计划".to_string())?;
+            .map_err(|error| {
+                match error {
+                    crate::agent::BetweenTurns::TurnOpen => "正在跑一个回合,等它结束再改计划",
+                    crate::agent::BetweenTurns::Publishing => {
+                        "正在保存上一项会话修改,请稍后再改计划"
+                    }
+                }
+                .to_string()
+            })?;
         Ok(result)
     }
 }
@@ -345,15 +353,15 @@ struct PermissionGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for PermissionGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for PermissionGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         match self.rules.decide(
             &self.sensitive,
             &exec.call.name,
             &exec.call.arguments,
             &self.root,
         ) {
-            RuleDecision::Deny => ToolResult {
+            RuleDecision::Deny => Some(ToolResult {
                 call_id: exec.call.id.clone(),
                 content: format!(
                     "Refused: `{}` is denied by a `[permissions] deny` rule",
@@ -361,7 +369,7 @@ impl Waterfall<ToolsExecute> for PermissionGate {
                 ),
                 is_error: true,
                 images: vec![],
-            },
+            }),
             // An explicit allow settles the authorization question without
             // ending the chain: the result transformers below still run.
             //
@@ -370,9 +378,9 @@ impl Waterfall<ToolsExecute> for PermissionGate {
             // will still stop the call, which is the point of writing one.
             RuleDecision::Allow => {
                 exec.authorization = crate::events::Authorization::Presumed;
-                next.run(exec).await
+                None
             }
-            RuleDecision::NoMatch => next.run(exec).await,
+            RuleDecision::NoMatch => None,
         }
     }
 }
@@ -408,7 +416,7 @@ impl Plugin for PermissionsPlugin {
             .unwrap_or_else(|| PathBuf::from("."));
         let sensitive =
             atomcode_capabilities::tools::SensitivePaths::of(&*crate::product_dirs(ctx)?);
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(PermissionGate {
                 rules,
                 root,
@@ -433,8 +441,8 @@ struct PlanModeGate {
 }
 
 #[async_trait]
-impl Waterfall<ToolsExecute> for PlanModeGate {
-    async fn handle(&self, exec: &mut ToolExec, next: Next<'_, ToolsExecute>) -> ToolResult {
+impl BeforeWaterfall<ToolsExecute> for PlanModeGate {
+    async fn before(&self, exec: &mut ToolExec) -> Option<ToolResult> {
         let read_only = self
             .ctx
             .service::<ToolsSvc>()
@@ -442,9 +450,9 @@ impl Waterfall<ToolsExecute> for PlanModeGate {
             .map(|tool| tool.read_only_hint())
             .unwrap_or(false);
         if read_only {
-            return next.run(exec).await;
+            return None;
         }
-        ToolResult {
+        Some(ToolResult {
             call_id: exec.call.id.clone(),
             content: format!(
                 "Refused: plan mode is active, so `{}` cannot run. Finish investigating with \
@@ -453,7 +461,7 @@ impl Waterfall<ToolsExecute> for PlanModeGate {
             ),
             is_error: true,
             images: vec![],
-        }
+        })
     }
 }
 
@@ -471,7 +479,8 @@ impl Plugin for PlanModePlugin {
         "read-only exploration: refuse every tool that can change something"
     }
     async fn apply(&self, ctx: &Context, _config: &Value) -> Result<(), String> {
-        let _ = ctx.on_waterfall::<ToolsExecute>(Arc::new(PlanModeGate { ctx: ctx.clone() }), true);
+        let _ = ctx
+            .on_before_waterfall::<ToolsExecute>(Arc::new(PlanModeGate { ctx: ctx.clone() }), true);
         // Ahead of the persona: plan mode overrides the agent's normal
         // instructions, so it must be the first thing the model reads.
         contribute_prompt(
@@ -586,14 +595,19 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // that will be asked again anyway tells the person something untrue.
         // NOT the empty scope, which several tools already use to mean the
         // opposite: a TOOL-WIDE grant.
-        let grantable = scope != crate::seams::NEVER_GRANT;
+        let one_call = crate::exec::requires_one_call_review(call);
+        let grantable = !one_call && scope != crate::seams::NEVER_GRANT;
         let grant = format!("{}::{scope}", tool.name());
         // The session-wide blanket comes first: a call whose group the person has
         // said "allow all" to runs without asking. `allow_all_group` is `None` for a
         // sensitive target, so the blanket can never cover the floor — those still
         // ask. The gates that rename the tool (`AsRisky`) forward the inner tool's
         // group, so one blanket covers in- and out-of-workspace commands alike.
-        let group = tool.allow_all_group(&call.arguments);
+        let group = if one_call {
+            None
+        } else {
+            tool.allow_all_group(&call.arguments)
+        };
         if let Some(g) = &group {
             if self.allow_all.lock().expect("grants poisoned").contains(g) {
                 return Decision::Allow;
@@ -629,32 +643,93 @@ impl crate::seams::ApprovalPolicy for AskingPolicy {
         // one fact, and this is the row holding both. The transcript draws the
         // card from that fact, the way it draws every other block — see
         // [`SessionEvent::Answered`].
-        match crate::agent::ask_person(&self.ctx, question)
-            .await
-            .as_deref()
-        {
-            Some(crate::seams::ANSWER_ALLOW) => Decision::Allow,
-            Some(crate::seams::ANSWER_ALWAYS) => {
-                self.granted.lock().expect("grants poisoned").insert(grant);
-                Decision::Allow
-            }
-            // The session-wide blanket. Only reachable when the option was offered
-            // (`group` is `Some`), so a driver echoing it for a call that never
-            // offered it grants nothing and is treated as any other unoffered word.
-            Some(crate::seams::ANSWER_ALWAYS_ALL) => match &group {
-                Some(g) => {
-                    self.allow_all
-                        .lock()
-                        .expect("grants poisoned")
-                        .insert(g.clone());
-                    Decision::Allow
+        match crate::agent::ask_person_outcome(&self.ctx, question).await {
+            crate::seams::AnswerOutcome::Answered(answer) => {
+                match consent(&answer, grantable, group.as_deref()) {
+                    Consent::Once => Decision::Allow,
+                    Consent::Always => {
+                        self.granted.lock().expect("grants poisoned").insert(grant);
+                        Decision::Allow
+                    }
+                    // The session-wide blanket. Only reachable when the option was
+                    // offered (`group` is `Some`), so a driver echoing it for a call
+                    // that never offered it grants nothing and is treated as any
+                    // other unoffered word.
+                    Consent::AlwaysAll(scope) => {
+                        self.allow_all
+                            .lock()
+                            .expect("grants poisoned")
+                            .insert(scope);
+                        Decision::Allow
+                    }
+                    // An answer nobody offered: consent is only ever the words that
+                    // were offered for it.
+                    Consent::Unoffered => Decision::Deny(format!("{UNOFFERED} (`{answer}`)")),
+                    // A refusal the person made with an offered word. It has to read
+                    // as a refusal, not as an answer outside the vocabulary — `deny`
+                    // is exactly what the card offered.
+                    Consent::Declined => Decision::Deny(DECLINED.into()),
                 }
-                None => Decision::Deny("the user declined".into()),
-            },
-            // Anything else is a refusal, including an answer nobody offered:
-            // consent is only ever the words that were offered for it.
-            _ => Decision::Deny("the user declined".into()),
+            }
+            // A question that was never answered is not a person saying no, and
+            // the sentence the model reads has to say which one it was.
+            outcome => refusal(&outcome),
         }
+    }
+}
+
+const DECLINED: &str = "the user declined";
+const EXPIRED: &str =
+    "the approval question expired: no decision came back from the front end in time";
+const UNOFFERED: &str = "the answer was not one of the values this approval offered";
+
+/// What a refusal says, given why there was no consent.
+///
+/// `None` from the asking seam used to mean one thing — "the user declined" —
+/// which turned a front end that never delivered an answer into a decision the
+/// person never made. Each way of not being answered now says so, and only a
+/// refusal the person actually made still reads as a refusal.
+fn refusal(outcome: &crate::seams::AnswerOutcome) -> Decision {
+    use crate::seams::AnswerOutcome;
+    match outcome {
+        AnswerOutcome::Expired => Decision::Deny(EXPIRED.into()),
+        AnswerOutcome::Undelivered(why) => Decision::Deny(format!(
+            "the approval question could not be delivered to anyone who could answer it ({why})"
+        )),
+        AnswerOutcome::Answered(_) | AnswerOutcome::Declined => Decision::Deny(DECLINED.into()),
+    }
+}
+
+/// What a word in the answer vocabulary stands for.
+#[derive(Debug, PartialEq, Eq)]
+enum Consent {
+    Once,
+    Always,
+    AlwaysAll(String),
+    /// The person refused with an offered word (`deny`).
+    Declined,
+    Unoffered,
+}
+
+/// Read one of a question's values as consent.
+///
+/// A pure function of the answer and the permissions the question offered, so what a
+/// word means can be read — and tested — without a tree to ask through.
+fn consent(answer: &str, grantable: bool, group: Option<&str>) -> Consent {
+    use crate::seams::{ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY};
+    if answer == ANSWER_ALLOW {
+        Consent::Once
+    } else if answer == ANSWER_ALWAYS && grantable {
+        Consent::Always
+    } else if answer == ANSWER_ALWAYS_ALL {
+        match group {
+            Some(g) => Consent::AlwaysAll(g.to_string()),
+            None => Consent::Unoffered,
+        }
+    } else if answer == ANSWER_DENY {
+        Consent::Declined
+    } else {
+        Consent::Unoffered
     }
 }
 
@@ -683,7 +758,7 @@ impl Plugin for InteractiveApprovalPlugin {
                 allow_all: Mutex::new(HashSet::new()),
             }))
             .map_err(|e| e.to_string())?;
-        let _ = ctx.on_waterfall::<ToolsExecute>(
+        let _ = ctx.on_before_waterfall::<ToolsExecute>(
             Arc::new(super::policy::ApprovalGate { ctx: ctx.clone() }),
             false,
         );
@@ -811,5 +886,61 @@ impl Plugin for TokenBudgetPlugin {
             max_prompt_tokens: row.max_prompt_tokens,
         }));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{
+        AnswerOutcome, ANSWER_ALLOW, ANSWER_ALWAYS, ANSWER_ALWAYS_ALL, ANSWER_DENY,
+    };
+
+    fn reason(outcome: &AnswerOutcome) -> String {
+        match refusal(outcome) {
+            Decision::Deny(reason) => reason,
+            Decision::Allow => panic!("no answer is never consent"),
+        }
+    }
+
+    #[test]
+    fn an_unanswered_question_does_not_refuse_in_the_words_of_a_person_who_said_no() {
+        let expired = reason(&AnswerOutcome::Expired);
+        let undelivered = reason(&AnswerOutcome::Undelivered("no client is connected".into()));
+        let declined = reason(&AnswerOutcome::Declined);
+
+        assert_eq!(declined, "the user declined");
+        assert_ne!(expired, declined);
+        assert_ne!(undelivered, declined);
+        assert!(expired.contains("expired"), "{expired}");
+        assert!(!expired.contains("user declined"), "{expired}");
+        assert!(
+            undelivered.contains("could not be delivered"),
+            "{undelivered}"
+        );
+    }
+
+    #[test]
+    fn only_the_values_a_question_offered_are_consent() {
+        // The three approval words, and the blanket only where a group was offered.
+        assert_eq!(consent(ANSWER_ALLOW, true, None), Consent::Once);
+        assert_eq!(consent(ANSWER_ALLOW, true, Some("bash")), Consent::Once);
+        assert_eq!(consent(ANSWER_ALWAYS, true, None), Consent::Always);
+        assert_eq!(
+            consent(ANSWER_ALWAYS_ALL, true, Some("bash")),
+            Consent::AlwaysAll("bash".into())
+        );
+
+        assert_eq!(consent(ANSWER_ALWAYS, false, None), Consent::Unoffered);
+        // A refusal reads as the person's refusal, not as an unoffered word:
+        // `deny` is one of the values the approval card offers.
+        assert_eq!(consent(ANSWER_DENY, true, Some("bash")), Consent::Declined);
+        assert_eq!(consent(ANSWER_DENY, true, None), Consent::Declined);
+        // A blanket nobody offered, and a label instead of a value.
+        assert_eq!(consent(ANSWER_ALWAYS_ALL, true, None), Consent::Unoffered);
+        assert_eq!(
+            consent("allow once", true, Some("bash")),
+            Consent::Unoffered
+        );
     }
 }

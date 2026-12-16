@@ -13,25 +13,39 @@
 
 use agent_client_protocol::schema::v1::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    SessionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+    SessionId, ToolCallId, ToolCallUpdate,
 };
 use agent_client_protocol::schema::v2::{
     PermissionOption as V2PermissionOption, PermissionOptionKind as V2PermissionOptionKind,
     RequestPermissionOutcome as V2RequestPermissionOutcome,
     RequestPermissionRequest as V2RequestPermissionRequest, RequestPermissionSubject,
-    SessionId as V2SessionId, ToolCallId as V2ToolCallId, ToolCallPermissionSubject,
-    ToolCallUpdate as V2ToolCallUpdate,
+    SessionId as V2SessionId, ToolCallPermissionSubject,
 };
 use agent_client_protocol::{Client, ConnectionTo};
 use atomcode_kernel::event::AgentCommand;
 use tokio::sync::mpsc;
 
-/// Show exactly the arguments the native gate is asking the person to approve.
-pub(crate) fn approval_input(payload: &serde_json::Value) -> Option<serde_json::Value> {
-    payload
-        .get("args")
-        .and_then(serde_json::Value::as_str)
-        .and_then(crate::acp::replay::raw_input_from_arguments)
+pub(super) fn approval_display<'a>(
+    payload: &'a serde_json::Value,
+    cwd: Option<&std::path::Path>,
+) -> (&'a str, super::tool_display::ToolDisplay) {
+    let field = |key| payload.get(key).and_then(serde_json::Value::as_str);
+    (
+        field("call_id").unwrap_or_default(),
+        super::tool_display::ToolDisplay::from_arguments(
+            field("tool").unwrap_or("unknown"),
+            field("args").unwrap_or_default(),
+            cwd,
+        ),
+    )
+}
+
+fn approval_preview(
+    payload: &serde_json::Value,
+    display: &super::tool_display::ToolDisplay,
+) -> Option<String> {
+    let name = payload.get("tool")?.as_str()?;
+    super::tool_display::proposed_edit(name, display.raw_input.as_ref())
 }
 
 /// The three standard permission options, each with a stable `option_id` string
@@ -99,7 +113,7 @@ pub fn outcome_to_decision(option_id: &str) -> serde_json::Value {
 
 /// Handle a kernel approval round-trip.
 ///
-/// Called by the prompt-turn loop when the kernel emits
+/// Called by the session event reader when the kernel emits
 /// `AgentEvent::Request { kind: "approval", payload }`.
 ///
 /// 1. Extracts `tool` and `call_id` from the payload.
@@ -114,24 +128,15 @@ pub async fn handle_approval(
     commands: &mpsc::UnboundedSender<AgentCommand>,
     req_id: u64,
     payload: serde_json::Value,
+    cwd: Option<&std::path::Path>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let tool = payload
-        .get("tool")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let call_id = payload
-        .get("call_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let tc = ToolCallUpdate::new(
-        ToolCallId::new(call_id),
-        ToolCallUpdateFields::new()
-            .title(tool)
-            .raw_input(approval_input(&payload)),
-    );
+    let (id, display) = approval_display(&payload, cwd);
+    let preview = approval_preview(&payload, &display);
+    let mut fields = super::translate::permission_fields(display);
+    if let Some(preview) = preview {
+        fields = fields.content(super::translate::tool_result_contents(&preview, &[]));
+    }
+    let tc = ToolCallUpdate::new(ToolCallId::new(id.to_owned()), fields);
 
     // The `session/request_permission` round-trip must NEVER propagate its error:
     // this runs inside the spawned prompt turn, and returning `Err` there tears the
@@ -175,7 +180,7 @@ pub async fn handle_approval(
 ///
 /// The v2 draft defines its own `RequestPermissionRequest` (required `title`,
 /// optional `description`/`subject`) distinct from the v1 shape; this v2 handler
-/// sends `title` = tool name and a `ToolCallPermissionSubject` so v2-native
+/// sends the tool display title and a `ToolCallPermissionSubject` so v2-native
 /// clients get the request in the shape their schema expects. The v1 chain's
 /// [`handle_approval`] is untouched.
 ///
@@ -190,25 +195,19 @@ pub async fn handle_approval_v2(
     commands: &mpsc::UnboundedSender<AgentCommand>,
     req_id: u64,
     payload: serde_json::Value,
+    cwd: Option<&std::path::Path>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let tool = payload
-        .get("tool")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let call_id = payload
-        .get("call_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let subject = RequestPermissionSubject::ToolCall(Box::new(ToolCallPermissionSubject::new(
-        V2ToolCallUpdate::new(V2ToolCallId::new(call_id))
-            .title(tool.clone())
-            .raw_input(approval_input(&payload)),
-    )));
+    let (id, display) = approval_display(&payload, cwd);
+    let title = display.title.clone();
+    let preview = approval_preview(&payload, &display);
+    let mut update = super::v2::tool_update(id, display);
+    if let Some(preview) = preview {
+        update = update.content(super::v2::tool_result_contents(&preview, &[]));
+    }
+    let subject =
+        RequestPermissionSubject::ToolCall(Box::new(ToolCallPermissionSubject::new(update)));
     let request =
-        V2RequestPermissionRequest::new(session_id.clone(), tool, v2_permission_options())
+        V2RequestPermissionRequest::new(session_id.clone(), title, v2_permission_options())
             .subject(subject);
 
     let decision = match cx.send_request(request).block_task().await {

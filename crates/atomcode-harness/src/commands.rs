@@ -28,20 +28,84 @@ impl PreparedCommandInput {
         agent: &Agent,
         images: Vec<atomcode_kernel::message::ImageContent>,
     ) -> String {
-        if images.is_empty() {
-            // Preserve the established text-only command/injection contract.
-            agent.inject(self.context.0, self.context.1);
-            agent.send(self.text);
-        } else {
-            agent.send_contextual(
-                self.text,
-                crate::agent::MessageOrigin::User,
-                images,
-                None,
-                self.context,
-            );
-        }
+        agent.send_contextual(
+            self.text,
+            crate::agent::MessageOrigin::User,
+            images,
+            None,
+            self.context,
+        );
         self.output
+    }
+}
+
+/// Presentation metadata supplied by the publisher of an external command.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalCommandMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub definition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepts_attachments: Option<bool>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum CommandImageMediaType {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/webp")]
+    Webp,
+    #[serde(rename = "image/gif")]
+    Gif,
+}
+
+/// An inline image or a session-owned upload receipt submitted to an external command.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+pub enum CommandAttachment {
+    Image {
+        #[serde(rename = "mediaType")]
+        media_type: CommandImageMediaType,
+        data: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    File {
+        #[serde(rename = "receiptId")]
+        receipt_id: String,
+    },
+}
+
+/// The execution receipt returned by the publisher after committing its command facts.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalCommandExecution {
+    pub command_id: String,
+    pub result: ExternalCommandResult,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExternalCommandResult {
+    Success {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(rename = "sourceEventSeq", skip_serializing_if = "Option::is_none")]
+        source_event_seq: Option<u64>,
+    },
+    Error {
+        text: String,
+    },
+}
+
+impl ExternalCommandExecution {
+    pub fn into_text(self) -> Result<String, String> {
+        match self.result {
+            ExternalCommandResult::Success { text, .. } => Ok(text.unwrap_or_default()),
+            ExternalCommandResult::Error { text } => Err(text),
+        }
     }
 }
 
@@ -49,6 +113,15 @@ impl PreparedCommandInput {
 #[async_trait]
 pub trait CatalogCommand: Send + Sync {
     fn describe(&self) -> CommandDescription;
+
+    /// Stable handle for frontends invoking a dynamically published text command.
+    fn external_instance(&self) -> Option<String> {
+        None
+    }
+
+    fn external_metadata(&self) -> ExternalCommandMetadata {
+        ExternalCommandMetadata::default()
+    }
 
     /// Whether it is on offer for `agent`: a command about team members is not
     /// offered for the lead.
@@ -59,6 +132,16 @@ pub trait CatalogCommand: Send + Sync {
     /// Run it against `agent`. What comes back is for a person to read; an
     /// `Err` says why nothing was done.
     async fn run(&self, agent: Arc<Agent>, args: &str) -> Result<String, String>;
+
+    /// Run an external command and preserve the publisher's execution receipt.
+    async fn run_external(
+        &self,
+        _agent: Arc<Agent>,
+        _args: &str,
+        _attachments: &[CommandAttachment],
+    ) -> Result<ExternalCommandExecution, String> {
+        Err("Command does not provide execution receipts".into())
+    }
 
     /// Only prompt-producing commands opt in; other commands refuse attachments.
     fn prepare_input(
@@ -101,6 +184,11 @@ pub trait CatalogCommand: Send + Sync {
     }
 }
 
+/// A live source of commands whose definitions depend on the receiving agent.
+pub trait ScopedCommands: Send + Sync {
+    fn commands_for(&self, agent: &Agent) -> Vec<Arc<dyn CatalogCommand>>;
+}
+
 /// Every command registered, by name. Two **built-in** rows claiming one name
 /// is refused at mount: a person would get whichever registered first and
 /// nothing would say so. A **skill** from disk (`is_skill`) never wins a name a
@@ -110,6 +198,7 @@ pub trait CatalogCommand: Send + Sync {
 #[derive(Default)]
 pub struct CommandCatalog {
     commands: RwLock<Vec<Arc<dyn CatalogCommand>>>,
+    scoped: RwLock<Vec<std::sync::Weak<dyn ScopedCommands>>>,
 }
 
 impl CommandCatalog {
@@ -202,28 +291,77 @@ impl CommandCatalog {
             .any(|c| c.describe().name == name)
     }
 
-    /// What is on offer for `agent`, by name.
-    pub fn offered_for(&self, agent: &Agent) -> Vec<CommandDescription> {
-        let mut offered: Vec<CommandDescription> = self
+    pub fn add_scoped_source(&self, source: Arc<dyn ScopedCommands>) {
+        let mut sources = self.scoped.write().expect("command sources poisoned");
+        sources.retain(|s| s.strong_count() > 0);
+        sources.push(Arc::downgrade(&source));
+    }
+
+    fn scoped_for(&self, agent: &Agent) -> Vec<Arc<dyn CatalogCommand>> {
+        self.scoped
+            .read()
+            .expect("command sources poisoned")
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .flat_map(|s| s.commands_for(agent))
+            .collect()
+    }
+
+    pub fn external_for(&self, agent: &Agent) -> Vec<Arc<dyn CatalogCommand>> {
+        let mut reserved: std::collections::HashSet<_> = self
             .commands
             .read()
             .expect("commands poisoned")
             .iter()
-            .filter(|c| c.offered_for(agent))
-            .map(|c| c.describe())
+            .map(|c| c.describe().name)
             .collect();
+        self.scoped_for(agent)
+            .into_iter()
+            .filter(|c| {
+                c.offered_for(agent)
+                    && reserved.insert(c.describe().name)
+                    && c.external_instance().is_some()
+            })
+            .collect()
+    }
+
+    /// What is on offer for this agent. Native names stay reserved even if a
+    /// local command with that name isn't offered to this particular agent.
+    pub fn offered_for(&self, agent: &Agent) -> Vec<CommandDescription> {
+        let commands = self.commands.read().expect("commands poisoned");
+        let mut names = std::collections::HashSet::new();
+        let mut offered = Vec::new();
+        for c in commands.iter() {
+            let d = c.describe();
+            names.insert(d.name.clone());
+            if c.offered_for(agent) {
+                offered.push(d);
+            }
+        }
+        drop(commands);
+        for c in self.scoped_for(agent) {
+            let d = c.describe();
+            if names.insert(d.name.clone()) {
+                offered.push(d);
+            }
+        }
         offered.sort_by(|a, b| a.name.cmp(&b.name));
         offered
     }
 
-    /// The command by `name`, when it is on offer for `agent`.
     pub fn find(&self, name: &str, agent: &Agent) -> Option<Arc<dyn CatalogCommand>> {
-        self.commands
+        if let Some(c) = self
+            .commands
             .read()
             .expect("commands poisoned")
             .iter()
-            .find(|c| c.describe().name == name && c.offered_for(agent))
-            .cloned()
+            .find(|c| c.describe().name == name)
+        {
+            return c.offered_for(agent).then(|| c.clone());
+        }
+        self.scoped_for(agent)
+            .into_iter()
+            .find(|c| c.describe().name == name)
     }
 }
 

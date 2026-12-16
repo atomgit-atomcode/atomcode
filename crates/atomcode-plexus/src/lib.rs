@@ -60,7 +60,7 @@ pub mod service;
 pub use app::{App, AuditFinding};
 pub use context::Context;
 pub use error::{PlexusError, Result};
-pub use event::{Event, Listener, Mode, Next, Waterfall};
+pub use event::{BeforeWaterfall, Event, Listener, Mode, Next, Waterfall};
 pub use fiber::{Disposable, FiberId, FiberStatus};
 pub use loader::{ConfigTree, Entry, Layer, Op};
 pub use plugin::{Plugin, PluginRegistry};

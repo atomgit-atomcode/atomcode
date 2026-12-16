@@ -37,6 +37,33 @@ fn secret_caption(moment: &crate::moment::Moment) -> Option<String> {
         .then(|| t(Msg::InputAnswerKeys).into_owned())
 }
 
+/// The input's upper rule lays out its captions in the available width.
+pub(crate) fn upper_rule(moment: &crate::moment::Moment, w: usize) -> Line {
+    let muted = theme::fg(Role::Muted);
+    if let Some(keys) = secret_caption(moment) {
+        return crate::el::captioned_rule(&keys, w, muted, muted);
+    }
+
+    let edge = if shell_draft(moment) {
+        theme::fg(Role::Brand)
+    } else {
+        muted
+    };
+    let history = history_caption(moment);
+    let name = moment
+        .title
+        .as_deref()
+        .filter(|name| !name.is_empty() && moment.title_user_set);
+    crate::el::flanked_rule(
+        history.as_deref(),
+        name,
+        w,
+        edge,
+        muted,
+        theme::fg(Role::Border).reverse(),
+    )
+}
+
 /// 输入行里那句暗字建议写什么。`None` = 不画。
 ///
 /// 它和内联的 ghost 画在同一个位置、同一身暗字,只写那句话本身,不带键名,
@@ -528,52 +555,7 @@ impl View for Input {
         let edge = theme::fg(if shell { Role::Brand } else { Role::Muted });
 
         let rule = || El::text(crate::el::plain_rule(w as usize, edge));
-        // The upper rule carries what is true about the field right now, laid on
-        // its two shoulders the way `atomcode-tuix` does it: the history position
-        // (while arrowing back) on the left, and the session's name on a pill on
-        // the right. Both were otherwise unanswerable from the screen — the name
-        // appeared nowhere but the terminal's title bar, and browsing history
-        // looked exactly like having typed the same words yourself.
-        //
-        // In the rule rather than on a row of its own, because it is only
-        // sometimes there and a reserved row that is usually blank is a row of
-        // chrome. Each shoulder degrades to the bare rule when it will not fit,
-        // so a narrow terminal loses the words, not the boundary.
-        let muted = theme::fg(Role::Muted);
-        let top = if let Some(keys) = secret_caption(vp.moment) {
-            // A password: one centred instruction about the whole field, and no
-            // name pill — what is on the line is not this session's to label.
-            El::text(crate::el::captioned_rule(&keys, w as usize, muted, muted))
-        } else {
-            let history = history_caption(vp.moment);
-            // Only a name the PERSON chose (`/rename`) earns the pill; an auto
-            // first-prompt guess would otherwise pin a chip to the composer for a
-            // name nobody asked for. The window title still carries any name.
-            let name = vp
-                .moment
-                .title
-                .as_deref()
-                .filter(|s| !s.is_empty() && vp.moment.title_user_set);
-            let right = name;
-            let right_style = theme::fg(Role::Border).reverse();
-            // The clipboard's offer used to take this shoulder for the few
-            // seconds it was up. It is the tip row's line now, one row above the
-            // box (`modules::tip`): beside the field it read as chrome about the
-            // box, and it pushed the session's name off to say it.
-            if history.is_none() && right.is_none() {
-                rule()
-            } else {
-                El::text(crate::el::flanked_rule(
-                    history.as_deref(),
-                    right,
-                    w as usize,
-                    edge,
-                    muted,
-                    right_style,
-                ))
-            }
-        };
-        let mut rows: Vec<El> = vec![top];
+        let mut rows = vec![El::text(upper_rule(vp.moment, w as usize))];
 
         // The typed text wraps rather than scrolling sideways, and the field
         // grows to hold it. Past `MAX_ROWS` it scrolls instead, keeping the

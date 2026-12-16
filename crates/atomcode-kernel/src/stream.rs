@@ -1,6 +1,42 @@
 use crate::tool::ToolCall;
 use serde::{Deserialize, Serialize};
 
+// Older gateways can echo these placeholders in the reasoning channel.
+const REASONING_PLACEHOLDERS: &[&str] = &[
+    "·",
+    "(no reasoning detected)",
+    "(no reasoning recorded)",
+    "no reasoning detected",
+    "no reasoning recorded",
+];
+
+/// Whether the entire reasoning body consists of legacy placeholders.
+pub fn is_reasoning_placeholder(text: &str) -> bool {
+    !text.trim().is_empty() && reasoning_after_placeholders(text).is_empty()
+}
+
+/// Skip complete placeholders and whitespace, including adjacent markers that
+/// a model may have echoed in separate deltas.
+pub(crate) fn reasoning_after_placeholders(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let Some(rest) = REASONING_PLACEHOLDERS
+            .iter()
+            .find_map(|marker| text.strip_prefix(*marker))
+        else {
+            return text;
+        };
+        text = rest;
+    }
+}
+
+/// Whether an unfinished stream suffix might still complete a placeholder.
+pub(crate) fn is_reasoning_placeholder_prefix(text: &str) -> bool {
+    REASONING_PLACEHOLDERS
+        .iter()
+        .any(|marker| marker.starts_with(text))
+}
+
 /// Token usage reported by the provider for one LLM call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -47,6 +83,12 @@ pub const STREAM_TRANSPORT_INTERRUPTED_CODE: &str = "stream_transport_interrupte
 /// progress, never blind replay of partial output or incomplete tool calls.
 pub const STREAM_IDLE_TIMEOUT_CODE: &str = "stream_idle_timeout";
 
+/// An HTTP 400 that came back with an empty body. A request the provider
+/// actually rejected says why; a bare 400 is a gateway answering for a backend
+/// it could not reach, or refusing a prompt over its window without saying so.
+/// It is retryable once as sent; a repeat is handled as a context overflow.
+pub const EMPTY_BAD_REQUEST_CODE: &str = "empty_bad_request";
+
 /// A streaming failure surfaced by the provider. `retryable=true` =
 /// 429/5xx/timeout (the loop MAY retry later); `false` = terminal
 /// (auth/400/bad-request). A partial request is never replayed; the kernel may
@@ -71,6 +113,21 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    /// A 400 that said nothing; see [`EMPTY_BAD_REQUEST_CODE`].
+    pub fn empty_bad_request(message: String) -> Self {
+        Self {
+            retryable: true,
+            message,
+            http_status: Some(400),
+            code: Some(EMPTY_BAD_REQUEST_CODE.to_string()),
+            retry_after_secs: None,
+        }
+    }
+
+    pub fn is_empty_bad_request(&self) -> bool {
+        self.http_status == Some(400) && self.code.as_deref() == Some(EMPTY_BAD_REQUEST_CODE)
+    }
+
     /// True iff this is a hard CONTEXT-WINDOW OVERFLOW — the assembled prompt exceeded the
     /// model's window and the provider rejected the WHOLE request (a request-open 400,
     /// surfaced as `Err` from `chat_stream`). Centralizes per-provider signatures so a

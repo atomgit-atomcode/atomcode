@@ -6,7 +6,7 @@ use atomcode_harness::session::SessionEvent;
 // One frame per tick, shared with the live line above the composer: two panels
 // cycling two different sets, or the same set out of phase, is two front ends
 // on one screen. Which set is the terminal's answer, so it comes from `caps`.
-use crate::frame::{Color, Line, Style};
+use crate::frame::{Color, Line, Span, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Moment, Viewport};
 use crate::theme::{self, Role};
@@ -326,11 +326,21 @@ impl View for Status {
         }
         let cwd = vp.moment.member_cwd.as_deref().unwrap_or(&vp.moment.cwd);
         let cwd_full = crate::text::collapse_home(cwd);
-        let cwd_base = path_basename(&cwd_full).to_string();
-        let branch = crate::git_branch::current(cwd);
-        let branch_suffix = branch.map(|name| format!(" [{name}]")).unwrap_or_default();
-        let cwd_full = format!("{cwd_full}{branch_suffix}");
-        let cwd_base = format!("{cwd_base}{branch_suffix}");
+        let (cwd_full, cwd_base, branch_suffix) = match crate::git_branch::worktree_branch(cwd) {
+            Some((root, branch)) => {
+                let project = root
+                    .file_name()
+                    .unwrap_or(root.as_os_str())
+                    .to_string_lossy();
+                let suffix = format!(" [{branch}]");
+                let label = format!("{project}{suffix}");
+                (label.clone(), label, suffix)
+            }
+            None => {
+                let base = path_basename(&cwd_full).to_owned();
+                (cwd_full, base, String::new())
+            }
+        };
         // What the model is carrying now: the last request's prompt, or — when a
         // fold has shrunk the view since it was reported — what the fold left.
         let used = gauge_tokens(state, vp.moment);
@@ -427,7 +437,20 @@ impl View for Status {
                 row.push(El::styled(text.clone(), dim));
             }
         }
-        El::row(row).lay(w)
+        let mut lines = El::row(row).lay(w);
+        let count = vp.moment.running_shell_jobs;
+        if let Some(line) = lines.first_mut().filter(|_| count > 0) {
+            let badge = t(Msg::WorkRunningStatus { count }).into_owned();
+            // Leave one cell at the edge and a gap after the existing status.
+            // Measure the laid-out line so the badge never pushes anything off.
+            let gap = (w as usize).saturating_sub(line.width() + width::str_width(&badge) + 1);
+            if gap >= 2 {
+                line.push(Span::raw(" ".repeat(gap)).decoration());
+                line.push(Span::styled(badge, theme::fg(Role::Warning)));
+                line.push(Span::raw(" ").decoration());
+            }
+        }
+        lines
     }
 
     fn height(_: &State, _: &Moment, _: u16) -> Height {
@@ -641,6 +664,18 @@ const ALLOWANCE_NEAR: u8 = 80;
 /// From here on it is not a warning any more.
 const ALLOWANCE_SPENT: u8 = 95;
 
+/// Whether the badge is on the row right now — the cheap form of
+/// [`allowance_badge`], for callers that only need the visibility judgment
+/// and would otherwise build a string every heartbeat just to ask. The row's
+/// render draws through [`allowance_badge`], which keys on this exact
+/// predicate, so "visible here" and "drawn there" cannot disagree.
+pub(crate) fn badge_visible(
+    left: &crate::moment::Allowance,
+    now: crate::moment::Timestamp,
+) -> bool {
+    left.percent >= ALLOWANCE_NEAR && !left.resets_by.is_some_and(|by| by <= now)
+}
+
 /// What the row says about the allowance, or `None` when it says nothing.
 ///
 /// Its own function, and pure, so the whole decision — *whether* to speak, and
@@ -650,15 +685,14 @@ const ALLOWANCE_SPENT: u8 = 95;
 /// was left when the host answered. Past it the window has turned over and the
 /// figure is about a window that no longer exists, so the row says nothing
 /// rather than "90%" of an allowance that is back to full.
-fn allowance_badge(
+pub(crate) fn allowance_badge(
     left: &crate::moment::Allowance,
     now: crate::moment::Timestamp,
 ) -> Option<String> {
-    if left.percent < ALLOWANCE_NEAR {
+    if !badge_visible(left, now) {
         return None;
     }
     let remaining = match left.resets_by {
-        Some(by) if by <= now => return None,
         Some(by) => (by.as_millis() - now.as_millis()).div_ceil(1000),
         None => 0,
     };
@@ -903,6 +937,29 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[test]
+    fn shell_jobs_use_only_the_free_space_at_the_right() {
+        let state = State::default();
+        let mut moment = Moment {
+            model: "test-model".into(),
+            cwd: "/projects/wide-worktree".into(),
+            ctx_window: 512_000,
+            ..Default::default()
+        };
+        let wide_idle = draw::<Status>(&state, 120, &moment);
+        let narrow_idle = draw::<Status>(&state, 50, &moment);
+        moment.running_shell_jobs = 1;
+        let wide = draw::<Status>(&state, 120, &moment);
+        let badge = t(Msg::WorkRunningStatus { count: 1 });
+        assert!(wide.starts_with(&wide_idle), "{wide:?}");
+        assert!(wide.ends_with(&format!("{badge} ")), "{wide:?}");
+        assert_eq!(width::str_width(&wide), 120);
+        assert_eq!(draw::<Status>(&state, 50, &moment), narrow_idle);
+
+        moment.running_shell_jobs = 0;
+        assert_eq!(draw::<Status>(&state, 120, &moment), wide_idle);
+    }
+
     /// The recovery tip has its own row above the composer.
     #[test]
     fn the_model_slot_reports_unconfigured_without_repeating_the_tip() {
@@ -1081,6 +1138,27 @@ mod tests {
             "a countdown is still something to say about when"
         );
 
+        // The boundary: the instant the window turns over the figure is about
+        // a window that no longer exists, so the row says nothing — exactly
+        // `resets_by == now`, not just past it.
+        let boundary = crate::moment::Allowance {
+            label: "5 小时".into(),
+            percent: 90,
+            resets_at: String::new(),
+            resets_by: Some(crate::moment::Timestamp::millis(3_600_000)),
+        };
+        let at_the_instant = crate::moment::Timestamp::millis(3_600_000);
+        assert_eq!(
+            allowance_badge(&boundary, at_the_instant),
+            None,
+            "resets_by == now is a window already gone"
+        );
+        let one_milli_left = crate::moment::Timestamp::millis(3_599_999);
+        assert!(
+            allowance_badge(&boundary, one_milli_left).is_some(),
+            "one milli before the boundary the badge is still on the row"
+        );
+
         // Spent is still said — it is the one figure that changes what happens
         // next. The colour is the row's business; the words are the same.
         assert_eq!(
@@ -1102,6 +1180,31 @@ mod tests {
             !row.contains("滚动窗口") && !row.contains("窗口结束"),
             "{row}"
         );
+    }
+
+    /// The cheap visibility judgment and the badge it feeds must agree on
+    /// every input: the heartbeat asks `badge_visible`, the draw asks
+    /// `allowance_badge` — if the two ever disagreed, the row would say
+    /// "nothing to see" while drawing a badge, or the other way round.
+    #[test]
+    fn badge_visible_and_allowance_badge_never_disagree() {
+        let now = crate::moment::Timestamp::millis(0);
+        let left = |percent, resets_at: &str| crate::moment::Allowance {
+            label: "当前窗口结束即重置额度（每 5 小时一个窗口）".into(),
+            percent,
+            resets_at: resets_at.into(),
+            resets_by: None,
+        };
+        for percent in [0, 1, ALLOWANCE_NEAR - 1, ALLOWANCE_NEAR, 50, 99, 100] {
+            for resets_at in ["", "17:51"] {
+                let allowance = left(percent, resets_at);
+                assert_eq!(
+                    badge_visible(&allowance, now),
+                    allowance_badge(&allowance, now).is_some(),
+                    "visibility judgment and drawn badge must agree at {percent}% / {resets_at}"
+                );
+            }
+        }
     }
 
     /// A countdown is counted from when the host said it, not frozen at it: the
@@ -1932,16 +2035,38 @@ mod tests {
             ..Default::default()
         };
         let m = Moment {
-            cwd: "~/Documents/workspace/atomcode".into(),
+            cwd: "~/example-status-tests/project".into(),
             ctx_window: 512_000,
             ..Default::default()
         };
         let line = Status::render(&st, &Viewport::new(Rect::sized(120, 1), &m))[0].plain();
         assert!(line.contains("glm5.3-flash-pro"), "{line:?}");
-        assert!(line.contains("~/Documents/workspace/atomcode"), "{line:?}");
+        assert!(line.contains("~/example-status-tests/project"), "{line:?}");
         // 49000/512000 ≈ 9.57% → 10%.
         assert!(line.contains("49.0K/512K tok (10%)"), "{line:?}");
         assert!(line.contains("缓存 96%"), "{line:?}");
+    }
+
+    #[test]
+    fn the_footer_names_the_worktree_and_branch_from_a_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let git = root.join(".git");
+        let src = root.join("src");
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(git.join("HEAD"), "ref: refs/heads/feature/demo").unwrap();
+        let m = Moment {
+            cwd: src.display().to_string(),
+            ..Default::default()
+        };
+        let line =
+            Status::render(&State::default(), &Viewport::new(Rect::sized(200, 1), &m))[0].plain();
+        assert!(line.contains("project [feature/demo]"), "{line:?}");
+        assert!(
+            !line.contains(&temp.path().display().to_string()),
+            "{line:?}"
+        );
     }
 
     /// The footer collapses the home directory to `~`, the space-saving

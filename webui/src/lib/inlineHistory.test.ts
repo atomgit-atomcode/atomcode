@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { historyBoundary, historyMessages, historyWindow, hasHistoryPage } from './inlineHistory.ts';
+import { presentationFor } from './toolRows.ts';
 import type { TranscriptTurn } from '../api.ts';
 const turn = (id: number, user = 'repeat'): TranscriptTurn => ({ turn_id: id, user, assistant: 'reply', undone: false, started_at: id * 1000, ts: id * 1000 + 500 });
 const user = (text: string, ts?: number, retainedHistory = false) => ({ role: 'user' as const, ts, retainedHistory, parts: [{ kind: 'text' as const, text }] });
@@ -78,4 +79,20 @@ test('empty and exhausted history stops paging in both directions', () => {
   assert.equal(hasHistoryPage({ start: 0, end: 3 }, 3, 'after'), false);
   assert.equal(hasHistoryPage({ start: 1, end: 2 }, 3, 'before'), true);
   assert.equal(hasHistoryPage({ start: 1, end: 2 }, 3, 'after'), true);
+});
+
+test('display metadata stays on its detailed tool result when the model repeats an ID', () => {
+  const record = turn(7);
+  const first = { id: 'repeat', name: 'checks', args: '{}', result: 'ok', is_error: false };
+  record.steps = [
+    { text: '', reasoning: '', tools: [first] },
+    { text: '', reasoning: '', tools: [{ ...first, dsh_presentation: {owner:'devkit',digest:'approved',meta:{badge:'second'}} }] },
+  ];
+  const tools = historyMessages(record).flatMap(message => message.parts.flatMap(part => part.kind === 'tool' ? [part.tool] : []));
+  assert.deepEqual(tools.map(tool => tool.dshPresentation), [undefined, {owner:'devkit',digest:'approved',meta:{badge:'second'}}]);
+  assert.deepEqual(tools.map(tool => tool.output), ['ok', 'ok']);
+  assert.deepEqual(presentationFor(tools[1], 'devkit', 'approved'), {badge:'second'});
+  assert.equal(presentationFor(tools[1], 'devkit', 'new-version'), undefined);
+  assert.equal(presentationFor(tools[1], 'another-package', 'approved'), undefined);
+  assert.equal(presentationFor({...tools[1],status:'error'}, 'devkit', 'approved'), undefined);
 });

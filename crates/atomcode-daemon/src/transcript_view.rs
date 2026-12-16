@@ -28,16 +28,22 @@ struct Tool {
     args: String,
     result: Option<String>,
     is_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dsh_presentation: Option<serde_json::Value>,
 }
 
 pub(super) fn load(
     manager: &SessionManager,
     id: &str,
     selected: &[u64],
+    call_id: Option<&str>,
     detail: bool,
     include_images: bool,
 ) -> SessionResult<Vec<TranscriptTurn>> {
     if !manager.is_event_session(id) {
+        if call_id.is_some() {
+            return Ok(vec![]);
+        }
         // Legacy records contain merged text only. Do not invent boundaries.
         return Ok(manager
             .load_transcript_records(id)?
@@ -58,6 +64,25 @@ pub(super) fn load(
             .collect());
     }
     let events = manager.load_events(id)?;
+    let matching_turn;
+    let selected = if let Some(call_id) = call_id {
+        let mut matches = events.iter().filter_map(|entry| match &entry.event {
+            SessionEvent::ToolResultLogged {
+                turn, call_id: id, ..
+            } if id == call_id => Some(*turn),
+            _ => None,
+        });
+        let Some(turn) = matches.next() else {
+            return Ok(vec![]);
+        };
+        if matches.any(|other| other != turn) {
+            return Ok(vec![]);
+        }
+        matching_turn = [turn];
+        &matching_turn[..]
+    } else {
+        selected
+    };
     let records = atomcode_capabilities::session::events::turn_records(id, &events);
     let (identities, mut shown): (Vec<_>, Vec<_>) =
         project_user_display(&events, selected, include_images)
@@ -81,7 +106,7 @@ pub(super) fn load(
         user_display.entry(identity).or_insert(info);
     }
     let mut steps = if detail || !selected.is_empty() {
-        project_selected_steps(&events, selected)
+        project_selected_steps(id, &events, selected)
     } else {
         HashMap::new()
     };
@@ -166,12 +191,73 @@ fn truncate_preview(text: &mut String) -> bool {
 
 #[cfg(test)]
 fn project_steps(events: &[LoggedEvent], selected: Option<u64>) -> HashMap<u64, Vec<Step>> {
-    project_selected_steps(events, selected.as_slice())
+    project_selected_steps("session", events, selected.as_slice())
 }
 
-fn project_selected_steps(events: &[LoggedEvent], selected: &[u64]) -> HashMap<u64, Vec<Step>> {
+fn project_selected_steps(
+    session: &str,
+    events: &[LoggedEvent],
+    selected: &[u64],
+) -> HashMap<u64, Vec<Step>> {
     let mut results = HashMap::new();
     let mut started = HashMap::new();
+    // A repeated model call ID is legal across rounds. A display receipt names
+    // the exact log entry and survives only while that receipt is visible.
+    let mut presentations = HashMap::new();
+    for logged in atomcode_kernel::session::visible_extension_facts(events) {
+        let SessionEvent::ExtensionFact {
+            turn,
+            ns,
+            agent,
+            event_type,
+            origin,
+            data,
+            ..
+        } = &logged.event
+        else {
+            continue;
+        };
+        if ns != "atomcode.dsh.presentation"
+            || event_type != "tool/result.meta"
+            || (!selected.is_empty() && !selected.contains(turn))
+            || atomcode_capabilities::session::events::storage_id(agent) != session
+        {
+            continue;
+        }
+        if let (Some(seq), Some(call), Some(tool), Some(owner), Some(digest)) = (
+            origin["resultSeq"].as_u64(),
+            origin["callId"].as_str(),
+            origin["tool"].as_str(),
+            origin["publisher"]["name"].as_str(),
+            origin["publisher"]["digest"].as_str(),
+        ) {
+            if seq < logged.seq {
+                presentations
+                    .entry((seq, *turn, call, tool))
+                    .and_modify(|item| *item = None)
+                    .or_insert(Some((owner, digest, data)));
+            }
+        }
+    }
+    let mut visible_sources = HashMap::new();
+    let mut starts = HashMap::new();
+    let mut ends = HashMap::new();
+    if !presentations.is_empty() {
+        for entry in atomcode_kernel::session::events_after_rewinds(events) {
+            match &entry.event {
+                SessionEvent::TurnStart { turn } => {
+                    starts.insert(*turn, entry);
+                }
+                SessionEvent::TurnEnd { turn, stop, .. } => {
+                    ends.insert(*turn, (entry, stop));
+                }
+                SessionEvent::AssistantMessage { .. } | SessionEvent::ToolResultLogged { .. } => {
+                    visible_sources.insert(entry.seq, entry.at);
+                }
+                _ => {}
+            }
+        }
+    }
     for logged in events
         .iter()
         .filter(|e| selected.is_empty() || selected.contains(&e.event.turn()))
@@ -185,7 +271,10 @@ fn project_selected_steps(events: &[LoggedEvent], selected: &[u64]) -> HashMap<u
                 is_error,
                 ..
             } => {
-                results.insert((*turn, *round, call_id.as_str()), (content, *is_error));
+                results.insert(
+                    (*turn, *round, call_id.as_str()),
+                    (content, *is_error, logged.seq),
+                );
             }
             SessionEvent::ToolStarted { turn, round, call } => {
                 started.insert((*turn, *round, call.id.as_str()), call);
@@ -217,8 +306,30 @@ fn project_selected_steps(events: &[LoggedEvent], selected: &[u64]) -> HashMap<u
                             id: call.id.clone(),
                             name: call.name.clone(),
                             args: call.arguments.clone(),
-                            result: result.map(|(text, _)| (*text).clone()),
-                            is_error: result.map(|(_, failed)| *failed),
+                            result: result.map(|(text, _, _)| (*text).clone()),
+                            is_error: result.map(|(_, failed, _)| *failed),
+                            dsh_presentation: result.and_then(|(_, failed, seq)| {
+                                if *failed
+                                    || !visible_sources.contains_key(seq)
+                                    || !visible_sources.contains_key(&logged.seq)
+                                {
+                                    return None;
+                                }
+                                presentations
+                                    .get(&(*seq, *turn, call.id.as_str(), call.name.as_str()))
+                                    .copied()
+                                    .flatten()
+                                    .map(|(owner,digest,meta)| {
+                                        let window = starts.get(turn).zip(ends.get(turn)).and_then(|(start,(end,stop))| {
+                                            (start.seq < logged.seq && logged.seq < *seq && *seq < end.seq).then(|| serde_json::json!({
+                                                "round":round,"start":{"seq":start.seq,"at":start.at},
+                                                "asked":{"seq":logged.seq,"at":logged.at},"result":{"seq":seq,"at":visible_sources[seq]},
+                                                "end":{"seq":end.seq,"at":end.at,"stop":stop}
+                                            }))
+                                        });
+                                        serde_json::json!({"owner":owner,"digest":digest,"meta":meta,"window":window})
+                                    })
+                            }),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -409,7 +520,7 @@ mod tests {
             log(assistant(3, 1, "third", vec![])),
             log(assistant(1, 2, "first continued", vec![])),
         ];
-        let steps = project_selected_steps(&events, &[1, 3]);
+        let steps = project_selected_steps("session", &events, &[1, 3]);
         assert_eq!(steps.len(), 2);
         assert_eq!(
             steps[&1]
@@ -419,6 +530,89 @@ mod tests {
             vec!["first", "first continued"]
         );
         assert_eq!(steps[&3][0].text, "third");
+    }
+
+    #[test]
+    fn display_receipts_follow_one_visible_result_in_the_recorded_session() {
+        let mut events = vec![
+            log(assistant(1, 1, "first", vec![call("1")])),
+            log(SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 1,
+                call_id: "same".into(),
+                content: "ok".into(),
+                is_error: false,
+                images: vec![],
+            }),
+            log(assistant(1, 2, "second", vec![call("2")])),
+            log(SessionEvent::ToolResultLogged {
+                turn: 1,
+                round: 2,
+                call_id: "same".into(),
+                content: "ok".into(),
+                is_error: false,
+                images: vec![],
+            }),
+            log(SessionEvent::ExtensionFact {
+                turn: 1,
+                ns: "atomcode.dsh.presentation".into(),
+                agent: "session".into(),
+                fact_id: "receipt".into(),
+                origin: serde_json::json!({"resultSeq":4,"callId":"same","tool":"Bash","publisher":{"name":"fixture","digest":"revision"}}),
+                event_type: "tool/result.meta".into(),
+                data: serde_json::json!({"badge":42}),
+            }),
+        ];
+        for (i, event) in events.iter_mut().enumerate() {
+            event.seq = i as u64 + 1;
+        }
+        events.insert(
+            0,
+            LoggedEvent {
+                seq: 0,
+                at: 0,
+                event: SessionEvent::TurnStart { turn: 1 },
+            },
+        );
+        events.push(LoggedEvent {
+            seq: 6,
+            at: 10,
+            event: SessionEvent::TurnEnd {
+                turn: 1,
+                stop: atomcode_kernel::event::StopReason::Stopped,
+                error: None,
+            },
+        });
+        let steps = project_selected_steps("session", &events, &[1]);
+        assert!(steps[&1][0].tools[0].dsh_presentation.is_none());
+        assert_eq!(
+            steps[&1][1].tools[0].dsh_presentation.as_ref().unwrap()["meta"]["badge"],
+            42
+        );
+        let window = &steps[&1][1].tools[0].dsh_presentation.as_ref().unwrap()["window"];
+        assert_eq!(window["round"], 2);
+        assert_eq!(window["asked"]["seq"], 3);
+        assert_eq!(window["result"]["seq"], 4);
+        assert_eq!(window["end"]["stop"], "Stopped");
+        assert!(
+            project_selected_steps("other", &events, &[1])[&1][1].tools[0]
+                .dsh_presentation
+                .is_none()
+        );
+        events.push(LoggedEvent {
+            seq: 7,
+            at: 0,
+            event: SessionEvent::Rewound {
+                turn: 1,
+                to: 3,
+                scope: atomcode_kernel::session::RewindScope::Conversation,
+            },
+        });
+        assert!(
+            project_selected_steps("session", &events, &[1])[&1][1].tools[0]
+                .dsh_presentation
+                .is_none()
+        );
     }
 
     #[test]

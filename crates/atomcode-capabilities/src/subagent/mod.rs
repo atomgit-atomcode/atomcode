@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
+const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
 pub mod claude_code;
 pub mod codex;
 mod failure;

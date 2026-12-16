@@ -3,6 +3,7 @@ import { ArtifactData, ChatMessage, MessageBlock, StatusData } from '../state/ty
 import { Markdown } from './Markdown';
 import { ToolCall } from './ToolCall';
 import { PermissionRequest } from './PermissionRequest';
+import { UserInputQuestion } from './UserInputQuestion';
 import { ArtifactCodeView } from './ArtifactCodeView';
 import { blocksFromLegacyMessage } from '../state/blocks';
 import { shouldRenderToolCall } from '../state/todo';
@@ -52,21 +53,50 @@ function StatusBlock({ status }: { status: StatusData }) {
   );
 }
 
+function ReasoningBlock({ content, streaming, open, searchQuery }: { content: string; streaming: boolean; open: boolean; searchQuery?: string }) {
+  const t = useT();
+  // Expanded while the reasoning stream is arriving; once a later block
+  // (text/tool) takes over the stream tail, it collapses back to a summary.
+  // A search query forces it open: the content is indexed for search, so a
+  // collapsed block would swallow the match and land the hit on a message
+  // that shows no highlight.
+  return (
+    <details className="reasoning-block" open={open || !!searchQuery}>
+      <summary>
+        <span className="reasoning-title">{t('assistant.reasoning')}</span>
+        {streaming && <span className="reasoning-status">{t('assistant.reasoningStreaming')}</span>}
+      </summary>
+      <div className="reasoning-content">
+        <Markdown content={content} streaming={streaming} searchQuery={searchQuery} />
+      </div>
+    </details>
+  );
+}
+
 function blockCopyText(blocks: MessageBlock[]): string {
-  return blocks.map((block) => {
+  const primary = blocks.map((block) => {
     if (block.type === 'text') return block.content;
     if (block.type === 'artifact') return block.artifact.content;
     if (block.type === 'status') return block.status.message;
+    if (block.type === 'question') return block.request.question || block.request.header;
     return '';
   }).filter(Boolean).join('\n\n');
+  if (primary) return primary;
+  // Reasoning-only message: fall back to the thinking content itself.
+  return blocks.map((block) => (block.type === 'reasoning' ? block.content : ''))
+    .filter(Boolean).join('\n\n');
 }
 
-function AssistantBlock({ block, streaming, searchQuery }: { block: MessageBlock; streaming: boolean; searchQuery?: string }) {
+function AssistantBlock({ block, streaming, active, searchQuery }: { block: MessageBlock; streaming: boolean; active: boolean; searchQuery?: string }) {
   switch (block.type) {
     case 'text':
       return block.content ? <Markdown content={block.content} streaming={streaming} searchQuery={searchQuery} /> : null;
     case 'tool':
       return <ToolCall tool={block.tool} />;
+    case 'reasoning':
+      // Only the tail reasoning block is still streaming; earlier ones have
+      // already been taken over by a later text/tool block and stay collapsed.
+      return block.content ? <ReasoningBlock content={block.content} streaming={streaming && active} open={active} searchQuery={searchQuery} /> : null;
     case 'artifact':
       if (classifyArtifactRenderKind(block.artifact) === 'markdown') {
         return block.artifact.content
@@ -81,6 +111,11 @@ function AssistantBlock({ block, streaming, searchQuery }: { block: MessageBlock
       return block.request.status === 'pending' || block.request.status === 'submitting'
         ? <PermissionRequest request={block.request} />
         : null;
+    case 'question':
+      if (block.request.status === 'expired') return <ExpiredQuestion />;
+      return block.request.status === 'pending' || block.request.status === 'submitting'
+        ? <UserInputQuestion request={block.request} />
+        : null;
     case 'status':
       return <StatusBlock status={block.status} />;
     default:
@@ -91,6 +126,11 @@ function AssistantBlock({ block, streaming, searchQuery }: { block: MessageBlock
 function ExpiredPermission() {
   const t = useT();
   return <span className="tool-name-secondary">{t('permission.expired')}</span>;
+}
+
+function ExpiredQuestion() {
+  const t = useT();
+  return <span className="tool-name-secondary">{t('userInput.expired')}</span>;
 }
 
 function getDotClass(isStreaming: boolean, hasError: boolean): string {
@@ -136,11 +176,26 @@ export function AssistantMessage({ message, className = '', searchQuery, isCurre
 
   if (onlyHiddenTodoBlocks) return null;
 
+  // Judge the stream tail against the unfiltered block list: trailing blocks
+  // hidden from rendering (e.g. tool calls filtered out) must not make an
+  // earlier reasoning block look like it is still streaming.
+  const activeBlockId = isStreaming && allBlocks.length > 0
+    ? allBlocks[allBlocks.length - 1].id
+    : undefined;
+
   return (
     <div className={`timeline-message ${dotClass}${className}${isCurrentMatch ? ' search-current' : ''}`}>
       <div className="assistant-message-content" ref={contentRef}>
         <div className="assistant-block-list">
-          {blocks.map((block) => <AssistantBlock key={block.id} block={block} streaming={isStreaming} searchQuery={searchQuery} />)}
+          {blocks.map((block) => (
+            <AssistantBlock
+              key={block.id}
+              block={block}
+              streaming={isStreaming}
+              active={block.id === activeBlockId}
+              searchQuery={searchQuery}
+            />
+          ))}
         </div>
         {isStreaming && !hasContent && <span className="streaming-cursor" />}
         {isStreaming && hasContent && <span className="streaming-cursor" />}

@@ -349,6 +349,33 @@ pub enum HostCommand {
     /// The sessions kept running out of view, in the order they were put there.
     /// A front end numbers them in this order.
     BackgroundSessions,
+    /// The shell jobs the host holds, as it holds them now.
+    ///
+    /// **Not the sessions above.** A background *session* is a conversation
+    /// out of view; a background *job* is a command the agent started. `/bg`
+    /// is the first, `/work` the second.
+    ///
+    /// **Not only the running ones.** A job that has ended but that nobody
+    /// collected is still here — each one says which state it is in
+    /// ([`BackgroundJob::state`]), and a shell that exited while something it
+    /// started still runs says so ([`BackgroundJob::left_running`]).
+    ///
+    /// The host owns the table: which jobs exist, what each one is doing and
+    /// what it wrote are facts about the host's own processes, and no front
+    /// end can answer them for itself.
+    BackgroundJobs,
+    /// One background job, with more of its output than the list gives.
+    BackgroundJob { job_id: String },
+    /// Signal the original process tree and remove the job only after the
+    /// signal is accepted. If the host cannot safely signal it, the job stays
+    /// available so its command and output can still be inspected.
+    ///
+    /// **That second case is reported as [`HostError::BackgroundJobKept`].**
+    /// A front end that implements this command needs to know: the fact
+    /// arrives as a variant of its own, not as a `Failed` with a sentence in
+    /// it — so it can say it in its own language instead of showing an
+    /// English message or a variant name.
+    DropBackgroundJob { job_id: String },
     /// Bring `target`, a background session, to where `session` is now.
     ///
     /// `session` goes to the background in its place when it has a
@@ -455,7 +482,10 @@ impl HostCommand {
             | Self::TellBackground { .. }
             | Self::DropBackground { .. }
             | Self::BackgroundQuestion { .. }
-            | Self::AnswerBackground { .. } => None,
+            | Self::AnswerBackground { .. }
+            | Self::BackgroundJobs
+            | Self::BackgroundJob { .. }
+            | Self::DropBackgroundJob { .. } => None,
         }
     }
 }
@@ -740,6 +770,27 @@ pub enum HostReply {
     /// The sessions kept running out of view, in slot order.
     BackgroundSessions {
         sessions: Vec<BackgroundSession>,
+    },
+    /// The shell jobs the host holds, oldest first.
+    ///
+    /// **Not only the running ones.** A job that has ended but that nobody
+    /// collected is still here, and each one says which state it is in
+    /// ([`BackgroundJob::state`]) — a shell that exited while something it
+    /// started still runs says so ([`BackgroundJob::left_running`]).
+    BackgroundJobs {
+        jobs: Vec<BackgroundJob>,
+    },
+    /// One background job, with more of its output than the list gives.
+    BackgroundJobDetail {
+        job: BackgroundJob,
+    },
+    /// A background job was thrown away.
+    BackgroundJobDropped {
+        job_id: String,
+        /// Whether the host signalled the original tree. This acknowledges
+        /// signal delivery, while descendants may still be winding down.
+        /// Older hosts can return false after discarding the record.
+        signalled: bool,
     },
     /// 一个后台会话挂着的那个问询，完整到能画。
     BackgroundQuestion {
@@ -1473,6 +1524,13 @@ pub enum HostEvent {
         session: String,
         current_model: String,
     },
+    /// A new effort was accepted while a turn was running.
+    ReasoningEffortPending {
+        session: String,
+        previous: Option<atomcode_kernel::provider::ReasoningEffort>,
+        effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+        next_turn: bool,
+    },
     /// Something the person might say next, offered after a turn ended by
     /// itself.
     ///
@@ -1539,6 +1597,57 @@ pub struct BackgroundSession {
     /// host keeps out of view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+}
+
+/// How a background job stands right now.
+///
+/// `#[non_exhaustive]`, like every other state that crosses the process
+/// boundary in this file: a new state is added without breaking the front
+/// ends that already match on this one.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundJobState {
+    /// Still going.
+    Running,
+    /// The command ended on its own; the code is the shell's own.
+    Exited { code: i32 },
+    /// Stopped — through the model's `bash_kill`.
+    ///
+    /// **Not through a drop.** A drop takes the job out of the table, so a
+    /// dropped job is never seen in a list — there is no entry left to carry
+    /// this state.
+    Killed,
+}
+
+/// A shell job running in the background.
+///
+/// **Not a background session.** A session is a conversation out of view; a
+/// job is a command still going. `/bg` is the first, `/work` the second.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    /// The id the model was given (`bg-7`), which is also what a drop names.
+    pub job_id: String,
+    /// The command as it was given, unchanged.
+    pub command: String,
+    pub state: BackgroundJobState,
+    /// When it started. Unix milliseconds. `0` means the host recorded no
+    /// time — a front end then omits it rather than drawing a made-up one.
+    pub started_at: u64,
+    /// The shell exited but something it started still holds its output open.
+    ///
+    /// This describes the output reader. Descendants that redirected their
+    /// output can continue running after the reader has reached EOF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_running: bool,
+    /// The tail of what it wrote — enough to tell two jobs apart, not the whole
+    /// log. **Always empty in [`HostReply::BackgroundJobs`]**: the list is an
+    /// index, and only [`HostReply::BackgroundJobDetail`] carries output.
+    ///
+    /// Optional on the wire, like `left_running` above: an older peer that
+    /// does not know the field still decodes, and reads it as no output.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
 }
 
 /// 一条已提交的事实，过线时的形状。
@@ -1655,6 +1764,17 @@ pub enum HostError {
     /// Nothing by that id here: the addressed session is no longer live, or
     /// the one asked for does not exist.
     NotFound,
+    /// A background job was **kept**, not thrown away: the host could not
+    /// safely signal it, so the entry stays in the table — its command and
+    /// its output can still be looked at.
+    ///
+    /// **Its own variant, not a `Failed` with a sentence in it.** The
+    /// message of a `Failed` is written for a person reading English; a front
+    /// end that shows its own language has no way to say this one in it
+    /// unless the fact itself is in the contract.
+    BackgroundJobKept {
+        job_id: String,
+    },
 }
 
 /// Why there is no model to talk to.
@@ -1952,6 +2072,15 @@ mod tests {
                 id: 7,
                 value: serde_json::json!({ "decision": "allow" }),
             },
+            // The shell jobs behind `/work` — a command still going, not a
+            // session out of view.
+            HostCommand::BackgroundJobs,
+            HostCommand::BackgroundJob {
+                job_id: "bg-7".into(),
+            },
+            HostCommand::DropBackgroundJob {
+                job_id: "bg-7".into(),
+            },
         ];
         for c in &all {
             match c {
@@ -2013,6 +2142,9 @@ mod tests {
                 | HostCommand::DropBackground { .. }
                 | HostCommand::BackgroundQuestion { .. }
                 | HostCommand::AnswerBackground { .. }
+                | HostCommand::BackgroundJobs
+                | HostCommand::BackgroundJob { .. }
+                | HostCommand::DropBackgroundJob { .. }
                 | HostCommand::ResetSetting { .. } => {}
             }
         }
@@ -2328,6 +2460,45 @@ mod tests {
                         event: atomcode_kernel::session::SessionEvent::TurnStart { turn: 1 },
                     }],
                 },
+                // `Running` and `Exited { code }` are two different wire
+                // shapes; `left_running` is a `serde(default)` field, so the
+                // one sample that sets it is what proves it survives.
+                //
+                // The list's `output_tail` is empty — the list is an index,
+                // and only the detail carries output. A sample that filled it
+                // would contradict the contract the DTO documents.
+                HostReply::BackgroundJobs {
+                    jobs: vec![
+                        background_job_sample(BackgroundJobState::Running, false, ""),
+                        // `Killed` is the third state — the one `bash_kill`
+                        // leaves — so it has to go over the wire like the
+                        // other two.
+                        background_job_sample_with_id(
+                            "bg-8",
+                            BackgroundJobState::Killed,
+                            false,
+                            "",
+                        ),
+                    ],
+                },
+                HostReply::BackgroundJobDetail {
+                    job: background_job_sample(
+                        BackgroundJobState::Exited { code: 0 },
+                        true,
+                        "finished, but a child still holds the pipe",
+                    ),
+                },
+                HostReply::BackgroundJobDropped {
+                    job_id: "bg-7".into(),
+                    signalled: true,
+                },
+                // The other half of the dropped reply: a job that had
+                // already finished. `signalled: false` is a shape of its own,
+                // and it is the one the screen reads as "nothing to stop".
+                HostReply::BackgroundJobDropped {
+                    job_id: "bg-8".into(),
+                    signalled: false,
+                },
             ])
             .collect();
         for r in &all {
@@ -2366,6 +2537,9 @@ mod tests {
                 | HostReply::Backgrounded { .. }
                 | HostReply::BackgroundSessions { .. }
                 | HostReply::BackgroundQuestion { .. }
+                | HostReply::BackgroundJobs { .. }
+                | HostReply::BackgroundJobDetail { .. }
+                | HostReply::BackgroundJobDropped { .. }
                 | HostReply::Readiness { .. } => {}
             }
         }
@@ -2383,6 +2557,29 @@ mod tests {
         };
         let wire = serde_json::to_string(&detailed).unwrap();
         assert_eq!(serde_json::from_str::<SourceFile>(&wire).unwrap(), detailed);
+    }
+
+    /// A peer that does not know the newer fields still decodes.
+    ///
+    /// `left_running` and `output_tail` were added after the first shape went
+    /// over the wire, so an older peer sends neither. A decoder that demands
+    /// them turns that into a hard error — and the front end that has to
+    /// answer for a job it cannot read says nothing at all about it.
+    #[test]
+    fn a_background_job_from_an_older_peer_still_decodes() {
+        let old = r#"{
+            "job_id": "bg-7",
+            "command": "cargo build",
+            "state": "running",
+            "started_at": 1758000000000
+        }"#;
+        let job: BackgroundJob = serde_json::from_str(old).unwrap();
+        assert_eq!(job.job_id, "bg-7");
+        assert_eq!(job.command, "cargo build");
+        assert_eq!(job.state, BackgroundJobState::Running);
+        assert_eq!(job.started_at, 1_758_000_000_000);
+        assert!(!job.left_running, "an old peer said nothing about it");
+        assert!(job.output_tail.is_empty(), "nor about the output");
     }
 
     #[test]
@@ -2449,6 +2646,12 @@ mod tests {
                 session: "b".into(),
                 current_model: "running-model".into(),
             },
+            HostEvent::ReasoningEffortPending {
+                session: "b".into(),
+                previous: None,
+                effort: Some(atomcode_kernel::provider::ReasoningEffort::High),
+                next_turn: false,
+            },
             HostEvent::Suggested {
                 session: "b".into(),
                 text: "接着把登录那条补上".into(),
@@ -2469,6 +2672,7 @@ mod tests {
                 | HostEvent::Autonomy { .. }
                 | HostEvent::ModeChanged { .. }
                 | HostEvent::ModelSelectionPending { .. }
+                | HostEvent::ReasoningEffortPending { .. }
                 | HostEvent::Suggested { .. }
                 | HostEvent::BackgroundChanged { .. }
                 | HostEvent::GoalEnded { .. }
@@ -2487,6 +2691,33 @@ mod tests {
             last: Some("可以改 src/lib.rs 吗?".into()),
             stats: None,
             origin: Some("a".into()),
+        }
+    }
+
+    /// One `/work` row, in the contract's shape.
+    fn background_job_sample(
+        state: BackgroundJobState,
+        left_running: bool,
+        output_tail: &str,
+    ) -> BackgroundJob {
+        background_job_sample_with_id("bg-7", state, left_running, output_tail)
+    }
+
+    /// The same sample, under another id — a list holds more than one job,
+    /// and two of them sharing an id would be a list nobody could read.
+    fn background_job_sample_with_id(
+        job_id: &str,
+        state: BackgroundJobState,
+        left_running: bool,
+        output_tail: &str,
+    ) -> BackgroundJob {
+        BackgroundJob {
+            job_id: job_id.into(),
+            command: "cargo build".into(),
+            state,
+            started_at: 1_758_000_000_000,
+            left_running,
+            output_tail: output_tail.into(),
         }
     }
 
@@ -2534,6 +2765,9 @@ mod tests {
             },
             HostError::Stale { current: 42 },
             HostError::NotFound,
+            HostError::BackgroundJobKept {
+                job_id: "bg-7".into(),
+            },
         ];
         for e in &all {
             match e {
@@ -2548,7 +2782,8 @@ mod tests {
                 | HostError::RewindPointNotFound { .. }
                 | HostError::CodeRewindUnavailable { .. }
                 | HostError::Stale { .. }
-                | HostError::NotFound => {}
+                | HostError::NotFound
+                | HostError::BackgroundJobKept { .. } => {}
             }
         }
         all
@@ -2587,7 +2822,11 @@ mod tests {
                 | HostCommand::TellBackground { .. }
                 | HostCommand::DropBackground { .. }
                 | HostCommand::BackgroundQuestion { .. }
-                | HostCommand::AnswerBackground { .. } => None,
+                | HostCommand::AnswerBackground { .. }
+                // The job table is the host's own, not a live session's.
+                | HostCommand::BackgroundJobs
+                | HostCommand::BackgroundJob { .. }
+                | HostCommand::DropBackgroundJob { .. } => None,
                 _ => Some("a"),
             };
             assert_eq!(command.addressed(), expected, "{command:?}");

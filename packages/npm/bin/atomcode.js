@@ -5,6 +5,12 @@ const { spawn } = require("child_process");
 const { existsSync } = require("fs");
 const path = require("path");
 
+// #1900: Harmonybrew reports openharmony. Keep ohos as a compatibility
+// alias for the same arm64 package and release artifact.
+const OHOS_PACKAGES = {
+  arm64: "@atomgit.com/atomcode-ohos-arm64",
+};
+
 const PLATFORM_PACKAGES = {
   darwin: {
     arm64: "@atomgit.com/atomcode-darwin-arm64",
@@ -17,8 +23,11 @@ const PLATFORM_PACKAGES = {
   win32: {
     x64: "@atomgit.com/atomcode-win32-x64",
   },
-  ohos: {
-    arm64: "@atomgit.com/atomcode-ohos-arm64",
+  ohos: OHOS_PACKAGES,
+  openharmony: OHOS_PACKAGES,
+  // Termux. Node reports `android` there; the build links Android's libc.
+  android: {
+    arm64: "@atomgit.com/atomcode-android-arm64",
   },
 };
 
@@ -29,7 +38,7 @@ const pkgName = PLATFORM_PACKAGES[os]?.[arch];
 if (!pkgName) {
   console.error(
     `Unsupported platform: ${os} ${arch}. ` +
-      "AtomCode provides binaries for darwin (arm64/x64), linux (arm64/x64), windows (x64), and ohos (arm64)."
+      "AtomCode provides binaries for darwin (arm64/x64), linux (arm64/x64), windows (x64), openharmony/ohos (arm64), and android (arm64)."
   );
   process.exit(1);
 }
@@ -40,9 +49,7 @@ try {
 } catch {
   console.error(
     `Binary package ${pkgName} not found.\n` +
-      "  This can happen when --ignore-scripts was used or the install was interrupted.\n" +
-      "  To fix: npm rebuild \"@atomgit.com/atomcode\"\n" +
-      "  Or reinstall: npm install -g \"@atomgit.com/atomcode\"\n"
+      '  Reinstall with optional dependencies: npm install -g --include=optional "@atomgit.com/atomcode"\n'
   );
   process.exit(1);
 }

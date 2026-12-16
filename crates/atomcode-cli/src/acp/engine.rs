@@ -5,9 +5,10 @@
 //! runs the two-phase `prepare → assemble → spawn` pipeline and hands back a live
 //! [`CodingRuntime`] the session table can drive.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use agent_client_protocol::schema::v1::SessionConfigOption;
 use atomcode_capabilities::mcp::McpServerConfig;
 use atomcode_coding::config::CodingAgentConfig;
 use atomcode_coding::parts::PrepareOptions;
@@ -15,6 +16,9 @@ use atomcode_coding::{
     CodingProviderFactory, CodingRuntime, CodingRuntimeStart, DefaultCodingProviderFactory,
     RuntimeStartError, SessionMode, StaticPluginHookSource,
 };
+
+type SessionSettings = (EngineConfig, Vec<SessionConfigOption>);
+type SessionSettingsResolver = dyn Fn(&Path) -> anyhow::Result<SessionSettings> + Send + Sync;
 
 /// Complete agent configuration template for ACP sessions.
 ///
@@ -32,6 +36,9 @@ pub struct EngineConfig {
     /// host's `for_model` (`sessions::AcpHost`), which is what
     /// `HostCommand::SwitchModel` asks of a host.
     resolve_model: Option<Arc<crate::acp::SessionModelResolver>>,
+    resolve_session: Option<Arc<SessionSettingsResolver>>,
+    authentication: Option<Arc<super::authentication::Authentication>>,
+    codingplan_onboarding: bool,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -39,6 +46,7 @@ impl std::fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("config", &self.config)
             .field("resolve_model", &self.resolve_model.is_some())
+            .field("resolve_session", &self.resolve_session.is_some())
             .finish()
     }
 }
@@ -52,7 +60,61 @@ impl EngineConfig {
         Self {
             config,
             resolve_model: None,
+            resolve_session: None,
+            authentication: None,
+            codingplan_onboarding: false,
         }
+    }
+
+    pub fn with_authentication(
+        mut self,
+        authentication: super::authentication::Authentication,
+    ) -> Self {
+        self.authentication = Some(Arc::new(authentication));
+        self
+    }
+
+    pub(super) fn authentication(&self) -> Option<Arc<super::authentication::Authentication>> {
+        self.authentication.clone()
+    }
+
+    pub fn with_codingplan_onboarding(mut self, onboarding: bool) -> Self {
+        self.codingplan_onboarding = onboarding;
+        self
+    }
+
+    /// Resolve startup configuration and the advertised options from one snapshot.
+    pub fn with_session_settings(
+        mut self,
+        resolve: impl Fn(&Path) -> anyhow::Result<SessionSettings> + Send + Sync + 'static,
+    ) -> Self {
+        self.resolve_session = Some(Arc::new(resolve));
+        self
+    }
+
+    pub(super) async fn session_settings(
+        &self,
+        cwd: &Path,
+        fallback: &[SessionConfigOption],
+    ) -> Result<SessionSettings, agent_client_protocol::Error> {
+        let (engine, options) = if let Some(resolve) = self.resolve_session.clone() {
+            let cwd = cwd.to_owned();
+            // Reading the configuration may block on the filesystem.
+            tokio::task::spawn_blocking(move || resolve(&cwd))
+                .await
+                .map_err(|err| agent_client_protocol::util::internal_error(err.to_string()))?
+                .map_err(|err| {
+                    agent_client_protocol::util::internal_error(format!(
+                        "acp: could not load session configuration: {err}"
+                    ))
+                })?
+        } else {
+            (self.clone(), fallback.to_vec())
+        };
+        if let Some(authentication) = &self.authentication {
+            authentication.check_session(&engine.config.base_url, engine.codingplan_onboarding)?;
+        }
+        Ok((engine, options))
     }
 
     /// Give this engine a way to turn a model id into a configuration.
