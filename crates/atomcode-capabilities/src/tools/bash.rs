@@ -673,7 +673,16 @@ fn dir_has_bash(dir: &std::path::Path) -> bool {
         return false;
     };
     // SAFETY: path is a live, NUL-terminated string for the duration of the call.
-    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+    // Android's libc bindings do not expose `AT_EACCESS`; the app process runs
+    // with matching real/effective ids, so plain `access` is equivalent there.
+    #[cfg(target_os = "android")]
+    unsafe {
+        libc::access(path.as_ptr(), libc::X_OK) == 0
+    }
+    #[cfg(not(target_os = "android"))]
+    unsafe {
+        libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+    }
 }
 
 /// Short label for the system-prompt `Shell:` line on Windows: the POSIX bash when one
