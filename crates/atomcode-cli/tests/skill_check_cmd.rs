@@ -47,6 +47,10 @@ impl Project {
         command
             .env("ATOMCODE_HOME", &self.home)
             .env("HOME", &self.home)
+            // Windows resolves the person's home from `USERPROFILE` (the profile
+            // folder API ignores `HOME`), and `~/.agents/skills` / `~/.claude`
+            // there must not leak into the counts.
+            .env("USERPROFILE", &self.home)
             .env("ATOMCODE_OFFLINE", "1")
             .current_dir(&self.project)
             .arg("skill")
@@ -358,9 +362,9 @@ fn default_check_includes_installed_plugins_with_their_namespace() {
     assert_eq!(report["loaded"], 2);
     assert_eq!(report["findings"].as_array().unwrap().len(), 1, "{report}");
     assert_eq!(report["findings"][0]["code"], "resource");
-    assert_eq!(
-        report["findings"][0]["path"],
-        bundle.join("SKILL.md").to_str().unwrap()
+    assert!(
+        std::path::Path::new(report["findings"][0]["path"].as_str().unwrap())
+            .ends_with(bundle.join("SKILL.md"))
     );
 }
 
@@ -377,8 +381,10 @@ fn a_root_and_a_single_file_share_duplicate_detection() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["findings"][0]["code"], "override");
     assert_eq!(report["findings"][0]["line"], 3);
-    assert!(report["findings"][0]["path"]
-        .as_str()
-        .unwrap()
-        .ends_with("root/demo.md"));
+    // Compare components: the report spells the path with the platform's
+    // separator, so a literal "root/demo.md" only ever matched on Unix.
+    assert!(
+        std::path::Path::new(report["findings"][0]["path"].as_str().unwrap())
+            .ends_with(std::path::Path::new("root").join("demo.md"))
+    );
 }

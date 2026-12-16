@@ -550,7 +550,7 @@ pub(crate) fn resolve_skill_dirs(
     cfg: &CodingAgentConfig,
     opts: &PrepareOptions,
 ) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<String>) {
-    let home = dirs::home_dir();
+    let home = atomcode_config::util::real_home_dir();
     resolve_skill_dirs_at(cfg, opts, home.as_deref())
 }
 
@@ -1093,7 +1093,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // What came with the project may be read; it acts only once authorized. With
     // no home directory the product's own tree stands in: "." would name the
     // project's skill directories as the person's.
-    let home = dirs::home_dir();
+    let home = atomcode_config::util::real_home_dir();
     let skills = SkillRegistry::load_trusting(
         &skill_dirs,
         &explicit_skill_dirs,
@@ -1139,7 +1139,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         // decided where skills come from, and this runtime cannot say where a
         // new one belongs in that.
         install: opts.skill_dirs.is_none().then(|| {
-            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let home = atomcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
             atomcode_capabilities::skills::skill_install_dirs(SkillRoots {
                 home: &home,
                 project: &cfg.working_dir,

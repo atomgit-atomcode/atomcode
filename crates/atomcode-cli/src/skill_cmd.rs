@@ -69,7 +69,7 @@ fn check_configured(config_path: Option<&Path>) -> SkillCheckReport {
         Ok(path) => path,
         Err(error) => return config_failure(PathBuf::from("."), None, error.to_string()),
     };
-    let home = dirs::home_dir();
+    let home = atomcode_config::util::real_home_dir();
     let path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(atomcode_config::config::Config::default_path);
