@@ -635,6 +635,7 @@ mod tests {
             description: about.into(),
             installed,
             hook_trust: None,
+            digest: None,
         }
     }
 

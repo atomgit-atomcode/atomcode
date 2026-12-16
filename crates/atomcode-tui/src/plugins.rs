@@ -94,6 +94,9 @@ pub struct PluginRow {
     pub installed: Option<Scope>,
     /// 只有装着且带 hook 的插件有值；不兼容的配置不能通过授权修复。
     pub hook_trust: Option<HookTrust>,
+    /// DSH 包在列出这一行时装着的内容摘要。授信只认这份内容：
+    /// 之后若有别的进程换了包，授信会被拒绝，而不是信了没人看过的代码。
+    pub digest: Option<String>,
 }
 
 impl PluginRow {
@@ -337,6 +340,8 @@ pub struct PluginForm {
     pub marketplace: String,
     pub scope: Scope,
     pub hook_trust: Option<HookTrust>,
+    /// 打开这个表单时那一行的 [`PluginRow::digest`]。
+    pub digest: Option<String>,
     pub at: usize,
 }
 
@@ -526,6 +531,8 @@ pub enum Step {
     Trust {
         plugin: String,
         marketplace: String,
+        /// 用户看到的那份内容；见 [`PluginRow::digest`]。
+        digest: Option<String>,
     },
     Untrust {
         plugin: String,
@@ -716,6 +723,7 @@ fn enter(view: &PluginsView, panel: &mut Panel, at: Option<Listed>) -> Step {
                     marketplace: row.marketplace.clone(),
                     scope,
                     hook_trust: row.hook_trust,
+                    digest: row.digest.clone(),
                     at: 0,
                 }),
                 // 还没装的:先问装到哪儿去。
@@ -831,6 +839,7 @@ fn plugin_key(panel: &mut Panel, form: PluginForm, press: KeyPress) -> Step {
                 PluginAction::TrustDsh | PluginAction::Trust => Step::Trust {
                     plugin: form.plugin,
                     marketplace: form.marketplace,
+                    digest: form.digest,
                 },
                 PluginAction::UntrustDsh | PluginAction::Untrust => Step::Untrust {
                     plugin: form.plugin,
@@ -1027,7 +1036,13 @@ pub trait Plugins: Send + Sync {
         scope: Scope,
     ) -> Result<String, String>;
 
-    async fn trust(&self, plugin: &str, marketplace: &str) -> Result<String, String>;
+    /// `digest` 是用户确认时看到的内容（DSH 包才有）；装着的内容已经不是它时必须拒绝。
+    async fn trust(
+        &self,
+        plugin: &str,
+        marketplace: &str,
+        digest: Option<&str>,
+    ) -> Result<String, String>;
 
     async fn untrust(&self, plugin: &str, marketplace: &str) -> Result<String, String>;
 
@@ -1084,6 +1099,7 @@ mod tests {
             description: about.into(),
             installed,
             hook_trust: None,
+            digest: None,
         }
     }
 
@@ -1253,6 +1269,7 @@ mod tests {
             Step::Trust {
                 plugin: "hooks".into(),
                 marketplace: "official".into(),
+                digest: None,
             }
         );
 
@@ -1274,6 +1291,7 @@ mod tests {
     fn dsh_package_trust_is_an_action_on_the_selected_npm_source() {
         let mut row = plugin("@scope/tools", DSH_SOURCE, "", Some(Scope::User));
         row.hook_trust = Some(HookTrust::Untrusted);
+        row.digest = Some("listed".into());
         assert_eq!(row.id(), "dsh:@scope/tools");
         let view = PluginsView::new(vec![row], vec![]);
         let mut panel = Panel::new();
@@ -1290,6 +1308,7 @@ mod tests {
             Step::Trust {
                 plugin: "@scope/tools".into(),
                 marketplace: DSH_SOURCE.into(),
+                digest: Some("listed".into()),
             }
         );
     }
@@ -1301,6 +1320,7 @@ mod tests {
             marketplace: "channel".into(),
             scope: Scope::User,
             hook_trust: Some(HookTrust::Incompatible),
+            digest: None,
             at: 0,
         };
         assert_eq!(

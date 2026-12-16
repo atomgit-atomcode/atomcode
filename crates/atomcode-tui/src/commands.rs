@@ -9874,7 +9874,7 @@ impl CommandSet for PluginCommands {
                     Err(why) => return Outcome::Refused(why),
                 };
                 let done = if verb == "trust" {
-                    port.trust(&row.name, &row.marketplace).await
+                    port.trust(&row.name, &row.marketplace, row.digest.as_deref()).await
                 } else {
                     port.untrust(&row.name, &row.marketplace).await
                 };
@@ -10036,6 +10036,7 @@ mod plugin_tests {
             description: String::new(),
             installed: None,
             hook_trust: None,
+            digest: None,
         }
     }
 

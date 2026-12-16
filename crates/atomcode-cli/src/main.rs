@@ -1154,6 +1154,10 @@ enum PluginCli {
     Trust {
         /// Installed hook plugin, `plugin@marketplace`, or `dsh:<npm-name>` for a Node bundle.
         name: String,
+        /// For a DSH package: the digest `atomcode plugin list` showed. Trust is
+        /// refused if the installed contents have changed since.
+        #[arg(long)]
+        digest: Option<String>,
     },
     /// Revoke local execution trust for an installed hook set or DSH package.
     Untrust {
@@ -5335,12 +5339,16 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
             );
             Ok(())
         }
-        PluginCli::Trust { name } => {
+        PluginCli::Trust { name, digest } => {
             if let Some(package) = name.strip_prefix("dsh:") {
-                let digest = atomcode_capabilities::plugin::dsh_trust::trust(
-                    &atomcode_coding::config::product_dirs_from_env(),
-                    package,
-                )?;
+                use atomcode_capabilities::plugin::dsh_trust;
+                let dirs = atomcode_coding::config::product_dirs_from_env();
+                let digest = match digest.as_deref() {
+                    Some(expected) => dsh_trust::trust_for_digest(&dirs, package, expected)?,
+                    // Naming the package on the command line approves what is
+                    // installed now; the printed digest says what that was.
+                    None => dsh_trust::trust(&dirs, package)?,
+                };
                 println!(
                     "{}",
                     atomcode_i18n::product::t(atomcode_i18n::product::Msg::PluginDshTrusted {
@@ -5350,6 +5358,10 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                 );
                 return Ok(());
             }
+            anyhow::ensure!(
+                digest.is_none(),
+                "--digest applies to DSH packages (dsh:<npm-name>) only"
+            );
             let status = atomcode_capabilities::plugin::installed_plugin_hook_trust_status(
                 &atomcode_coding::config::product_dirs_from_env(),
             );
@@ -5448,6 +5460,9 @@ fn handle_plugin_cli(sub: PluginCli) -> Result<()> {
                     None => "requires trust".to_owned(),
                 };
                 println!("  dsh:{}  {status}", bundle.name.escape_debug());
+                if let Some(digest) = &bundle.installed_digest {
+                    println!("    digest {digest}");
+                }
                 if bundle.missing_runtime {
                     use atomcode_i18n::screen::{t, Msg};
                     println!("    {}", t(Msg::DshRuntimeMissing));

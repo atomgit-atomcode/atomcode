@@ -9329,6 +9329,7 @@ impl Recorded {
                     } else {
                         atomcode_tui::plugins::HookTrust::Untrusted
                     }),
+                    digest: None,
                 },
                 PluginRow {
                     name: "lens".into(),
@@ -9336,6 +9337,7 @@ impl Recorded {
                     description: "看一眼改了什么".into(),
                     installed: None,
                     hook_trust: None,
+                    digest: None,
                 },
             ],
             vec![MarketRow {
@@ -9389,7 +9391,12 @@ impl atomcode_tui::plugins::Plugins for Recorded {
         self.note(format!("uninstall {plugin}@{market}"));
         Ok(format!("卸掉了 {plugin}@{market}"))
     }
-    async fn trust(&self, plugin: &str, market: &str) -> Result<String, String> {
+    async fn trust(
+        &self,
+        plugin: &str,
+        market: &str,
+        _digest: Option<&str>,
+    ) -> Result<String, String> {
         self.note(format!("trust {plugin}@{market}"));
         Ok(format!("已信任 {plugin}@{market}"))
     }

@@ -402,6 +402,7 @@ impl Plugins for DiskPlugins {
                         .join(", "),
                     installed: Some(Scope::User),
                     hook_trust: Some(trust),
+                    digest: bundle.installed_digest,
                 }
             })),
             Err(error) => tracing::warn!(%error, "Cannot read DSH profile"),
@@ -501,11 +502,21 @@ impl Plugins for DiskPlugins {
         Ok(tr(SMsg::Uninstalled { id: &id }).into_owned())
     }
 
-    async fn trust(&self, plugin: &str, market: &str) -> Result<String, String> {
+    async fn trust(
+        &self,
+        plugin: &str,
+        market: &str,
+        digest: Option<&str>,
+    ) -> Result<String, String> {
         let dirs = atomcode_coding::config::product_dirs_from_env();
         if market == DSH_SOURCE {
             let package = plugin.to_owned();
-            spawn(move || dsh_trust::trust(&dirs, &package))
+            // The panel lists a digest for every package it offers to trust;
+            // without one there is nothing the person saw to approve.
+            let expected = digest
+                .ok_or_else(|| "Missing installed package digest".to_owned())?
+                .to_owned();
+            spawn(move || dsh_trust::trust_for_digest(&dirs, &package, &expected))
                 .await?
                 .map_err(|error| error.to_string())?;
             return Ok(format!("{} · {}", plugin, tr(SMsg::DshTrusted)));
@@ -898,6 +909,7 @@ fn merge(
                 description: about(&market.name, name, here),
                 installed: here.map(|i| scope_out(&i.scope)),
                 hook_trust: None,
+                digest: None,
             });
         }
     }
@@ -918,6 +930,7 @@ fn merge(
             description: about(&info.marketplace, &info.plugin, Some(info)),
             installed: Some(scope_out(&info.scope)),
             hook_trust: None,
+            digest: None,
         });
     }
     rows

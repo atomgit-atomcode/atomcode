@@ -7044,6 +7044,7 @@ impl Tui {
             Step::Trust {
                 plugin,
                 marketplace,
+                ..
             } => (
                 format!(
                     "{} {plugin}@{marketplace}…",
@@ -7109,7 +7110,8 @@ impl Tui {
                 Step::Trust {
                     plugin,
                     marketplace,
-                } => port.trust(&plugin, &marketplace).await,
+                    digest,
+                } => port.trust(&plugin, &marketplace, digest.as_deref()).await,
                 Step::Untrust {
                     plugin,
                     marketplace,
