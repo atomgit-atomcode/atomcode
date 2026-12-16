@@ -286,6 +286,10 @@ mod tests {
 
     #[test]
     fn write_flag_refuses_to_overwrite_a_corrupt_config() {
+        // The refusal message is localized, so pin the table it is asserted
+        // against instead of depending on the machine's locale.
+        let _locale = atomcode_i18n::test_lock();
+        atomcode_i18n::set_locale(atomcode_i18n::Locale::En);
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.toml");
         let corrupt = "this is = not [valid toml";
