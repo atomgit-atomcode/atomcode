@@ -5,6 +5,13 @@ const { spawn } = require("child_process");
 const { existsSync } = require("fs");
 const path = require("path");
 
+// HarmonyOS PC 上的 Node.js（HiShell / Harmonybrew）上报 process.platform = "openharmony"，
+// 而部分运行时只报短名 "ohos"。两个键都指向同一份已发布的 ohos (arm64) 二进制包，
+// 否则已发布的 ohos 产物永远选不中（#1900）。
+const OHOS_PACKAGES = {
+  arm64: "@atomgit.com/atomcode-ohos-arm64",
+};
+
 const PLATFORM_PACKAGES = {
   darwin: {
     arm64: "@atomgit.com/atomcode-darwin-arm64",
@@ -17,9 +24,8 @@ const PLATFORM_PACKAGES = {
   win32: {
     x64: "@atomgit.com/atomcode-win32-x64",
   },
-  ohos: {
-    arm64: "@atomgit.com/atomcode-ohos-arm64",
-  },
+  ohos: OHOS_PACKAGES,
+  openharmony: OHOS_PACKAGES,
 };
 
 const os = process.platform;
@@ -29,7 +35,7 @@ const pkgName = PLATFORM_PACKAGES[os]?.[arch];
 if (!pkgName) {
   console.error(
     `Unsupported platform: ${os} ${arch}. ` +
-      "AtomCode provides binaries for darwin (arm64/x64), linux (arm64/x64), windows (x64), and ohos (arm64)."
+      "AtomCode provides binaries for darwin (arm64/x64), linux (arm64/x64), windows (x64), and openharmony/ohos (arm64)."
   );
   process.exit(1);
 }

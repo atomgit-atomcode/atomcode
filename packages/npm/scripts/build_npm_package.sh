@@ -85,9 +85,9 @@ publish_platform() {
   # 修复 #1515：平台包此前与 core 包同名发布（版本号带 -win32-x64 后缀）且缺 bin 字段，
   # 导致 npm -g update 装到平台包时没有 atomcode 命令 shim。
   # 现改为独立包名 @atomgit.com/atomcode-{os}-{arch}，并补 bin 字段兜底直装场景。
-  cat > "$dir/package.json" <<EOF
-{"name":"@atomgit.com/atomcode-${tag}","version":"${VERSION}","os":["${os}"],"cpu":["${arch}"],"files":["bin/"],"bin":{"atomcode":"./bin/${bin_name}"}}
-EOF
+  # 修复 #1900：npm 安装期按 process.platform 校验 os 字段，鸿蒙 PC 上报 openharmony，
+  # 因此 ohos 平台包的 os 必须同时声明 openharmony 与 ohos；清单由 platform-package.js 生成。
+  node "$NPM_DIR/scripts/platform-package.js" "$tag" "$os" "$arch" "$VERSION" > "$dir/package.json"
 
   echo "  ↓ downloading ${tag}..."
   local http_code
