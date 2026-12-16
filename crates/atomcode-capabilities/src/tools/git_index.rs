@@ -6,16 +6,28 @@ use crate::world::{Chunk, Shell, ShellDialect, SpawnOptions};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-/// The standalone-literal refusal's reason text. Exported because a downstream
-/// gate (coding's GitIndexGate) classifies refusals by this reason to pick the
-/// retry guidance: ONLY a refusal whose reason is THIS marker is a chain-shape
-/// verdict that may carry shape-dependent guidance (a chain to split, or a
-/// single-command hint); environment/approval/human-denial refusals carry OTHER
-/// reasons and are shape-independent, so they must not be pointed at a chain
-/// split. Note SPLIT is also returned for some NON-chain standalone-literal
-/// refusals (e.g. abbreviated options), so the downstream gate re-checks the
-/// command shape rather than trusting the reason alone.
-pub const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
+/// A classification failure contains no arguments, paths or shell text.
+/// Callers can give specific advice without parsing a diagnostic or re-scanning input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewRefusal {
+    Standalone,
+    StageOptions,
+    CommitOptions,
+    Compound,
+    Dynamic,
+    Unsupported(&'static str),
+}
+
+impl ReviewRefusal {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Unsupported(reason) => reason,
+            _ => SPLIT,
+        }
+    }
+}
+
+const SPLIT: &str = "Git index review requires a standalone literal git command. Stage explicit files first, then run git commit separately (use git -C <directory> instead of cd && git; write the message to a file and pass -F <file> instead of a heredoc; `2>&1 | tail -N` after it is fine).";
 const LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,179 +72,6 @@ fn literal(word: &str) -> Option<String> {
     quote.is_none().then_some(out)
 }
 
-/// Whether a command carries a real chain (two invocations joined by `&&`,
-/// `||`, `;`, `|`, `&`, or a newline), or whether the shape is too unsafe to
-/// call either way. A separator sitting inside a quoted string is one argument,
-/// not a chain, so the scan tracks quote state on the RAW line — splitting into
-/// words first loses the quote pairing (`"a;b"` decodes as three words whose
-/// quotes never close, and the `;` looks like a chain). A `$` or backtick makes
-/// the form unsafe (dynamic expansion) rather than a plain chain: it stops the
-/// scan with an [`ChainShape::Unsafe`] verdict rather than a false "no chain",
-/// so the caller falls back to a neutral retry hint instead of telling the model
-/// to split a chain that is actually there.
-pub enum ChainShape {
-    /// Two invocations are joined by a chain separator.
-    Chain,
-    /// A single command with no chain separator between invocations.
-    Single,
-    /// The shape is unsafe (a `$`/backtick expansion, or a form the scan cannot
-    /// read); the caller must not claim "no chain" from it.
-    Unsafe,
-}
-
-impl ChainShape {
-    /// True only when the shape is a definite chain. `Unsafe` and `Single` are
-    /// both false, so a caller reading this as "chain vs not" never treats an
-    /// unsafe form as a plain single command.
-    pub fn is_chain(self) -> bool {
-        matches!(self, ChainShape::Chain)
-    }
-}
-
-pub fn is_chain_command(source: &str) -> ChainShape {
-    is_chain_command_in(source, ScanDialect::Posix)
-}
-
-/// The shape scan with an explicit dialect. A bare `&` is a POSIX chain
-/// separator (background work joins invocations), but PowerShell's leading `&`
-/// is the call operator — `& git commit` is one command, and reading it as a
-/// chain sends the model after "split it" for a command that has nothing to
-/// split. The guidance side declares the dialect because the refused command
-/// text alone does not carry it.
-pub fn is_chain_command_in(source: &str, dialect: ScanDialect) -> ChainShape {
-    // Quote state carries across the WHOLE source, not reset per line: a quoted
-    // string may span lines, and resetting would read a closing quote as an
-    // opening one and swallow a real `&&` that follows it.
-    //
-    // A newline separates invocations only when the NEXT non-blank, non-comment
-    // line carries real content. A trailing newline has no next line, so
-    // `git add a\n` stays Single; `git add a\ngit commit` and `# c\ngit add a`
-    // are read correctly (the comment line is not an invocation). A `;`/`|`/`&&`
-    // /bare `&` outside quotes is an immediate chain; a `&` before `>` or an fd
-    // number is redirection (`2>&1`), not a separator. A `$`/backtick is unsafe.
-    let mut quote: Option<char> = None;
-    let mut last_outside: Option<char> = None;
-    // Lines split on '\n'; `line_has_content` is whether the current line (so
-    // far) carries a real invocation. `pending_next` is whether a newline has
-    // been seen and we are waiting to see if the next line is a real invocation.
-    let mut line_has_content = false;
-    let mut pending_next = false;
-    let mut chars = source.chars().peekable();
-    while let Some(ch) = chars.next() {
-        // Outside quotes, a `#` at the START OF A WORD starts a comment that runs
-        // to the newline. Mid-word (`a#b`) the `#` is a literal character, not a
-        // comment — treating it as one would skip the rest of the word and miss a
-        // real chain that follows it (`git add a#b && git commit`).
-        if quote.is_none()
-            && ch == '#'
-            && (last_outside.is_none() || last_outside.is_some_and(|c| c.is_whitespace()))
-        {
-            while let Some(&next) = chars.peek() {
-                if next == '\n' {
-                    break;
-                }
-                chars.next();
-            }
-            continue;
-        }
-        match quote {
-            Some(q) if ch == q => quote = None,
-            // A `$`/backtick inside a double quote is still a dynamic expansion
-            // the scan cannot read as a plain chain; `Unsafe` says so instead of
-            // a false "no chain".
-            Some('"') if matches!(ch, '$' | '`') => return ChainShape::Unsafe,
-            // Inside a double quote, `\` escapes the next character: `\"` is a
-            // literal quote, not a close. Without this an escaped quote closes the
-            // string early and the rest of the line is mis-scanned. (Single quotes
-            // are fully literal in shell — no escape — so only `"` is handled.)
-            Some('"') if ch == '\\' => {
-                chars.next();
-            }
-            Some(_) => {}
-            None => match ch {
-                '\'' | '"' => {
-                    quote = Some(ch);
-                    line_has_content = true;
-                }
-                '$' | '`' => return ChainShape::Unsafe,
-                ';' | '|' => return ChainShape::Chain,
-                // `>` is a redirection, never a chain separator.
-                '>' => line_has_content = true,
-                // A newline ends the current line; whether it separates two
-                // invocations is decided when the next line's content is seen.
-                // `last_outside` is NOT reset here: the loop tail assigns it to
-                // this same `\n` unconditionally, so a reset inside the arm would
-                // be a dead assignment suggesting an invariant that does not hold
-                // (the next word-start `#` check sees the `\n` as whitespace and
-                // still opens a comment — the behaviour is identical either way).
-                '\n' => {
-                    if line_has_content {
-                        pending_next = true;
-                    }
-                    line_has_content = false;
-                }
-                // A lone `&` is a background job, not a chain — UNLESS it is
-                // `&&`. A `&` immediately followed by `>` or an fd number is
-                // redirection syntax (`2>&1`): a no-op, so neither the `&` nor
-                // the digit after it trips a chain verdict.
-                '&' => {
-                    if chars.peek() == Some(&'&') {
-                        return ChainShape::Chain;
-                    }
-                    if chars
-                        .peek()
-                        .is_some_and(|next| *next == '>' || next.is_ascii_digit())
-                    {
-                        // `&>` redirection or `&1`-style fd target: not a separator.
-                        continue;
-                    }
-                    // A PowerShell call operator (`& git commit`) is one command,
-                    // not a chain — reading it as a separator sends the model after
-                    // "split it" for a command that has nothing to split.
-                    if dialect == ScanDialect::PowerShell && !line_has_content {
-                        line_has_content = true;
-                        continue;
-                    }
-                    // A bare `&` (background) still joins work; treat it as
-                    // a chain separator like the reviewer's `git add x & git commit`.
-                    return ChainShape::Chain;
-                }
-                // The fd number of `2>&1`: redirection syntax, not content —
-                // only when it directly follows a `>`. The `&` arm above always
-                // consumes or short-circuits before `last_outside` is updated
-                // (a bare `&` returns Chain, a `&>`/`&digit` redirection
-                // `continue`s), so `last_outside` is never `'&'` — matching it
-                // here would be a dead branch that hides that invariant.
-                c if c.is_ascii_digit() && last_outside == Some('>') => {}
-                c if !c.is_whitespace() => {
-                    line_has_content = true;
-                    // A real invocation after a newline is a chain: two
-                    // invocations joined by the newline between them.
-                    //
-                    // Known heuristic limits (accepted, P3): a heredoc body or a
-                    // line-continuation (`\` at end of line) is not tracked, so
-                    // its lines read as separate invocations and a single command
-                    // can be judged Chain. Both are rare inside a git-index guard
-                    // (the SPLIT reason already steers heredocs to `-F <file>`),
-                    // and a wrong Chain verdict costs one extra round, not a
-                    // wrong execution.
-                    if pending_next {
-                        return ChainShape::Chain;
-                    }
-                }
-                _ => {}
-            },
-        }
-        if quote.is_none() {
-            last_outside = Some(ch);
-        }
-    }
-    // Unterminated quote at EOF: the shape is unreadable, not "no chain".
-    if quote.is_some() {
-        return ChainShape::Unsafe;
-    }
-    ChainShape::Single
-}
 fn base(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
@@ -246,7 +85,7 @@ fn broad_path(s: &str) -> bool {
         || s.ends_with('/')
 }
 
-fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
+fn git_plan(words: &[String]) -> Result<Option<Plan>, ReviewRefusal> {
     let Some(exe) = words.first() else {
         return Ok(None);
     };
@@ -259,7 +98,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     while let Some(arg) = words.get(at).filter(|a| a.starts_with('-')) {
         match arg.as_str() {
             "-C" => {
-                git.extend_from_slice(words.get(at..at + 2).ok_or(SPLIT)?);
+                git.extend_from_slice(words.get(at..at + 2).ok_or(ReviewRefusal::Standalone)?);
                 at += 2;
             }
             "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
@@ -285,7 +124,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     }
     let args = &words[at + 1..];
     if unsupported {
-        return Err(SPLIT.into());
+        return Err(ReviewRefusal::Standalone);
     }
     if sub == "add" {
         let mut paths = Vec::new();
@@ -304,7 +143,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                     || (!arg.starts_with("--")
                         && arg.chars().skip(1).any(|c| matches!(c, 'p' | 'i' | 'e')))
                 {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::StageOptions);
                 }
                 // Git accepts abbreviated long options (e.g. --for = --force).
                 // Only exact, understood spellings may affect this preview.
@@ -329,14 +168,14 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                             | "--chmod=-x"
                             | "--no-warn-embedded-repo"
                     ) {
-                        return Err("Git staging review requires full, supported option names and explicit file paths; abbreviated options are not supported.".into());
+                        return Err(ReviewRefusal::Unsupported("Git staging review requires full, supported option names and explicit file paths; abbreviated options are not supported."));
                     }
                 } else if !arg
                     .chars()
                     .skip(1)
                     .all(|flag| matches!(flag, 'A' | 'u' | 'v' | 'N' | 'f' | 'n'))
                 {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::StageOptions);
                 }
                 if arg == "--dry-run" || (!arg.starts_with("--") && arg.contains('n')) {
                     dry_run = true;
@@ -367,16 +206,16 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                 dry_run = true;
             } else if arg == "--" {
                 if at + 1 != args.len() {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::CommitOptions);
                 }
             } else if !arg.starts_with('-') {
-                return Err(SPLIT.into());
+                return Err(ReviewRefusal::CommitOptions);
             } else if matches!(
                 arg.split('=').next().unwrap_or(arg),
                 "--all" | "--include" | "--only" | "--patch" | "--interactive"
             ) || arg.starts_with("--pathspec-")
             {
-                return Err(SPLIT.into());
+                return Err(ReviewRefusal::CommitOptions);
             } else if matches!(
                 arg.as_str(),
                 "--message"
@@ -393,7 +232,7 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
             ) {
                 at += 1;
                 if at >= args.len() {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::CommitOptions);
                 }
             } else if arg.starts_with("--") {
                 let supported_flag = matches!(
@@ -435,24 +274,24 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
                     )
                 });
                 if !supported_flag && !supported_value {
-                    return Err("Git commit review requires full, supported option names; abbreviated or unknown options may change the index and are not supported.".into());
+                    return Err(ReviewRefusal::Unsupported("Git commit review requires full, supported option names; abbreviated or unknown options may change the index and are not supported."));
                 }
             } else {
                 for (index, flag) in arg.char_indices().skip(1) {
                     if matches!(flag, 'a' | 'i' | 'o' | 'p') {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::CommitOptions);
                     }
                     if matches!(flag, 'm' | 'F' | 'C' | 'c' | 't' | 'S') {
                         if index + 1 == arg.len() && flag != 'S' {
                             at += 1;
                             if at >= args.len() {
-                                return Err(SPLIT.into());
+                                return Err(ReviewRefusal::CommitOptions);
                             }
                         }
                         break;
                     }
                     if !matches!(flag, 'q' | 'v' | 'n' | 's' | 'e') {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::CommitOptions);
                     }
                 }
             }
@@ -468,24 +307,20 @@ fn git_plan(words: &[String]) -> Result<Option<Plan>, String> {
     }
 }
 
-/// The shell dialect a guidance-side shape scan should apply. The refusal
-/// guidance runs where the classification does not know the dialect (it only
-/// sees the refused command text), so the caller states it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScanDialect {
-    /// POSIX shell: a bare `&` backgrounds work and joins invocations.
-    Posix,
-    /// PowerShell: a leading `&` is the call operator (`& git commit`), NOT a
-    /// separator — reading it as one sends a single command after "split it".
-    PowerShell,
+/// Preserve the original text diagnostics for existing callers.
+pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, String> {
+    classify_for_review(source, dialect).map_err(|e| e.reason().to_owned())
 }
 
 /// Inspect literal native-shell invocations without applying Bash escaping to
 /// Windows paths. This deliberately accepts only a standalone command, not a
 /// general cmd/PowerShell program. Unsupported mutations must be split/rephrased.
-pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, String> {
+pub fn classify_for_review(
+    source: &str,
+    dialect: ShellDialect,
+) -> Result<Option<Plan>, ReviewRefusal> {
     if dialect == ShellDialect::Bash {
-        return classify(source);
+        return classify_inner(source, 0);
     }
     let powershell = dialect == ShellDialect::PowerShell;
     let source = source.trim_matches([' ', '\t', '\r', '\n']);
@@ -499,6 +334,7 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
     let mut started = false;
     let mut quote = None;
     let mut unsafe_syntax = false;
+    let mut rhs = None;
     let mut chars = source.chars().peekable();
     let mut previous = None;
     while let Some(ch) = chars.next() {
@@ -545,6 +381,11 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
         } else if matches!(ch, '&' | '|' | '<' | '>' | '(' | ')')
             || (powershell && matches!(ch, ';' | '{' | '}' | '@' | '#'))
         {
+            // Record a possible command boundary without changing the
+            // native-shell review decision. A trailing separator has no RHS.
+            if ch == '&' || (powershell && ch == ';') {
+                rhs.get_or_insert(words.len() + usize::from(started));
+            }
             unsafe_syntax = true;
             if started {
                 words.push(std::mem::take(&mut word));
@@ -571,16 +412,22 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
     if !unsafe_syntax && !wrapper {
         return git_plan(&words);
     }
+    // Native shells tokenize both sides together. Options from the second
+    // command (e.g. commit -m) can otherwise look like invalid add options.
+    // Only refine the diagnostic after the original check rejects the call.
+    let compound = rhs.is_some_and(|i| i > 0 && words.get(i).is_some_and(|w| is_git(w)));
     let mut found = None;
     for (at, word) in words.iter().enumerate() {
         if !is_git(word) {
             continue;
         }
-        if let Some(plan) = git_plan(&words[at..])? {
-            if at != 0 || unsafe_syntax {
-                return Err(SPLIT.into());
-            }
-            found = Some(plan);
+        match git_plan(&words[at..]) {
+            Ok(None) => continue,
+            Ok(Some(plan)) if at == 0 && !unsafe_syntax => found = Some(plan),
+            Err(reason @ ReviewRefusal::Unsupported(_)) => return Err(reason),
+            _ if compound => return Err(ReviewRefusal::Compound),
+            Err(reason) => return Err(reason),
+            Ok(Some(_)) => return Err(ReviewRefusal::Standalone),
         }
     }
     Ok(found)
@@ -589,11 +436,11 @@ pub fn classify_in(source: &str, dialect: ShellDialect) -> Result<Option<Plan>, 
 /// Locate index-mutating Git calls. Compound/wrapped commands cannot be approved
 /// against an index which another segment might change later in the same call.
 pub fn classify(source: &str) -> Result<Option<Plan>, String> {
-    classify_inner(source, 0)
+    classify_in(source, ShellDialect::Bash)
 }
-fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
+fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, ReviewRefusal> {
     if depth > 8 {
-        return Err(SPLIT.into());
+        return Err(ReviewRefusal::Standalone);
     }
     let Some(calls) = bash_invocations(source) else {
         let words: Vec<_> = source.split_whitespace().collect();
@@ -601,7 +448,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
             .windows(2)
             .any(|w| matches!(base(w[0]), "git" | "git.exe") && matches!(w[1], "add" | "commit"))
         {
-            Err(SPLIT.into())
+            Err(ReviewRefusal::Standalone)
         } else {
             Ok(None)
         };
@@ -622,7 +469,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     if matches!(pair[0].as_str(), "-c" | "-lc")
                         && !matches!(classify_inner(&pair[1], depth + 1), Ok(None))
                     {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::Standalone);
                     }
                 }
             }
@@ -634,7 +481,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     .position(|w| matches!(base(w), "git" | "git.exe"))
                 {
                     if !matches!(git_plan(&words[i..]), Ok(None)) {
-                        return Err(SPLIT.into());
+                        return Err(ReviewRefusal::Standalone);
                     }
                 }
             }
@@ -652,7 +499,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
                     .map(|w| literal(w).unwrap_or_else(|| "__dynamic_argument__".into()))
                     .collect();
                 if !matches!(git_plan(&skeleton), Ok(None)) {
-                    return Err(SPLIT.into());
+                    return Err(ReviewRefusal::Dynamic);
                 }
                 inspections_only = false;
                 continue;
@@ -668,7 +515,7 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
     let Some(plan) = found else {
         return Ok(None);
     };
-    let tree = parse_bash(source).ok_or(SPLIT)?;
+    let tree = parse_bash(source).ok_or(ReviewRefusal::Standalone)?;
     let root = tree.root_node();
     let nodes: Vec<_> = (0..root.named_child_count() as u32)
         .filter_map(|i| root.named_child(i))
@@ -694,7 +541,13 @@ fn classify_inner(source: &str, depth: usize) -> Result<Option<Plan>, String> {
         && nodes.len() == 1
         && and_chain(nodes[0]);
     if !standalone && !staged_then_inspected {
-        return Err(SPLIT.into());
+        // Reuse the parsed commands. A separator inside an argument or a
+        // trailing semicolon does not introduce another invocation.
+        return Err(if calls.len() > 1 {
+            ReviewRefusal::Compound
+        } else {
+            ReviewRefusal::Standalone
+        });
     }
     Ok(Some(plan))
 }
