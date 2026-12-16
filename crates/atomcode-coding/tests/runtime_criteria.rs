@@ -5220,12 +5220,22 @@ async fn a_delegated_subtask_is_reported_narrated_and_billed() {
         "the child's report never reached the model: {:?}",
         recorder.last_request()
     );
-    let meta = SessionManager::for_project(
+    let store = SessionManager::for_project(
         env.project.path(),
         &atomcode_coding::config::product_dirs_from_env(),
-    )
-    .read_meta(&id)
-    .unwrap();
+    );
+    assert!(
+        store.children(&id).is_empty(),
+        "completed task left a child index"
+    );
+    for entry in std::fs::read_dir(store.root()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("sub-"),
+            "task file left behind: {name:?}"
+        );
+    }
+    let meta = store.read_meta(&id).unwrap();
     let billed: u64 = meta
         .detached_model_usage
         .iter()

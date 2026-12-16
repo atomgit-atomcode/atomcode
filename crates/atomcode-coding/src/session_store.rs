@@ -68,7 +68,7 @@ struct Delegated {
     broken: bool,
     /// A `task` child has no restored future: once its one turn is over its
     /// hidden log is reclaimed. A team member's log is kept so a resumed lead
-    /// can bring it back; only a stopped member is reclaimed.
+    /// can bring it back or inspect its final result.
     kind: DelegatedKind,
 }
 
@@ -210,7 +210,9 @@ impl Store {
         let storage_id = storage_id(&removed.session);
         let reclaimable = match kept.kind {
             DelegatedKind::Task => {
-                removed.status == AgentStatus::Idle && self.log_ended(&storage_id).unwrap_or(false)
+                !kept.broken
+                    && removed.status == AgentStatus::Idle
+                    && self.log_ended(&storage_id).unwrap_or(false)
             }
             DelegatedKind::Member => false,
         };
@@ -235,12 +237,16 @@ impl Store {
             .store
             .load_events(storage_id)
             .map_err(|e| e.to_string())?;
-        Ok(events.iter().any(|logged| {
-            matches!(
-                logged.event,
-                SessionEvent::TurnEnd { .. } | SessionEvent::Stopped { .. }
-            )
-        }))
+        // A completed earlier turn is not proof that the last turn finished.
+        Ok(events
+            .iter()
+            .rev()
+            .find_map(|logged| match logged.event {
+                SessionEvent::TurnEnd { .. } | SessionEvent::Stopped { .. } => Some(true),
+                SessionEvent::TurnStart { .. } => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false))
     }
 
     /// Append to a delegated agent's session under its lease. `None` when this
@@ -649,117 +655,90 @@ mod lease_owner_tests {
         assert!(manager.acquire_lease("lead~member").is_ok());
     }
 
-    #[test]
-    fn a_stopped_member_keeps_its_readable_log_but_its_lease_is_released() {
-        let dir = tempfile::tempdir().unwrap();
-        let dirs =
-            atomcode_capabilities::ProductDirs::new(dir.path().join("state"), ".test-product");
-        let manager = Arc::new(SessionManager::for_project(dir.path(), &dirs));
-        let member_lease = manager.acquire_lease("lead~member").unwrap();
-        let mut meta = SessionMeta::new("lead~member", "/workspace", 1);
+    fn create_child(store: &Store, name: &str, kind: DelegatedKind, events: &[SessionEvent]) {
+        let manager = &store.session.store;
+        let id = storage_id(name);
+        let lease = manager.acquire_lease(&id).unwrap();
+        let mut meta = SessionMeta::new(&id, "/workspace", 1);
         meta.owner = StorageOwner::Native;
         meta.parent = Some("lead".into());
-        meta.origin = atomcode_capabilities::session::manager::SessionOrigin::Delegated;
-        let mut header = SessionHeader::new("lead/member");
-        header.parent = Some("lead".into());
+        let mut header = SessionHeader::new(name);
+        header.parent = meta.parent.clone();
         manager
-            .create_event_session(&member_lease, &header, &meta)
+            .create_event_session(&lease, &header, &meta)
             .unwrap();
-        manager
-            .append_events(
-                &member_lease,
-                &[LoggedEvent {
-                    seq: 1,
-                    at: 0,
-                    event: SessionEvent::Stopped { turn: 1 },
-                }],
-            )
-            .unwrap();
-        let store = Store {
-            session: StoredSession {
-                lease: manager.acquire_lease("lead").unwrap(),
-                store: manager.clone(),
-                status: None,
+        store.delegated.lock().unwrap().insert(
+            name.to_owned(),
+            Delegated {
+                last_extension: None,
+                agent_id: 2,
+                lease,
+                broken: false,
+                kind,
             },
-            broken: AtomicBool::new(false),
-            delegated: Mutex::new(HashMap::from([(
-                "lead/member".into(),
-                Delegated {
-                    agent_id: 2,
-                    lease: member_lease,
-                    broken: false,
-                    kind: DelegatedKind::Member,
-                },
-            )])),
-        };
-        let removed = AgentChange {
+        );
+        let batch: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(i, event)| LoggedEvent {
+                seq: (i + 1) as u64,
+                at: 1,
+                event: event.clone(),
+            })
+            .collect();
+        store.append_delegated(name, &batch).unwrap().unwrap();
+        store.release(&AgentChange {
             id: 2,
-            session: "lead/member".into(),
+            session: name.into(),
             parent: Some("lead".into()),
             status: AgentStatus::Idle,
-        };
-        store.release(&removed);
-        assert!(manager.is_event_session("lead~member"));
+        });
+    }
+
+    #[test]
+    fn a_stopped_member_keeps_its_readable_log_but_its_lease_is_released() {
+        let (_dir, manager, store) = leased_sessions();
+        store.delegated.lock().unwrap().clear();
+        create_child(
+            &store,
+            "lead/member",
+            DelegatedKind::Member,
+            &[SessionEvent::Stopped { turn: 1 }],
+        );
+        assert_eq!(manager.load_events("lead~member").unwrap().len(), 1);
         assert!(manager.acquire_lease("lead~member").is_ok());
     }
 
     #[test]
-    fn a_finished_task_child_is_reclaimed_so_repeated_delegation_does_not_grow_the_bucket() {
-        let dir = tempfile::tempdir().unwrap();
-        let dirs =
-            atomcode_capabilities::ProductDirs::new(dir.path().join("state"), ".test-product");
-        let manager = Arc::new(SessionManager::for_project(dir.path(), &dirs));
-        let child_lease = manager.acquire_lease("lead~task").unwrap();
-        let mut meta = SessionMeta::new("lead~task", "/workspace", 1);
-        meta.owner = StorageOwner::Native;
-        meta.parent = Some("lead".into());
-        meta.origin = atomcode_capabilities::session::manager::SessionOrigin::Delegated;
-        let mut header = SessionHeader::new("lead/task");
-        header.parent = Some("lead".into());
-        manager
-            .create_event_session(&child_lease, &header, &meta)
-            .unwrap();
-        manager
-            .append_events(
-                &child_lease,
-                &[LoggedEvent {
-                    seq: 1,
-                    at: 0,
-                    event: SessionEvent::TurnEnd {
-                        turn: 1,
-                        stop: atomcode_kernel::event::StopReason::Stopped,
-                        error: None,
-                    },
-                }],
-            )
-            .unwrap();
-        let store = Store {
-            session: StoredSession {
-                lease: manager.acquire_lease("lead").unwrap(),
-                store: manager.clone(),
-                status: None,
-            },
-            broken: AtomicBool::new(false),
-            delegated: Mutex::new(HashMap::from([(
-                "lead/task".into(),
-                Delegated {
-                    agent_id: 2,
-                    lease: child_lease,
-                    broken: false,
-                    kind: DelegatedKind::Task,
-                },
-            )])),
+    fn repeated_tasks_leave_no_files_but_an_interrupted_task_remains_readable() {
+        let (_dir, manager, store) = leased_sessions();
+        let files = || {
+            std::fs::read_dir(manager.root())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
         };
-        store.release(&AgentChange {
-            id: 2,
-            session: "lead/task".into(),
-            parent: Some("lead".into()),
-            status: AgentStatus::Idle,
-        });
-        assert!(!manager.is_event_session("lead~task"));
-        assert!(!manager.root().join("lead~task.events").exists());
-        assert!(!manager.root().join("lead~task.index").exists());
-        assert!(!manager.root().join("lead~task.lease").exists());
-        assert!(!manager.root().join("lead~task.meta.lock").exists());
+        let before = files();
+        let end = SessionEvent::TurnEnd {
+            turn: 1,
+            stop: atomcode_kernel::event::StopReason::Stopped,
+            error: None,
+        };
+        for i in 0..100 {
+            create_child(
+                &store,
+                &format!("sub-{i}"),
+                DelegatedKind::Task,
+                std::slice::from_ref(&end),
+            );
+            assert_eq!(files(), before);
+        }
+        create_child(
+            &store,
+            "sub-interrupted",
+            DelegatedKind::Task,
+            &[end, SessionEvent::TurnStart { turn: 2 }],
+        );
+        assert_eq!(manager.load_events("sub-interrupted").unwrap().len(), 2);
     }
 }

@@ -13,7 +13,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Barrier;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -350,12 +350,14 @@ pub struct CatalogEntry {
 pub struct SessionGcCandidate {
     root: PathBuf,
     members: Vec<GcMember>,
+    delegated_root: bool,
     pub bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct GcMember {
     id: String,
+    parent: Option<String>,
     updated_at: i64,
     log_bytes: u64,
     log_modified: Option<std::time::SystemTime>,
@@ -1295,10 +1297,16 @@ struct SessionLeaseInner {
     id: String,
     path: PathBuf,
     lock: LeaseLock,
+    deleted: AtomicBool,
 }
 
 impl Drop for SessionLeaseInner {
     fn drop(&mut self) {
+        // No clone can still use this lease. Unlink before unlocking, so
+        // another owner can never have its lock file removed by this drop.
+        if *self.deleted.get_mut() {
+            remove_session_lock(&self.path);
+        }
         match &self.lock {
             LeaseLock::Flock(file) => {
                 let _ = fs2::FileExt::unlock(file);
@@ -2616,7 +2624,10 @@ impl SessionManager {
         let mut probes_waited_out = 0;
         let lock = loop {
             match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => break LeaseLock::Flock(file),
+                Ok(()) => {
+                    verify_session_lock(id, &path, &file)?;
+                    break LeaseLock::Flock(file);
+                }
                 Err(error)
                     if is_file_lock_contention(&error)
                         && probes_waited_out < LEASE_PROBE_RETRIES =>
@@ -2644,6 +2655,7 @@ impl SessionManager {
                 id: id.to_string(),
                 path,
                 lock,
+                deleted: AtomicBool::new(false),
             }),
         })
     }
@@ -2828,6 +2840,9 @@ impl SessionManager {
                     io_at(&lock_path, error)
                 }
             })?;
+        if matches!(_held, SessionLock::Flock) {
+            verify_session_lock(id, &lock_path, &lock)?;
+        }
         operation()
     }
 
@@ -4247,7 +4262,7 @@ impl SessionManager {
 
     fn validate_lease(&self, lease: &SessionLease) -> SessionResult<()> {
         let expected = self.lease_path(lease.id())?;
-        if lease.inner.path == expected {
+        if lease.inner.path == expected && !lease.inner.deleted.load(Ordering::Acquire) {
             Ok(())
         } else {
             Err(SessionStoreError::LeaseMismatch {
@@ -4628,12 +4643,13 @@ impl SessionManager {
     }
 
     /// Remove native data plus the corresponding historical core JSON. The caller
-    /// must already hold this exact bucket's active-session lease. The lease and
-    /// meta-lock files go too: the session is gone, so there is no longer state
-    /// for them to protect, and keeping them would leak two inodes per deleted
-    /// session.
+    /// must hold this bucket's active-session lease. Deletion retires the
+    /// lease, but keeps its lock until the last clone is dropped.
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
+        if lease.inner.deleted.load(Ordering::Acquire) && lease.inner.path == self.lease_path(id)? {
+            return Ok(());
+        }
         self.validate_lease(lease)?;
         // What was delegated from it goes first: nothing would ever offer those
         // sessions again once it is gone. One another runtime holds is left.
@@ -4655,7 +4671,7 @@ impl SessionManager {
         Ok(())
     }
 
-    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 18]> {
+    fn delete_file_targets(&self, id: &str) -> SessionResult<[PathBuf; 16]> {
         Ok([
             self.path_for(id, "snapshot")?,
             self.inflight_path(id)?,
@@ -4676,17 +4692,21 @@ impl SessionManager {
             self.path_for(id, "replay")?,
             self.path_for(id, "controller")?,
             self.path_for(id, "index")?,
-            // The locks are not session content, but a session that is gone
-            // has nothing left to protect: leaving them behind costs two inodes
-            // for every session ever deleted.
-            self.meta_lock_path(id)?,
-            self.lease_path(id)?,
         ])
     }
 
     fn delete_session_files(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
+        self.with_meta_lock(id, || {
+            self.delete_contents(id)?;
+            lease.inner.deleted.store(true, Ordering::Release);
+            remove_session_lock(&self.meta_lock_path(id)?);
+            Ok(())
+        })
+    }
+
+    fn delete_contents(&self, id: &str) -> SessionResult<()> {
         let targets = self.delete_file_targets(id)?;
         for path in &targets {
             validate_delete_target(path)?;
@@ -4698,12 +4718,6 @@ impl SessionManager {
             match fs::remove_file(&p) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                // A lock still held open cannot be unlinked on every platform
-                // (Windows). Its session is gone either way; losing the inode is
-                // worse than leaving one lock behind, so this is not fatal.
-                Err(e) if is_session_lock_path(&p) => {
-                    tracing::debug!(path = %p.display(), error = %e, "could not remove a session lock file")
-                }
                 Err(e) => return Err(io_at(&p, e)),
             }
         }
@@ -4725,11 +4739,14 @@ impl SessionManager {
         Ok(())
     }
 
-    fn gc_children(&self) -> BTreeMap<String, Vec<String>> {
+    fn gc_children(metas: &[SessionMeta]) -> BTreeMap<String, Vec<String>> {
         let mut children = BTreeMap::<_, Vec<_>>::new();
-        for meta in self.every_meta() {
-            if let Some(parent) = meta.parent {
-                children.entry(parent).or_default().push(meta.id);
+        for meta in metas {
+            if let Some(parent) = &meta.parent {
+                children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(meta.id.clone());
             }
         }
         for ids in children.values_mut() {
@@ -4755,13 +4772,12 @@ impl SessionManager {
                 return Ok(None);
             }
             let meta = self.read_meta(id)?;
-            let eligible_root = index != 0
-                || meta.parent.is_none()
-                || (allow_delegated_root && meta.origin == SessionOrigin::Delegated);
-            if meta.owner != StorageOwner::Native
-                || meta.needs_newer_version()
-                || !eligible_root
-                || (index == 0 && meta.origin != SessionOrigin::Manual && !allow_delegated_root)
+            if meta.owner != StorageOwner::Native || meta.needs_newer_version() {
+                return Ok(None);
+            }
+            if index == 0
+                && !allow_delegated_root
+                && (meta.parent.is_some() || meta.origin != SessionOrigin::Manual)
             {
                 return Ok(None);
             }
@@ -4774,8 +4790,24 @@ impl SessionManager {
             let path = self.events_path(id)?;
             let metadata = fs::symlink_metadata(&path).map_err(|error| io_at(&path, error))?;
             let header = self.read_event_header(id)?;
+            // Hidden children historically use Manual, just like visible
+            // sessions. Only an index parent confirmed by the journal denotes
+            // delegation. Forks also have a journal parent.
+            if allow_delegated_root
+                && (meta.parent.is_none()
+                    || meta.parent != header.parent
+                    || meta.origin == SessionOrigin::Scheduled
+                    || meta.fork_info.is_some()
+                    || header.inherited != 0
+                    || header.member.is_some())
+            {
+                // A retained lead may still restore a team member. Collect
+                // those logs only together with their lead.
+                return Ok(None);
+            }
             members.push(GcMember {
                 id: id.clone(),
+                parent: meta.parent,
                 updated_at: meta.updated_at,
                 log_bytes: metadata.len(),
                 log_modified: metadata.modified().ok(),
@@ -4791,6 +4823,56 @@ impl SessionManager {
         Ok(Some(members))
     }
 
+    /// Include projects with only hidden logs. They produce no catalog entries.
+    pub fn gc_buckets(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(valid_project_bucket)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    /// A parent plan already owns all its descendants. Only schedule
+    /// independent tasks if their lead was kept or could not be collected.
+    pub fn preview_gc_with_delegated(
+        &self,
+        sessions: &[(String, i64)],
+        cutoff: std::time::SystemTime,
+    ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
+        // Build the index once even when the bucket has many historical tasks.
+        let metas = self.every_meta();
+        let children = Self::gc_children(&metas);
+        let mut plans: Vec<_> = sessions
+            .iter()
+            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
+            .collect();
+        let covered: BTreeSet<_> = plans
+            .iter()
+            .filter_map(|p| p.as_ref().ok()?.as_ref())
+            .flat_map(|p| p.members.iter().map(|m| m.id.clone()))
+            .collect();
+        let delegated: BTreeSet<_> = metas
+            .iter()
+            .filter(|m| m.parent.is_some())
+            .map(|m| m.id.as_str())
+            .collect();
+        for meta in &metas {
+            let Some(parent) = &meta.parent else { continue };
+            if covered.contains(&meta.id)
+                || delegated.contains(super::events::storage_id(parent).as_str())
+            {
+                continue;
+            }
+            plans.push(self.preview_gc_tree(&meta.id, meta.updated_at, cutoff, &children, true));
+        }
+        plans
+    }
+
     /// Preview one project's candidates with a shared child index and without
     /// creating lease files. Results follow input order. A `None` result means
     /// the session tree is busy or no longer eligible.
@@ -4799,15 +4881,15 @@ impl SessionManager {
         sessions: &[(String, i64)],
         cutoff: std::time::SystemTime,
     ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
-        let children = self.gc_children();
+        let children = Self::gc_children(&self.every_meta());
         sessions
             .iter()
             .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, false))
             .collect()
     }
 
-    /// Preview delegated sessions (`parent` set: a `task` child or a team
-    /// member) whose own tree is idle and untouched since `cutoff`. They never
+    /// Preview hidden task sessions whose own tree is idle and untouched
+    /// since `cutoff`. Team members stay with their lead. These children never
     /// appear in the catalog, so a catalog-driven cleanup cannot see them.
     /// Only roots whose parent is not itself delegated in this bucket are
     /// returned; a nested child comes with its root's tree.
@@ -4815,27 +4897,7 @@ impl SessionManager {
         &self,
         cutoff: std::time::SystemTime,
     ) -> Vec<SessionResult<Option<SessionGcCandidate>>> {
-        let metas = self.every_meta();
-        let delegated: BTreeSet<_> = metas
-            .iter()
-            .filter(|meta| meta.parent.is_some())
-            .map(|meta| meta.id.clone())
-            .collect();
-        let roots: Vec<_> = metas
-            .into_iter()
-            .filter(|meta| meta.parent.is_some())
-            .filter(|meta| {
-                meta.parent
-                    .as_ref()
-                    .is_none_or(|parent| !delegated.contains(parent))
-            })
-            .map(|meta| (meta.id, meta.updated_at))
-            .collect();
-        let children = self.gc_children();
-        roots
-            .iter()
-            .map(|(id, updated_at)| self.preview_gc_tree(id, *updated_at, cutoff, &children, true))
-            .collect()
+        self.preview_gc_with_delegated(&[], cutoff)
     }
 
     fn preview_gc_tree(
@@ -4852,10 +4914,14 @@ impl SessionManager {
         let Some(members) = self.gc_tree(id, children, allow_delegated_root)? else {
             return Ok(None);
         };
+        let cutoff_ms = cutoff
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
         if members[0].updated_at != updated_at
-            || members
-                .iter()
-                .any(|member| member.log_modified.is_none_or(|time| time > cutoff))
+            || members.iter().any(|member| {
+                member.updated_at >= cutoff_ms
+                    || member.log_modified.is_none_or(|time| time > cutoff)
+            })
         {
             return Ok(None);
         }
@@ -4868,6 +4934,7 @@ impl SessionManager {
         }
         Ok(Some(SessionGcCandidate {
             root: self.root.clone(),
+            delegated_root: allow_delegated_root,
             members,
             bytes,
         }))
@@ -4892,6 +4959,11 @@ impl SessionManager {
         }
         let mut leases = Vec::with_capacity(candidate.members.len());
         for member in &candidate.members {
+            // A previous cleanup may have removed the tree since preview.
+            // Opening a lease first would recreate the very file we reclaimed.
+            if !self.is_event_session(&member.id) {
+                return Ok(None);
+            }
             match self.acquire_lease(&member.id) {
                 Ok(lease) => leases.push(lease),
                 Err(
@@ -4903,9 +4975,12 @@ impl SessionManager {
             }
         }
         let id = leases[0].id();
-        let allow_delegated_root = self.read_meta(id).is_ok_and(|meta| meta.parent.is_some());
         if self
-            .gc_tree(id, &self.gc_children(), allow_delegated_root)?
+            .gc_tree(
+                id,
+                &Self::gc_children(&self.every_meta()),
+                candidate.delegated_root,
+            )?
             .as_ref()
             != Some(&candidate.members)
         {
@@ -5831,10 +5906,29 @@ fn io_catalog_diagnostic(
     }
 }
 
-fn is_session_lock_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".lease") || name.ends_with(".meta.lock"))
+// A waiter can open the old file before deletion and acquire its lock
+// after unlink. Never give that waiter access to a replacement session.
+fn verify_session_lock(id: &str, path: &Path, file: &File) -> SessionResult<()> {
+    let opened = file
+        .try_clone()
+        .and_then(same_file::Handle::from_file)
+        .map_err(|e| io_at(path, e))?;
+    match same_file::Handle::from_path(path) {
+        Ok(current) if opened == current => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_at(path, e)),
+        _ => Err(SessionStoreError::SessionInUse {
+            id: id.into(),
+            path: path.into(),
+        }),
+    }
+}
+
+fn remove_session_lock(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::debug!(path = %path.display(), %error, "could not remove a session lock file");
+        }
+    }
 }
 
 fn validate_delete_target(path: &Path) -> SessionResult<()> {
@@ -9871,10 +9965,17 @@ mod tests {
         assert!(!mgr_b.jsonl_path("s1").unwrap().exists());
         assert!(!mgr_b.presentation_path("s1").unwrap().exists());
         assert!(!bucket_b.join("s1.json").exists());
-        assert!(!bucket_b.join("s1.lease").exists());
         assert!(!bucket_b.join("s1.meta.lock").exists());
-
+        let last = lease.clone();
         mgr_b.delete(&lease).unwrap();
+        drop(lease);
+        assert!(mgr_b.validate_active_lease(&last).is_err());
+        assert!(matches!(
+            mgr_b.acquire_lease("s1"),
+            Err(SessionStoreError::SessionInUse { .. })
+        ));
+        drop(last);
+        assert!(!bucket_b.join("s1.lease").exists());
         let scan = SessionManager::scan_catalog(root.path());
         assert!(scan.entries.is_empty());
         assert!(scan.diagnostics.is_empty());
@@ -9970,6 +10071,93 @@ mod tests {
     }
 
     #[test]
+    fn gc_plans_each_child_once_and_reapplying_does_not_recreate_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        for (id, parent) in [
+            ("lead", None),
+            ("sub-one", Some("lead")),
+            ("sub-two", Some("sub-one")),
+        ] {
+            let lease = mgr.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/workspace", 1);
+            meta.owner = StorageOwner::Native;
+            meta.parent = parent.map(str::to_owned);
+            let mut header = atomcode_kernel::session::SessionHeader::new(id);
+            header.parent = meta.parent.clone();
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
+        }
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        let child = mgr
+            .preview_delegated_gc(cutoff)
+            .pop()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.members.len(), 2);
+        let mut plans = mgr.preview_gc_with_delegated(&[("lead".into(), 1)], cutoff);
+        assert_eq!(plans.len(), 1);
+        let tree = plans.pop().unwrap().unwrap().unwrap();
+        assert_eq!(tree.members.len(), 3);
+        assert!(mgr.apply_gc(&tree).unwrap().is_some());
+        assert!(mgr.apply_gc(&child).unwrap().is_none());
+        assert!(!mgr.lease_path("sub-one").unwrap().exists());
+    }
+
+    #[test]
+    fn delegated_gc_preserves_members_forks_and_standalone_background_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        for id in ["member", "fork", "background", "mismatch"] {
+            let lease = mgr.acquire_lease(id).unwrap();
+            let mut meta = SessionMeta::new(id, "/workspace", 1);
+            meta.owner = StorageOwner::Native;
+            let mut header = atomcode_kernel::session::SessionHeader::new(id);
+            match id {
+                "fork" => {
+                    header.parent = Some("lead".into());
+                    header.inherited = 1;
+                }
+                "member" => {
+                    header.parent = Some("lead".into());
+                    meta.parent = header.parent.clone();
+                    header.member = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "name":"worker","role":"scout","task":"inspect"
+                        }))
+                        .unwrap(),
+                    );
+                }
+                "mismatch" => meta.parent = Some("lead".into()),
+                _ => meta.origin = SessionOrigin::Delegated,
+            }
+            mgr.create_event_session(&lease, &header, &meta).unwrap();
+        }
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        assert!(mgr
+            .preview_delegated_gc(cutoff)
+            .into_iter()
+            .all(|p| p.unwrap().is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_that_opened_a_retired_lock_cannot_own_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let lease = mgr.acquire_lease("reuse").unwrap();
+        let path = mgr.lease_path("reuse").unwrap();
+        let waiter = open_session_lock_file("reuse", &path).unwrap();
+        mgr.delete(&lease).unwrap();
+        assert!(mgr.acquire_lease("reuse").is_err());
+        drop(lease);
+        let replacement = mgr.acquire_lease("reuse").unwrap();
+        fs2::FileExt::try_lock_exclusive(&waiter).unwrap();
+        assert!(verify_session_lock("reuse", &path, &waiter).is_err());
+        assert!(mgr.validate_active_lease(&replacement).is_ok());
+    }
+
+    #[test]
     fn delegated_gc_reclaims_an_old_child_and_spares_its_parent_and_a_busy_sibling() {
         use std::fs::{File, FileTimes};
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9984,9 +10172,7 @@ mod tests {
             let mut meta = SessionMeta::new(id, "/workspace", updated_at);
             meta.owner = StorageOwner::Native;
             meta.parent = parent.map(str::to_string);
-            if parent.is_some() {
-                meta.origin = SessionOrigin::Delegated;
-            }
+            // Store::keep records the parent but leaves origin at Manual.
             let mut header = atomcode_kernel::session::SessionHeader::new(header_id);
             header.parent = parent.map(str::to_string);
             mgr.create_event_session(&lease, &header, &meta).unwrap();
@@ -10813,6 +10999,7 @@ mod tests {
             Err(SessionStoreError::SessionInUse { .. })
         ));
 
+        // Use a positive pid: u32::MAX casts to -1 (all processes) on macOS.
         // A pid that is gone does not: the session is free again. Only a
         // platform that can ask (unix: `/proc`) can tell a dead owner from a
         // live one; elsewhere `pid_alive` answers "alive" on purpose, because
@@ -10821,7 +11008,7 @@ mod tests {
         // does not drive on.
         #[cfg(unix)]
         {
-            fs::write(lock.join("owner"), u32::MAX.to_string()).unwrap();
+            fs::write(lock.join("owner"), i32::MAX.to_string()).unwrap();
             let taken = take_lock_dir("s1", &lease).expect("a dead owner's lock is taken over");
             assert!(taken.is_dir());
             let _ = fs::remove_dir_all(&taken);
@@ -10851,8 +11038,8 @@ mod tests {
         // The claim's owner died: the marker is reclaimed and the takeover proceeds.
         #[cfg(unix)]
         {
-            fs::write(&marker, u32::MAX.to_string()).unwrap();
-            fs::write(lock.join("owner"), u32::MAX.to_string()).unwrap();
+            fs::write(&marker, i32::MAX.to_string()).unwrap();
+            fs::write(lock.join("owner"), i32::MAX.to_string()).unwrap();
             assert!(take_over_stale_lock_dir(&lock));
             assert!(!lock.exists(), "the stale lock is gone");
             assert!(!marker.exists(), "the reclaimed marker is cleaned up");

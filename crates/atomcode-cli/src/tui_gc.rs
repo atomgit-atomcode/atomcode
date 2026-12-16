@@ -1,6 +1,6 @@
 //! TUI entry point for previewing and explicitly cleaning up old sessions.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -147,9 +147,7 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
     });
     let mut per_project = HashMap::new();
     let mut eligible = std::collections::BTreeMap::<_, Vec<_>>::new();
-    let mut buckets = BTreeSet::new();
     for (index, entry) in entries.into_iter().enumerate() {
-        buckets.insert(entry.project_bucket.clone());
         let kept = per_project.entry(entry.project_bucket.clone()).or_insert(0);
         *kept += 1;
         if index < KEEP_GLOBAL
@@ -162,13 +160,15 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
             continue;
         }
         eligible
-            .entry(entry.project_bucket)
+            .entry(root.join(entry.project_bucket))
             .or_default()
             .push((entry.id, entry.updated_at_ms));
     }
-    for (bucket, sessions) in eligible {
-        let bucket = root.join(bucket);
-        for candidate in SessionManager::with_root(&bucket).preview_gc(&sessions, cutoff) {
+    for bucket in SessionManager::gc_buckets(root) {
+        let sessions = eligible.remove(&bucket).unwrap_or_default();
+        for candidate in
+            SessionManager::with_root(&bucket).preview_gc_with_delegated(&sessions, cutoff)
+        {
             match candidate {
                 Ok(Some(candidate)) => {
                     report.estimated = report.estimated.saturating_add(candidate.bytes);
@@ -182,26 +182,7 @@ fn preview(root: &Path, now: SystemTime) -> Preview {
             }
         }
     }
-    // Delegated sessions (a `task` child or a team member) are kept under their
-    // parent and never appear in the catalog, so the loop above cannot see
-    // them. They are reclaimed on their own age: a long-lived, heavily used
-    // session would otherwise accumulate every child it ever delegated.
-    for bucket in buckets {
-        let bucket = root.join(bucket);
-        for candidate in SessionManager::with_root(&bucket).preview_delegated_gc(cutoff) {
-            match candidate {
-                Ok(Some(candidate)) => {
-                    report.estimated = report.estimated.saturating_add(candidate.bytes);
-                    report.candidates.push((bucket.clone(), candidate));
-                }
-                Ok(None) => report.skipped += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "could not inspect delegated session for gc");
-                    report.skipped += 1;
-                }
-            }
-        }
-    }
+
     report
 }
 
@@ -269,6 +250,28 @@ mod tests {
     use atomcode_capabilities::session::{SessionMeta, StorageOwner};
     use atomcode_kernel::session::SessionHeader;
     use std::fs::{File, FileTimes};
+
+    #[test]
+    fn gc_finds_a_bucket_with_only_an_old_hidden_task() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SessionManager::with_root(root.path().join("0123456789abcdef"));
+        let lease = store.acquire_lease("sub-old").unwrap();
+        let mut meta = SessionMeta::new(lease.id(), "/workspace", 1);
+        meta.owner = StorageOwner::Native;
+        meta.parent = Some("removed-lead".into());
+        let mut header = SessionHeader::new(lease.id());
+        header.parent = meta.parent.clone();
+        store.create_event_session(&lease, &header, &meta).unwrap();
+        drop(lease);
+        assert!(SessionManager::scan_catalog(root.path()).entries.is_empty());
+        let plan = preview(
+            root.path(),
+            SystemTime::now() + MIN_AGE + Duration::from_secs(1),
+        );
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.apply().deleted, 1);
+        assert!(!store.is_event_session("sub-old"));
+    }
 
     #[test]
     fn gc_preview_keeps_recent_per_project_and_busy_sessions() {
