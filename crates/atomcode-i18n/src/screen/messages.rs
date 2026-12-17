@@ -623,6 +623,7 @@ pub enum Msg<'a> {
     CmdAboutModel,
     CmdAboutAutonomy,
     CmdAboutRename,
+    CmdAboutRetitle,
     CmdAboutDiff,
     CmdAboutMode,
     CmdAboutCd,
@@ -1229,6 +1230,11 @@ pub enum Msg<'a> {
     RenamedTo {
         title: &'a str,
     },
+    Retitled {
+        title: &'a str,
+    },
+    RetitleFailed,
+    RetitleTakesNoArgs,
 
     // ── MCP servers, reloading and signing in (`commands.rs`) ──
     McpNoneConfigured,

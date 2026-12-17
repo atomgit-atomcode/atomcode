@@ -12,7 +12,7 @@
 //! [`atomcode_host_api::HostConnection`] and never learns whose runtime is
 //! behind it.
 
-use atomcode_i18n::screen::{t as tr, Msg as SMsg};
+use atomcode_i18n::screen::{t as tr, t_verbatim as tr_verbatim, Msg as SMsg};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -3075,6 +3075,62 @@ impl HostControl for RuntimeControl {
                     },
                 );
                 Ok(HostReply::Done)
+            }
+            // `/retitle` re-derives the name instead of taking one. The first
+            // automatic ask happens once, off the first prompt, and a headless
+            // tree or a failed model call leaves the name as a placeholder —
+            // with no way to ask again. This is that way, on demand, and it
+            // reads the conversation's newest prompt rather than the first one
+            // (a drifted conversation should be named for where it ended up).
+            //
+            // Synchronous on purpose: a background retry would land after the
+            // person moved on, and the answer ("renamed" or "could not") is
+            // only useful while they are still looking at the command. The
+            // namer's own timeout bounds the wait.
+            HostCommand::Retitle { session } => {
+                self.addressed(&session)?;
+                let app = self.front_end.app().ok_or(HostError::Unavailable)?;
+                let agent = app
+                    .service::<atomcode_harness::seams::AgentsSvc>()
+                    .and_then(|agents| agents.by_session(&session))
+                    .ok_or(HostError::NotFound)?;
+                let namer = app
+                    .service::<atomcode_harness::seams::SessionTitleSvc>()
+                    .ok_or(HostError::Unavailable)?;
+                let log = agent.session();
+                let turn = log.current_turn();
+                match namer.retitle(&log).await {
+                    Some(title) => {
+                        // The title itself is quoted text the machine did not
+                        // write — render it without placeholder substitution so
+                        // a title containing `{user_dir}` et al. stays verbatim.
+                        let note = tr_verbatim(SMsg::Retitled { title: &title }).into_owned();
+                        atomcode_harness::session::commit(
+                            agent.ctx(),
+                            &log,
+                            // `user_set: true` because the PERSON asked for this
+                            // rename, exactly as `/rename` does. The generated
+                            // text is not the point: every consumer of a chosen
+                            // name (`index_session_title`'s `max_by_key(user_set)`,
+                            // the reopen path's `missing_chosen_name` backfill)
+                            // protects user-set names, and a `false` here would
+                            // let the catalog and a reopened session silently
+                            // roll the result back while the screen said otherwise.
+                            atomcode_harness::session::SessionEvent::Titled {
+                                turn,
+                                title,
+                                user_set: true,
+                            },
+                        );
+                        Ok(HostReply::DoneWithNote { note })
+                    }
+                    // The namer returned nothing usable (no prompt yet, a model
+                    // call that failed or timed out). Say so instead of a bare
+                    // Done — silence here is what let a failed name go unnoticed.
+                    None => Err(HostError::Failed {
+                        message: tr(SMsg::RetitleFailed).into_owned(),
+                    }),
+                }
             }
             HostCommand::Reload { session } => {
                 self.addressed(&session)?;

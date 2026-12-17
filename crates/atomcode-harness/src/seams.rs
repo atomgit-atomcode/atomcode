@@ -1241,6 +1241,16 @@ pub trait UserInterface: Send + Sync {
 pub trait SessionTitle: Send + Sync {
     fn describe(&self) -> String;
     async fn title(&self, log: &SessionLog) -> Option<String>;
+    /// Name a session that has ALREADY been named once — `/retitle` asks for
+    /// this. The automatic [`SessionTitle::title`] fires once, off the first
+    /// prompt, while the session still looked like that prompt; a conversation
+    /// drifts, so a re-ask should read where it ended up. Implementations that
+    /// only know how to name a first prompt keep the [`SessionTitle::title`]
+    /// behaviour by default; the ones that can read the whole log override
+    /// this to name by the newest prompt.
+    async fn retitle(&self, log: &SessionLog) -> Option<String> {
+        self.title(log).await
+    }
 }
 
 /// Questions put to a person, and their answers — session vocabulary, so the

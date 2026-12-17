@@ -1231,6 +1231,7 @@ fn session_catalogue() -> Vec<Command> {
         Command::said_taking("model", t(Msg::CmdTakesModelId), t(Msg::CmdAboutModel)),
         Command::said("autonomy", t(Msg::CmdAboutAutonomy)),
         Command::said_taking("rename", t(Msg::CmdTakesName), t(Msg::CmdAboutRename)).requiring(),
+        Command::said("retitle", t(Msg::CmdAboutRetitle)),
         Command::said_taking("diff", t(Msg::CmdTakesFile), t(Msg::CmdAboutDiff)),
         Command::said_taking("mode", "[plan|ask|edits|auto]".into(), t(Msg::CmdAboutMode)),
         Command::said_taking("cd", t(Msg::CmdTakesDirectory), t(Msg::CmdAboutCd)),
@@ -3157,6 +3158,27 @@ impl CommandSet for SessionCommands {
                     .await
                 {
                     Ok(_) => Outcome::Said(t(Msg::RenamedTo { title }).into_owned()),
+                    Err(error) => Outcome::Refused(refusal(error)),
+                }
+            }
+            // `/retitle` takes no name: it asks the namer again, from the
+            // conversation's newest prompt. A failed name (no model mounted,
+            // a first ask that timed out) is invisible until someone asks for
+            // it — this is the ask.
+            "retitle" => {
+                // Registered argument-free: a typed name would be silently
+                // dropped and the session re-derived anyway — say so instead
+                // (same contract as `/fork`).
+                if !args.trim().is_empty() {
+                    return Outcome::Refused(t(Msg::RetitleTakesNoArgs).into_owned());
+                }
+                let control = match host(control) {
+                    Ok(control) => control,
+                    Err(refused) => return refused,
+                };
+                match control.call(HostCommand::Retitle { session: root }).await {
+                    Ok(HostReply::DoneWithNote { note }) => Outcome::Said(note),
+                    Ok(_) => Outcome::Quiet,
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }
@@ -5240,6 +5262,39 @@ mod tests {
             all.dispatch("/fork unexpected", &app.context()).await,
             Outcome::Refused(_)
         ));
+    }
+
+    /// `/retitle` dispatches the explicit host operation and says the note the
+    /// host returned; a typed name is refused, not silently dropped (the
+    /// command is registered argument-free, so a name would otherwise vanish
+    /// while the screen implied it was used).
+    #[tokio::test]
+    async fn retitle_is_dispatched_as_an_explicit_host_operation() {
+        let host = Arc::new(Recording::default());
+        let (app, _client, all) = following(&host);
+        host.replies
+            .lock()
+            .unwrap()
+            .push_back(Ok(HostReply::DoneWithNote {
+                note: "named this session from what it turned out to be about".into(),
+            }));
+        assert!(matches!(
+            all.dispatch("/retitle", &app.context()).await,
+            Outcome::Said(_)
+        ));
+        assert!(host
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| matches!(command, HostCommand::Retitle { .. })));
+        // A typed name is refused, and asks nothing of the host.
+        host.asked.lock().unwrap().clear();
+        assert!(matches!(
+            all.dispatch("/retitle 我的名字", &app.context()).await,
+            Outcome::Refused(_)
+        ));
+        assert!(host.asked.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
