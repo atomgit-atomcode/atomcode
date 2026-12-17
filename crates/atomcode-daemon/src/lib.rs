@@ -9151,6 +9151,87 @@ pub(crate) fn public_webui_router() -> Router<AppState> {
         .layer(axum::middleware::from_fn(webui::security_headers))
 }
 
+/// Whether startup should attempt the CodingPlan catalogue sync: only when a
+/// token is on disk and the process is not offline.
+fn startup_sync_wanted(logged_in: bool, offline: bool) -> bool {
+    logged_in && !offline
+}
+
+/// Background restore of the CodingPlan model list at startup.
+///
+/// Uses stored credentials only: it never signs in, never claims a plan, and
+/// writes nothing when the account holds no plan in force. Failures are logged
+/// and otherwise ignored — a startup sync must not delay or break the server.
+fn spawn_startup_model_sync() {
+    let user_dir = atomcode_coding::config::product_dirs_from_env()
+        .user()
+        .to_path_buf();
+    if !startup_sync_wanted(
+        auth::is_logged_in(&user_dir),
+        atomcode_config::config::offline::is_offline_active(),
+    ) {
+        return;
+    }
+    tokio::spawn(async move {
+        // codingplan's client is `reqwest::blocking`.
+        let _ = tokio::task::spawn_blocking(move || startup_model_sync(&user_dir)).await;
+    });
+}
+
+/// One startup sync pass. Returns whether a refreshed list was persisted.
+fn startup_model_sync(user_dir: &std::path::Path) -> bool {
+    let config_path = Config::default_path();
+    let mut prepared = match Config::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(error = %error, "codingplan startup sync: config load failed");
+            return false;
+        }
+    };
+    let report = match atomcode_codingplan::sync_models_on_startup(&mut prepared, user_dir) {
+        atomcode_codingplan::RefreshOutcome::Refreshed(report) => report,
+        atomcode_codingplan::RefreshOutcome::Skipped(why) => {
+            tracing::debug!(?why, "codingplan startup sync skipped");
+            return false;
+        }
+        atomcode_codingplan::RefreshOutcome::Failed {
+            error,
+            auth_expired,
+        } => {
+            tracing::info!(%error, auth_expired, "codingplan startup sync failed");
+            return false;
+        }
+    };
+    apply_startup_catalog(&config_path, user_dir, &prepared, &report)
+}
+
+/// Merge a startup-refreshed list into the latest on-disk config and stamp the
+/// sync marker. `PreservePrevious` keeps the person's selected model.
+fn apply_startup_catalog(
+    config_path: &std::path::Path,
+    user_dir: &std::path::Path,
+    prepared: &Config,
+    report: &atomcode_codingplan::SetupReport,
+) -> bool {
+    let committed = atomcode_config::ConfigStore::new(config_path.to_path_buf()).update(|latest| {
+        atomcode_codingplan::merge_successful_config(
+            latest,
+            prepared,
+            report,
+            atomcode_codingplan::DefaultModelPolicy::PreservePrevious,
+        )
+    });
+    if let Err(error) = committed {
+        tracing::warn!(error = %format!("{error:#}"), "codingplan startup sync: config merge failed");
+        return false;
+    }
+    if let Err(error) = atomcode_codingplan::write_last_sync_now(user_dir) {
+        tracing::warn!(error = ?error, "codingplan startup sync: marker write failed");
+    }
+    tracing::info!("codingplan startup sync completed");
+    true
+}
+
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     run_server_inner(opts, false).await
 }
@@ -9315,6 +9396,14 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         auth::get_stored_auth(atomcode_coding::config::product_dirs_from_env().user())
             .map(|a| a.user.id),
     );
+
+    // Step 6.5: Restore the CodingPlan model catalogue for an account that is
+    // already signed in. The list `/models` serves is read from config.toml,
+    // which used to be written only by an explicit `/login`; someone who had
+    // signed in before saw just the local defaults in a fresh webui until they
+    // ran `/login` again. Fire-and-forget: never blocks startup, never fails
+    // `/chat`, and does nothing when signed out or offline.
+    spawn_startup_model_sync();
 
     // Step 7: Build AppState (R1.4)
     let shutdown_tx = owner_shutdown
@@ -10562,6 +10651,110 @@ mod tests {
             .unwrap();
         assert!(glm.is_default, "effective selection is the default");
         assert_eq!(glm.model, "GLM-5.2");
+    }
+
+    #[test]
+    fn startup_sync_only_runs_for_a_signed_in_online_process() {
+        assert!(startup_sync_wanted(true, false));
+        assert!(!startup_sync_wanted(false, false), "signed out");
+        assert!(!startup_sync_wanted(true, true), "offline");
+    }
+
+    #[test]
+    fn startup_sync_persists_a_first_install_and_keeps_the_chosen_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let user_dir = temp.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let initial: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "mine",
+            "provider_accounts": {
+                "Mine": { "provider": "openai", "base_url": "https://example.invalid/v1" }
+            },
+            "models": {
+                "mine": { "account": "Mine", "model": "Qwen4", "context_window": 128000 }
+            }
+        }))
+        .unwrap();
+        initial.save(&config_path).unwrap();
+
+        // The plan is already in force; startup installs the served list without
+        // claiming it.
+        let status: atomcode_codingplan::StatusResponse =
+            serde_json::from_value(serde_json::json!({
+                "codingplan_free": { "plan_name": "CodingPlan Pro" }
+            }))
+            .unwrap();
+        let mut prepared = initial.clone();
+        let report = match atomcode_codingplan::install_models(
+            &mut prepared,
+            status,
+            vec![
+                atomcode_codingplan::ModelEntry {
+                    display_model_name: "GLM-5.3".into(),
+                    plan_available: true,
+                    ..Default::default()
+                },
+                atomcode_codingplan::ModelEntry {
+                    display_model_name: "qwen-x".into(),
+                    plan_available: true,
+                    ..Default::default()
+                },
+            ],
+            atomcode_codingplan::PlanType::Pro,
+            "theo".into(),
+        ) {
+            atomcode_codingplan::RefreshOutcome::Refreshed(report) => report,
+            other => panic!("served list must install: {other:?}"),
+        };
+
+        assert!(apply_startup_catalog(
+            &config_path,
+            &user_dir,
+            &prepared,
+            &report
+        ));
+
+        let saved = Config::load(&config_path).unwrap();
+        let models = models_from_config(&saved);
+        assert!(
+            models.iter().any(|m| m.provider == "AtomGit-GLM-5.3"),
+            "startup sync installs glm5.3: {models:?}"
+        );
+        assert_eq!(
+            saved.effective_model_selection().as_deref(),
+            Some("mine"),
+            "the person's own selection must survive a startup sync"
+        );
+        assert!(
+            atomcode_codingplan::read_last_sync(&user_dir).is_some(),
+            "a persisted sync is stamped"
+        );
+    }
+
+    #[test]
+    fn a_signed_out_startup_sync_leaves_config_and_marker_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "mine",
+            "models": {
+                "mine": { "account": "Mine", "model": "Qwen4", "context_window": 128000 }
+            }
+        }))
+        .unwrap();
+        let before = serde_json::to_value(&config).unwrap();
+        let user_dir = temp.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+
+        let outcome = atomcode_codingplan::sync_models_on_startup(&mut config, &user_dir);
+        assert!(matches!(
+            outcome,
+            atomcode_codingplan::RefreshOutcome::Skipped(
+                atomcode_codingplan::RefreshSkip::NotSignedIn
+            )
+        ));
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
+        assert!(atomcode_codingplan::read_last_sync(&user_dir).is_none());
     }
 
     #[test]
