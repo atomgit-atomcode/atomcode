@@ -196,6 +196,7 @@ html:has(.film[open]){overflow:hidden}
 .mini-ins .tabs button{min-height:34px;padding:0 10px;border-radius:7px;color:var(--fg2)}
 .mini-ins .tabs button:hover{background:var(--bg3)}
 .mini-ins .tabs button.on{color:var(--ink);background:rgba(var(--accent-rgb),.12);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.44)}
+.mini-ins-note{grid-column:1/-1;color:var(--fg2);font:13px/1.5 var(--sans)}
 .mini-ins-command{grid-column:1/-1;display:flex;align-items:center;gap:12px;padding:11px 12px 11px 18px;border:1px solid var(--line2);border-radius:12px;background:var(--bg2)}
 .mini-ins-command::before{content:"";flex:none;width:8px;height:8px;border:solid var(--ph);border-width:2px 2px 0 0;transform:rotate(45deg)}
 .mini-ins code{flex:1;min-width:0;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;font-size:clamp(12px,1.38cqw,15px);line-height:1.55}
@@ -425,8 +426,7 @@ body:has(.mini-ins:not(.off)) .hud-br{display:none}
 .route span{font-size:14px;color:var(--fg2)}
 .route code{padding:1px 6px;border-radius:4px;background:var(--bg3);color:var(--ph);font-size:12.5px}
 .flask{border:1px solid var(--line2);border-radius:18px;background:var(--bg2);overflow:hidden}
-.flask-h{display:flex;align-items:center;gap:8px;padding:10px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
-.flask-h::-webkit-scrollbar{display:none}
+.flask-h{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px;border-bottom:1px solid var(--line)}
 .flask-h button{flex:none;height:36px;padding:0 13px;border-radius:8px;font:12.5px var(--mono);color:var(--fg3);transition:.2s}
 .flask-h button:hover{color:var(--ink)}
 .flask-h button.on{color:var(--on-accent);background:var(--ph)}
@@ -680,8 +680,8 @@ footer nav a:hover{color:var(--ph)}
   .hz-fig a{display:inline-flex;align-items:center;min-height:44px;color:var(--ph)}
   .h-demo,.h-meta{display:none}
   .mini-ins{grid-template-columns:1fr auto;gap:8px;margin-top:16px}
-  .mini-ins .tabs{grid-area:2/1/3/-1;justify-content:space-between}
-  .mini-ins .tabs button{padding:0 8px}
+  .mini-ins .tabs{grid-area:2/1/3/-1;font-size:clamp(11px,3.3vw,13px)}
+  .mini-ins .tabs button{flex:1 0 auto;padding:0 6px}
   .mini-ins-command{padding:10px 12px}
   .mini-ins code{font-size:clamp(12px,3.2vw,13px)}
   .mini-ins .cp{display:grid;place-items:center;width:44px;height:44px;padding:0}
@@ -740,6 +740,7 @@ footer nav a:hover{color:var(--ph)}
   .tl-st p b{font-size:18px}
   .syn{gap:20px}
   .flask-h{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;padding:8px;overflow:visible}
+  .flask-h button:last-child{grid-column:1/-1}
   .flask-h button{height:auto;padding:6px 3px;font-size:11px;overflow-wrap:anywhere}
   .flask-b{padding:16px;min-height:0}
   .flask-b pre{font-size:12.5px;word-break:normal;overflow-wrap:anywhere}
@@ -921,6 +922,7 @@ footer nav a:hover{color:var(--ph)}
     <h2 data-i="mini.title">安装 AtomCode</h2>
     <div class="tabs" id="miniTabs"></div>
     <a href="#install"><span data-i="mini.more">更多安装方式</span><span aria-hidden="true">↓</span></a>
+    <div id="miniNote" class="mini-ins-note" hidden></div>
     <div class="mini-ins-command">
       <code id="miniCmd"></code>
       <button class="cp" id="miniCp">
@@ -951,7 +953,7 @@ footer nav a:hover{color:var(--ph)}
         </div>
       </div>
       <div class="sf-b">
-        <div class="sf-hd"><span class="sf-z">Tu</span><h3 data-i="u.n1">终端 TUI</h3><em>macOS · Linux · HarmonyOS PC · Windows x64</em></div>
+        <div class="sf-hd"><span class="sf-z">Tu</span><h3 data-i="u.n1">终端 TUI</h3><em>macOS · Linux · HarmonyOS PC · Windows x64 · Android (Termux)</em></div>
         <p data-i="u.d1">快速的终端界面，任何 shell、编辑器内置终端、远程服务器都能用。</p>
         <div class="sf-act"><a class="btn btn-p sm" href="#install" data-i="u.a1">安装 AtomCode</a><a class="lnk" href="#downloadRow" data-downloads data-i="u.l1">下载安装包 →</a></div>
       </div>
@@ -968,11 +970,11 @@ footer nav a:hover{color:var(--ph)}
       </div>
     </article>
     <article class="sf">
-      <div class="cv cv-mob" aria-hidden="true"><canvas id="cvSphere"></canvas><span class="cv-cap" data-i="u.m1">电脑启动 · 手机扫码</span></div>
+      <div class="cv cv-mob" aria-hidden="true"><canvas id="cvSphere"></canvas><span class="cv-cap" data-i="u.m1">本地运行 · 扫码连接</span></div>
       <div class="sf-b">
-        <div class="sf-hd"><span class="sf-z">Mb</span><h3 data-i="u.n3">手机</h3><em>relay · QR</em></div>
-        <p data-i="u.d3">电脑上安装并运行 AtomCode，在 TUI 内输入 <code>/webui</code>。用手机浏览器扫终端或 WebUI「远程访问」面板中的二维码，使用时保持电脑上的 AtomCode 运行。</p>
-        <div class="sf-act"><a class="btn btn-p sm" data-doc="webui-remote-access" href="docs/zh/webui-remote-access.html" data-i="u.a3">手机连接指南</a><a class="lnk" href="#install" data-i="u.a1">安装 AtomCode</a></div>
+        <div class="sf-hd"><span class="sf-z">Mb</span><h3 data-i="u.n3">手机</h3><em>Termux · WebUI</em></div>
+        <p data-i="u.d3">在 ARM64 安卓手机上用 Termux 直接运行 AtomCode，无需电脑。<br>想操作电脑上的项目？在电脑的 AtomCode 中输入 <code>/webui</code>，用手机扫码连接，保持电脑端运行。</p>
+        <div class="sf-act"><a class="btn btn-p sm" href="#install" data-android data-i="u.android">安装 Android 终端版</a><a class="lnk" data-doc="webui-remote-access" href="docs/zh/webui-remote-access.html" data-i="u.a3">远程连接指南 ↗</a></div>
       </div>
     </article>
     <article class="sf">
@@ -1083,7 +1085,7 @@ footer nav a:hover{color:var(--ph)}
   <header class="sh rv" id="install" tabindex="-1">
     <div class="sh-cell"><span>06</span><b>Sy</b></div>
     <div><p class="eyebrow" data-i="y.eb">§06 · 合成路线</p><h2 data-i="y.h">三步<span class="dim">，合成你的编程智能体</span></h2></div>
-    <p class="sh-meta">FIG.06 — install<br>6 routes</p>
+    <p class="sh-meta">FIG.06 — install<br>7 routes</p>
   </header>
   <div class="syn rv">
     <div class="install-controls">
@@ -1228,22 +1230,29 @@ const INVITE=/^[A-Za-z0-9]{8}$/.test(inviteCandidate)?inviteCandidate:'';
 const binaryUrl=(arch,ext='')=>`${RELEASE_BASE}/atomcode-${VERSION}-${arch}${ext}${INVITE?'?invite='+encodeURIComponent(INVITE):''}`;
 const platform=navigator.userAgentData?.platform||navigator.platform;
 const isWindows=platform?/^Win/i.test(platform):/\bWindows\b/i.test(navigator.userAgent);
+const isAndroid=/android/i.test(platform)||/\bAndroid\b/i.test(navigator.userAgent);
+const androidDownload=['Android · Termux (CLI)','android-arm64'];
 const windowsDownload=['Windows x64','windows-x64','.exe'];
 const DOWNLOADS=[
+  ...(isAndroid?[androidDownload]:[]),
   ...(isWindows?[windowsDownload]:[]),
   ['macOS · Apple Silicon','darwin-arm64'],['macOS · Intel','darwin-x64'],
   ['Linux x64','linux-x64'],['Linux arm64','linux-arm64'],
   ['HarmonyOS PC','ohos-arm64'],
   ...(!isWindows?[windowsDownload]:[]),
+  ...(!isAndroid?[androidDownload]:[]),
 ];
 const curlInstall={k:'curl',cmd:`curl -fsSL ${SCRIPT_BASE}/install.sh | sh${INVITE?` -s -- --invite=${INVITE}`:''}`,note:'macOS / Linux / HarmonyOS PC'};
+const androidInstall={k:'Android',cmd:'pkg install curl && '+curlInstall.cmd,note:{zh:'在 ARM64 设备的 Termux 中执行。安装后新开终端，输入 atomcode 启动。',en:'Run in Termux on Android ARM64. Open a new terminal and run atomcode.'}};
 const npmInstall={k:'npm',cmd:'npm install -g "@atomgit.com/atomcode"',note:{zh:'需要 Node.js 18+',en:'Requires Node.js 18+'}};
 const brewInstall={k:'brew',cmd:'brew install --cask atomcode',note:'macOS / Linux · Homebrew Cask'};
 const powershellInstall={k:'PowerShell',cmd:INVITE?`$env:ATOMCODE_INVITE='${INVITE}'; irm ${SCRIPT_BASE}/install.ps1 | iex`:`irm ${SCRIPT_BASE}/install.ps1 | iex`,note:'PowerShell'};
+const quickInstall=isWindows?[powershellInstall,npmInstall,curlInstall,brewInstall]:[curlInstall,npmInstall,brewInstall,powershellInstall];
+if(isAndroid)quickInstall.unshift(androidInstall);else quickInstall.push(androidInstall);
 const INSTALL=[
- ...(isWindows?[powershellInstall,npmInstall,curlInstall,brewInstall]:[curlInstall,npmInstall,brewInstall,powershellInstall]),
+ ...quickInstall,
  {k:{zh:'源码',en:'source'},cmd:'git clone https://atomgit.com/atomgit_atomcode/atomcode.git\ncd atomcode\nnpm ci --prefix webui\nnpm run build --prefix webui\ncargo build --release -p atomcode',note:{zh:'需要 Rust 1.88+。仅使用终端可跳过 npm 命令；构建 WebUI 需要 Node.js 22.6+。',en:'Requires Rust 1.88+. Skip the npm commands for terminal-only use. WebUI builds require Node.js 22.6+.'}},
- {k:{zh:'二进制',en:'binary'},binary:true,cmd:'',note:{zh:'选择适合你的系统和 CPU 架构',en:'Choose your operating system and CPU architecture'}},
+ {k:{zh:'二进制',en:'binary'},binary:true,cmd:'',note:{zh:'按系统和架构下载。Android ARM64 版在 Termux 中运行，不是 APK。',en:'Choose your OS and CPU. The Android ARM64 download runs in Termux. It is not an APK.'}},
 ];
 const VSCODE='code --install-extension atomcode-tools.atomcode-tools';
 const REPO='https://atomgit.com/atomgit_atomcode/atomcode';
@@ -1257,7 +1266,7 @@ const T={
  'u.eb':'§02 · Surfaces','u.h':'One core<span class="dim">, four surfaces</span>','u.t0':'fix the login callback 404',
  'u.n1':'Terminal TUI','u.d1':'A terminal UI for your shell, editor terminal, or remote server.','u.a1':'Install AtomCode','u.l1':'Download packages →',
  'u.n2':'WebUI · Desktop app','u.d2':'Run the copied command in your terminal with Node.js 18+. The first run may ask you to confirm the download. WebUI tries to open your browser once it starts, and you can install it as a desktop app from Chrome or Edge.','u.guide2':'WebUI guide ↗','u.a2':'Copy npx','u.l2':'Copy CLI','u.w1':'match the mock spacing','u.w2':'3 edits · tests pass ✓',
- 'u.n3':'Mobile','u.d3':'Install and run AtomCode on your computer. Enter <code>/webui</code> inside AtomCode, then scan the QR code in the terminal or the WebUI Remote Access panel with your phone. Keep AtomCode running on your computer.','u.a3':'Connect your phone','u.m1':'Launch on desktop · Scan on phone',
+ 'u.n3':'Mobile','u.d3':'Run AtomCode directly in Termux on an ARM64 Android phone, no computer required.<br>To work on a desktop project, enter <code>/webui</code> in AtomCode on your computer and scan the QR code with your phone. Keep the desktop session running.','u.android':'Install for Android','u.a3':'Remote access guide ↗','u.m1':'Run locally · Scan to connect',
  'u.n4':'IDE plugins','u.d4':'Call AtomCode without leaving your editor, sharing the same models and config as the terminal.',
  'u.sync':'<code>/sync</code> keeps terminal, browser and phone on the same live session, reusing your local login, models and history',
  'c.eb':'§07 · Docs','c.h':'Product guides<span class="dim">, from install to self-hosted relay</span>','c.home':'Docs home ↗',
@@ -1363,7 +1372,6 @@ pIn.addEventListener('keydown',e=>{
 
 /* ==================== 安装选择（Hero / HUD / §05 共享） ==================== */
 watch($('#miniInstall'));
-const quickInstall=INSTALL.slice(0,4);
 let sel=0,miniSel=0;
 const downloadRow=$('#downloadRow');
 downloadRow.innerHTML=DOWNLOADS.map(([name,arch,ext])=>`<a href="${esc(binaryUrl(arch,ext))}"><span>${esc(name)}<small>${arch}</small></span><em>↓</em></a>`).join('');
@@ -1378,6 +1386,8 @@ function renderInstall(){
   $('#miniTabs').innerHTML=quickInstall.map((x,i)=>`<button aria-pressed="${i===miniSel}" data-k="${i}" class="${i===miniSel?'on':''}">${esc(L(x.k))}</button>`).join('');
   /* 折行断点放在 / 之后：URL 不在单词中间断开；复制仍走 INSTALL[sel].cmd，不受 wbr 影响 */
   $('#miniCmd').innerHTML=esc(quickInstall[miniSel].cmd).replace(/\//g,'/<wbr>');
+  $('#miniNote').hidden=quickInstall[miniSel]!==androidInstall;
+  $('#miniNote').textContent=L(androidInstall.note);
   $('#miniInstall').hidden=false;
   $('#synTabs').innerHTML=INSTALL.map((x,i)=>`<button aria-pressed="${i===sel}" data-k="${i}" class="${i===sel?'on':''}">${esc(L(x.k))}</button>`).join('');
   $('#synCmd').textContent=m.cmd;$('#synNote').textContent=L(m.note);
@@ -1401,7 +1411,7 @@ $('[data-downloads]').addEventListener('click',()=>{
   downloadRow.focus({preventScroll:true});
 });
 $$('.sf-act a[href="#install"]').forEach(link=>link.addEventListener('click',()=>{
-  pick(0);$('#install').focus({preventScroll:true});
+  pick(link.hasAttribute('data-android')?INSTALL.indexOf(androidInstall):0);$('#install').focus({preventScroll:true});
 }));
 $('#miniCp').onclick=()=>copy(quickInstall[miniSel].cmd);
 $('#synCp').onclick=$('#hudCopy').onclick=()=>copy(INSTALL[sel].cmd);
