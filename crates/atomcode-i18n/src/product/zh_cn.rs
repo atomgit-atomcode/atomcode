@@ -215,8 +215,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "CodingPlan 需要官方构建".into(),
         Msg::StatusUpgradeHint { version } =>
             format!("↑ {version} 可用 · 使用 /upgrade 升级").into(),
-        Msg::StatusUpgradeHintPm { version } =>
-            format!("↑ {version} 可用 · 运行 brew upgrade atomcode 升级").into(),
         Msg::StatusModelNotConfigured =>
             "（未配置）".into(),
         Msg::StatusClipboardImageHint =>
@@ -909,8 +907,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("git diff 失败：{}", error).into(),
 
         // ── /upgrade ──
-        Msg::UpgradePackageManaged =>
-            "本版本由 HarmonyBrew 管理，请运行 `brew upgrade atomcode` 升级".into(),
         Msg::InstalledBinaryChangedHint => "当前窗口仍运行旧版本，重启后生效".into(),
         Msg::InstalledBinaryChanged => "当前窗口仍运行旧版本，重启后生效。请正常退出，并按退出时的会话恢复提示重新启动。".into(),
         Msg::UpgradeRestartPending =>

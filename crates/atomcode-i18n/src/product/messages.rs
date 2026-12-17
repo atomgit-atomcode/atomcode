@@ -269,11 +269,6 @@ pub enum Msg<'a> {
     StatusUpgradeHint {
         version: &'a str,
     },
-    /// Right-aligned status-row hint, HarmonyBrew variant: a newer version
-    /// exists, upgrade via the package manager rather than `/upgrade`.
-    StatusUpgradeHintPm {
-        version: &'a str,
-    },
     StatusModelNotConfigured,
     /// macOS / Linux variant: "Image in clipboard · ctrl+v to paste".
     /// Ctrl+V is intercepted by Windows Terminal / conhost before
@@ -1112,9 +1107,6 @@ pub enum Msg<'a> {
     },
 
     // ── /upgrade ──
-    /// Shown when `/upgrade` (or rollback) is invoked in a HarmonyBrew-managed
-    /// build: self-update is disabled, point the user at `brew upgrade`.
-    UpgradePackageManaged,
     /// `/upgrade` again after one already installed a new binary whose restart
     /// was put off (the person chose to stay when asked about background
     /// sessions): nothing to download, only to restart.

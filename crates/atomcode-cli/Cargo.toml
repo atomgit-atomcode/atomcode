@@ -18,7 +18,6 @@ path = "src/lib.rs"
 
 [features]
 default = []
-distro-pm = ["atomcode-updater/distro-pm"]
 # Official-release signing is owned by the final binary. Keep the open-source
 # default unsigned while giving the release pipeline an explicit, core-free
 # feature entry point.

@@ -231,8 +231,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "CodingPlan needs the official build".into(),
         Msg::StatusUpgradeHint { version } =>
             format!("↑ {version} available · /upgrade").into(),
-        Msg::StatusUpgradeHintPm { version } =>
-            format!("↑ {version} available · brew upgrade atomcode").into(),
         Msg::StatusModelNotConfigured =>
             "(not configured)".into(),
         Msg::StatusClipboardImageHint =>
@@ -937,8 +935,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("git diff failed: {}", error).into(),
 
         // ── /upgrade ──
-        Msg::UpgradePackageManaged =>
-            "This build is managed by HarmonyBrew. Run `brew upgrade atomcode` to upgrade.".into(),
         Msg::InstalledBinaryChangedHint => "This window runs the old version · restart to apply".into(),
         Msg::InstalledBinaryChanged => "This window still runs the old version. Exit normally and use the session resume command shown on exit to start the updated version.".into(),
         Msg::UpgradeRestartPending =>

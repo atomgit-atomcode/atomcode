@@ -149,17 +149,7 @@ impl UpdateCheck for Latest {
                     .version
             }
         };
-        Some(hint_for(&version, atomcode_updater::is_package_managed()))
-    }
-}
-
-/// The status row's words for a newer build. A package-managed install is
-/// upgraded by its package manager, so it is told that instead of `/upgrade`.
-fn hint_for(version: &str, package_managed: bool) -> String {
-    if package_managed {
-        t(Msg::StatusUpgradeHintPm { version }).into_owned()
-    } else {
-        t(Msg::StatusUpgradeHint { version }).into_owned()
+        Some(t(Msg::StatusUpgradeHint { version: &version }).into_owned())
     }
 }
 
@@ -262,12 +252,9 @@ fn said_for(event: UpgradeEvent, last_pct: &mut i32) -> (Option<String>, Option<
 }
 
 /// A failed upgrade, told apart the way the classic screen tells it apart:
-/// "a package manager owns this install" and "already on the latest" are not
-/// failures a person should read in red.
+/// "already on the latest" is not a failure a person should read in red.
 fn failed(message: &str) -> String {
-    if message.contains(atomcode_updater::PACKAGE_MANAGED) {
-        t(Msg::UpgradePackageManaged).into_owned()
-    } else if message.contains(atomcode_updater::ALREADY_LATEST) {
+    if message.contains(atomcode_updater::ALREADY_LATEST) {
         let (current, latest) =
             atomcode_updater::already_latest_versions(message).unwrap_or(("?", "?"));
         t(Msg::UpgradeAlreadyLatest { current, latest }).into_owned()
@@ -506,9 +493,6 @@ fn finish(ui: &dyn UserInterface, restart: Option<Restart>) {
 
 /// The file a rollback would go back to; `Err` says why there is none.
 fn rollback_target() -> Result<PathBuf, String> {
-    if atomcode_updater::is_package_managed() {
-        return Err(t(Msg::UpgradePackageManaged).into_owned());
-    }
     let exe = atomcode_updater::current_exe_path().map_err(|error| format!("{error:#}"))?;
     let backup = atomcode_updater::backup_path(&exe);
     // As `run_rollback` does: a previous version a swap left in a rename slot
@@ -668,10 +652,6 @@ mod tests {
             .into_owned()
         );
         assert_eq!(
-            failed(atomcode_updater::PACKAGE_MANAGED),
-            t(Msg::UpgradePackageManaged).into_owned()
-        );
-        assert_eq!(
             failed("disk full"),
             t(Msg::UpgradeFailed { error: "disk full" }).into_owned()
         );
@@ -691,18 +671,5 @@ mod tests {
         assert!(restart_pending());
         assert_eq!(take_restart(), Some(restart));
         assert!(!restart_pending());
-    }
-
-    /// A package-managed install is pointed at its package manager, not `/upgrade`.
-    #[test]
-    fn the_hint_names_what_will_actually_upgrade_this_install() {
-        assert_eq!(
-            hint_for("v9.9.9", false),
-            t(Msg::StatusUpgradeHint { version: "v9.9.9" }).into_owned()
-        );
-        assert_eq!(
-            hint_for("v9.9.9", true),
-            t(Msg::StatusUpgradeHintPm { version: "v9.9.9" }).into_owned()
-        );
     }
 }

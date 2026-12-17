@@ -3097,13 +3097,9 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
             // the user hasn't opted out via `auto_update = false` AND we're not
             // running as `atomcode.bak` (backup should stay pinned; see the
             // `is_running_as_backup` guard up top).
-            // In distro-pm (HarmonyBrew) builds the package manager owns
-            // upgrades, so skip spawning the detached prep process entirely —
-            // `prepare_deferred_upgrade` would no-op anyway.
             if config.auto_update
                 && !is_running_as_backup()
                 && !cli.dev
-                && !atomcode_updater::is_package_managed()
                 && !atomcode_config::config::offline::is_offline_active()
             {
                 spawn_detached_upgrade_prep();
@@ -5588,14 +5584,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
             // (not a Failed event) — these arms exist only to keep the
             // match exhaustive if the TUI path ever reuses this code.
             UpgradeEvent::Failed(msg) => {
-                if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                    println!(
-                        "\n{}",
-                        atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                    );
-                } else {
-                    eprintln!("\nupgrade failed: {}", msg);
-                }
+                eprintln!("\nupgrade failed: {}", msg);
             }
             UpgradeEvent::RolledBack { exe, backup, .. } => {
                 println!(
@@ -5623,13 +5612,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
                 return Err(anyhow::Error::msg(message));
             }
             let msg = format!("{:#}", e);
-            if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                println!(
-                    "{}",
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                );
-                Ok(())
-            } else if msg.contains(ALREADY_LATEST) {
+            if msg.contains(ALREADY_LATEST) {
                 // Friendly path — not an error, just "nothing to do".
                 println!("  {}", msg.replace(&format!("{}: ", ALREADY_LATEST), ""));
                 Ok(())
@@ -5643,20 +5626,7 @@ async fn run_upgrade_cli(force: bool) -> Result<()> {
 
 fn run_rollback_cli() -> Result<()> {
     // With the pause: a bare swap is undone by the next launch's auto-update.
-    let summary = match atomcode_updater::rollback_and_pause() {
-        Ok(s) => s,
-        Err(e) => {
-            let msg = format!("{:#}", e);
-            if msg.contains(atomcode_updater::PACKAGE_MANAGED) {
-                println!(
-                    "{}",
-                    atomcode_config::i18n::t(atomcode_config::i18n::Msg::UpgradePackageManaged)
-                );
-                return Ok(());
-            }
-            return Err(e);
-        }
-    };
+    let summary = atomcode_updater::rollback_and_pause()?;
     println!(
         "✓ Rolled back. Previous binary is now at {}, other version saved at {}",
         summary.exe.display(),
