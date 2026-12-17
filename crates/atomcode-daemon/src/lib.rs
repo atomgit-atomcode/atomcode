@@ -9207,6 +9207,11 @@ fn startup_model_sync(user_dir: &std::path::Path) -> bool {
 
 /// Merge a startup-refreshed list into the latest on-disk config and stamp the
 /// sync marker. `PreservePrevious` keeps the person's selected model.
+///
+/// Returns whether the merged catalogue differed from what was already on
+/// disk. An unchanged list still stamps the marker (it was checked and is
+/// current) but does not rewrite the file, matching the TUI background
+/// refresh: a rewrite would drop the person's comments.
 fn apply_startup_catalog(
     config_path: &std::path::Path,
     user_dir: &std::path::Path,
@@ -9214,23 +9219,48 @@ fn apply_startup_catalog(
     report: &atomcode_codingplan::SetupReport,
 ) -> bool {
     let committed = atomcode_config::ConfigStore::new(config_path.to_path_buf()).update(|latest| {
+        let before = latest.clone();
         atomcode_codingplan::merge_successful_config(
             latest,
             prepared,
             report,
             atomcode_codingplan::DefaultModelPolicy::PreservePrevious,
-        )
+        )?;
+        // Rewriting an unchanged file would still drop the person's comments.
+        // Compared as values: the maps in `Config` iterate in no fixed order.
+        if serde_json::to_value(&before)? == serde_json::to_value(&*latest)? {
+            anyhow::bail!(Unchanged);
+        }
+        Ok(())
     });
-    if let Err(error) = committed {
-        tracing::warn!(error = %format!("{error:#}"), "codingplan startup sync: config merge failed");
-        return false;
-    }
+    let written = match committed {
+        Ok(_) => true,
+        Err(error) if error.is::<Unchanged>() => false,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "codingplan startup sync: config merge failed");
+            return false;
+        }
+    };
+    // Stamped on "unchanged" too: the list was checked and is current.
     if let Err(error) = atomcode_codingplan::write_last_sync_now(user_dir) {
         tracing::warn!(error = ?error, "codingplan startup sync: marker write failed");
     }
-    tracing::info!("codingplan startup sync completed");
-    true
+    tracing::info!(written, "codingplan startup sync completed");
+    written
 }
+
+/// The merge produced exactly the configuration already on disk, so the store
+/// must not rewrite the file.
+#[derive(Debug)]
+struct Unchanged;
+
+impl std::fmt::Display for Unchanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("configuration unchanged")
+    }
+}
+
+impl std::error::Error for Unchanged {}
 
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     run_server_inner(opts, false).await
@@ -10729,6 +10759,81 @@ mod tests {
         assert!(
             atomcode_codingplan::read_last_sync(&user_dir).is_some(),
             "a persisted sync is stamped"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_startup_sync_keeps_the_config_file_and_its_comments() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+        let user_dir = temp.path().join("user");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let initial: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "mine",
+            "provider_accounts": {
+                "Mine": { "provider": "openai", "base_url": "https://example.invalid/v1" }
+            },
+            "models": {
+                "mine": { "account": "Mine", "model": "Qwen4", "context_window": 128000 }
+            }
+        }))
+        .unwrap();
+        let status: atomcode_codingplan::StatusResponse =
+            serde_json::from_value(serde_json::json!({
+                "codingplan_free": { "plan_name": "CodingPlan Pro" }
+            }))
+            .unwrap();
+        let served = || {
+            vec![atomcode_codingplan::ModelEntry {
+                display_model_name: "GLM-5.3".into(),
+                plan_available: true,
+                ..Default::default()
+            }]
+        };
+        let install = |config: &mut Config| match atomcode_codingplan::install_models(
+            config,
+            status.clone(),
+            served(),
+            atomcode_codingplan::PlanType::Pro,
+            "theo".into(),
+        ) {
+            atomcode_codingplan::RefreshOutcome::Refreshed(report) => report,
+            other => panic!("served list must install: {other:?}"),
+        };
+
+        // First startup: the file gets the folded catalogue.
+        let mut prepared = initial.clone();
+        let report = install(&mut prepared);
+        assert!(apply_startup_catalog(
+            &config_path,
+            &user_dir,
+            &prepared,
+            &report
+        ));
+
+        // Keep a comment in the file the first sync wrote.
+        let commented = format!(
+            "# my notes survive\n{}",
+            std::fs::read_to_string(&config_path).unwrap()
+        );
+        std::fs::write(&config_path, &commented).unwrap();
+
+        // A later startup is served the same list: it must leave the file
+        // exactly as it is, comment included.
+        let mut prepared = Config::load(&config_path).unwrap();
+        let report = install(&mut prepared);
+        assert!(
+            !apply_startup_catalog(&config_path, &user_dir, &prepared, &report),
+            "an unchanged catalogue must not be written again"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            commented,
+            "an unchanged sync keeps the person's comments"
+        );
+        assert!(
+            atomcode_codingplan::read_last_sync(&user_dir).is_some(),
+            "an unchanged sync is still stamped"
         );
     }
 
