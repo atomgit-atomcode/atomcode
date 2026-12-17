@@ -1,30 +1,34 @@
 {
-  "version": "v5.2.10",
-  "released_at": "2026-11-30T20:25:59+08:00",
+  "version": "v5.3.0",
+  "released_at": "2026-12-17T00:47:09+08:00",
   "binaries": {
     "darwin-arm64": {
-      "sha256": "07f58208525c6bf193d38203f260f674365accf343351011aad71394a76daf8d",
-      "size": 43208800
+      "sha256": "dba5202d0bef084b2fa7756e93722cee580e3b82443df24fdab51ed241636f8f",
+      "size": 45043920
     },
     "darwin-x64": {
-      "sha256": "feab7b701a36a79c6be03fcab62286a3656a73b7e0660a73d10f68b0180f68a2",
-      "size": 48859264
+      "sha256": "cc076a33c32d0fa4eddf976baf26995be6564f0ae7011b01afd8887f3d757ec1",
+      "size": 51550656
     },
     "linux-arm64": {
-      "sha256": "7cf396f8d3b8fd971e8eb94827df70a9b05d17dd91f5c4e928d3ceac7c778284",
-      "size": 46796016
+      "sha256": "9ca85e46e0bb1f7b248fd0db2546b75ec60dffc2d7cf604473321ad4e3efa8f8",
+      "size": 48952680
     },
     "linux-x64": {
-      "sha256": "5d62911bca76eb8c058ceeb37136fc56408db2fcfee67652333ec00e41f93f32",
-      "size": 54306448
+      "sha256": "553fd53f3f4630ebf112e546019e2a1476f9f3d42cdf5a619a6d7eef0fa60fd2",
+      "size": 57447600
     },
     "ohos-arm64": {
-      "sha256": "2dd492f36763a14685bce614a6ed1a90ae1deadc0e70c586f04027965985f0a1",
-      "size": 49207040
+      "sha256": "2d830c7a147eecb344bd83fb073ee27901cd372d8acde8154fd621debf0dd13f",
+      "size": 51644160
     },
     "windows-x64": {
-      "sha256": "8ee25aaa7cc967f7f045a501a02a0b838ad0e3fd5b469149a8425f65eb7b6f41",
-      "size": 49091216
+      "sha256": "fcbced7ace578e802aed8d6cb2554199c60cca5d4791c94a4d937f1c5b7a3022",
+      "size": 51623568
+    },
+    "android-arm64": {
+      "sha256": "451b920bf9304f04b0256859e451f39a744c2968b1817aaf08bc925ebbf29c40",
+      "size": 50609648
     }
   }
 }
