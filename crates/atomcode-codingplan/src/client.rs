@@ -121,7 +121,10 @@ impl Client {
             ));
         }
         // A failed transport is not evidence that the broker rejected a token.
-        let token = auth::get_valid_token(user_dir).map_err(token_error)?;
+        Self::with_token(auth::get_valid_token(user_dir).map_err(token_error)?)
+    }
+
+    pub(crate) fn with_token(token: String) -> Result<Self> {
         let http =
             auth::http::BrokerClient::new(atomcode_config::tls::should_cap_url(&api_base_url()))
                 .context("failed to build CodingPlan HTTP client")?;

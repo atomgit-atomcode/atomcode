@@ -14,6 +14,7 @@
 // API gateway sees a consistent `atomcode/<ver>` identifier.
 
 pub mod client;
+pub mod refresh;
 pub mod setup;
 pub mod sync_marker;
 pub mod types;
@@ -25,9 +26,8 @@ pub mod usage;
 
 pub use client::{api_base_url, is_auth_expired, AuthExpired, Client};
 pub use setup::{
-    catalog_change, install_models, merge_successful_config, refresh_models, run,
-    sync_models_on_startup, CatalogChange, DefaultModelPolicy, RefreshOutcome, RefreshSkip,
-    SetupReport, StepResult,
+    catalog_change, merge_successful_config, refresh_models, run, CatalogChange,
+    DefaultModelPolicy, RefreshOutcome, RefreshSkip, SetupReport, StepResult,
 };
 pub use sync_marker::{read_last_sync, refresh_due, write_last_sync_now};
 pub use types::{ClaimResponse, ModelEntry, PlanInfo, PlanType, StatusResponse, UsageInfo};

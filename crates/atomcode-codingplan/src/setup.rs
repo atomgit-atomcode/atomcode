@@ -850,7 +850,7 @@ fn resolve_models_plan(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSkip {
     /// The configuration holds no CodingPlan models: there is nothing to keep
-    /// current, and installing a list nobody set up is `/login`'s job.
+    /// current for the existing-catalogue-only refresh API.
     NotSetUp,
     NotSignedIn,
     /// The account holds no plan in force (never claimed, or expired).
@@ -883,35 +883,29 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
     if codingplan_model_names(config, &[]).is_empty() {
         return RefreshOutcome::Skipped(RefreshSkip::NotSetUp);
     }
-    fetch_and_install(config, user_dir)
-}
-
-/// Restore the CodingPlan model catalogue for a signed-in account at startup.
-///
-/// Unlike [`refresh_models`], this also installs a list into a configuration
-/// that holds no CodingPlan models yet: a person who signed in before (the
-/// token is on disk) should see the models `/models` serves without having to
-/// run `/login` again. It is still the read-only half of `/login` — it never
-/// signs in and never claims a plan; the tier comes from status-v2 and the
-/// models-v3 list is only asked for when a plan is already in force, so a
-/// person without one is left untouched.
-pub fn sync_models_on_startup(config: &mut Config, user_dir: &std::path::Path) -> RefreshOutcome {
-    fetch_and_install(config, user_dir)
-}
-
-/// Ask status-v2 which plan is in force, then install its models-v3 list.
-/// Never claims; skips when signed out or when no known plan is active.
-fn fetch_and_install(config: &mut Config, user_dir: &std::path::Path) -> RefreshOutcome {
     if !auth::is_logged_in(user_dir) {
         return RefreshOutcome::Skipped(RefreshSkip::NotSignedIn);
     }
+    let client = match Client::from_stored_auth(user_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            return RefreshOutcome::Failed {
+                auth_expired: is_auth_expired(&e),
+                error: format!("build client: {e:#}"),
+            }
+        }
+    };
+    fetch_catalog(config, user_dir, &client)
+}
+
+pub(crate) fn fetch_catalog(
+    config: &mut Config,
+    user_dir: &std::path::Path,
+    client: &Client,
+) -> RefreshOutcome {
     let failed = |what: &str, e: anyhow::Error| RefreshOutcome::Failed {
         auth_expired: is_auth_expired(&e),
         error: format!("{what}: {e:#}"),
-    };
-    let client = match Client::from_stored_auth(user_dir) {
-        Ok(c) => c,
-        Err(e) => return failed("build client", e),
     };
     let status = match client.status_v2() {
         Ok(s) => s,
@@ -955,7 +949,7 @@ fn signed_in_as(user_dir: &std::path::Path) -> String {
 /// Never claims; the caller supplies the plan already in force and the list it
 /// was served. Exposed so the startup sync can persist a first-install list
 /// through the same merge path as a refresh.
-pub fn install_models(
+pub(crate) fn install_models(
     config: &mut Config,
     status: StatusResponse,
     all_models: Vec<ModelEntry>,
@@ -989,7 +983,10 @@ pub fn install_models(
 /// The CodingPlan models a configuration offers, by display name. `also`
 /// names provider keys to count as CodingPlan even when their name does not
 /// say so (a server-sent `provider_account`).
-fn codingplan_model_names(config: &Config, also: &[String]) -> std::collections::BTreeSet<String> {
+pub(crate) fn codingplan_model_names(
+    config: &Config,
+    also: &[String],
+) -> std::collections::BTreeSet<String> {
     config
         .logical_models()
         .into_iter()
@@ -1565,6 +1562,19 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                 .map(|levels| ((m.account.clone(), m.model.clone()), levels.clone()))
         })
         .collect();
+    // The user selects an effort, the server supplies the supported levels.
+    // Model ids can change when the catalogue grows from one model to many.
+    let prior_efforts: std::collections::HashMap<_, _> = config
+        .models
+        .values()
+        .filter(|m| is_codingplan_provider_name(&m.account))
+        .filter_map(|m| {
+            Some((
+                (m.account.clone(), m.model.clone()),
+                m.reasoning_effort.clone()?,
+            ))
+        })
+        .collect();
     // Drop any prior new-schema CodingPlan entries FIRST, so the freshly-merged
     // flat providers are the sole (authoritative) source for the projection.
     // Otherwise `logical_models`' new-schema precedence would mask updated
@@ -1616,6 +1626,12 @@ fn persist_codingplan_as_new_schema(config: &mut Config) {
                     }
                 }
             }
+        }
+        if let Some(effort) = prior_efforts.get(&(m.account.clone(), m.model.clone())) {
+            m.reasoning_effort = atomcode_config::config::clamp_effort_to_levels(
+                Some(effort),
+                m.reasoning_effort_levels.as_deref(),
+            );
         }
         config.models.insert(id, m);
     }
@@ -2301,6 +2317,7 @@ mod tests {
             pxn("deepseek-v4-flash"),
             serde_json::from_value(serde_json::json!({
                 "account": "AtomGit", "model": "deepseek-v4-flash",
+                "reasoning_effort": "medium",
                 "reasoning_effort_levels": ["low", "medium", "xhigh"]
             }))
             .unwrap(),
@@ -2315,6 +2332,11 @@ mod tests {
 
         persist_codingplan_as_new_schema(&mut cfg);
 
+        assert_eq!(
+            cfg.models[&pxn("deepseek-v4-flash")].reasoning_effort,
+            None,
+            "a withdrawn effort must not be sent after refresh"
+        );
         assert_eq!(
             cfg.models[&pxn("deepseek-v4-flash")]
                 .reasoning_effort_levels
@@ -3644,18 +3666,6 @@ mod tests {
         assert!(matches!(
             refresh_models(&mut config, home.path()),
             RefreshOutcome::Skipped(RefreshSkip::NotSetUp)
-        ));
-    }
-
-    #[test]
-    fn a_startup_sync_does_not_gate_on_a_previously_set_up_list() {
-        // Unlike a background refresh, startup sync is allowed to first-install
-        // a list; without a token it still answers before any request.
-        let home = tempfile::tempdir().unwrap();
-        let mut config = blank_config();
-        assert!(matches!(
-            sync_models_on_startup(&mut config, home.path()),
-            RefreshOutcome::Skipped(RefreshSkip::NotSignedIn)
         ));
     }
 
