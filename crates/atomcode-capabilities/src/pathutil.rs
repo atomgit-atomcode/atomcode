@@ -4,6 +4,9 @@
 //! model-supplied paths the SAME way — including leading-`~` expansion, so
 //! `read_file("~/x")` and `read_symbol("~/x")` and `glob("~/x/**")` agree with the
 //! shell (which the `bash` tool relies on).
+// Every helper here has a caller under `tools`; a build without it (only
+// `codeintel`, or no features at all) uses a subset, and that is expected.
+#![cfg_attr(not(feature = "tools"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
