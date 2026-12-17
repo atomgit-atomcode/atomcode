@@ -232,6 +232,33 @@ fn graphics_for(env: &impl Fn(&str) -> Option<String>) -> Graphics {
     }
 }
 
+/// A local sudo launch can retain only TERM. An anonymous xterm is a
+/// candidate for a query, never by itself proof of graphics support.
+#[cfg(unix)]
+pub(crate) fn probe_kitty_graphics() -> bool {
+    graphics_probe_for(&|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        && !crate::browser_terminal::detected()
+}
+
+#[cfg(any(unix, test))]
+fn graphics_probe_for(env: &impl Fn(&str) -> Option<String>) -> bool {
+    matches!(
+        env("TERM").as_deref(),
+        Some("xterm" | "xterm-256color" | "xterm-ghostty")
+    ) && [
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "TMUX",
+        "STY",
+        "ZELLIJ",
+        "SSH_TTY",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+    ]
+    .iter()
+    .all(|key| env(key).is_none())
+}
+
 /// Whether to ask the terminal for the keyboard protocol ([`crate::ansi::KEYS_ON`]).
 ///
 /// tuix's rule (`should_enable_kitty_keyboard`), which is not kept twice for
@@ -988,6 +1015,32 @@ mod tests {
                 .iter()
                 .find(|(name, _)| *name == k)
                 .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn an_unidentified_local_xterm_needs_positive_graphics_confirmation() {
+        let sudo = env_of(&[("TERM", "xterm-256color"), ("SUDO_UID", "501")]);
+        assert_eq!(graphics_for(&sudo), Graphics::None);
+        assert!(graphics_probe_for(&sudo));
+        assert!(graphics_probe_for(&env_of(&[("TERM", "xterm-ghostty")])));
+        for key in [
+            "TERM_PROGRAM",
+            "KITTY_WINDOW_ID",
+            "TMUX",
+            "STY",
+            "ZELLIJ",
+            "SSH_TTY",
+            "SSH_CONNECTION",
+            "SSH_CLIENT",
+        ] {
+            assert!(
+                !graphics_probe_for(&env_of(&[("TERM", "xterm-256color"), (key, "set")])),
+                "{key}"
+            );
+        }
+        for term in ["dumb", "screen-256color", "tmux", "xterm-kitty"] {
+            assert!(!graphics_probe_for(&env_of(&[("TERM", term)])), "{term}");
         }
     }
 

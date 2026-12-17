@@ -1,4 +1,4 @@
-# crossterm 0.29.0：终端颜色响应补丁
+# crossterm 0.29.0：终端颜色与图片能力响应补丁
 
 上游：https://github.com/crossterm-rs/crossterm
 
@@ -26,6 +26,17 @@
 
 TUI 不再直接读取 stdin。启动查询最多等 200ms，未回答部分沿用默认调色板；
 迟到响应不会动态改变已选择的调色板。Windows 颜色获取路径不变。
+
+## Kitty 图片能力探测
+
+Unix 的 `query_terminal_capabilities` 可以在颜色查询前发送一次 Kitty 直接传输查询
+（`a=q`，1×1 RGB，不显示也不保存图片）。两种查询共用读取器和同一截止时间。
+只有以 ST 结束且 ID 为 53101 的 `OK` 回复才确认支持图片。拒绝、超时或未发起
+查询均返回 false。原 `query_terminal_colors` 接口保持仅查询颜色的行为。
+
+两个后端共用解析器。Kitty APC（`ESC _ G`）沿用 OSC 的缓冲上限和损坏恢复策略，
+非本次查询的 ID 和迟到回复不会作为按键派发。括号粘贴内保持原文，单独的
+Alt+下划线使用 30ms 前缀等待。Alt+下划线紧接 G 与 APC 前缀有歧义。
 
 ## 兼容与恢复边界
 

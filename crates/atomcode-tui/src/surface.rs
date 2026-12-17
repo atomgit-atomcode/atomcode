@@ -1352,7 +1352,7 @@ impl Terminal {
         // measures against whatever background the assumption implies.
         caps.palette = match theme {
             Some(theme) => Palette::assumed(theme),
-            None => measure_palette(),
+            None => measure_palette(&mut caps),
         };
         let stderr = take_stderr();
         #[cfg(unix)]
@@ -2436,6 +2436,7 @@ fn clipboard_helper_with_timeout(
 pub fn probe_report(theme: Option<Theme>) -> String {
     use std::fmt::Write as _;
 
+    let mut caps = crate::caps::Caps::detect();
     let palette = match theme {
         Some(theme) => Palette::assumed(theme),
         None => {
@@ -2447,7 +2448,7 @@ pub fn probe_report(theme: Option<Theme>) -> String {
             #[cfg(unix)]
             let raw = !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true)
                 && crossterm::terminal::enable_raw_mode().is_ok();
-            let palette = measure_palette();
+            let palette = measure_palette(&mut caps);
             #[cfg(unix)]
             if raw {
                 let _ = crossterm::terminal::disable_raw_mode();
@@ -2455,7 +2456,6 @@ pub fn probe_report(theme: Option<Theme>) -> String {
             palette
         }
     };
-    let mut caps = crate::caps::Caps::detect();
     caps.palette = palette;
 
     let hex = |(r, g, b): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
@@ -2472,8 +2472,8 @@ pub fn probe_report(theme: Option<Theme>) -> String {
     );
     let _ = writeln!(
         out,
-        "  colours: {:?}   unicode: {}",
-        caps.colors, caps.unicode
+        "  colours: {:?}   unicode: {}   graphics: {:?}",
+        caps.colors, caps.unicode, caps.graphics
     );
     #[cfg(windows)]
     {
@@ -2566,8 +2566,8 @@ fn probes_colours(term_program: Option<&str>) -> bool {
 /// then a dark assumption. A missing slot falls back to xterm's value for it.
 /// None of that is a failure mode: the resolver checks whatever it is given, so
 /// a wrong assumption costs contrast, not correctness.
-fn measure_palette() -> Palette {
-    let (bg, fg, slots) = query_terminal();
+fn measure_palette(caps: &mut crate::caps::Caps) -> Palette {
+    let (bg, fg, slots) = query_terminal(caps);
     palette_from_colours(bg, fg, slots, colorfgbg_theme)
 }
 
@@ -2620,12 +2620,17 @@ fn theme_from_colorfgbg(raw: &str) -> Option<Theme> {
 /// Replies are parsed by that reader, including those arriving after timeout;
 /// this layer never reads OSC bytes directly or relies on DA1 reply ordering.
 #[cfg(unix)]
-fn query_terminal() -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
     if !probes_colours(std::env::var("TERM_PROGRAM").ok().as_deref()) {
         return (None, None, Vec::new());
     }
-    let colors = crossterm::event::query_terminal_colors(std::time::Duration::from_millis(200))
-        .unwrap_or_default();
+    let probe = caps.graphics == crate::caps::Graphics::None && crate::caps::probe_kitty_graphics();
+    let (colors, kitty) =
+        crossterm::event::query_terminal_capabilities(std::time::Duration::from_millis(200), probe)
+            .unwrap_or_default();
+    if probe && kitty {
+        caps.graphics = crate::caps::Graphics::Kitty;
+    }
     terminal_colours(colors)
 }
 
@@ -2649,7 +2654,7 @@ fn terminal_colours(
 }
 
 #[cfg(not(unix))]
-fn query_terminal() -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
+fn query_terminal(_caps: &mut crate::caps::Caps) -> (Option<Rgb>, Option<Rgb>, Vec<(u8, Rgb)>) {
     // No tty descriptor to read a reply from. A classic Windows console
     // answers through its own API instead (`win_console::colours`); Windows
     // Terminal does not — what that API reports there is the pseudo-console's
