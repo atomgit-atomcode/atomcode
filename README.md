@@ -30,7 +30,7 @@
   <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows-lightgrey" alt="platform">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
   <a href="https://atomgit.com/atomgit_atomcode/atomcode" target="_blank">
     <img src="https://atomgit.com/atomgit_atomcode/atomcode/star/badge.svg" alt="AtomGit Star"/>
   </a>
@@ -189,6 +189,16 @@ free CodingPlan models (see "About the official CodingPlan" below).
 Environment variable overrides: `ATOMCODE_VERSION` pins a release tag,
 `ATOMCODE_PREFIX` picks the install directory (see the script headers for
 details).
+
+### Run locally on Android with Termux
+
+Install [Termux](https://github.com/termux/termux-app#installation) on an ARM64 Android device and run the following command in Termux. No computer is required.
+
+```sh
+pkg install curl && curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh | sh
+```
+
+Open a new Termux session and run `atomcode`. The `android-arm64` release asset is a terminal executable, not an APK.
 
 ### From Source
 

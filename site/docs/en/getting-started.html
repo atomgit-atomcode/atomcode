@@ -76,14 +76,14 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Quickstart</b><em>4 min read</em></div>
+    <div class="crumb"><a href="./index.html">Docs</a><span>/</span><span>Start</span><span>/</span><b>Quickstart</b><em>5 min read</em></div>
     <article class="prose" id="prose">
 <h1 id="quickstart">Quickstart</h1>
       <p class="lede">Install AtomCode, run the first-time wizard, and complete your first task in a few minutes.</p>
 
       <h2 id="requirements">Requirements</h2>
       <ul>
-        <li><strong>OS</strong>: macOS (Apple Silicon or Intel), Linux, Windows, or HarmonyOS PC</li>
+        <li><strong>OS</strong>: macOS (Apple Silicon or Intel), Linux, Windows, HarmonyOS PC, or Android (ARM64, Termux)</li>
         <li><strong>Rust toolchain</strong>: 1.88+ (only required when building from source)</li>
         <li><strong>LLM</strong>: an API key for any supported provider, or an AtomGit account (for OAuth login)</li>
       </ul>
@@ -98,10 +98,15 @@
       <pre><code>irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.ps1 | iex</code></pre>
       <p>It downloads the Windows x64 prebuilt binary and updates <code>PATH</code>; open a fresh terminal to use the <code>atomcode</code> command.</p>
 
+      <h3 id="android-termux">Run locally on Android with Termux</h3>
+      <p>Install <a href="https://github.com/termux/termux-app#installation">Termux</a> on an ARM64 Android device and run this command in its terminal. AtomCode runs on your phone without a computer.</p>
+      <pre><code>pkg install curl &amp;&amp; curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh | sh</code></pre>
+      <p>Open a new Termux session and run <code>atomcode</code>. The <code>android-arm64</code> download is a terminal executable, not an APK. To work on a project on your computer from your phone, see the <a href="./webui-remote-access.html">remote access guide</a>.</p>
+
       <h3 id="option-2-install-using-npm">Option 2: install using npm</h3>
       <p>If you already have Node.js 18+ installed, install globally with npm:</p>
       <pre><code>npm install -g "@atomgit.com/atomcode"</code></pre>
-      <p>The package uses <code>optionalDependencies</code> to pull the prebuilt binary for your platform (macOS x64 / arm64, Linux x64 / arm64, Windows x64, HarmonyOS arm64) — one command, cross-platform.</p>
+      <p>The package uses <code>optionalDependencies</code> to pull the prebuilt binary for your platform (macOS x64 / arm64, Linux x64 / arm64, Windows x64, HarmonyOS arm64, Android ARM64 with Termux) — one command, cross-platform.</p>
 
       <h3 id="option-3-install-using-homebrew">Option 3: install using Homebrew</h3>
       <p>If you have Homebrew installed, install the cask (macOS x64 / arm64, Linux x64 / arm64):</p>

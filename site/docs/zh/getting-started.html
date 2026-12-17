@@ -76,14 +76,14 @@
 
   <!-- ==================== 正文 ==================== -->
   <main class="dm">
-    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>快速开始</b><em>9 分钟阅读</em></div>
+    <div class="crumb"><a href="./index.html">文档</a><span>/</span><span>开始</span><span>/</span><b>快速开始</b><em>10 分钟阅读</em></div>
     <article class="prose" id="prose">
 <h1 id="快速开始">快速开始</h1>
       <p class="lede">几分钟内完成安装、首次运行和第一个任务,体验 AtomCode 的完整流程。</p>
 
       <h2 id="系统要求">系统要求</h2>
       <ul>
-        <li><strong>操作系统</strong>:macOS (Apple Silicon 或 Intel)、Linux、Windows、HarmonyOS PC</li>
+        <li><strong>操作系统</strong>:macOS (Apple Silicon 或 Intel)、Linux、Windows、HarmonyOS PC、Android (ARM64, Termux)</li>
         <li><strong>Rust 工具链</strong>:1.88+(仅在从源码构建时需要)</li>
         <li><strong>LLM 模型</strong>:任一支持的 provider 的 API Key,或一个 AtomGit 账号(用于 OAuth 登录)</li>
       </ul>
@@ -98,10 +98,15 @@
       <pre><code>irm https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.ps1 | iex</code></pre>
       <p>脚本会自动下载 Windows x64 预编译二进制,并完成 <code>PATH</code> 配置,新开终端即可使用 <code>atomcode</code> 命令。</p>
 
+      <h3 id="android-termux">Android 本地安装（Termux）</h3>
+      <p>在 ARM64 安卓设备上安装 <a href="https://github.com/termux/termux-app#installation">Termux</a>，打开终端后执行以下命令。AtomCode 直接在手机上运行，无需电脑。</p>
+      <pre><code>pkg install curl &amp;&amp; curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh | sh</code></pre>
+      <p>新开一个 Termux 会话，输入 <code>atomcode</code> 启动。官网下载的 <code>android-arm64</code> 文件是终端程序，不能当作 APK 安装。要用手机操作电脑上的项目，请参阅<a href="./webui-remote-access.html">远程访问指南</a>。</p>
+
       <h3 id="方式-2通过-npm">方式 2:通过 npm</h3>
       <p>已安装 Node.js 18+ 时,可以直接走 npm 全局安装:</p>
       <pre><code>npm install -g "@atomgit.com/atomcode"</code></pre>
-      <p>包会按当前平台从 <code>optionalDependencies</code> 自动解析对应的预编译二进制(macOS x64 / arm64、Linux x64 / arm64、Windows x64、HarmonyOS arm64),一行命令搞定跨平台安装。</p>
+      <p>包会按当前平台从 <code>optionalDependencies</code> 自动解析对应的预编译二进制(macOS x64 / arm64、Linux x64 / arm64、Windows x64、HarmonyOS arm64、Android ARM64 / Termux),一行命令搞定跨平台安装。</p>
 
       <h3 id="方式-3通过-homebrew">方式 3:通过 Homebrew</h3>
       <p>已安装 Homebrew 时,可以通过 cask 安装(支持 macOS x64 / arm64、Linux x64 / arm64):</p>

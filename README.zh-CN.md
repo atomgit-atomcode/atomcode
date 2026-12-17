@@ -30,7 +30,7 @@
   <img src="https://img.shields.io/badge/version-5.3.0-blue" alt="version">
   <img src="https://img.shields.io/badge/rust-1.88%2B-orange" alt="rust">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows-lightgrey" alt="platform">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20HarmonyOS%20PC%20%7C%20Windows%20%7C%20Android%20%28Termux%29-lightgrey" alt="platform">
     <a href="https://atomgit.com/atomgit_atomcode/atomcode" target="_blank">
     <img src="https://atomgit.com/atomgit_atomcode/atomcode/star/badge.svg" alt="AtomGit Star"/>
   </a>
@@ -181,6 +181,16 @@ curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/in
 
 环境变量覆盖项：`ATOMCODE_VERSION` 用于固定某个发布版本，`ATOMCODE_PREFIX` 用于指定安装目录
 （详见脚本头部注释）。
+
+### Android 本地安装（Termux）
+
+在 ARM64 安卓设备上安装 [Termux](https://github.com/termux/termux-app#installation)，在 Termux 中执行以下命令即可在手机上独立运行 AtomCode。
+
+```sh
+pkg install curl && curl -fsSL https://raw.atomgit.com/atomgit_atomcode/atomcode/raw/main/scripts/install.sh | sh
+```
+
+安装后新开一个 Termux 会话，输入 `atomcode` 启动。发行包中的 `android-arm64` 是终端程序，不是 APK。
 
 ### 从源码构建
 
