@@ -620,7 +620,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             duration,
         } => format!("额度已用 {percent}% · {duration}后重置").into(),
         Msg::AllowanceExhaustedOpenRouter { label } => {
-            format!("{label}额度已用尽 —— 输入 /openrouter 一键接入 OpenRouter 免费模型").into()
+            format!("{label} 额度已用尽 —— 输入 /openrouter 一键接入 OpenRouter 免费模型").into()
         }
         Msg::ViewNotText { path } => format!("{path} 不是文本文件").into(),
         Msg::ViewTooBig { mb } => format!("只读了开头 {mb} MB").into(),

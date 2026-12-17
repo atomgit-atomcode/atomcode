@@ -3312,7 +3312,7 @@ impl HostControl for RuntimeControl {
                     windows: windows
                         .into_iter()
                         .map(|w| atomcode_host_api::UsageWindow {
-                            label: w.reset_label,
+                            label: window_label(w.window_size_seconds, w.reset_label),
                             exhausted: w.quota_exhausted,
                             resets_at: w.reset_at_display,
                             resets_in_seconds: w.seconds_until_reset,
@@ -3572,6 +3572,25 @@ impl HostControl for RuntimeControl {
         let (tx, rx) = mpsc::unbounded_channel();
         self.watchers.lock().expect("watchers poisoned").push(tx);
         rx
+    }
+}
+
+/// A usage window's name as the status row says it — "5h", "7d" — read off
+/// the window's own length. The account service's `reset_label` is a sentence
+/// ("当前窗口结束即重置额度（每 5 小时一个窗口）") meant for its own page; on a
+/// one-line status row it crowds out everything else. The short units read the
+/// same in every language. Only a window whose length the service did not
+/// report falls back to the sentence.
+fn window_label(size_seconds: i64, reset_label: String) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match size_seconds {
+        s if s <= 0 => reset_label,
+        s if s % DAY == 0 => format!("{}d", s / DAY),
+        s if s % HOUR == 0 => format!("{}h", s / HOUR),
+        s if s % MINUTE == 0 => format!("{}m", s / MINUTE),
+        _ => reset_label,
     }
 }
 
@@ -4542,5 +4561,23 @@ mod heading_tests {
             heading(&store, id, Some("发布前检查".into())).as_deref(),
             Some("发布前检查")
         );
+    }
+}
+
+#[cfg(test)]
+mod window_label_tests {
+    use super::window_label;
+
+    #[test]
+    fn a_window_is_named_by_its_length_not_the_services_sentence() {
+        let sentence = || "当前窗口结束即重置额度（每 5 小时一个窗口）".to_string();
+        assert_eq!(window_label(18_000, sentence()), "5h");
+        assert_eq!(window_label(86_400, sentence()), "1d");
+        assert_eq!(window_label(604_800, sentence()), "7d");
+        assert_eq!(window_label(30 * 86_400, sentence()), "30d");
+        assert_eq!(window_label(1_800, sentence()), "30m");
+        // A length nobody reported: the service's own words beat an invented name.
+        assert_eq!(window_label(0, sentence()), sentence());
+        assert_eq!(window_label(7_777, sentence()), sentence());
     }
 }
