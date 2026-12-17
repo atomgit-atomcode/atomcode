@@ -50,9 +50,9 @@ fn _tests_assert_in_chinese() {
 }
 
 use atomcode_capabilities::mcp::{
-    load_mcp_config, login_mcp_oauth, merge_http_oauth_mcp_server_into_json_file,
-    merge_stdio_mcp_server_into_json_file, McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep,
-    McpTokenStore, McpTransportConfig,
+    load_mcp_config, login_mcp_oauth, merge_http_mcp_server_into_json_file,
+    merge_http_oauth_mcp_server_into_json_file, merge_stdio_mcp_server_into_json_file,
+    McpHttpAuthConfig, McpOAuthLoginOptions, McpOAuthStep, McpTokenStore, McpTransportConfig,
 };
 use atomcode_coding::UserInput;
 use atomcode_config::config::Config;
@@ -1191,15 +1191,35 @@ enum MarketplaceCli {
     List,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum McpAddTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum McpAddScope {
+    Project,
+    User,
+}
+
 #[derive(Subcommand)]
 enum McpCli {
-    /// Add or replace a stdio MCP server (`mcpServers.<name>` with `command` + `args`)
+    /// Add or replace a stdio or HTTP MCP server
     Add {
         /// Server key (tools appear as `mcp__<name>__…`)
         name: String,
-        /// Executable and arguments, e.g. `npx @playwright/mcp@latest`
-        #[arg(required = true, num_args = 1..)]
+        /// Executable and arguments (use -- before flags), or a single HTTP(S) URL
+        #[arg(required = true, num_args = 1.., value_name = "COMMAND_OR_URL")]
         command: Vec<String>,
+        #[arg(long, short = 't', value_enum, default_value = "stdio")]
+        transport: McpAddTransport,
+        /// Repeatable HTTP header. Stored verbatim. Prefer 'Authorization: Bearer ${TOKEN}'
+        #[arg(long = "header", short = 'H', value_name = "NAME: VALUE")]
+        headers: Vec<String>,
+        /// Configuration location (default: project). User scope is equivalent to --global
+        #[arg(long, short = 's', value_enum, conflicts_with = "global")]
+        scope: Option<McpAddScope>,
         /// Write `~/.atomcode/mcp.json` instead of `<dir>/.mcp.json`
         #[arg(long)]
         global: bool,
@@ -4663,28 +4683,50 @@ async fn handle_command(
         Commands::Mcp(McpCli::Add {
             name,
             command,
+            transport,
+            headers,
+            scope,
             global,
             dir,
         }) => {
-            let base = resolve_working_dir(dir);
-            let path = if global {
+            let path = if global || matches!(scope, Some(McpAddScope::User)) {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                resolve_working_dir(dir).join(".mcp.json")
             };
-            let program = command
-                .first()
-                .expect("clap ensures at least one command token")
-                .clone();
-            let args: Vec<String> = command.into_iter().skip(1).collect();
-            merge_stdio_mcp_server_into_json_file(&path, &name, &program, &args)?;
-            println!(
-                "  Added MCP server {:?} → {} (stdio: {} + {} arg(s))",
-                name,
-                path.display(),
-                program,
-                args.len()
-            );
+            let (target, args) = command
+                .split_first()
+                .expect("clap requires a command or URL");
+            match transport {
+                McpAddTransport::Stdio => {
+                    if !headers.is_empty() {
+                        anyhow::bail!("--header requires --transport http");
+                    }
+                    merge_stdio_mcp_server_into_json_file(&path, &name, target, args)?;
+                    println!(
+                        "  Added MCP server {:?} → {} (stdio: {} + {} arg(s))",
+                        name,
+                        path.display(),
+                        target,
+                        args.len()
+                    );
+                }
+                McpAddTransport::Http => {
+                    if !args.is_empty() {
+                        anyhow::bail!("--transport http requires exactly one URL");
+                    }
+                    merge_http_mcp_server_into_json_file(&path, &name, target, &headers)?;
+                    println!(
+                        "  Added MCP server {:?} → {} (http, {} header(s))",
+                        name,
+                        path.display(),
+                        headers.len()
+                    );
+                    if !headers.is_empty() {
+                        eprintln!("HTTP headers are stored in JSON. Use environment references like ${{TOKEN}} for secrets.");
+                    }
+                }
+            }
             Ok(())
         }
         Commands::Mcp(McpCli::AddGithubOauth { name, global, dir }) => {

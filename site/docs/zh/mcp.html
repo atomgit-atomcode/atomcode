@@ -164,16 +164,19 @@ atomcode</code></pre>
       <p>TUI 内也可在设置好环境变量后运行 <code>/mcp login github</code>,登录成功后用 <code>/mcp reload</code> 重连。</p>
 
       <h2 id="一行命令添加-server">一行命令添加 server</h2>
-      <p><code>atomcode mcp add</code> 自动把 stdio 配置写入 JSON,不用手动编辑:</p>
+      <p><code>atomcode mcp add</code> 默认使用 stdio。用 <code>--</code> 分隔子进程的命令和选项。</p>
       <pre><code># 写入项目根 .mcp.json(默认当前目录)
 atomcode mcp add playwright npx @playwright/mcp@latest
 
 # 写入用户全局 ~/.atomcode/mcp.json
-atomcode mcp add playwright npx @playwright/mcp@latest --global
+atomcode mcp add --global playwright -- npx -y @playwright/mcp@latest
 
 # 指定项目目录
 atomcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo</code></pre>
-      <p>第一个参数是 server 键名(将出现在工具名里),后面跟可执行文件 + 参数。</p>
+      <p>使用 <code>--transport http</code> 添加远程服务。<code>--scope user</code> 等同于 <code>--global</code>，省略时默认写入项目配置。可重复使用 <code>--header</code> 或 <code>-H</code> 设置不同的请求头。</p>
+      <pre><code>atomcode mcp add --transport http --scope user atomoa https://oa.atomgit.com/api/mcp \
+  --header 'Authorization: Bearer ${ATOMOA_TOKEN}'</code></pre>
+      <p>在 Bash 或 Zsh 中用单引号保留变量引用，并在启动 AtomCode 前设置 <code>ATOMOA_TOKEN</code>。直接传入令牌会明文写入 JSON。</p>
       <p>GitHub remote MCP OAuth 可用专用入口:</p>
       <pre><code>atomcode mcp add-github-oauth --global
 ATOMCODE_GITHUB_MCP_CLIENT_ID=&lt;client_id&gt; atomcode mcp login github</code></pre>

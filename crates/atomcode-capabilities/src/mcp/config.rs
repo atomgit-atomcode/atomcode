@@ -857,20 +857,106 @@ fn with_stdio_server(
 ) -> Result<String> {
     check_stdio_entry(server_key, program)?;
 
-    let mut root: Value = match existing {
+    with_server(
+        existing,
+        server_key,
+        json!({"command": program, "args": args}),
+        origin,
+    )
+}
+
+/// Merge an HTTP endpoint without expanding environment references or granting trust.
+/// Header values and URL query strings may contain credentials. Never echo them.
+pub fn merge_http_mcp_server_into_text(
+    existing: Option<&str>,
+    server_key: &str,
+    url: &str,
+    headers: &[String],
+) -> Result<String> {
+    use reqwest::header::{HeaderName, HeaderValue};
+    if server_key.trim().is_empty() {
+        bail!("MCP server name must not be empty");
+    }
+    // URL parsers normalize e.g. https:///api/mcp to host "api". Require an
+    // explicit authority before attaching credentials to the endpoint.
+    let (scheme, rest) = url
+        .split_once("://")
+        .context("Expected an HTTP(S) MCP URL")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let parsed = url::Url::parse(url).context("Invalid MCP URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || authority.is_empty()
+        || authority.contains('@')
+        || url.contains('\\')
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !scheme.eq_ignore_ascii_case(parsed.scheme())
+    {
+        bail!("Expected an HTTP(S) MCP URL without embedded credentials");
+    }
+    let mut entry = json!({"url": url});
+    let mut fields = BTreeMap::<String, String>::new();
+    for header in headers {
+        let Some((name, value)) = header.split_once(':') else {
+            bail!("Expected --header 'Name: Value'");
+        };
+        let value = value.trim_matches([' ', '\t']);
+        if HeaderName::from_bytes(name.as_bytes()).is_err()
+            || value.is_empty()
+            || HeaderValue::from_str(value).is_err()
+        {
+            bail!("Invalid HTTP header, expected 'Name: Value'");
+        }
+        if fields.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+            bail!("Duplicate HTTP header name");
+        }
+        fields.insert(name.to_owned(), value.to_owned());
+    }
+    if !fields.is_empty() {
+        entry["headers"] = json!(fields);
+    }
+    with_server(existing, server_key, entry, &GIVEN_TEXT)
+}
+
+/// Replace atomically with private permissions, including for inline project headers.
+pub fn merge_http_mcp_server_into_json_file(
+    path: &Path,
+    server_key: &str,
+    url: &str,
+    headers: &[String],
+) -> Result<()> {
+    if path.is_symlink() {
+        bail!("Refusing to replace a symlinked MCP config");
+    }
+    let existing = if path.try_exists()? {
+        Some(read_config_text(path)?)
+    } else {
+        None
+    };
+    let out = merge_http_mcp_server_into_text(existing.as_deref(), server_key, url, headers)
+        .with_context(|| format!("Failed to configure HTTP MCP server in {}", path.display()))?;
+    crate::fs::atomic_write(path, out.as_bytes(), 0o600)
+}
+
+fn with_server(
+    existing: Option<&str>,
+    server_key: &str,
+    entry: Value,
+    origin: &dyn std::fmt::Display,
+) -> Result<String> {
+    let mut root = match existing {
         Some(text) => json_for_rewrite(text, origin)?,
         None => json!({}),
     };
-
     let root_obj = root
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("MCP config root must be a JSON object"))?;
-
+    for key in ["servers", "mcpServers"] {
+        if root_obj.get(key).is_some_and(|v| !v.is_object()) {
+            bail!("{key} must be a JSON object");
+        }
+    }
     let mut servers = collect_merged_mcp_server_maps(root_obj);
-    let entry = json!({
-        "command": program,
-        "args": args,
-    });
     servers.insert(server_key.to_string(), entry);
     root_obj.insert("mcpServers".to_string(), Value::Object(servers));
     root_obj.remove("servers");

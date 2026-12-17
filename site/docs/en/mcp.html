@@ -164,16 +164,19 @@ atomcode</code></pre>
       <p>Inside the TUI you can also set the env var and run <code>/mcp login github</code>; after a successful login, <code>/mcp reload</code> reconnects.</p>
 
       <h2 id="one-line-server-add">One-line server add</h2>
-      <p><code>atomcode mcp add</code> writes the stdio config to JSON for you — no hand-editing required:</p>
+      <p><code>atomcode mcp add</code> defaults to stdio. Use <code>--</code> before the executable to forward its flags.</p>
       <pre><code># Write to project-root .mcp.json (current directory by default)
 atomcode mcp add playwright npx @playwright/mcp@latest
 
 # Write to user-global ~/.atomcode/mcp.json
-atomcode mcp add playwright npx @playwright/mcp@latest --global
+atomcode mcp add --global playwright -- npx -y @playwright/mcp@latest
 
 # Pin a specific project directory
 atomcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo</code></pre>
-      <p>The first positional is the server key name (which will appear in tool names); the rest is the executable + args.</p>
+      <p>Use <code>--transport http</code> for a remote server. <code>--scope user</code> is equivalent to <code>--global</code>. The default scope is <code>project</code>. Repeat <code>--header</code> or <code>-H</code> for distinct headers.</p>
+      <pre><code>atomcode mcp add --transport http --scope user atomoa https://oa.atomgit.com/api/mcp \
+  --header 'Authorization: Bearer ${ATOMOA_TOKEN}'</code></pre>
+      <p>In Bash or Zsh, keep the single quotes and set <code>ATOMOA_TOKEN</code> before starting AtomCode. Passing a literal token stores it in plain text in JSON.</p>
       <p>For GitHub remote MCP OAuth there's a dedicated entry:</p>
       <pre><code>atomcode mcp add-github-oauth --global
 ATOMCODE_GITHUB_MCP_CLIENT_ID=&lt;client_id&gt; atomcode mcp login github</code></pre>

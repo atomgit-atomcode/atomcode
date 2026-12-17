@@ -8,22 +8,34 @@
 
 ## 1. 用户如何添加一个 MCP server
 
-### 1.1 `atomcode mcp add`（最快；仅 stdio）
+### 1.1 `atomcode mcp add`（stdio 和 HTTP）
 
 ```bash
 # 写进项目根 .mcp.json（默认当前目录）
 atomcode mcp add playwright npx @playwright/mcp@latest
 
 # 写进用户级 ~/.atomcode/mcp.json
-atomcode mcp add playwright npx -y @playwright/mcp@latest --global
+atomcode mcp add --global playwright -- npx -y @playwright/mcp@latest
 
 # 指定项目目录
 atomcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo
 ```
 
-首参是 server 键名，其后整串是可执行文件 + 参数。**同名会整段覆盖**该键（只写 `command`/`args`，原有 `env` 等字段不保留）。HTTP 型 server 请手写 JSON。
+默认使用 stdio。可执行文件带选项时，在命令前加 `--`，避免将子进程的参数当作 AtomCode 选项。
 
-### 1.2 手写配置（HTTP 只能走这条）
+HTTP 示例（Bash / Zsh）：
+
+```bash
+atomcode mcp add --transport http --scope user atomoa https://oa.atomgit.com/api/mcp \
+  --header 'Authorization: Bearer ${ATOMOA_TOKEN}'
+```
+
+- `--transport http`（`-t http`）接受一个 HTTP(S) URL。`--header`（`-H`）可重复传入多个不同名称的请求头，名称不区分大小写。
+- 默认 `--scope project` 写入项目的 `.mcp.json`。`--scope user`（`-s user`）与 `--global` 等效，两者选一个即可。**同名服务会整段替换**，包括原有的授权和环境变量配置。
+- 单引号让 shell 保留 `${ATOMOA_TOKEN}`。在启动 AtomCode 的环境中设置这个变量，加载配置时再展开。直接传入令牌会明文写入 JSON，也可能留在 shell 历史中。不要把令牌提交到仓库。
+- 添加命令只写配置。已启动的会话可以用 `/mcp reload` 重新加载。
+
+### 1.2 手写配置
 
 项目根 `.mcp.json` 或用户级 `~/.atomcode/mcp.json`，顶层键 `mcpServers`（兼容旧键 `servers`）：
 
@@ -157,7 +169,7 @@ let prepare = PrepareOptions {
 
 不经运行时、自己管这两份文档的宿主（比如自己的 MCP 管理界面）用纯文本函数：
 `parse_mcp_servers`、`set_mcp_server_disabled_in_text`、`merge_stdio_mcp_server_into_text`、
-`merge_http_oauth_mcp_server_into_text`、`add_auto_approved_tool_to_text`（读、解密 → 调函数 → 加密、存），
+`merge_http_mcp_server_into_text`、`merge_http_oauth_mcp_server_into_text`、`add_auto_approved_tool_to_text`（读、解密 → 调函数 → 加密、存），
 或用 `McpStorage::new(project_dir, user_dir).with_user_config(..).with_tokens(..)` 走同一套读写；
 OAuth 登录要把令牌存进宿主的文档时用 `login_mcp_oauth_saving_to`。判据：
 `crates/atomcode-coding/tests/mcp_hosted_storage.rs`、`crates/atomcode-capabilities/src/mcp/config.rs` 的
