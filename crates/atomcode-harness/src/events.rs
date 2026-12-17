@@ -503,7 +503,10 @@ plexus_event!(
 
 plexus_event!(
     /// A mounted agent's command descriptors changed.
-    AgentCommandsChanged, "agent/commands-changed", Emit, AgentInfo
+    AgentCommandsChanged,
+    "agent/commands-changed",
+    Emit,
+    AgentInfo
 );
 
 /// A description being put together. Each row that implements part of an agent
