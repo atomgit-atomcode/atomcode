@@ -2050,6 +2050,19 @@ pub struct Tui {
     /// per screen, for the reason `allowance_nudged` is: it is news the first
     /// time, and after that it is one more line to read past.
     reasoning_hinted: AtomicBool,
+    /// When the Usage page was last asked about.
+    ///
+    /// Two askers, one throttle: a person opening the page (or switching onto
+    /// it) asked for it and is never held back, while the re-ask a turn ends
+    /// with rides [`ALLOWANCE_EVERY`] for the reason the badge's idle beat
+    /// does — the answer is the same figures, and a burst of turns is one
+    /// question rather than one per turn.
+    usage_checked: Mutex<Option<tokio::time::Instant>>,
+    /// Invalidates a Usage reply that a newer ask has already superseded, and
+    /// keeps a late answer for a session this screen has left off the page: the
+    /// page draws one session's figures, and the turn-end re-ask means a reply
+    /// can now arrive while the person is elsewhere.
+    usage_generation: Arc<AtomicU64>,
     /// Which of the questions this screen put up have stopped waiting without
     /// it — see [`crate::ask::Ledger`].
     asks_ledger: Mutex<crate::ask::Ledger>,
@@ -3579,7 +3592,21 @@ impl UserInterface for Tui {
                             // labels.
                             if self.host.settings_open() {
                                 if let Some(tab) = self.host.settings_tab_at(x, y) {
+                                    let was_on = self
+                                        .host
+                                        .moment
+                                        .read()
+                                        .expect("moment poisoned")
+                                        .settings_panel
+                                        .as_ref()
+                                        .map(|panel| panel.tab);
                                     let _ = self.host.show_settings_tab(tab);
+                                    // A click on the Usage tab is a person
+                                    // asking for the page, the same as the
+                                    // key: the figures on it come from a host
+                                    // this screen has not asked since the page
+                                    // was last left.
+                                    self.entered_usage_tab(was_on);
                                     stale = true;
                                     continue;
                                 }
@@ -7277,6 +7304,12 @@ impl Tui {
             // generation would be its out-of-order twin.
             self.check_allowance(false, true);
         }
+        // And the Usage page, when somebody is on it: its figures are the same
+        // server-side clock, and a page that sat there while a window turned
+        // over would still draw the window that has already reset. Throttled
+        // by the same ALLOWANCE_EVERY, so the badge and the page do not each
+        // ask every beat.
+        self.refresh_usage_if_visible();
     }
 
     fn check_allowance(&self, model_completed: bool, idle: bool) {
@@ -7435,9 +7468,11 @@ impl Tui {
     ///
     /// Asked rather than waited for: an allowance window moves on the server's
     /// clock, so there is nothing to subscribe to — it is fetched when the page
-    /// is opened. On its own task because both questions are round trips and a
-    /// screen that blocked on them would stop painting; the repaint seam is how
-    /// the answer gets drawn, since nothing about it came from a keystroke.
+    /// is opened, when somebody moves onto it, and again at the end of a turn
+    /// while it is the page on screen (see [`Self::usage_page_visible`]). On its
+    /// own task because both questions are round trips and a screen that blocked
+    /// on them would stop painting; the repaint seam is how the answer gets
+    /// drawn, since nothing about it came from a keystroke.
     fn fetch_usage(&self) {
         let Some(ctx) = self.ctx.lock().expect("ctx poisoned").clone() else {
             return;
@@ -7446,54 +7481,85 @@ impl Tui {
             return;
         };
         let session = self.client.session();
+        // Newest ask wins. The page draws one session's figures, and a reply
+        // that a later ask (or a session switch) has already superseded would
+        // draw the previous ones over them.
+        let generation = self.usage_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.usage_checked.lock().expect("usage poisoned") = Some(tokio::time::Instant::now());
         let host = self.host.clone();
+        let client = self.client.clone();
+        let usage_generation = self.usage_generation.clone();
+        let addressed = session.clone();
         let repaint = ctx.service::<RepaintSvc>();
         tokio::spawn(async move {
-            let context = match control
-                .call(HostCommand::Context {
-                    session: session.clone(),
-                    prompt: false,
-                })
-                .await
-            {
-                Ok(HostReply::Context {
-                    window,
-                    used,
-                    model,
-                    ..
-                }) if window > 0 => Some(crate::settings::ContextUse {
-                    model,
-                    used,
-                    window,
-                }),
-                _ => None,
-            };
-            let (windows, plan, stats, unavailable, stats_unavailable) = match control
-                .call(HostCommand::Usage {
-                    session,
-                    windows_only: false,
-                })
-                .await
-            {
-                Ok(HostReply::Usage {
+            // One budget for the pair: a host that answers neither question
+            // leaves the page as it was rather than blanking figures somebody
+            // is reading.
+            let answered = tokio::time::timeout(ALLOWANCE_HOST_TIMEOUT, async {
+                let context = match control
+                    .call(HostCommand::Context {
+                        session: session.clone(),
+                        prompt: false,
+                    })
+                    .await
+                {
+                    Ok(HostReply::Context {
+                        window,
+                        used,
+                        model,
+                        ..
+                    }) if window > 0 => Some(crate::settings::ContextUse {
+                        model,
+                        used,
+                        window,
+                    }),
+                    _ => None,
+                };
+                let (windows, plan, stats, unavailable, stats_unavailable) = match control
+                    .call(HostCommand::Usage {
+                        session,
+                        windows_only: false,
+                    })
+                    .await
+                {
+                    Ok(HostReply::Usage {
+                        windows,
+                        plan,
+                        stats,
+                        unavailable,
+                        stats_unavailable,
+                    }) => (windows, plan, stats, unavailable, stats_unavailable),
+                    // The host itself would not answer. That is not "nothing to
+                    // count" either — the page says which it was rather than
+                    // drawing an empty allowance over a live one, on both tabs.
+                    Ok(other) => {
+                        let why = Some(format!("{other:?}"));
+                        (Vec::new(), None, None, why.clone(), why)
+                    }
+                    Err(error) => {
+                        let why = Some(format!("{error:?}"));
+                        (Vec::new(), None, None, why.clone(), why)
+                    }
+                };
+                (
+                    context,
                     windows,
                     plan,
                     stats,
                     unavailable,
                     stats_unavailable,
-                }) => (windows, plan, stats, unavailable, stats_unavailable),
-                // The host itself would not answer. That is not "nothing to
-                // count" either — the page says which it was rather than
-                // drawing an empty allowance over a live one, on both tabs.
-                Ok(other) => {
-                    let why = Some(format!("{other:?}"));
-                    (Vec::new(), None, None, why.clone(), why)
-                }
-                Err(error) => {
-                    let why = Some(format!("{error:?}"));
-                    (Vec::new(), None, None, why.clone(), why)
-                }
+                )
+            })
+            .await;
+            let Ok((context, windows, plan, stats, unavailable, stats_unavailable)) = answered
+            else {
+                return;
             };
+            if usage_generation.load(Ordering::SeqCst) != generation
+                || client.session() != addressed
+            {
+                return;
+            }
             host.moment.write().expect("moment poisoned").usage =
                 Some(crate::settings::UsagePage {
                     context,
@@ -7509,6 +7575,53 @@ impl Tui {
         });
     }
 
+    /// Is somebody looking at the page whose figures come from the host?
+    ///
+    /// The same visibility the draw uses, for the same reason the badge's idle
+    /// beat reads it: the panel is up **and** it is on the Usage tab. A figure
+    /// nobody is on costs a round trip for nothing.
+    fn usage_page_visible(&self) -> bool {
+        let m = self.host.moment.read().expect("moment poisoned");
+        m.settings_panel
+            .as_ref()
+            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage)
+    }
+
+    /// Re-ask what the Usage page shows, while somebody is on that page.
+    ///
+    /// A turn ending is the moment the figures on it moved, and the page was
+    /// the one thing the turn did not tell anybody about — it drew whatever was
+    /// fetched when it was opened until it was opened again. Throttled by
+    /// [`ALLOWANCE_EVERY`] like the badge's own re-ask: the same figures come
+    /// back inside half a minute, and a run of turns is one question rather
+    /// than one per turn. The open and tab-switch paths are not throttled —
+    /// there somebody asked for the page, which is a different moment.
+    fn refresh_usage_if_visible(&self) {
+        if !self.usage_page_visible() {
+            return;
+        }
+        {
+            let now = tokio::time::Instant::now();
+            let mut last = self.usage_checked.lock().expect("usage poisoned");
+            if last.is_some_and(|at| now.duration_since(at) < ALLOWANCE_EVERY) {
+                return;
+            }
+            *last = Some(now);
+        }
+        self.fetch_usage();
+    }
+
+    /// Bring the Usage page's figures in when somebody just moved onto it.
+    ///
+    /// The page is left alone while it is off screen, so a person arriving from
+    /// another tab is owed an answer — unthrottled, because they asked for the
+    /// page rather than it merely being up.
+    fn entered_usage_tab(&self, was: Option<crate::settings::Tab>) {
+        if was != Some(crate::settings::Tab::Usage) && self.usage_page_visible() {
+            self.fetch_usage();
+        }
+    }
+
     /// Run one key against the settings panel, and act on what it asked for.
     ///
     /// One implementation for two callers, which is the point: the keyboard path
@@ -7519,7 +7632,19 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
+        // Which page the panel was on, before the key had its way: a person
+        // moving onto the Usage tab asked for the figures on it, and the page
+        // was left alone while it was off screen.
+        let was_on = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .settings_panel
+            .as_ref()
+            .map(|panel| panel.tab);
         let (changed, asked) = self.host.settings_key(press);
+        self.entered_usage_tab(was_on);
         if let Some(step) = asked {
             let done = match &step {
                 crate::settings::Step::Set { id, value } => self.apply_setting(id, value),
@@ -9035,6 +9160,11 @@ impl Tui {
                     ),
                     false,
                 );
+                // The same turn moved what the Usage page draws, and the page
+                // is the one place those figures are read for a while rather
+                // than glanced at. Rate-limited inside, and only while it is
+                // the page on screen.
+                self.refresh_usage_if_visible();
                 // A summary the turn outlived would leave 正在压缩 up on an idle
                 // screen. An interrupted one arrives as a said line rather than
                 // as `Compacted`/`CompactionFailed`, so the turn's own end is
@@ -13283,6 +13413,8 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             allowance_asks_out: Arc::new(AtomicU64::new(0)),
             allowance_nudged: Arc::new(AtomicBool::new(false)),
             reasoning_hinted: AtomicBool::new(false),
+            usage_checked: Mutex::new(None),
+            usage_generation: Arc::new(AtomicU64::new(0)),
             asks_ledger: Mutex::new(crate::ask::Ledger::default()),
             history_asked: Mutex::new(false),
             files: Mutex::new(None),
@@ -21355,6 +21487,229 @@ mod allowance_switch_tests {
             "a pre-switch reply must not land across a model switch: the \
              standing figures are newer than it"
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_page_tests {
+    use super::*;
+    use crate::surface::Headless;
+    use atomcode_plexus::{App, ConfigTree, PluginRegistry};
+
+    /// A host that answers both Usage questions at once and remembers which
+    /// ones it was asked. `windows_only` is what tells the two askers apart:
+    /// `true` is the status row's badge, `false` is the Usage page.
+    struct Answering {
+        asked: Arc<Mutex<Vec<bool>>>,
+        windows: Arc<Mutex<Vec<atomcode_host_api::UsageWindow>>>,
+    }
+
+    #[async_trait]
+    impl HostControl for Answering {
+        async fn call(
+            &self,
+            command: HostCommand,
+        ) -> Result<HostReply, atomcode_host_api::HostError> {
+            let windows_only = match command {
+                HostCommand::Usage { windows_only, .. } => windows_only,
+                // `Context` and everything else: nothing to say, which the
+                // page draws as "not asked" rather than as a figure.
+                _ => return Ok(HostReply::Done),
+            };
+            self.asked.lock().unwrap().push(windows_only);
+            Ok(HostReply::Usage {
+                windows: self.windows.lock().unwrap().clone(),
+                plan: None,
+                stats: None,
+                unavailable: None,
+                stats_unavailable: None,
+            })
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    fn window(used_percent: u8) -> atomcode_host_api::UsageWindow {
+        atomcode_host_api::UsageWindow {
+            label: "5h".into(),
+            exhausted: false,
+            resets_at: "14:17".into(),
+            resets_in_seconds: 12_360,
+            window_seconds: 18_000,
+            used_percent: Some(used_percent),
+            calls_used: None,
+            call_limit: None,
+        }
+    }
+
+    fn turn(turn: u64) -> AgentEvent {
+        AgentEvent::TurnComplete {
+            provider_failure: None,
+            turn: Some(turn),
+            reason: atomcode_kernel::event::StopReason::Stopped,
+        }
+    }
+
+    /// The real screen, wired to the answering host. `app` is handed back so it
+    /// outlives the context taken from it.
+    fn wired(
+        windows: Vec<atomcode_host_api::UsageWindow>,
+    ) -> (
+        Arc<Host>,
+        Tui,
+        App,
+        Arc<Mutex<Vec<bool>>>,
+        Arc<Mutex<Vec<atomcode_host_api::UsageWindow>>>,
+    ) {
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let app = App::new(PluginRegistry::new(), ConfigTree::default());
+        *tui.ctx.lock().unwrap() = Some(app.context());
+        tui.client.follow("lead");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let answered = Arc::new(Mutex::new(windows));
+        let (commands, _received) = mpsc::unbounded_channel();
+        tui.client.connect(
+            commands,
+            Arc::new(Answering {
+                asked: asked.clone(),
+                windows: answered.clone(),
+            }),
+        );
+        (host, tui, app, asked, answered)
+    }
+
+    /// Let the spawned ask finish: the host answers every call without waiting,
+    /// so this is a handful of task switches rather than time.
+    async fn settled() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn page_asks(asked: &Mutex<Vec<bool>>) -> usize {
+        asked.lock().unwrap().iter().filter(|w| !**w).count()
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_visible_usage_page_follows_the_turn_that_spent_the_allowance() {
+        let (host, tui, _app, asked, answered) = wired(vec![window(12)]);
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        assert!(tui.usage_page_visible(), "the page is the one on screen");
+        assert!(
+            host.moment.read().unwrap().usage.is_none(),
+            "the panel was opened here without the ask the `/usage` command makes"
+        );
+        // What the turn just spent: the host's next answer says more is gone.
+        *answered.lock().unwrap() = vec![window(37)];
+        tui.on_event(turn(1));
+        settled().await;
+        let usage = host
+            .moment
+            .read()
+            .unwrap()
+            .usage
+            .clone()
+            .expect("the turn ending re-asked for the page");
+        assert_eq!(
+            usage.windows.first().and_then(|w| w.used_percent),
+            Some(37),
+            "the page drew the figures the host answered with, not the ones it opened on"
+        );
+        assert!(
+            page_asks(&asked) >= 1,
+            "the page's own question (windows_only: false) went out"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn no_usage_page_request_while_the_page_is_not_on_screen() {
+        let (host, tui, _app, asked, _answered) = wired(vec![window(10)]);
+        // Panel down: only the badge's own question, which is the behaviour
+        // that was already there.
+        tui.on_event(turn(1));
+        settled().await;
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|windows_only| *windows_only),
+            "with no panel up, only the status row asks"
+        );
+        assert!(host.moment.read().unwrap().usage.is_none());
+
+        // Panel up, but on another page.
+        tui.host.open_settings_on(crate::settings::Tab::Config);
+        asked.lock().unwrap().clear();
+        tokio::time::advance(ALLOWANCE_EVERY).await;
+        tui.on_event(turn(2));
+        settled().await;
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|windows_only| *windows_only),
+            "a page nobody is on is not re-asked"
+        );
+        assert!(
+            host.moment.read().unwrap().usage.is_none(),
+            "and its figures are not written"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn moving_onto_the_usage_tab_asks_for_the_page() {
+        let (host, tui, _app, asked, _answered) = wired(vec![window(20)]);
+        tui.host.open_settings_on(crate::settings::Tab::Config);
+        asked.lock().unwrap().clear();
+        // Config -> Status, and the page is still not the one that needs a host.
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        assert_eq!(
+            page_asks(&asked),
+            0,
+            "the status page is not the usage page"
+        );
+        // Status -> Usage: now the figures are owed.
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        assert_eq!(page_asks(&asked), 1, "coming onto the page asks for it");
+        assert_eq!(
+            host.moment
+                .read()
+                .unwrap()
+                .usage
+                .as_ref()
+                .and_then(|page| page.windows.first())
+                .and_then(|w| w.used_percent),
+            Some(20)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_turn_end_reask_stays_inside_the_allowance_throttle() {
+        let (_host, tui, _app, asked, _answered) = wired(vec![window(5)]);
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        asked.lock().unwrap().clear();
+        tui.on_event(turn(1));
+        settled().await;
+        assert_eq!(page_asks(&asked), 1);
+        // A second turn inside the throttle is the same figures, not a question.
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tui.on_event(turn(2));
+        settled().await;
+        assert_eq!(
+            page_asks(&asked),
+            1,
+            "a run of turns is one question, held to ALLOWANCE_EVERY"
+        );
+        // Past the throttle, the next turn asks again.
+        tokio::time::advance(ALLOWANCE_EVERY).await;
+        tui.on_event(turn(3));
+        settled().await;
+        assert_eq!(page_asks(&asked), 2);
     }
 }
 
