@@ -253,9 +253,8 @@ pub struct ToolBatch {
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
-/// One tool call on its way to execution. `call` is `&mut` in the waterfall, so
-/// a repair listener fixes arguments *before* a policy listener inspects them —
-/// registration order is the contract.
+/// One tool call on its way to execution. The dispatcher repairs the execution
+/// copy before policy preparation and before entering the waterfall.
 #[derive(Clone, Debug)]
 pub struct ToolExec {
     pub call: ToolCall,

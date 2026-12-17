@@ -1514,6 +1514,7 @@ impl Plugin for AgentLoopPlugin {
             "session-projections",
             "tool-driver",
             "stream-recovery-progress",
+            "tool-args-repair",
         ]
     }
     fn provides(&self) -> &'static [&'static str] {

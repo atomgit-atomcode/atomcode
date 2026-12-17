@@ -8,8 +8,9 @@
 //! who scheduled the call.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use atomcode_kernel::tool::{ProgressSink, ToolContext, ToolResult};
+use atomcode_kernel::tool::{ProgressSink, Tool, ToolContext, ToolResult};
 use atomcode_plexus::Context;
 use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
@@ -129,6 +130,53 @@ async fn confirm_nested_call(
     }
 }
 
+/// The model's request remains in the assistant event. Resolve and normalize
+/// its execution copy once, including when the scheduler queues it for later.
+pub(crate) struct ResolvedCall {
+    exec: ToolExec,
+    tool: Option<Arc<dyn Tool>>,
+}
+
+impl ResolvedCall {
+    pub(crate) fn new(ctx: &Context, mut exec: ToolExec) -> Self {
+        let call = &mut exec.call;
+        let tool = ctx
+            .service::<ToolsSvc>()
+            .and_then(|tools| tools.get(&call.name));
+        if let Some(tool) = &tool {
+            if let Some(repair) = ctx.service::<crate::plugins::policy::RepairArgs>() {
+                call.arguments = repair(tool.name(), &call.arguments);
+            } else if ctx
+                .service::<crate::seams::ToolDispatchSvc>()
+                .is_some_and(|w| w.applies(tool))
+            {
+                // Wrapped tools require valid JSON even without the repair row.
+                call.arguments =
+                    atomcode_capabilities::tools::repair_tool_args(tool.name(), &call.arguments);
+            }
+            atomcode_capabilities::tools::repair::repair_schema_args(&mut call.arguments, || {
+                tool.parameters_schema()
+            });
+        }
+        Self { exec, tool }
+    }
+
+    pub(crate) fn parallel_safe(&self) -> bool {
+        self.tool
+            .as_ref()
+            .is_some_and(|tool| tool.parallel_safe(&self.exec.call.arguments))
+    }
+
+    pub(crate) async fn run(
+        self,
+        ctx: &Context,
+        cancel: CancellationToken,
+        cwd: PathBuf,
+    ) -> ToolResult {
+        execute(ctx, cancel, cwd, self, true, None).await
+    }
+}
+
 /// Run one call through the `tools/execute` waterfall.
 ///
 /// A denial is a *result*, not an error: the model has to see why its call did
@@ -139,7 +187,12 @@ pub async fn execute_one(
     working_dir: PathBuf,
     exec: ToolExec,
 ) -> ToolResult {
-    execute(agent_ctx, cancel, working_dir, exec, None, None).await
+    if cancel.is_cancelled() {
+        return error_result(&exec.call.id, "(cancelled before it started)");
+    }
+    ResolvedCall::new(agent_ctx, exec)
+        .run(agent_ctx, cancel, working_dir)
+        .await
 }
 
 /// Run a host service operation on behalf of a plugin through the same tool
@@ -152,12 +205,26 @@ pub async fn execute_nested(
     instance: std::sync::Arc<dyn atomcode_kernel::tool::Tool>,
     explicit_review: Option<&'static str>,
 ) -> ToolResult {
+    if cancel.is_cancelled() {
+        return error_result(&exec.call.id, "(cancelled before it started)");
+    }
+    let resolved = ResolvedCall::new(agent_ctx, exec);
+    if !resolved
+        .tool
+        .as_ref()
+        .is_some_and(|t| Arc::ptr_eq(t, &instance))
+    {
+        return error_result(
+            &resolved.exec.call.id,
+            "nested tool replaced before execution",
+        );
+    }
     execute(
         agent_ctx,
         cancel,
         working_dir,
-        exec,
-        Some(instance),
+        resolved,
+        false,
         explicit_review,
     )
     .await
@@ -178,11 +245,14 @@ async fn execute(
     agent_ctx: &Context,
     cancel: CancellationToken,
     working_dir: PathBuf,
-    mut exec: ToolExec,
-    expected_tool: Option<std::sync::Arc<dyn atomcode_kernel::tool::Tool>>,
+    resolved: ResolvedCall,
+    model_call: bool,
     explicit_review: Option<&'static str>,
 ) -> ToolResult {
-    let model_call = expected_tool.is_none();
+    let ResolvedCall {
+        mut exec,
+        tool: expected_tool,
+    } = resolved;
     let ctx = agent_ctx.clone();
     let session = crate::agent::scoped(agent_ctx).service::<crate::seams::SessionSvc>();
     let recovery = agent_ctx
@@ -191,17 +261,22 @@ async fn execute(
     if cancel.is_cancelled() {
         return error_result(&exec.call.id, "(cancelled before it started)");
     }
+    // A queued call may have waited behind another mutation. Never prepare or
+    // reuse a receipt for a tool detached while the call was waiting.
+    if let Some(expected) = &expected_tool {
+        if !ctx
+            .service::<ToolsSvc>()
+            .and_then(|t| t.get(&exec.call.name))
+            .is_some_and(|live| Arc::ptr_eq(&live, expected))
+        {
+            return error_result(&exec.call.id, "tool replaced before execution");
+        }
+    }
     let original_id = exec.call.id.clone();
     let wrapper = ctx.service::<crate::seams::ToolDispatchSvc>();
-    if let (Some(progress), Some(log), Some(tool)) = (
-        &recovery,
-        &session,
-        agent_ctx
-            .service::<ToolsSvc>()
-            .and_then(|t| t.get(&exec.call.name)),
-    ) {
-        if let Some(receipt) = progress.reuse(log, &tool, &exec.call, &working_dir) {
-            if wrapper.as_ref().is_some_and(|w| w.applies(&tool)) {
+    if let (Some(progress), Some(log), Some(tool)) = (&recovery, &session, expected_tool.as_ref()) {
+        if let Some(receipt) = progress.reuse(log, tool, &exec.call, &working_dir) {
+            if wrapper.as_ref().is_some_and(|w| w.applies(tool)) {
                 return error_result(
                     &exec.call.id,
                     "already executed; current tool policy cannot verify the saved result",
@@ -218,22 +293,14 @@ async fn execute(
     let turn = exec.turn;
     let round = exec.round;
     let mut prepared = None;
-    if let (Some(wrapper), Some(tool)) = (
-        &wrapper,
-        ctx.service::<ToolsSvc>()
-            .and_then(|catalog| catalog.get(&exec.call.name)),
-    ) {
-        if wrapper.applies(&tool) {
-            exec.call.arguments = atomcode_capabilities::tools::repair_tool_args(
-                &exec.call.name,
-                &exec.call.arguments,
-            );
+    if let (Some(wrapper), Some(tool)) = (&wrapper, expected_tool.as_ref()) {
+        if wrapper.applies(tool) {
             let preparation = tokio::select! {
-                result = wrapper.prepare(&exec.call, &tool) => result,
+                result = wrapper.prepare(&exec.call, tool) => result,
                 _ = cancel.cancelled() => return error_result(&exec.call.id, "cancelled before tool preparation"),
             };
             match preparation {
-                Ok(Some(value)) => prepared = Some((value, exec.call.clone(), tool)),
+                Ok(Some(value)) => prepared = Some((value, exec.call.clone(), tool.clone())),
                 Ok(None) => {}
                 Err(reason) => return error_result(&exec.call.id, &reason),
             }
@@ -292,9 +359,9 @@ async fn execute(
                 };
                 if expected_tool
                     .as_ref()
-                    .is_some_and(|expected| !std::sync::Arc::ptr_eq(expected, &tool))
+                    .is_none_or(|expected| !Arc::ptr_eq(expected, &tool))
                 {
-                    return error_result(&call.id, "nested tool replaced before execution");
+                    return error_result(&call.id, "tool replaced before execution");
                 }
                 if let (Some(progress), Some(log)) = (
                     ctx.service::<crate::plugins::recovery::Progress>()
@@ -380,29 +447,7 @@ async fn execute(
                             },
                         );
                     }
-                    // The schema is the tool's own declaration of what it
-                    // accepts, so a quoted scalar it declares as a number or
-                    // boolean is repaired here instead of failing the whole
-                    // call inside the tool. The session still logs the
-                    // arguments exactly as the model asked for them.
-                    //
-                    // Placement is deliberate: approval, the receipt key, and
-                    // risk all judge `call.arguments` (the model's ORIGINAL
-                    // text) ABOVE, so a retried identical request reuses its
-                    // receipt and the idempotency dedup is unchanged. Coercing
-                    // earlier would alter what was approved and break receipt
-                    // dedup; coercing only at execution narrows the error
-                    // surface without changing what the call was judged on. The
-                    // coercion cannot widen what a tool accepts — a declared
-                    // string stays a string and an unparsable value still fails
-                    // the tool's own validation.
-                    let arguments = atomcode_kernel::tool::coerce_tool_arguments(
-                        &call.arguments,
-                        &tool.parameters_schema(),
-                    );
-                    let run = tool.execute(&arguments, &tool_ctx);
-                    // `arguments` is a Cow: borrowed (no copy) when nothing was
-                    // coerced, owned only when a field was actually converted.
+                    let run = tool.execute(&call.arguments, &tool_ctx);
                     let output_call = (!model_call && !wraps_result && wrapper.is_none())
                         .then(|| (call.id.clone(), ctx.clone()));
                     let mut result = LIVE_OUTPUT_CALL.scope(output_call, run).await;
@@ -586,6 +631,118 @@ pub fn error_result(call_id: &str, message: &str) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::unknown_tool_message;
+
+    #[tokio::test]
+    async fn recovery_reuses_the_execution_copy_without_rewriting_model_history() {
+        use super::*;
+        use crate::plugins::recovery::Progress;
+        use crate::seams::{SessionSvc, ToolBox};
+        use crate::session::{SessionEvent, SessionLog};
+        use atomcode_kernel::tool::ToolCall;
+        use atomcode_plexus::App;
+
+        struct Mutation;
+        #[async_trait::async_trait]
+        impl Tool for Mutation {
+            fn name(&self) -> &str {
+                "mutation"
+            }
+            fn description(&self) -> &str {
+                "Test a typed flag"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"properties":{"write":{"type":"boolean"}}})
+            }
+            fn parallel_safe(&self, args: &str) -> bool {
+                serde_json::from_str::<serde_json::Value>(args).unwrap()["write"] != true
+            }
+            async fn execute(&self, args: &str, _: &ToolContext) -> ToolResult {
+                ToolResult {
+                    call_id: String::new(),
+                    content: args.into(),
+                    is_error: false,
+                    images: vec![],
+                }
+            }
+        }
+
+        let app = App::new(Default::default(), Default::default());
+        let ctx = app.context();
+        let tools = Arc::new(ToolBox::new());
+        tools.register(Arc::new(Mutation)).unwrap();
+        let _tools = ctx.provide::<ToolsSvc>(tools).unwrap();
+        let log = Arc::new(SessionLog::new("typed-call"));
+        let _log = ctx.provide::<SessionSvc>(log.clone()).unwrap();
+        let progress = Arc::new(Progress::default());
+        let _progress = ctx.provide::<Progress>(progress.clone()).unwrap();
+        let turn = log.next_turn();
+        progress.reset(log.id(), turn, false);
+        let original = r#"{"write":"true"}"#;
+        let effective = r#"{"write":true}"#;
+        let make_exec = |id: &str, arguments: &str| ToolExec {
+            call: ToolCall {
+                id: id.into(),
+                name: "mutation".into(),
+                arguments: arguments.into(),
+            },
+            round: 0,
+            turn,
+            working_dir: Default::default(),
+            authorization: Default::default(),
+        };
+        let exec = make_exec("first", original);
+        log.record(SessionEvent::AssistantMessage {
+            turn,
+            round: 0,
+            text: String::new(),
+            reasoning: String::new(),
+            tool_calls: vec![exec.call.clone()],
+            reasoning_blocks: vec![],
+            meta: None,
+        });
+        let resolved = ResolvedCall::new(&ctx, exec);
+        assert!(!resolved.parallel_safe());
+        let result = resolved
+            .run(&ctx, CancellationToken::new(), Default::default())
+            .await;
+        assert_eq!(result.content, effective);
+        log.record(SessionEvent::ToolResultLogged {
+            turn,
+            round: 0,
+            call_id: result.call_id,
+            content: result.content,
+            images: vec![],
+            is_error: false,
+        });
+        assert!(progress.confirmed(&log));
+        assert_eq!(progress.recover(&log, 1, true), Some(1));
+        for args in [original, effective] {
+            let retry = execute_one(
+                &ctx,
+                CancellationToken::new(),
+                Default::default(),
+                make_exec("retry", args),
+            )
+            .await;
+            assert!(
+                !retry.is_error && retry.content.contains("confirmed result reused"),
+                "{}",
+                retry.content
+            );
+        }
+        let events = log.events();
+        assert!(
+            matches!(&events[0].event,SessionEvent::AssistantMessage{tool_calls,..} if tool_calls[0].arguments==original)
+        );
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                SessionEvent::ToolStarted { call, .. } => Some(call.arguments.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [effective]);
+    }
 
     #[test]
     fn tool_suggestions_are_bounded_and_stable_across_catalog_order() {

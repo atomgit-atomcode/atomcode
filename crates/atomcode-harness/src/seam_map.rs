@@ -99,6 +99,7 @@ seam_catalog!(
     GrantsSvc,
     ToolDriverSvc,
     crate::plugins::recovery::Progress,
+    crate::plugins::policy::RepairArgs,
 );
 
 /// Slots the host fills itself.

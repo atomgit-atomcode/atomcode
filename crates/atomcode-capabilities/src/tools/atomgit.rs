@@ -1397,14 +1397,17 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let r = pr_tool(&server)
-            .execute(
-                r#"{"action":"update","owner":"o","repo":"r","number":4,"title":"new","squash_merge":true}"#,
-                &ctx(),
-            )
-            .await;
-        assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("Updated"), "{}", r.content);
+        let tool = pr_tool(&server);
+        for input in [
+            r#"{"action":"update","owner":"o","repo":"r","number":4,"title":"new","squash_merge":true}"#,
+            r#"{"action":"update","owner":"o","repo":"r","number":"4","title":"new","squash_merge":"true"}"#,
+        ] {
+            let mut args = input.to_owned();
+            crate::tools::repair::repair_schema_args(&mut args, || tool.parameters_schema());
+            let r = tool.execute(&args, &ctx()).await;
+            assert!(!r.is_error, "{}", r.content);
+            assert!(r.content.contains("Updated"), "{}", r.content);
+        }
     }
 
     #[tokio::test]
@@ -1488,6 +1491,22 @@ mod tests {
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("acme"), "{}", r.content);
+
+        // The query is stringified as a whole. Its values are intentionally
+        // strings, including numeric-looking IDs with leading zeroes.
+        Mock::given(method("GET"))
+            .and(path("/api/v5/user/repos"))
+            .and(wiremock::matchers::query_param("page", "001"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = api_tool(&server);
+        let mut args =
+            r#"{"method":"GET","path":"/user/repos","query":"{\"page\":\"001\"}"}"#.to_owned();
+        crate::tools::repair::repair_schema_args(&mut args, || api.parameters_schema());
+        let result = api.execute(&args, &ctx()).await;
+        assert!(!result.is_error, "{}", result.content);
     }
 
     #[tokio::test]

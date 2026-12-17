@@ -1,7 +1,4 @@
-//! The dispatch point coerces a quoted scalar to the schema's declared type
-//! BEFORE the tool executes — the one path where `coerce_tool_arguments` is
-//! actually wired in (exec.rs). Without this, the whole coercion chain could be
-//! deleted and every unit test of `coerce_tool_arguments` would still pass.
+//! Exercise schema repair through the actual dispatch path.
 use std::sync::{Arc, Mutex};
 
 use atomcode_harness::events::ToolExec;
@@ -41,6 +38,15 @@ impl Tool for EchoingTool {
             }
         })
     }
+    fn risk(&self, args: &str) -> atomcode_kernel::tool::RiskLevel {
+        use atomcode_kernel::tool::RiskLevel;
+        if serde_json::from_str::<serde_json::Value>(args).unwrap()["force"].as_bool() == Some(true)
+        {
+            RiskLevel::Risky
+        } else {
+            RiskLevel::Safe
+        }
+    }
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
         *self.seen.lock().unwrap() = Some(args.to_string());
         ToolResult {
@@ -59,9 +65,7 @@ type SeenBox = Arc<Mutex<Option<String>>>;
 async fn dispatch(seen: &SeenBox, arguments: &str) -> serde_json::Value {
     let app = App::new(Default::default(), Default::default());
     let ctx = app.context();
-    let tool: Arc<dyn Tool> = Arc::new(EchoingTool {
-        seen: seen.clone(),
-    });
+    let tool: Arc<dyn Tool> = Arc::new(EchoingTool { seen: seen.clone() });
     let tools = Arc::new(ToolBox::new());
     tools.register(tool.clone()).unwrap();
     let _catalog = ctx.provide::<ToolsSvc>(tools).unwrap();
@@ -76,10 +80,20 @@ async fn dispatch(seen: &SeenBox, arguments: &str) -> serde_json::Value {
         working_dir: Default::default(),
         authorization: Default::default(),
     };
-    let result =
-        execute_nested(&ctx, CancellationToken::new(), Default::default(), exec, tool.clone(), None)
-            .await;
-    assert!(!result.is_error, "the call must succeed: {}", result.content);
+    let result = execute_nested(
+        &ctx,
+        CancellationToken::new(),
+        Default::default(),
+        exec,
+        tool.clone(),
+        None,
+    )
+    .await;
+    assert!(
+        !result.is_error,
+        "the call must succeed: {}",
+        result.content
+    );
     let received = seen.lock().unwrap().clone().expect("the tool ran");
     serde_json::from_str(&received).unwrap()
 }
@@ -96,10 +110,26 @@ async fn the_dispatch_point_coerces_quoted_scalars_before_execution() {
         r#"{"limit":"100","rate":"1.5","force":"true","note":"100"}"#,
     )
     .await;
-    assert_eq!(parsed["limit"], serde_json::json!(100), "integer branch: {parsed:?}");
-    assert_eq!(parsed["rate"], serde_json::json!(1.5), "number branch: {parsed:?}");
-    assert_eq!(parsed["force"], serde_json::json!(true), "boolean branch: {parsed:?}");
-    assert_eq!(parsed["note"], serde_json::json!("100"), "declared-string stays: {parsed:?}");
+    assert_eq!(
+        parsed["limit"],
+        serde_json::json!(100),
+        "integer branch: {parsed:?}"
+    );
+    assert_eq!(
+        parsed["rate"],
+        serde_json::json!(1.5),
+        "number branch: {parsed:?}"
+    );
+    assert_eq!(
+        parsed["force"],
+        serde_json::json!(true),
+        "boolean branch: {parsed:?}"
+    );
+    assert_eq!(
+        parsed["note"],
+        serde_json::json!("100"),
+        "declared-string stays: {parsed:?}"
+    );
 }
 
 #[tokio::test]
@@ -138,10 +168,20 @@ async fn the_dispatch_point_passes_unparsable_and_malformed_values_through() {
         working_dir: Default::default(),
         authorization: Default::default(),
     };
-    let result =
-        execute_nested(&ctx, CancellationToken::new(), Default::default(), exec, tool.clone(), None)
-            .await;
-    assert!(!result.is_error, "the malformed call must still run: {}", result.content);
+    let result = execute_nested(
+        &ctx,
+        CancellationToken::new(),
+        Default::default(),
+        exec,
+        tool.clone(),
+        None,
+    )
+    .await;
+    assert!(
+        !result.is_error,
+        "the malformed call must still run: {}",
+        result.content
+    );
     let received = seen2.lock().unwrap().clone().expect("the tool ran");
     assert_eq!(
         received, malformed,
@@ -149,13 +189,7 @@ async fn the_dispatch_point_passes_unparsable_and_malformed_values_through() {
     );
 }
 
-/// A dispatch policy that records the arguments it sees at BOTH observation
-/// points: `prepare` (the approval/preparation stage, which runs before the
-/// execution body) and `dispatch` (around the body). The two must differ — the
-/// preparation stage judges the model's ORIGINAL quoted arguments, the body
-/// runs on the coerced ones. If someone moves the coercion earlier (next to
-/// `repair_tool_args`, or over `exec.call.arguments` in place), `prepare` would
-/// start seeing the coerced form and this test fails.
+/// Both observations must match what the tool actually executes.
 struct ArgsRecorder {
     prepared_args: Mutex<Option<String>>,
     dispatched_args: Mutex<Option<String>>,
@@ -190,17 +224,11 @@ impl ToolDispatch for ArgsRecorder {
 }
 
 #[tokio::test]
-async fn the_coercion_runs_after_approval_and_preparation_see_the_original_arguments() {
-    // The PR's core safety argument lives in a comment: coercion must stay
-    // LATE — approval, the receipt key, and risk all judge the model's
-    // original text. Pin it end to end: the preparation stage sees the raw
-    // quoted scalars, the tool receives the coerced ones.
+async fn preparation_dispatch_and_execution_share_the_same_repaired_bytes() {
     let app = App::new(Default::default(), Default::default());
     let ctx = app.context();
     let seen: SeenBox = Arc::new(Mutex::new(None));
-    let tool: Arc<dyn Tool> = Arc::new(EchoingTool {
-        seen: seen.clone(),
-    });
+    let tool: Arc<dyn Tool> = Arc::new(EchoingTool { seen: seen.clone() });
     let tools = Arc::new(ToolBox::new());
     tools.register(tool.clone()).unwrap();
     let _catalog = ctx.provide::<ToolsSvc>(tools).unwrap();
@@ -221,10 +249,20 @@ async fn the_coercion_runs_after_approval_and_preparation_see_the_original_argum
         working_dir: Default::default(),
         authorization: Default::default(),
     };
-    let result =
-        execute_nested(&ctx, CancellationToken::new(), Default::default(), exec, tool.clone(), None)
-            .await;
-    assert!(!result.is_error, "the coerced call must succeed: {}", result.content);
+    let result = execute_nested(
+        &ctx,
+        CancellationToken::new(),
+        Default::default(),
+        exec,
+        tool.clone(),
+        None,
+    )
+    .await;
+    assert!(
+        !result.is_error,
+        "the coerced call must succeed: {}",
+        result.content
+    );
 
     let prepared = recorder
         .prepared_args
@@ -232,30 +270,71 @@ async fn the_coercion_runs_after_approval_and_preparation_see_the_original_argum
         .unwrap()
         .clone()
         .expect("prepare ran");
-    assert_eq!(
-        prepared, original,
-        "the preparation stage must judge the model's ORIGINAL arguments: {prepared:?}"
-    );
-    // The dispatch observation point also sees the ORIGINAL arguments: coercion
-    // happens INSIDE the body (after `wrapper.dispatch` hands it the call), so
-    // the call object around the body is still the model's text. This pins the
-    // invariant from the dispatch side too — a future refactor that coerces
-    // `exec.call.arguments` in place before the waterfall would fail here.
     let dispatched = recorder
         .dispatched_args
         .lock()
         .unwrap()
         .clone()
         .expect("dispatch ran");
-    assert_eq!(
-        dispatched, original,
-        "the dispatch observation point must still see the ORIGINAL arguments: {dispatched:?}"
-    );
     let received = seen.lock().unwrap().clone().expect("the tool ran");
+    assert_eq!(prepared, received);
+    assert_eq!(dispatched, received);
     let parsed: serde_json::Value = serde_json::from_str(&received).unwrap();
     assert_eq!(
         parsed["limit"],
         serde_json::json!(100),
         "the tool must receive the COERCED arguments: {received:?}"
     );
+}
+
+#[tokio::test]
+async fn a_quoted_flag_cannot_pass_a_gate_that_denies_the_typed_value() {
+    use atomcode_harness::plugins::policy::{ApprovalPlugin, RepairArgsPlugin};
+    use atomcode_plexus::Plugin;
+    let app = App::new(Default::default(), Default::default());
+    let ctx = app.context();
+    let seen = Arc::new(Mutex::new(None));
+    let tools = Arc::new(ToolBox::new());
+    tools
+        .register(Arc::new(EchoingTool { seen: seen.clone() }))
+        .unwrap();
+    let _catalog = ctx.provide::<ToolsSvc>(tools).unwrap();
+    ApprovalPlugin
+        .apply(&ctx, &serde_json::Value::Null)
+        .await
+        .unwrap();
+    RepairArgsPlugin
+        .apply(&ctx, &serde_json::Value::Null)
+        .await
+        .unwrap();
+    for input in [
+        r#"{"force":true}"#,
+        r#"{"force":"true"}"#,
+        r#"{"force":"true",}"#,
+    ] {
+        let exec = ToolExec {
+            call: ToolCall {
+                id: "risk".into(),
+                name: "echo".into(),
+                arguments: input.into(),
+            },
+            turn: 1,
+            round: 0,
+            working_dir: Default::default(),
+            authorization: Default::default(),
+        };
+        let result = atomcode_harness::exec::execute_one(
+            &ctx,
+            CancellationToken::new(),
+            Default::default(),
+            exec,
+        )
+        .await;
+        assert!(
+            result.is_error && result.content.contains("risky"),
+            "{input}: {}",
+            result.content
+        );
+        assert!(seen.lock().unwrap().is_none());
+    }
 }
