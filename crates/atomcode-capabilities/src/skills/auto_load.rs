@@ -3,7 +3,13 @@
 use super::{AutoLoad, Skill, SkillRegistry};
 use std::sync::Arc;
 
+pub mod issue;
+
+pub const DEBUGGING: &str = include_str!("auto_load/debugging.md");
+
 pub enum Selection {
+    IssueTriage,
+    BuiltinDebugging,
     Load(Arc<Skill>),
     Skip(&'static str),
 }
@@ -366,7 +372,23 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
     if simple && !action {
         return Err("simple_task");
     }
+    // Keep an issue lookup neutral until the report itself has been read.
+    if prompt.contains("https://atomgit.com/") && issue::lookup(prompt) {
+        return Err("issue_triage");
+    }
+    let regression = ["昨天还能用", "之前能用", "之前还能用", "以前可以"]
+        .iter()
+        .any(|s| text.contains(s))
+        && ["现在不行", "今天不行", "现在不能", "用不了了"]
+            .iter()
+            .any(|s| text.contains(s));
     let failure = [
+        "修复后还是一样",
+        "修复后仍然不行",
+        "这个问题一直没解决",
+        "这个问题还没解决",
+        "帮我定位一下原因",
+        "帮我查下这个反馈问题",
         "测试失败",
         "编译失败",
         "运行报错",
@@ -385,6 +407,12 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
         "bug",
         "故障",
         "错误",
+        "不能用",
+        "用不了",
+        "有问题",
+        "无法使用",
+        "无法选择",
+        "不能选择",
         "不生效",
         "没生效",
         "失败",
@@ -406,6 +434,8 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
         "是不是",
         "为什么",
         "怎么会",
+        "用户反馈",
+        "用户反映",
         "帮我查",
         "帮我看看",
         "请检查",
@@ -415,7 +445,7 @@ pub fn task_reason(prompt: &str) -> Result<(), &'static str> {
     ]
     .iter()
     .any(|needle| text.contains(needle));
-    if failure || (symptom && (action || question)) {
+    if regression || failure || (symptom && (action || question)) {
         Ok(())
     } else {
         Err("no_confident_match")
@@ -660,6 +690,9 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
     let mut implementation = false;
     if !browser {
         if let Err(reason) = task_reason(prompt) {
+            if reason == "issue_triage" {
+                return Selection::IssueTriage;
+            }
             let opted_in = skills
                 .iter()
                 .any(|s| s.auto_load == AutoLoad::Implementation);
@@ -680,8 +713,23 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
             }
         }
     }
+    choose(skills, browser, implementation)
+}
+
+pub fn debugging(registry: &SkillRegistry) -> Selection {
+    choose(registry.all(), false, false)
+}
+
+fn choose(skills: Vec<Arc<Skill>>, browser: bool, implementation: bool) -> Selection {
     let mut candidates = Vec::new();
+    let mut fallback = !browser && !implementation;
     for skill in skills {
+        let known = skill.name.rsplit(':').next() == Some("systematic-debugging")
+            || skill.name == "atomcode-workflows:debug";
+        // Do not silently replace a deliberately disabled workflow.
+        if known && skill.auto_load == AutoLoad::Never {
+            fallback = false;
+        }
         let rank = match skill.auto_load {
             AutoLoad::Never => continue,
             AutoLoad::BrowserUse if browser => 2,
@@ -691,8 +739,6 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
             _ if browser || implementation => continue,
             AutoLoad::Debugging => 2,
             AutoLoad::Unspecified => {
-                let known = skill.name.rsplit(':').next() == Some("systematic-debugging")
-                    || skill.name == "atomcode-workflows:debug";
                 let description = skill.description.to_lowercase();
                 if !known
                     || !["debug", "bug", "test fail", "调试", "故障"]
@@ -707,7 +753,11 @@ pub fn select(registry: &SkillRegistry, prompt: &str) -> Selection {
         candidates.push((rank, skill));
     }
     let Some(best) = candidates.iter().map(|(rank, _)| *rank).max() else {
-        return Selection::Skip("no_eligible_skill");
+        return if fallback {
+            Selection::BuiltinDebugging
+        } else {
+            Selection::Skip("no_eligible_skill")
+        };
     };
     let mut best = candidates.into_iter().filter(|(rank, _)| *rank == best);
     let skill = best.next().unwrap().1;
@@ -740,6 +790,13 @@ mod tests {
     #[test]
     fn clear_reports_match_and_simple_or_quoted_tasks_do_not() {
         for text in [
+            "帮我查下这个反馈问题",
+            "用户反馈这个功能有问题",
+            "这个问题一直没解决",
+            "昨天还能用，今天不行了",
+            "修复后还是一样",
+            "帮我定位一下原因",
+            "用户反馈这个功能不能用了",
             "测试失败了，帮我查原因并修好",
             "第一次重试等了200ms，是不是算错了",
             "修复后仍然报错，请排查",
@@ -751,6 +808,9 @@ mod tests {
             assert_eq!(task_reason(text), Ok(()), "{text}");
         }
         for text in [
+            "帮我看看这个 Issue",
+            "用户反馈希望增加一个菜单",
+            "总结用户反馈这个功能不能用了",
             "重命名单个文件",
             "仅格式化当前文件",
             "Translate 'test failed' into Chinese",

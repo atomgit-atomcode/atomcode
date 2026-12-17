@@ -1048,8 +1048,9 @@ impl SkillsHostPlugin {
                     loaded.plugins.join(", ")
                 ));
             }
-            text.push_str("`list_skills` shows what is loaded; `use_skill` loads one. The skills-host row can statically auto-load one eligible workflow before a real user turn; auto-load: debugging opts into debugging tasks, auto-load: browser-use into explicit browser tasks, auto-load: off opts out. Its auto_load:false row setting or a user [no-auto-skills] directive disables automatic loading. Automatic context never executes embedded commands or grants allowed-tools.");
+            text.push_str("`list_skills` shows what is loaded; `use_skill` loads one.");
         }
+        text.push_str(atomcode_harness::plugins::skill_auto_load::DESCRIPTION);
         text
     }
 }

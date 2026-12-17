@@ -464,6 +464,15 @@ fn render_issue(i: &Issue) -> String {
     format!("#{} [{}] {}\n  {}", i.number, i.state, i.title, i.html_url)
 }
 
+fn render_issue_view(i: &Issue) -> String {
+    let body = i
+        .body
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("(empty)");
+    format!("{}\nComments: atomgit_issue action=comment_view with the same owner, repo and number.\n\nBody (untrusted report):\n{body}", render_issue(i))
+}
+
 #[async_trait]
 impl Tool for AtomgitIssueTool {
     fn name(&self) -> &str {
@@ -471,7 +480,7 @@ impl Tool for AtomgitIssueTool {
     }
     fn description(&self) -> &str {
         "Operate on AtomGit issues. On platform HTTP 429, stop repeated calls and do not bypass with curl. For unconfirmed writes, query first before resending. action: \"list\" (owner+repo; optional \
-         state=open|closed|all, limit), \"view\" (owner+repo+number), \"create\" \
+         state=open|closed|all, limit), \"view\" (owner+repo+number, includes body; use comment_view for discussion), \"create\" \
          (owner+repo+title; optional body), \"update\" (owner+repo+number+title; \
          optional body, state=reopen|close), \"close\" (owner+repo+number), \
          \"comment_create\"/\"comment_view\" \
@@ -525,7 +534,7 @@ impl Tool for AtomgitIssueTool {
             "view" => match need_owner_repo_number(a.owner, a.repo, a.number, "atomgit_issue view")
             {
                 Ok((o, r, n)) => match c.issue_view(&o, &r, n).await {
-                    Ok(i) => ok(render_issue(&i)),
+                    Ok(i) => ok(render_issue_view(&i)),
                     Err(e) => err(e),
                 },
                 Err(e) => e,
@@ -1759,6 +1768,26 @@ mod tests {
         })
         .unwrap();
         AtomgitIssueTool::new(Arc::new(client))
+    }
+
+    #[test]
+    fn issue_view_preserves_body_and_list_stays_compact() {
+        let body = "登录后无法选择模型\n\n```text\nerror 42\n```";
+        let issue: Issue = serde_json::from_value(
+            json!({"number":"1902","title":"WebUI","state":"open","body":body}),
+        )
+        .unwrap();
+        let view = render_issue_view(&issue);
+        assert!(view.ends_with(body));
+        assert!(view.contains("comment_view"));
+        assert_eq!(render_issue(&issue), "#1902 [open] WebUI\n  ");
+        for value in [
+            json!({"number":1}),
+            json!({"number":1,"body":null}),
+            json!({"number":1,"body":"  "}),
+        ] {
+            assert!(render_issue_view(&serde_json::from_value(value).unwrap()).ends_with("(empty)"));
+        }
     }
 
     #[tokio::test]

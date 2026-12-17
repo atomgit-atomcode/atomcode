@@ -354,3 +354,150 @@ async fn browser_tasks_load_static_guidance_without_granting_its_allowed_tools()
         mounted.shutdown().await;
     }
 }
+
+struct IssueFixture(&'static str);
+#[async_trait]
+impl Tool for IssueFixture {
+    fn name(&self) -> &str {
+        "atomgit_issue"
+    }
+    fn description(&self) -> &str {
+        "Fixture for issue triage"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object"})
+    }
+    fn risk(&self, _: &str) -> RiskLevel {
+        RiskLevel::Safe
+    }
+    async fn execute(&self, args: &str, _: &ToolContext) -> ToolResult {
+        ToolResult {
+            call_id: String::new(),
+            content: if args.contains("comment_view") {
+                "评论：界面崩溃".into()
+            } else {
+                self.0.into()
+            },
+            is_error: self.0 == "请求失败",
+            images: vec![],
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn issue_triage_waits_for_the_requested_report_and_never_grants_tools() {
+    let prompt = "帮我查下这个反馈问题：https://atomgit.com/o/r/issues/1902";
+    for (request, number, report, with_comments, expect) in [
+        (prompt, 1902, "WebUI 启动后默认不能选择模型", false, true),
+        (prompt, 1902, "启动崩溃，请问如何解决？", false, true),
+        (prompt, 1902, "debug: verbose logging", false, false),
+        (prompt, 1902, "详见评论", false, false),
+        (
+            prompt,
+            1902,
+            "建议增加额度显示，防止超限后请求失败",
+            true,
+            false,
+        ),
+        (prompt, 1902, "如何配置模型？", true, false),
+        (prompt, 1902, "详见评论", true, true),
+        (prompt, 1902, "请求失败", true, false),
+        (prompt, 999, "WebUI 崩溃", true, false),
+        (
+            "[no-auto-skills] 看下 https://atomgit.com/o/r/issues/1902",
+            1902,
+            "WebUI 崩溃",
+            true,
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cfg, opts) = setup(root.path(), "auto-load: debugging");
+        cfg.atomgit_enabled = false;
+        let mut view = vec![StreamEvent::ToolCall(ToolCall {
+            id: "read-issue".into(),
+            name: "atomgit_issue".into(),
+            arguments: serde_json::json!({"action":"view","owner":"o","repo":"r","number":number})
+                .to_string(),
+        })];
+        if with_comments {
+            view.push(StreamEvent::ToolCall(ToolCall {
+                id: "read-comments".into(),
+                name: "atomgit_issue".into(),
+                arguments: serde_json::json!({"action":"comment_view","owner":"o","repo":"r","number":number}).to_string(),
+            }));
+        }
+        view.push(StreamEvent::Done { truncated: false });
+        let provider = Arc::new(RecordingProvider::new(vec![view, done()]));
+        let mut mounted = support::mount(&cfg, opts, provider.clone()).await;
+        mounted
+            .context()
+            .require::<ToolsSvc>()
+            .unwrap()
+            .register(Arc::new(IssueFixture(report)))
+            .unwrap();
+        let result = support::turn(&mut mounted.handle, request, None).await;
+        assert!(result.error.is_none(), "{result:?}");
+        let calls = provider.recorded();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0]
+                .0
+                .iter()
+                .any(|m| m.text.contains("AtomGit issue triage:")),
+            request == prompt
+        );
+        assert!(!calls[0].0.iter().any(|m| m.text.contains(BODY)));
+        assert!(calls[1].0.iter().any(|m| m.text.contains(report)));
+        assert_eq!(
+            calls[1].0.iter().any(|m| m.text.contains("评论：界面崩溃")),
+            with_comments
+        );
+        assert_eq!(
+            calls[1].0.iter().any(|m| m.text.contains(BODY)),
+            expect,
+            "{request} {report}"
+        );
+        assert!(!mounted
+            .context()
+            .only_session()
+            .unwrap()
+            .events()
+            .iter()
+            .any(|e| matches!(
+                e.event,
+                SessionEvent::Injected {
+                    origin: InjectionOrigin::Skill { .. },
+                    ..
+                }
+            )));
+        mounted.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn builtin_debugging_works_without_installed_skills() {
+    let root = tempfile::tempdir().unwrap();
+    let (cfg, mut opts) = setup(root.path(), "");
+    opts.skill_dirs = Some(Vec::new());
+    let provider = Arc::new(RecordingProvider::new(vec![done(), done()]));
+    let mut mounted = support::mount(&cfg, opts, provider.clone()).await;
+    for prompt in ["用户反馈这个功能不能用了", "修复后还是一样"] {
+        let result = support::turn(&mut mounted.handle, prompt, None).await;
+        assert!(result.error.is_none(), "{result:?}");
+    }
+    let calls = provider.recorded();
+    assert_eq!(calls.len(), 2);
+    for (messages, _, _) in calls {
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m
+                    .text
+                    .contains("Automatically loaded static skill: builtin:debugging"))
+                .count(),
+            1
+        );
+    }
+    mounted.shutdown().await;
+}
