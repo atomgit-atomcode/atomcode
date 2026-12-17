@@ -3042,6 +3042,146 @@ async fn a_mode_change_is_broadcast_to_watchers_in_the_contracts_own_words() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retitle_rejects_a_late_model_after_rename_or_session_change() {
+    use atomcode_harness::{feed::Feed, seams::LlmUtilitySvc};
+    #[derive(Default)]
+    struct DelayedTitle(tokio::sync::Notify, tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl LlmProvider for DelayedTitle {
+        fn model_name(&self) -> &str {
+            "delayed-title"
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            self.0.notify_one();
+            self.1.notified().await;
+            Ok(Box::pin(futures::stream::iter([
+                StreamEvent::TextDelta("late result".into()),
+                StreamEvent::Done { truncated: false },
+            ])))
+        }
+    }
+    let env = env();
+    std::fs::write(
+        env._home.path().join("config.toml"),
+        "[ui]\nai_session_naming = true\n",
+    )
+    .unwrap();
+    let (connection, front) = connected_as(&env, SubagentPolicy::Disabled, None).await;
+    let session = connection.session.clone();
+    let control = &connection.control;
+    let app = front.app().unwrap();
+    let provider = Arc::new(DelayedTitle::default());
+    let _service = app.provide::<LlmUtilitySvc>(provider.clone()).unwrap();
+    let agent = Feed::find(&app, &session).unwrap();
+    let log = agent.session();
+    // Pre-name it so the first-prompt policy cannot consume our delayed call.
+    let rename = |name: &str| HostCommand::Rename {
+        session: session.clone(),
+        title: name.into(),
+    };
+    control.call(rename("original")).await.unwrap();
+    atomcode_harness::session::commit(
+        agent.ctx(),
+        &log,
+        SessionEvent::UserMessage {
+            turn: 1,
+            text: "a new topic".into(),
+            images: vec![],
+        },
+    );
+    for action in [
+        rename("manual"),
+        HostCommand::NewSession {
+            session: session.clone(),
+        },
+    ] {
+        let pending = control.call(HostCommand::Retitle {
+            session: session.clone(),
+        });
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("expected a pending title, got {result:?}"),
+            _ = provider.0.notified() => {}
+        }
+        control.call(action).await.unwrap();
+        provider.1.notify_one();
+        assert!(matches!(pending.await, Err(HostError::Failed { .. })));
+        assert_eq!(log.title().as_deref(), Some("manual"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retitle_persists_the_newest_prompt_as_an_explicit_choice() {
+    let env = env();
+    std::fs::write(
+        env._home.path().join("config.toml"),
+        "[ui]\nai_session_naming = false\n",
+    )
+    .unwrap();
+    let (mut connection, front) = connected_as(&env, SubagentPolicy::Disabled, None).await;
+    let session = connection.session.clone();
+    let retitle = || HostCommand::Retitle {
+        session: session.clone(),
+    };
+    assert!(matches!(
+        connection.control.call(retitle()).await,
+        Err(HostError::Failed { .. })
+    ));
+    for text in ["first topic", "current topic"] {
+        connection.commands.send(message(text)).unwrap();
+        through_turn(&mut connection).await;
+    }
+    let control = &connection.control;
+    control
+        .call(HostCommand::Rename {
+            session: session.clone(),
+            title: "old choice".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(control.call(retitle()).await, Ok(HostReply::DoneWithNote { note }) if note.contains("current topic"))
+    );
+    let Ok(HostReply::SessionChanged { session: second }) = control
+        .call(HostCommand::NewSession {
+            session: session.clone(),
+        })
+        .await
+    else {
+        panic!("new session")
+    };
+    let Ok(HostReply::Sessions { sessions, .. }) = control
+        .call(HostCommand::ListSessions { working_dir: None })
+        .await
+    else {
+        panic!("session catalog")
+    };
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s.id == session && s.title.as_deref() == Some("current topic")),
+        "{sessions:?}"
+    );
+    control
+        .call(HostCommand::Resume {
+            session: second,
+            target: session.clone(),
+        })
+        .await
+        .unwrap();
+    let log = atomcode_harness::feed::Feed::find(&front.app().unwrap(), &session)
+        .unwrap()
+        .session();
+    assert_eq!(log.title().as_deref(), Some("current topic"));
+    assert!(log.read_events(|events| events.iter().any(|entry| matches!(&entry.event, SessionEvent::Titled { title, user_set: true, .. } if title == "current topic"))));
+}
+
 /// The catalog a person picks a model from, the name they give the session, and
 /// the tools one MCP server put on the model — three things the host knows and
 /// the screen could not reach

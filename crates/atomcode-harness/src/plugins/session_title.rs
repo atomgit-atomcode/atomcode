@@ -35,30 +35,21 @@ fn parse<T: for<'de> Deserialize<'de> + Default>(config: &Value) -> Result<T, St
     serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))
 }
 
-/// The first thing the person said.
-fn first_prompt(log: &SessionLog) -> Option<String> {
-    log.events().into_iter().find_map(|e| match e.event {
-        SessionEvent::UserMessage { text, .. } => user_prompt(&text).map(str::to_owned),
+/// Select from retained history before model-context compaction. A raw reverse
+/// scan can send a retracted prompt to the title provider after an undo.
+fn prompts(events: &[crate::session::LoggedEvent]) -> impl Iterator<Item = &str> {
+    crate::session::retained_events(events).filter_map(|entry| match &entry.event {
+        SessionEvent::UserMessage { text, .. } => user_prompt(text),
         _ => None,
     })
 }
 
-/// The LAST thing the person said — what `/retitle` names a session by.
-///
-/// The automatic title fires once, off the first prompt, while the session
-/// still looked like that prompt. A conversation drifts; asking again should
-/// read where it ended up, so the newest real prompt wins. `read_events`
-/// inspects the log in place — `/retitle` runs synchronously on the command
-/// path and must not clone every message and tool payload to scan one fact.
-/// No first-prompt fallback: the same `user_prompt` test drives both scans,
-/// so a reverse scan finding nothing means the forward one would too.
+fn first_prompt(log: &SessionLog) -> Option<String> {
+    log.read_events(|events| prompts(events).next().map(str::to_owned))
+}
+
 fn recent_prompt(log: &SessionLog) -> Option<String> {
-    log.read_events(|events| {
-        events.iter().rev().find_map(|e| match &e.event {
-            SessionEvent::UserMessage { text, .. } => user_prompt(text).map(str::to_owned),
-            _ => None,
-        })
-    })
+    log.read_events(|events| prompts(events).last().map(str::to_owned))
 }
 
 /// Cut a candidate down to a title: one line, no quotes, bounded.
@@ -323,11 +314,9 @@ impl SessionTitle for ModelTitle {
 
     async fn retitle(&self, log: &SessionLog) -> Option<String> {
         let latest = recent_prompt(log)?;
-        let named = self
-            .ask(&latest)
-            .await
-            .and_then(|raw| tidy(&raw, self.max_words, self.max_bytes));
-        named.or_else(|| tidy(&latest, self.max_words, self.max_bytes))
+        // Unlike initial naming, an explicit retry may replace a chosen name.
+        // Never overwrite it with raw prompt text when the model failed.
+        tidy(&self.ask(&latest).await?, self.max_words, self.max_bytes)
     }
 }
 
@@ -451,27 +440,14 @@ impl Plugin for TitleOnFirstPromptPlugin {
                 let done = in_flight.clone();
                 let id = committed.session.clone();
                 let agent_ctx = agent.ctx().clone();
+                let request = crate::session::TitleRequest::FirstPrompt(committed.seq);
                 tokio::spawn(async move {
                     let title = titler.title(&log).await;
                     done.lock().expect("titles poisoned").remove(&id);
                     let Some(title) = title else {
                         return;
                     };
-                    // The person may have named it while we were asking.
-                    if log.title().is_some() {
-                        return;
-                    }
-                    crate::session::commit(
-                        &agent_ctx,
-                        &log,
-                        // Auto-guessed from the first prompt — not a name the person
-                        // chose, so drivers keep it out of any "user named this" chrome.
-                        SessionEvent::Titled {
-                            turn: log.current_turn(),
-                            title,
-                            user_set: false,
-                        },
-                    );
+                    crate::session::commit_generated_title(&agent_ctx, &log, title, request);
                 });
             });
         Ok(())
@@ -804,16 +780,135 @@ config = {{ max_bytes = {max_bytes} }}
         assert_eq!(titler.retitle(&empty).await, None);
     }
 
-    /// The model namer asks about the NEWEST prompt on a retitle (not the first),
-    /// and still falls back to a truncated version of that same prompt when the
-    /// model call fails — mirroring `title`, so a retitle never regresses to the
-    /// stale first-prompt name.
+    #[test]
+    fn late_titles_do_not_replace_newer_choices_or_retracted_prompts() {
+        use crate::session::{
+            commit_generated_title, RewindScope,
+            TitleRequest::{FirstPrompt, Retitle},
+        };
+        let app = App::new(PluginRegistry::new(), ConfigTree::empty());
+        let ctx = app.context();
+        let log = SessionLog::new("pending-title");
+        let (to, _) = log.record(SessionEvent::TurnStart { turn: 1 });
+        let (request, _) = log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "original".into(),
+            images: vec![],
+        });
+        // An automatic title is lower priority, even if it finishes first.
+        assert!(commit_generated_title(
+            &ctx,
+            &log,
+            "auto".into(),
+            FirstPrompt(request)
+        ));
+        assert!(commit_generated_title(
+            &ctx,
+            &log,
+            "chosen".into(),
+            Retitle(request)
+        ));
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "late auto".into(),
+            FirstPrompt(request)
+        ));
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "late retry".into(),
+            Retitle(request)
+        ));
+        let before_undo = log.last_seq();
+        log.record(SessionEvent::Rewound {
+            turn: 1,
+            to,
+            scope: RewindScope::Conversation,
+        });
+        let after_undo = log.last_seq();
+        assert!(!commit_generated_title(
+            &ctx,
+            &log,
+            "withdrawn".into(),
+            Retitle(before_undo)
+        ));
+        assert_eq!(log.last_seq(), after_undo);
+        assert_eq!(log.title().as_deref(), Some("chosen"));
+    }
+
+    #[test]
+    fn automatic_title_cannot_publish_a_withdrawn_first_prompt() {
+        use crate::session::{commit_generated_title, TitleRequest};
+        let app = App::new(PluginRegistry::new(), ConfigTree::empty());
+        let log = SessionLog::new("withdrawn-first");
+        let (seq, _) = log.record(SessionEvent::UserMessage {
+            turn: 1,
+            text: "withdrawn".into(),
+            images: vec![],
+        });
+        log.record(SessionEvent::Interrupted {
+            turn: 1,
+            undone: true,
+        });
+        assert!(!commit_generated_title(
+            &app.context(),
+            &log,
+            "late".into(),
+            TitleRequest::FirstPrompt(seq)
+        ));
+        assert_eq!(log.title(), None);
+    }
+
+    #[test]
+    fn retitle_only_considers_retained_prompts() {
+        use crate::session::RewindScope;
+        for scope in [
+            RewindScope::Code,
+            RewindScope::Conversation,
+            RewindScope::Both,
+        ] {
+            let log = SessionLog::new("rewind-title");
+            for (turn, prompt) in [(1, "visible"), (2, "second"), (3, "withdrawn")] {
+                log.record(SessionEvent::TurnStart { turn });
+                log.record(SessionEvent::UserMessage {
+                    turn,
+                    text: prompt.into(),
+                    images: vec![],
+                });
+            }
+            log.record(SessionEvent::Interrupted {
+                turn: 3,
+                undone: true,
+            });
+            assert_eq!(recent_prompt(&log).as_deref(), Some("second"));
+            let to = log.events()[2].seq;
+            log.record(SessionEvent::Rewound { turn: 3, to, scope });
+            let expected = if scope.takes_back_conversation() {
+                "visible"
+            } else {
+                "second"
+            };
+            assert_eq!(recent_prompt(&log).as_deref(), Some(expected));
+            log.record(SessionEvent::Rewound {
+                turn: 3,
+                to: log.events()[0].seq,
+                scope: RewindScope::Conversation,
+            });
+            assert_eq!(recent_prompt(&log), None);
+            assert_eq!(first_prompt(&log), None);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn model_namer_retitles_from_the_newest_prompt() {
-        let recording = Arc::new(RecordingProvider::new(vec![vec![
-            StreamEvent::TextDelta("算子性能优化冲刺".into()),
-            StreamEvent::Done { truncated: false },
-        ]]));
+        let recording = Arc::new(RecordingProvider::new(vec![
+            vec![
+                StreamEvent::TextDelta("算子性能优化冲刺".into()),
+                StreamEvent::Done { truncated: false },
+            ],
+            vec![StreamEvent::Malformed],
+        ]));
         let mut registry = PluginRegistry::new();
         registry
             .register(Arc::new(Utility(recording.clone())))
@@ -846,6 +941,8 @@ config = { max_bytes = 80 }
             namer.retitle(&log).await.as_deref(),
             Some("算子性能优化冲刺")
         );
+        // A failed explicit request must not silently substitute the prompt.
+        assert_eq!(namer.retitle(&log).await, None);
         // The model was asked about the NEWEST prompt, not the first.
         let (messages, _, _) = recording.recorded().first().cloned().unwrap();
         let user = messages

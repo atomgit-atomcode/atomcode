@@ -178,12 +178,9 @@ pub enum HostCommand {
     /// Name `session`. What a person calls a conversation when the title it
     /// took from its first message is not what it turned out to be about (A4).
     Rename { session: String, title: String },
-    /// Re-derive `session`'s name from what the conversation turned out to be
-    /// about. `/rename` hands the namer a name a person typed; this asks the
-    /// namer again — for a session whose automatic title never ran (no model
-    /// mounted, first ask failed) or ran on a first prompt that no longer fits.
-    /// The new name is committed as an auto (`user_set: false`) `Titled` fact:
-    /// it is generated, not chosen, and a person's own `/rename` still wins.
+    /// Name the session from its latest retained user prompt. Like Rename,
+    /// this explicit choice is persisted as Titled with user_set=true.
+    /// A later manual name or a changed session invalidates a pending result.
     Retitle { session: String },
     /// The MCP servers `session` was given, and how each one is.
     McpStatus { session: String },

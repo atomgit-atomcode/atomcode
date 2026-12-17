@@ -500,6 +500,51 @@ pub fn commit(ctx: &atomcode_plexus::Context, log: &SessionLog, event: SessionEv
     seq
 }
 
+/// The log position the namer started from and the priority of its result.
+pub enum TitleRequest {
+    FirstPrompt(SeqNo),
+    Retitle(SeqNo),
+}
+
+/// Check and commit under the same reentrant publication lock as /rename.
+/// Both kinds of request expire on a retraction. Only an explicit retitle
+/// depends on the latest prompt and can supersede an existing name.
+pub fn commit_generated_title(
+    ctx: &atomcode_plexus::Context,
+    log: &SessionLog,
+    title: String,
+    request: TitleRequest,
+) -> bool {
+    let _publication = log.publication.lock();
+    let (seq, user_set) = match request {
+        TitleRequest::FirstPrompt(_) if log.title().is_some() => return false,
+        TitleRequest::FirstPrompt(seq) => (seq, false),
+        TitleRequest::Retitle(seq) => (seq, true),
+    };
+    let stale = log.read_after(seq, |events| {
+        events.iter().any(|entry| match &entry.event {
+            SessionEvent::Titled { user_set: true, .. }
+            | SessionEvent::Interrupted { undone: true, .. } => true,
+            SessionEvent::UserMessage { .. } => user_set,
+            SessionEvent::Rewound { scope, .. } => scope.takes_back_conversation(),
+            _ => false,
+        })
+    });
+    if stale {
+        return false;
+    }
+    commit(
+        ctx,
+        log,
+        SessionEvent::Titled {
+            turn: log.current_turn(),
+            title,
+            user_set,
+        },
+    );
+    true
+}
+
 /// Commit a recovery checkpoint's `reset` marker, unless the log already ends
 /// with one that says the same thing.
 ///

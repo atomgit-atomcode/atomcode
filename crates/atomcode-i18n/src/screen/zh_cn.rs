@@ -787,7 +787,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RenameNeedsName => "要一个名字:/rename <名字>".into(),
         Msg::RenamedTo { title } => format!("这个会话现在叫「{title}」").into(),
         Msg::Retitled { title } => format!("已按会话实际内容改名为「{title}」").into(),
-        Msg::RetitleFailed => "没能给这个会话起名(还没有消息,或起名调用失败)——仍可用 /rename <名字>".into(),
+        Msg::RetitleFailed => "没有可用的消息或标题生成失败，已保留原标题。可重试 /retitle 或用 /rename <名字> 手动命名。".into(),
+        Msg::RetitleStale => "会话、内容或标题已变化，本次生成的标题未应用。".into(),
         Msg::RetitleTakesNoArgs => "/retitle 不带名字:它按会话内容自动起名——要自己输入名字用 /rename <名字>".into(),
 
         // ── MCP servers, reloading and signing in (`commands.rs`) ──

@@ -1234,6 +1234,7 @@ pub enum Msg<'a> {
         title: &'a str,
     },
     RetitleFailed,
+    RetitleStale,
     RetitleTakesNoArgs,
 
     // ── MCP servers, reloading and signing in (`commands.rs`) ──

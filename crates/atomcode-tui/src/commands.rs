@@ -3178,7 +3178,7 @@ impl CommandSet for SessionCommands {
                 };
                 match control.call(HostCommand::Retitle { session: root }).await {
                     Ok(HostReply::DoneWithNote { note }) => Outcome::Said(note),
-                    Ok(_) => Outcome::Quiet,
+                    Ok(_) => Outcome::Refused(t(Msg::HostUnavailable).into_owned()),
                     Err(error) => Outcome::Refused(refusal(error)),
                 }
             }
@@ -5288,6 +5288,11 @@ mod tests {
             .unwrap()
             .iter()
             .any(|command| matches!(command, HostCommand::Retitle { .. })));
+        // A host with no confirmation must not leave the user guessing.
+        assert!(matches!(
+            all.dispatch("/retitle", &app.context()).await,
+            Outcome::Refused(_)
+        ));
         // A typed name is refused, and asks nothing of the host.
         host.asked.lock().unwrap().clear();
         assert!(matches!(
