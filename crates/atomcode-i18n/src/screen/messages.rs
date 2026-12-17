@@ -731,6 +731,36 @@ pub enum Msg<'a> {
         keys: &'a str,
     },
     KeybindingsMenu,
+    /// The status-bar field picker's heading and keys (`/config`).
+    FooterFieldsMenu,
+    /// The fields as they will be shown, in order: `model › cwd › ctx`.
+    FooterFieldsOrder {
+        order: &'a str,
+    },
+    /// Enter with nothing ticked.
+    FooterFieldsNone,
+    /// What one status-bar field shows, by its `[ui.footer]` id.
+    FooterFieldAbout {
+        id: &'a str,
+    },
+    /// The status-bar colour list's heading and keys.
+    FooterColorsMenu,
+    /// The colour choices for one field.
+    FooterColorPick {
+        field: &'a str,
+    },
+    /// The separator between fields, as the colour list names it.
+    FooterSeparator,
+    /// The field's own colour.
+    FooterColorAuto,
+    /// Type a colour rather than pick one.
+    FooterColorCustom,
+    /// What to type for a custom colour.
+    FooterColorCustomPrompt,
+    /// A typed colour that is not one.
+    FooterColorInvalid {
+        value: &'a str,
+    },
     KeybindingsCapture,
     KeybindingsConfirm {
         key: &'a str,

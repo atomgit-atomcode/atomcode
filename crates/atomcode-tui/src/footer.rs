@@ -182,7 +182,7 @@ impl Footer {
 }
 
 /// `auto` (the field's own, `None`), a role name, `0`-`255` or `#rrggbb`.
-fn parse_color(value: &str) -> Result<Option<Color>, String> {
+pub(crate) fn parse_color(value: &str) -> Result<Option<Color>, String> {
     let value = value.trim();
     if value.eq_ignore_ascii_case("auto") {
         return Ok(None);

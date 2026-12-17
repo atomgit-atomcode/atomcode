@@ -7550,6 +7550,21 @@ impl Tui {
             match done {
                 Ok(()) => {
                     self.refresh_settings();
+                    // The field list is done once it is saved; the colour list
+                    // stays up, since a person colours several in a row.
+                    if matches!(&step, crate::settings::Step::Set { id, .. } | crate::settings::Step::Reset { id } if id == crate::settings::FOOTER_SEGMENTS)
+                    {
+                        if let Some(panel) = self
+                            .host
+                            .moment
+                            .write()
+                            .expect("moment poisoned")
+                            .settings_panel
+                            .as_mut()
+                        {
+                            panel.footer = None;
+                        }
+                    }
                     if matches!(&step, crate::settings::Step::Set { id, .. } | crate::settings::Step::Reset { id } if id == crate::settings::NEWLINE_KEYS)
                     {
                         if let Some(panel) = self
@@ -7572,6 +7587,12 @@ impl Tui {
                 Err(why) => {
                     let mut moment = self.host.moment.write().expect("moment poisoned");
                     if let Some(editor) = moment
+                        .settings_panel
+                        .as_mut()
+                        .and_then(|panel| panel.footer.as_mut())
+                    {
+                        editor.refused(why);
+                    } else if let Some(editor) = moment
                         .settings_panel
                         .as_mut()
                         .and_then(|panel| panel.keybindings.as_mut())

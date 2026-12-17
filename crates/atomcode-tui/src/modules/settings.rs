@@ -124,6 +124,11 @@ impl View for Settings {
                     value,
                     caret,
                 } => edit_line(&label, &value, caret, w, vp.moment.caps),
+                Row::Footer(line) => {
+                    let mut line = line;
+                    line.spans.insert(0, Span::raw("  "));
+                    line.truncate(w)
+                }
                 Row::Keybinding(text) => Line::styled(
                     width::take_width(&format!("  {text}"), w),
                     theme::fg(Role::Accent),
@@ -178,6 +183,8 @@ impl View for Settings {
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
     Keybinding(String),
+    /// A line of the status-row field or colour picker, already styled.
+    Footer(Line),
     KeybindingEdit {
         value: String,
         caret: usize,
@@ -343,6 +350,11 @@ fn rows_for(
     // what the panel is, and which page of it, before anything it has to say.
     let mut rows = vec![Row::Header];
     rows.push(Row::Rule);
+    if let Some(editor) = panel.footer.as_ref() {
+        rows.extend(editor.lines().into_iter().map(Row::Footer));
+        rows.push(Row::Rule);
+        return rows;
+    }
     if let Some(editor) = panel.keybindings.as_ref() {
         rows.extend(editor.lines().into_iter().map(Row::Keybinding));
         if let crate::settings::KeybindingMode::Manual(edit) = &editor.mode {
@@ -4748,5 +4760,41 @@ mod tests {
                 "{tab:?}: cells {from}..{to} say {drawn:?}, not its label"
             );
         }
+    }
+
+    #[test]
+    fn the_status_bar_rows_open_a_picker_rather_than_a_text_field() {
+        use crate::surface::{Key, KeyPress};
+        let _locale = crate::i18n::test_lock();
+        let settings = SettingsView::new(vec![
+            row(
+                crate::settings::FOOTER_SEGMENTS,
+                "状态栏字段",
+                "default",
+                SettingKind::Text,
+            ),
+            row(
+                crate::settings::FOOTER_COLORS,
+                "状态栏颜色",
+                "model=accent",
+                SettingKind::Text,
+            ),
+        ]);
+        let mut panel = Panel::new();
+        crate::settings::key(&settings, &mut panel, KeyPress::plain(Key::Enter));
+        assert!(panel.editing.is_none(), "not typed into");
+        let text = drawn(&moment(Some(panel.clone()), settings.clone()), 100, 40).join("\n");
+        assert!(text.contains("[x] mode"), "{text}");
+        assert!(text.contains("[ ] project"), "{text}");
+        assert!(text.contains("模型名"), "{text}");
+
+        // Esc leaves the picker and keeps the panel.
+        crate::settings::key(&settings, &mut panel, KeyPress::plain(Key::Esc));
+        assert!(panel.footer.is_none());
+        crate::settings::key(&settings, &mut panel, KeyPress::plain(Key::Down));
+        crate::settings::key(&settings, &mut panel, KeyPress::plain(Key::Enter));
+        let text = drawn(&moment(Some(panel), settings), 100, 40).join("\n");
+        assert!(text.contains("model") && text.contains("accent"), "{text}");
+        assert!(text.contains("分隔符"), "{text}");
     }
 }

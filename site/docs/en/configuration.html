@@ -324,11 +324,15 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
       <p>Set <code>newline = ["alt+j", "ctrl+j"]</code> under <code>[ui.keybindings]</code> to customize newline chords. You can also search for “newline” in <code>/config</code> and record a chord or type its name. Changes apply immediately. See <a href="./keybindings.html#custom-newline">Custom newline shortcuts</a>.</p>
 
       <h2 id="ui-footer">TUI status bar</h2>
-      <p>Which fields the bottom status bar shows, in what order and in what colours, is set under <code>[ui.footer]</code>. You can also search for “status bar” in <code>/config</code>; changes apply immediately, and <code>/config</code> refuses an unknown field or colour.</p>
+      <p>Which fields the bottom status bar shows, in what order and in what colours, is set under <code>[ui.footer]</code>. The easier way is to search for “status bar” in <code>/config</code>; changes apply immediately:</p>
+      <ul>
+        <li><strong>Status bar fields</strong>: Enter opens the field list. Space shows or hides a field, <code>Alt+↑/↓</code> reorders, Enter saves, <code>Ctrl+D</code> restores the defaults.</li>
+        <li><strong>Status bar colors</strong>: Enter opens the list, each entry drawn in its own colour. Enter on one to choose <code>auto</code>, a theme colour, or “custom…” to type <code>0</code>–<code>255</code> / <code>#rrggbb</code>.</li>
+      </ul>
       <pre><code>[ui.footer]
 segments = ["mode", "model", "branch", "ctx", "cache", "clock", "activity"]
 colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "muted" }</code></pre>
-      <p>In <code>/config</code> both are comma lists: fields as <code>mode, model, branch</code>, colours as <code>model=accent, branch=#a6e3a1</code>. Enter <code>default</code> for fields, or clear the colours, to go back to the defaults.</p>
+      <p>In a hand-edited file, an unknown field or colour is skipped and the bar still draws.</p>
       <table>
         <thead><tr><th>Field</th><th>Shows</th></tr></thead>
         <tbody>

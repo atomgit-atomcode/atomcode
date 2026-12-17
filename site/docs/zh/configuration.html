@@ -324,11 +324,15 @@ base_url = "https://api.siliconflow.cn/v1"</code></pre>
       <p>在 <code>[ui.keybindings]</code> 下设置 <code>newline = ["alt+j", "ctrl+j"]</code> 自定义换行组合键。也可在 <code>/config</code> 搜索“换行”，通过按键录入或手动填写配置，保存后立即生效。详见<a href="./keybindings.html#custom-newline">自定义换行快捷键</a>。</p>
 
       <h2 id="ui-footer">TUI 状态栏</h2>
-      <p>底部状态栏显示哪些字段、按什么顺序、用什么颜色，都在 <code>[ui.footer]</code> 下配置。也可以在 <code>/config</code> 里搜索“状态栏”，修改后立即生效；字段名或颜色写错时 <code>/config</code> 会直接拒绝。</p>
+      <p>底部状态栏显示哪些字段、按什么顺序、用什么颜色，都在 <code>[ui.footer]</code> 下配置。更方便的做法是在 <code>/config</code> 里搜索“状态栏”，修改后立即生效：</p>
+      <ul>
+        <li><strong>状态栏字段</strong>：回车打开字段列表，空格勾选或取消，<code>Alt+↑/↓</code> 调整顺序，回车保存，<code>Ctrl+D</code> 恢复默认。</li>
+        <li><strong>状态栏颜色</strong>：回车打开字段列表，每项按自己的颜色显示；选中字段后回车，从 <code>auto</code>、主题色中选择，或选“自定义…”输入 <code>0</code>–<code>255</code> / <code>#rrggbb</code>。</li>
+      </ul>
       <pre><code>[ui.footer]
 segments = ["mode", "model", "branch", "ctx", "cache", "clock", "activity"]
 colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "muted" }</code></pre>
-      <p>在 <code>/config</code> 中用逗号分隔填写：字段写 <code>mode, model, branch</code>，颜色写 <code>model=accent, branch=#a6e3a1</code>。字段填 <code>default</code>、颜色留空即恢复默认。</p>
+      <p>手动编辑配置文件时，字段或颜色写错的项会被跳过，状态栏照常显示。</p>
       <table>
         <thead><tr><th>字段</th><th>内容</th></tr></thead>
         <tbody>

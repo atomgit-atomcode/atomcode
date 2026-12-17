@@ -3496,6 +3496,18 @@ impl Host {
             return false;
         };
         if panel.tab == crate::settings::Tab::Config {
+            // The status-row picker is a list of its own: the wheel walks it,
+            // not the settings hidden under it.
+            if let Some(editor) = panel.footer.as_mut() {
+                let key = match by < 0 {
+                    true => crate::surface::Key::Up,
+                    false => crate::surface::Key::Down,
+                };
+                for _ in 0..by.unsigned_abs() {
+                    editor.key(crate::surface::KeyPress::plain(key));
+                }
+                return true;
+            }
             if panel.editing.is_none() && panel.keybindings.is_none() {
                 panel.move_by(by, count);
                 panel.pending_reset = None;
