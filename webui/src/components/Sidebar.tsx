@@ -1,3 +1,4 @@
+import { QuotaRing, useQuota } from './QuotaRing';
 import { SessionHoverCard } from './SessionHoverCard';
 import { ModalOverlay } from './ModalOverlay';
 import { WorkspaceActionDialog } from './WorkspaceActions';
@@ -8,7 +9,7 @@ import { ScheduleIcon } from './Automation';
 // collapses to an icon rail).
 
 import { useSkills, refreshSkills } from '../skills';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { listSessions, listProjectSessions, searchSessions, getMcpStatus, getMcpSession, setMcpSession, postLiveMcpTrust, getSession, getProjects, updateProject, McpStatusInfo, SessionMetaWithProject, ProjectInfo } from '../api';
 import { useT, useSettings, SettingsSection, Theme } from '../settings';
@@ -390,6 +391,18 @@ export function Sidebar({
   const t = useT();
   const { theme, setTheme, lang, setLang } = useSettings();
   const auth = useAuth();
+  const signedIn = auth.loggedIn && !auth.expired;
+  const accountName = auth.user?.name || auth.user?.username || t('sidebar.settings');
+  const quota = useQuota(signedIn ? auth.user?.username ?? '' : null, !!runningSessionId);
+  const avatar = (
+    <span class="login-avatar" aria-hidden="true">
+      {accountName.slice(0, 1).toUpperCase()}
+      {auth.user?.avatar_url && (
+        <img class="login-avatar-img" src={auth.user.avatar_url} alt="" referrerpolicy="no-referrer"
+          key={auth.user.avatar_url} onError={e => { e.currentTarget.style.display = 'none'; }} />
+      )}
+    </span>
+  );
   // Bottom-bar login button's idle label: distinct copy when credentials are
   // present-but-dead vs signed-out. Shared by the tooltip and the visible text
   // (they only diverge while a login is in flight).
@@ -942,23 +955,37 @@ export function Sidebar({
   }
 
   // Settings menu: fixed-anchored above its button; close on outside/scroll/resize.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!settingsMenuOpen) return;
     const close = () => setSettingsMenuOpen(false);
-    const onDown = (e: MouseEvent) => {
+    const onScroll = (e: Event) => {
+      if (!(e.target instanceof Node && settingsMenuRef.current?.contains(e.target))) close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        close();
+        document.querySelector<HTMLElement>('.sidebar-settings-btn, .rail-btn-settings')?.focus();
+      }
+    };
+    const onOutside = (e: Event) => {
       const el = e.target as HTMLElement;
       if (settingsMenuRef.current?.contains(el)) return;
       // Clicks on a settings trigger are handled by its own toggle.
       if (el.closest?.('.sidebar-settings-btn, .rail-btn-settings')) return;
       close();
     };
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onOutside);
+    document.addEventListener('focusin', onOutside);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
+    document.addEventListener('keydown', onKey);
+    if (document.activeElement?.matches(':focus-visible')) settingsMenuRef.current?.querySelector('button')?.focus({ preventScroll: true });
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onOutside);
+      document.removeEventListener('focusin', onOutside);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
+      document.removeEventListener('keydown', onKey);
     };
   }, [settingsMenuOpen]);
 
@@ -971,7 +998,7 @@ export function Sidebar({
     }
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     // Anchor the menu's bottom just above the button (it opens upward).
-    setSettingsMenuPos({ left: rect.left, bottom: window.innerHeight - rect.top + 4 });
+    setSettingsMenuPos({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 256)), bottom: window.innerHeight - rect.top + 4 });
     setSettingsSub(null);
     setSettingsMenuOpen(true);
   }
@@ -1185,7 +1212,24 @@ export function Sidebar({
         ref={settingsMenuRef}
         style={{ left: `${settingsMenuPos.left}px`, bottom: `${settingsMenuPos.bottom}px` }}
       >
-        <div class="group-by-menu-title">{t('sidebar.settings')}</div>
+        {signedIn ? (
+          <>
+            <div class="settings-account">
+              {avatar}
+              <div>
+                <div class="login-name" title={accountName}>{accountName}</div>
+                {quota.plan && <div class="login-name settings-plan">{quota.plan}</div>}
+              </div>
+            </div>
+            <div class="settings-menu-divider" />
+          </>
+        ) : <div class="group-by-menu-title">{t('sidebar.settings')}</div>}
+        {onOpenRemote && (
+          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenRemote(); }}>
+            <SmartphoneIcon />
+            <span>{t('settings.menuRemote')}</span>
+          </button>
+        )}
 
         {/* 主题：选项少，直接内联展开二级菜单 */}
         <button
@@ -1252,13 +1296,12 @@ export function Sidebar({
           <BellGlyph />
           <span>{t('settings.menuNotifications')}</span>
         </button>
-        {/* 远程访问入口已移到侧栏底部栏（见下方 sidebar-bottom 的 Remote Btn）。 */}
 
         {/* 退出登录：放在组最下面，仅登录后显示（头像/登录入口在侧栏底部栏）。 */}
         {auth.loggedIn && (
           <>
             <div class="settings-menu-divider" />
-            <button class="item-menu-row" onClick={auth.doLogout}>
+            <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); auth.doLogout(); }}>
               <AccountGlyph />
               <span>{auth.labels.signOut}</span>
             </button>
@@ -1466,6 +1509,20 @@ export function Sidebar({
     ? filtered.find((s) => s.id === menuFor) ?? sessions.find((s) => s.id === menuFor) ?? null
     : null;
 
+  const ring = quota.windows?.length ? <QuotaRing key={quota.account} quota={quota} /> : null;
+  const accountMenu = (
+    <button type="button"
+      class={collapsed ? 'rail-btn rail-btn-settings' : signedIn ? 'sidebar-account sidebar-settings-btn' : 'sidebar-icon-btn sidebar-settings-btn'}
+      onClick={e => toggleSettingsMenu(e as unknown as MouseEvent)}
+      title={signedIn ? accountName : t('sidebar.settings')}
+      aria-label={signedIn ? accountName + ' · ' + t('sidebar.settings') : t('sidebar.settings')}
+      aria-expanded={settingsMenuOpen}
+    >
+      {signedIn ? avatar : <GearIcon />}
+      {signedIn && !collapsed && <span class="login-name">{accountName}</span>}
+    </button>
+  );
+
   // Rail (collapsed desktop): a narrow icon rail instead of hiding the sidebar.
   if (collapsed) {
     return (
@@ -1526,24 +1583,8 @@ export function Sidebar({
           )}
         </nav>
         <div class="sidebar-rail-bottom">
-          {onOpenRemote && (
-            <button
-              class="rail-btn"
-              onClick={onOpenRemote}
-              title={t('settings.menuRemote')}
-              aria-label={t('settings.menuRemote')}
-            >
-              <SmartphoneIcon />
-            </button>
-          )}
-          <button
-            class="rail-btn rail-btn-settings"
-            onClick={(e) => toggleSettingsMenu(e as unknown as MouseEvent)}
-            title={t('sidebar.settings')}
-            aria-label={t('sidebar.settings')}
-          >
-            <GearIcon />
-          </button>
+          {ring}
+          {accountMenu}
         </div>
         {renderSettingsMenu()}
       </aside>
@@ -1789,29 +1830,7 @@ export function Sidebar({
         </div>
       )}
       <div class="sidebar-bottom">
-        {auth.loggedIn && !auth.expired ? (
-          <div
-            class="sidebar-account"
-            title={auth.user?.name || auth.user?.username || 'account'}
-          >
-            <span class="login-avatar">
-              {auth.user?.avatar_url ? (
-                <img
-                  class="login-avatar-img"
-                  src={auth.user.avatar_url}
-                  alt=""
-                  referrerpolicy="no-referrer"
-                  onError={(e) => {
-                    (e.currentTarget as HTMLImageElement).style.display = 'none';
-                  }}
-                />
-              ) : (
-                (auth.user?.name || auth.user?.username || 'A').slice(0, 1).toUpperCase()
-              )}
-            </span>
-            <span class="login-name">{auth.user?.name || auth.user?.username || 'account'}</span>
-          </div>
-        ) : (
+        {!signedIn && (
           <button
             class={auth.expired ? 'sidebar-account-btn sidebar-account-btn--expired' : 'sidebar-account-btn'}
             onClick={auth.startLogin}
@@ -1822,25 +1841,8 @@ export function Sidebar({
             <span class="login-name">{auth.busy ? auth.labels.signingIn : loginIdleLabel}</span>
           </button>
         )}
-        <span class="sidebar-bottom-spacer" />
-        {onOpenRemote && (
-          <button
-            class="sidebar-icon-btn"
-            onClick={onOpenRemote}
-            title={t('settings.menuRemote')}
-            aria-label={t('settings.menuRemote')}
-          >
-            <SmartphoneIcon />
-          </button>
-        )}
-        <button
-          class="sidebar-icon-btn sidebar-settings-btn"
-          onClick={(e) => toggleSettingsMenu(e as unknown as MouseEvent)}
-          title={t('sidebar.settings')}
-          aria-label={t('sidebar.settings')}
-        >
-          <GearIcon />
-        </button>
+        {accountMenu}
+        {ring}
       </div>
       {renderSettingsMenu()}
       {renderSkillsMenu()}

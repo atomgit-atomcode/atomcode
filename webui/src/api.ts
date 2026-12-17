@@ -116,6 +116,34 @@ export type SSEEvent =
   | { type: 'artifact_end'; id: string }
   | { type: 'command_output'; text: string };
 
+export interface QuotaWindow {
+  window_hours: number;
+  remaining_percent: number;
+  quota_exhausted: boolean;
+  next_reset_display?: string | null;
+  reset_label?: string | null;
+  seconds_until_reset: number;
+}
+
+export async function getCodingPlanQuota(signal: AbortSignal) {
+  const response = await apiFetch('/codingplan/usage/summary', { headers: authHeaders(), signal });
+  const summary = await readJson<{
+    available: boolean;
+    plan?: { name: string } | null;
+    primary_window?: QuotaWindow | null;
+    windows: QuotaWindow[];
+  }>(response);
+  if (!summary?.available) return { windows: [], plan: undefined };
+  // Older plans expose a token window only through primary_window.
+  const windows = summary.windows?.filter(w => w?.window_hours > 0) ?? [];
+  if (!windows.length && summary.primary_window) windows.push(summary.primary_window);
+  const valid = windows.filter(w => Number.isFinite(w.window_hours) && w.window_hours > 0
+    && Number.isFinite(w.remaining_percent) && w.remaining_percent >= 0 && w.remaining_percent <= 100)
+    .map(w => w.quota_exhausted ? { ...w, remaining_percent: 0 } : w)
+    .sort((a, b) => a.remaining_percent - b.remaining_percent);
+  return { windows: valid, plan: summary.plan?.name?.trim() };
+}
+
 export interface ModelInfo {
   model_card_id?: string | null;
   model_card_status?: 'available' | 'no_public_data' | 'unverified';
