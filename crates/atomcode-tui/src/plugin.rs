@@ -9474,7 +9474,9 @@ impl Tui {
     ///
     /// The change goes out as the command a person would type, so the key, the
     /// word and `/mode` are one implementation — delivered without the prose,
-    /// the mode shows on the status row (`run_command_quietly`).
+    /// the mode shows on the status row (`run_command_quietly`). Unless the
+    /// person took the mode off that row: then the key would change what is
+    /// allowed with nothing on screen saying so, and `/mode`'s own line says it.
     fn cycle_mode(&self) -> bool {
         // A mode the host has not reported cannot be stepped from: the next one
         // is the *following* mode, and guessing `ask` as the starting point would
@@ -9486,7 +9488,18 @@ impl Tui {
             return false;
         };
         let line = format!("/mode {}", crate::commands::mode_word(mode.next()));
-        self.run_command_quietly(&line);
+        let shown = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .footer
+            .shows(crate::footer::Field::Mode);
+        if shown {
+            self.run_command_quietly(&line);
+        } else {
+            self.spawn_command(&line, false, false, false);
+        }
         false
     }
 
@@ -17957,6 +17970,45 @@ mod midturn_command_tests {
     async fn answered(woken: &mut mpsc::UnboundedReceiver<Wake>) {
         let woke = tokio::time::timeout(std::time::Duration::from_secs(5), woken.recv()).await;
         assert!(matches!(woke, Ok(Some(Wake::Fact))), "the command answered");
+    }
+
+    struct Agrees;
+    #[async_trait]
+    impl HostControl for Agrees {
+        async fn call(&self, _: HostCommand) -> Result<HostReply, atomcode_host_api::HostError> {
+            Ok(HostReply::Done)
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    /// Shift+Tab says nothing while the status row shows the mode, and says the
+    /// new mode once a person has taken it off the row.
+    #[tokio::test]
+    async fn shift_tab_says_the_mode_when_the_row_does_not_show_it() {
+        let (host, tui, mut woken) = screen();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        tui.client.connect(tx, Arc::new(Agrees));
+        let _ = host
+            .commands
+            .add(Arc::new(crate::commands::SessionCommands));
+        let app = App::new(PluginRegistry::new(), ConfigTree::default());
+        let _ = app.context().provide::<AgentClientSvc>(tui.client.clone());
+        *tui.ctx.lock().expect("ctx poisoned") = Some(app.context());
+        host.moment.write().unwrap().mode = Some(atomcode_host_api::Mode::Ask);
+
+        let before = kinds(&host).len();
+        tui.cycle_mode();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), woken.recv()).await;
+        assert_eq!(&kinds(&host)[before..], &[] as &[&str], "the row shows it");
+
+        let (footer, problems) = crate::footer::Footer::read("model, cwd", "");
+        assert!(problems.is_empty());
+        host.moment.write().unwrap().footer = footer;
+        tui.cycle_mode();
+        answered(&mut woken).await;
+        assert_eq!(&kinds(&host)[before..], &["command"]);
     }
 
     #[test]
