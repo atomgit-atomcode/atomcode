@@ -204,10 +204,9 @@ const zh = {
   'sidebar.collapse': '收起侧栏',
   'sidebar.newChat': '新建对话',
   'sidebar.sourceControl': '源代码管理',
-  'sidebar.packages': '运行时插件',
   // 运行时插件：按需安装的解释器/工具链。Android 不能直接 exec 下载来的二进制，
   // 所以它们以共享库形式提供，由 pluginhost 加载。
-  'pkg.title': '运行时插件',
+  'pkg.title': '运行环境',
   'pkg.subtitle': '按需安装的解释器与工具链（不在 APK 内）',
   'pkg.empty': '还没有安装任何插件',
   'pkg.loading': '正在读取已安装插件…',
@@ -2162,10 +2161,9 @@ const en: Record<MsgKey, string> = {
   'scm.credentialRequired': 'Enter the host, account and token',
   'scm.credentialSaved': 'Saved the credential for {host}',
   'sidebar.sourceControl': 'Source control',
-  'sidebar.packages': 'Runtime packages',
   // Runtime packages: interpreters/toolchains installed on demand. Android
   // cannot exec a downloaded binary, so these ship as libraries.
-  'pkg.title': 'Runtime packages',
+  'pkg.title': 'Runtime environments',
   'pkg.subtitle': 'Interpreters and toolchains installed on demand (not in the APK)',
   'pkg.empty': 'No packages installed yet',
   'pkg.loading': 'Reading installed packages…',

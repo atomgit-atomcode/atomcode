@@ -1537,12 +1537,12 @@ body {
 
 /* --- Workspace section label --- */
 .session-group-header {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   padding: 10px 8px 4px;
 }
-.session-group-spacer { flex: 1; }
 
 /* Workspace projects are peer rows in the scrollable list. */
 .sidebar-project {
@@ -1660,15 +1660,21 @@ body {
 }
 .sidebar-project-sessions { padding-left: 18px; }
 .session-group-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   letter-spacing: 0.5px;
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--app-tertiary-foreground);
 }
 
-.group-by-control { position: relative; flex-shrink: 0; }
+.group-by-control { flex-shrink: 0; }
 
 .group-by-btn {
+  flex-shrink: 0;
   width: 26px;
   height: 24px;
   display: flex;
@@ -1689,8 +1695,8 @@ body {
 .group-by-menu {
   position: absolute;
   top: 100%;
-  right: 0;
-  margin-top: 4px;
+  right: 8px;
+  max-width: calc(100% - 16px);
   min-width: 160px;
   background: var(--app-menu-background);
   border: 1px solid var(--app-menu-border);
