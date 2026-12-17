@@ -339,9 +339,9 @@ colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "mut
           <tr><td><code>mode</code></td><td>Permission mode badge (hidden in ask mode)</td></tr>
           <tr><td><code>member</code></td><td>The team member being viewed</td></tr>
           <tr><td><code>model</code></td><td>Model name, with the thinking level</td></tr>
-          <tr><td><code>cwd</code></td><td>Working directory; “project [branch]” inside a git repository</td></tr>
+          <tr><td><code>cwd</code></td><td>Working directory path; the default row shows “project [branch]” inside a git repository</td></tr>
           <tr><td><code>project</code></td><td>Project name</td></tr>
-          <tr><td><code>branch</code></td><td>Git branch</td></tr>
+          <tr><td><code>branch</code></td><td>Git branch; shown on its own once you choose your own fields</td></tr>
           <tr><td><code>ctx</code></td><td>Context usage</td></tr>
           <tr><td><code>cache</code></td><td>Session cache hit rate</td></tr>
           <tr><td><code>tokens</code></td><td>Session tokens in / out</td></tr>
@@ -352,13 +352,14 @@ colors = { model = "accent", branch = "#a6e3a1", clock = "244", separator = "mut
           <tr><td><code>session</code></td><td>Session name</td></tr>
           <tr><td><code>loop</code></td><td><code>/loop</code> progress</td></tr>
           <tr><td><code>allowance</code></td><td>Allowance warning when it is nearly used up</td></tr>
+          <tr><td><code>quota</code></td><td>Every allowance window, e.g. “5h 32% · weekly 10%”; yellow from 80% and red from 95% on the fullest</td></tr>
           <tr><td><code>activity</code></td><td>Working animation</td></tr>
           <tr><td><code>update</code></td><td>New version notice (only when there is room)</td></tr>
           <tr><td><code>version</code></td><td>Current version</td></tr>
           <tr><td><code>jobs</code></td><td>Background shell jobs (always at the right edge)</td></tr>
         </tbody>
       </table>
-      <p>The default is <code>mode, member, model, cwd, ctx, cache, loop, allowance, activity, update, jobs</code>. A field with nothing to say takes no room. On a narrow terminal the fields beyond the defaults go first (from the end of the list), then the directory shrinks to the project name, then context usage and the cache rate go; the model always stays. The <code>!</code> shell-mode hint and the Ctrl+C exit prompt are not affected.</p>
+      <p>The default is <code>mode, member, model, cwd, branch, ctx, cache, loop, allowance, activity, update, jobs</code>, which shows the directory and branch together as “project [branch]”. Once you choose your own fields, <code>cwd</code> is the directory alone and <code>branch</code> is separate; changing only colours keeps them together. A field with nothing to say takes no room. When the row does not fit it never wraps, and each field is shown whole or hidden: the default row shrinks the directory to the project name, then hides context usage and the cache rate; a row you ordered hides fields from the end of your list. The model always stays. The <code>!</code> shell-mode hint and the Ctrl+C exit prompt are not affected.</p>
       <p>A colour is a theme name (<code>brand</code>, <code>accent</code>, <code>muted</code>, <code>faint</code>, <code>secondary</code>, <code>success</code>, <code>warning</code>, <code>error</code>, <code>mode</code> — these follow the light / dark theme), a <code>0</code>–<code>255</code> index or <code>#rrggbb</code>; a terminal without that colour depth gets the nearest colour it has. <code>separator</code> colours the separators; <code>auto</code> keeps the field's own colour. Note that a fixed colour on <code>ctx</code> stops it turning yellow and red as the window fills.</p>
 
       <h2 id="next-steps">Next steps</h2>

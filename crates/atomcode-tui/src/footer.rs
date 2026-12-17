@@ -28,6 +28,7 @@ pub enum Field {
     Session,
     Loop,
     Allowance,
+    Quota,
     Activity,
     Update,
     Version,
@@ -36,7 +37,7 @@ pub enum Field {
 
 impl Field {
     /// Every field with the word `[ui.footer]` names it by.
-    pub const ALL: [(Field, &'static str); 20] = [
+    pub const ALL: [(Field, &'static str); 21] = [
         (Field::Mode, "mode"),
         (Field::Member, "member"),
         (Field::Model, "model"),
@@ -53,6 +54,7 @@ impl Field {
         (Field::Session, "session"),
         (Field::Loop, "loop"),
         (Field::Allowance, "allowance"),
+        (Field::Quota, "quota"),
         (Field::Activity, "activity"),
         (Field::Update, "update"),
         (Field::Version, "version"),
@@ -75,12 +77,15 @@ impl Field {
     }
 }
 
-/// The row with nothing configured — the one it has always drawn.
-pub const DEFAULT_FIELDS: [Field; 11] = [
+/// The row with nothing configured — the one it has always drawn. The branch
+/// is listed so the field picker shows it ticked, but this row draws it inside
+/// the directory, as `project [branch]` (see [`Footer::is_built_in`]).
+pub const DEFAULT_FIELDS: [Field; 12] = [
     Field::Mode,
     Field::Member,
     Field::Model,
     Field::Cwd,
+    Field::Branch,
     Field::Ctx,
     Field::Cache,
     Field::Loop,
@@ -166,6 +171,12 @@ impl Footer {
             }
         }
         (footer, problems)
+    }
+
+    /// Whether these are the built-in fields: the row that draws the branch
+    /// inside the directory. Colours alone do not make a row a person's own.
+    pub fn is_built_in(&self) -> bool {
+        self.fields == DEFAULT_FIELDS
     }
 
     pub fn shows(&self, field: Field) -> bool {

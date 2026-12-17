@@ -300,9 +300,19 @@ impl View for Status {
             model_str.push_str(&format!(" [{}]", level.as_str()));
         }
 
-        // Where: the directory, shrinking to its project name on a narrow row,
-        // with the branch in the brand colour when it is a git worktree. Asked
-        // of git only when a field that says it is shown.
+        // Where: the directory, shrinking to its project name on a narrow row.
+        //
+        // The built-in row says it the way it always has — `project [branch]`,
+        // the branch in the brand colour, inside the one directory field. Once a
+        // person has chosen their own fields the two are separate: the
+        // directory is its path, and the branch is a field of its own that
+        // they placed (or left out) themselves. Asked of git only when a field
+        // that says it is shown.
+        let merged = footer.is_built_in();
+        let branch_style = footer
+            .color(Field::Branch)
+            .map_or(theme::fg(Role::Brand), |c| Style::new().fg(c));
+        let cwd_style = footer.color(Field::Cwd).map_or(dim, |c| Style::new().fg(c));
         let place = (footer.shows(Field::Cwd)
             || footer.shows(Field::Project)
             || footer.shows(Field::Branch))
@@ -316,8 +326,13 @@ impl View for Status {
                         .unwrap_or(root.as_os_str())
                         .to_string_lossy()
                         .into_owned();
-                    let label = format!("{project} [{branch}]");
-                    (label.clone(), label, project, Some(branch))
+                    if merged {
+                        let label = format!("{project} [{branch}]");
+                        (label.clone(), label, project, Some(branch))
+                    } else {
+                        let base = path_basename(&cwd_full).to_owned();
+                        (cwd_full, base, project, Some(branch))
+                    }
                 }
                 None => {
                     let base = path_basename(&cwd_full).to_owned();
@@ -326,13 +341,16 @@ impl View for Status {
             }
         });
         let cwd_spans = |text: &str, branch: Option<&String>| {
-            let suffix = branch.map(|b| format!(" [{b}]")).unwrap_or_default();
+            let suffix = branch
+                .filter(|_| merged)
+                .map(|b| format!(" [{b}]"))
+                .unwrap_or_default();
             match text.strip_suffix(&suffix).filter(|_| !suffix.is_empty()) {
                 Some(path) => vec![
-                    (path.to_string(), dim),
-                    (suffix.clone(), theme::fg(Role::Brand)),
+                    (path.to_string(), cwd_style),
+                    (suffix.clone(), branch_style),
                 ],
-                None => vec![(text.to_string(), dim)],
+                None => vec![(text.to_string(), cwd_style)],
             }
         };
 
@@ -367,7 +385,11 @@ impl View for Status {
                 Field::Activity => activity.take(),
                 Field::Loop => autonomy.take(),
                 Field::Allowance => allowance.take(),
-                Field::Model => Some(Part::kept(model_str.clone(), theme::fg(Role::Accent))),
+                Field::Model => Some(Part {
+                    full: vec![(model_str.clone(), theme::fg(Role::Accent))],
+                    short: None,
+                    fit: Fit::Essential,
+                }),
                 Field::Cwd => place.as_ref().filter(|(full, ..)| !full.is_empty()).map(
                     |(full, base, _, branch)| Part {
                         full: cwd_spans(full, branch.as_ref()),
@@ -378,10 +400,13 @@ impl View for Status {
                 Field::Project => place
                     .as_ref()
                     .map(|(_, _, project, _)| Part::extra(project.clone(), dim)),
+                // In the built-in row the branch rides on the directory.
+                Field::Branch if merged => None,
                 Field::Branch => place
                     .as_ref()
                     .and_then(|(_, _, _, branch)| branch.clone())
-                    .map(|branch| Part::extra(branch, theme::fg(Role::Brand))),
+                    .map(|branch| Part::extra(branch, branch_style)),
+                Field::Quota => quota_part(&vp.moment.quota),
                 Field::Ctx => (used > 0 || vp.moment.ctx_window > 0).then(|| {
                     let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
                     let full = match text.split_once(" · ") {
@@ -450,7 +475,14 @@ impl View for Status {
                 Field::Jobs => None,
             };
             if let Some(mut part) = part {
-                if let Some(color) = footer.color(field) {
+                // A row a person ordered gives way in their order: the last
+                // field they listed goes first. Only the model always stays,
+                // and the update nudge still takes only the room left over.
+                if !footer.is_built_in() && matches!(part.fit, Fit::Keep | Fit::Drop(_)) {
+                    part.fit = Fit::Drop(0);
+                }
+                // The directory took its own colours (and the branch's) above.
+                if let Some(color) = footer.color(field).filter(|_| field != Field::Cwd) {
                     for (_, style) in &mut part.full {
                         *style = Style::new().fg(color);
                     }
@@ -592,8 +624,12 @@ fn cache_indicator(cached: u64, prompt: u64) -> Option<String> {
 /// How a part gives way on a narrow row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fit {
-    /// Stays; the cwd shrinks to its `short` form, the model is truncated by
-    /// `El` only as an absolute last resort.
+    /// The model: never let go of. `El` truncates it only when it alone is
+    /// wider than the screen.
+    Essential,
+    /// Stays while anything else can give way; the cwd shrinks to its `short`
+    /// form first. Let go of, last listed first, only when the row still does
+    /// not fit — a field is drawn whole or not at all.
     Keep,
     /// Leaves, lowest rank first: the fields a person added (0), then the
     /// context usage (1), then the cache ratio (2).
@@ -645,11 +681,14 @@ impl Part {
 
 /// Which parts fit in `w`, and whether the cwd is shortened.
 ///
-/// Degrades in tuix's order for a narrow terminal, after first letting go of
-/// any field a person added, last listed first: shorten the cwd to its project
-/// name, then drop the context usage, then the cache ratio. What is kept stays
-/// even when it does not fit — `El` truncates it. A part that only takes the
-/// room left over is placed last, the way the update nudge always was.
+/// A part is drawn whole or not at all: a field cut off at the edge (`ctx 9…`)
+/// reads as a different figure. Degrades in tuix's order for a narrow
+/// terminal, after first letting go of any field a person added, last listed
+/// first: shorten the cwd to its project name, then drop the context usage,
+/// then the cache ratio, and then whatever is still too much, last first. Only
+/// the model stays regardless — `El` truncates it when it alone is wider than
+/// the screen. A part that only takes the room left over is placed last, the
+/// way the update nudge always was.
 /// `sep_w` is the separator `render` draws between parts, so the fitting counts
 /// the same gaps the row will.
 fn fit_parts(parts: &[Part], w: usize, sep_w: usize) -> (Vec<bool>, bool) {
@@ -685,6 +724,14 @@ fn fit_parts(parts: &[Part], w: usize, sep_w: usize) -> (Vec<bool>, bool) {
             }
         }
     }
+    for i in (0..parts.len()).rev() {
+        if taken(&on, short) <= w {
+            break;
+        }
+        if parts[i].fit == Fit::Keep {
+            on[i] = false;
+        }
+    }
     let mut used = taken(&on, short);
     for (part, on) in parts.iter().zip(on.iter_mut()) {
         if part.fit == Fit::IfRoom {
@@ -697,6 +744,27 @@ fn fit_parts(parts: &[Part], w: usize, sep_w: usize) -> (Vec<bool>, bool) {
         }
     }
     (on, short)
+}
+
+/// Every allowance window the host reported, `5 小时 32% · 每周 10%`, or
+/// `None` when it reported none (not a CodingPlan account, or not asked yet).
+///
+/// Quiet until a window gets close, then the allowance badge's two steps:
+/// warning from [`ALLOWANCE_NEAR`], error from [`ALLOWANCE_SPENT`], judged on
+/// the fullest window.
+fn quota_part(windows: &[crate::moment::Allowance]) -> Option<Part> {
+    let fullest = windows.iter().map(|w| w.percent).max()?;
+    let text = windows
+        .iter()
+        .map(|w| format!("{} {}%", w.label, w.percent))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let role = match fullest {
+        p if p >= ALLOWANCE_SPENT => Role::Error,
+        p if p >= ALLOWANCE_NEAR => Role::Warning,
+        _ => Role::Muted,
+    };
+    Some(Part::extra(text, theme::fg(role)))
 }
 
 /// How long the turn in flight has run, from the committed start when there
@@ -2500,5 +2568,118 @@ mod tests {
         moment.footer.fields.push(crate::footer::Field::Jobs);
         let line = draw::<Status>(&state, 160, &moment);
         assert!(line.contains(&badge), "{line}");
+    }
+
+    /// A checkout on disk with `branch` checked out, and its `src` directory.
+    fn checkout(branch: &str) -> (tempfile::TempDir, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join(".git").join("HEAD"),
+            format!("ref: refs/heads/{branch}"),
+        )
+        .unwrap();
+        let src = root.join("src").display().to_string();
+        (temp, src)
+    }
+
+    #[test]
+    fn a_chosen_row_shows_the_directory_and_the_branch_as_two_fields() {
+        let (_temp, src) = checkout("feature/demo");
+        let mut moment = configured("model, cwd, branch", "");
+        moment.cwd = src.clone();
+        let line = draw::<Status>(&State::default(), 200, &moment);
+        let sep = caps_sep(&moment);
+        assert!(line.contains(&src), "the directory is its path: {line:?}");
+        assert!(
+            line.contains(&format!("src {sep} feature/demo")),
+            "{line:?}"
+        );
+        assert!(!line.contains('['), "{line:?}");
+
+        // Each is its own choice: the directory alone says nothing of the branch.
+        let mut moment = configured("model, cwd", "");
+        moment.cwd = src;
+        let line = draw::<Status>(&State::default(), 200, &moment);
+        assert!(!line.contains("feature/demo"), "{line:?}");
+    }
+
+    #[test]
+    fn colours_alone_keep_the_built_in_row_and_colour_each_half() {
+        let (_temp, src) = checkout("main");
+        let mut moment = configured("default", "cwd=error, branch=#a6e3a1");
+        moment.cwd = src;
+        let vp = Viewport::new(Rect::sized(200, 1), &moment);
+        let line = Status::render(&State::default(), &vp).remove(0);
+        assert!(
+            line.plain().contains("project [main]"),
+            "{:?}",
+            line.plain()
+        );
+        let fg = |text: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.text.contains(text))
+                .and_then(|span| span.style.fg)
+        };
+        assert_eq!(fg("project"), Some(Color::role(Role::Error)));
+        assert_eq!(fg("[main]"), Some(Color::chosen(0xa6, 0xe3, 0xa1)));
+    }
+
+    #[test]
+    fn quota_lists_every_window_and_warns_on_the_fullest() {
+        use crate::moment::Allowance;
+        let window = |label: &str, percent| Allowance {
+            label: label.into(),
+            percent,
+            resets_at: String::new(),
+            resets_by: None,
+        };
+        let mut moment = configured("model, quota", "");
+        let line = draw::<Status>(&State::default(), 160, &moment);
+        assert_eq!(line.trim_end(), "test-model", "nothing to say yet");
+
+        moment.quota = vec![window("5h", 32), window("weekly", 10)];
+        let vp = Viewport::new(Rect::sized(160, 1), &moment);
+        let line = Status::render(&State::default(), &vp).remove(0);
+        let span = line
+            .spans
+            .iter()
+            .find(|span| span.text.contains("5h"))
+            .expect("quota drawn");
+        assert_eq!(span.text, "5h 32% · weekly 10%");
+        assert_eq!(span.style.fg, Some(Color::role(Role::Muted)));
+
+        moment.quota = vec![window("5h", 96), window("weekly", 10)];
+        let vp = Viewport::new(Rect::sized(160, 1), &moment);
+        let line = Status::render(&State::default(), &vp).remove(0);
+        let span = line.spans.iter().find(|s| s.text.contains("5h")).unwrap();
+        assert_eq!(span.style.fg, Some(Color::role(Role::Error)));
+    }
+
+    #[test]
+    fn a_row_too_narrow_hides_the_last_fields_instead_of_cutting_one() {
+        let mut moment = configured("model, cwd, clock, version", "");
+        moment.cwd = "/srv/a-rather-long-directory-name".into();
+        moment.unix_ms = Some(0);
+        let full = draw::<Status>(&State::default(), 200, &moment);
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(full.contains(&version), "{full:?}");
+        let sep = caps_sep(&moment);
+        for w in 12..full.trim_end().chars().count() {
+            let line = draw::<Status>(&State::default(), w as u16, &moment);
+            let line = line.trim_end();
+            assert!(line.starts_with("test-model"), "{w}: {line:?}");
+            assert!(!line.contains('…'), "a field cut off at {w}: {line:?}");
+            // Whatever is drawn is a prefix of the person's order, each whole.
+            for part in line.split(&format!(" {sep} ")) {
+                assert!(full.contains(part), "{w}: {part:?} of {line:?}");
+            }
+            if line.contains(&version) {
+                assert!(line.contains("a-rather-long"), "{w}: {line:?}");
+            }
+        }
     }
 }

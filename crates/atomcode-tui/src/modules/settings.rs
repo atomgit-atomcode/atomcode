@@ -4785,7 +4785,10 @@ mod tests {
         assert!(panel.editing.is_none(), "not typed into");
         let text = drawn(&moment(Some(panel.clone()), settings.clone()), 100, 40).join("\n");
         assert!(text.contains("[x] mode"), "{text}");
-        assert!(text.contains("[ ] project"), "{text}");
+        // The built-in row ticks the branch beside the directory; the fields
+        // left out are further down the list.
+        assert!(text.contains("[x] branch"), "{text}");
+        assert!(text.contains("..."), "{text}");
         assert!(text.contains("模型名"), "{text}");
 
         // Esc leaves the picker and keeps the panel.

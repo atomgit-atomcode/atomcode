@@ -7279,14 +7279,17 @@ impl Tui {
 
     /// The idle beat: the account may have refreshed mid-window while nobody
     /// was looking. Re-ask — still throttled by [`ALLOWANCE_EVERY`] — only
-    /// while the badge is actually on the row, the SAME visibility the draw
-    /// uses: a figure nobody sees costs a round trip for nothing.
+    /// while a figure is actually on the row: the badge, by the SAME
+    /// visibility the draw uses, or the `quota` field a person chose to keep
+    /// up. A figure nobody sees costs a round trip for nothing.
     fn idle_beat(&self) {
         let badge_on_row = {
             let m = self.host.moment.read().expect("moment poisoned");
-            m.allowance
+            let badge = m
+                .allowance
                 .as_ref()
-                .is_some_and(|left| crate::modules::status::badge_visible(left, m.now))
+                .is_some_and(|left| crate::modules::status::badge_visible(left, m.now));
+            badge || (m.footer.shows(crate::footer::Field::Quota) && !m.quota.is_empty())
         };
         if badge_on_row && self.allowance_asks_out.load(Ordering::SeqCst) == 0 {
             // The idle ask is the ask itself: it rides the current generation
@@ -7433,8 +7436,10 @@ impl Tui {
                         .into_owned()
                     });
                 let nearest = crate::moment::Allowance::nearest(&windows, m.now);
-                let changed = m.allowance != nearest;
+                let quota = crate::moment::Allowance::all(&windows, m.now);
+                let changed = m.allowance != nearest || m.quota != quota;
                 m.allowance = nearest;
+                m.quota = quota;
                 (changed, warning)
             };
             let said = warning.is_some();
@@ -8560,7 +8565,9 @@ impl Tui {
                         || moment.model != model
                         || moment.effort != effort
                         || moment.member_cwd != member_cwd;
-                    let cleared_allowance = refresh_allowance && moment.allowance.take().is_some();
+                    let cleared_allowance = refresh_allowance
+                        && (moment.allowance.take().is_some()
+                            | !std::mem::take(&mut moment.quota).is_empty());
                     if refresh_allowance {
                         self.allowance_generation.fetch_add(1, Ordering::SeqCst);
                         self.failed_generation.store(0, Ordering::SeqCst);

@@ -375,21 +375,31 @@ impl Allowance {
     /// `now` is when the host answered, on [`Moment::now`]'s clock: a countdown
     /// is turned into the moment it runs out.
     pub fn nearest(windows: &[atomcode_host_api::UsageWindow], now: Timestamp) -> Option<Self> {
+        Self::all(windows, now)
+            .into_iter()
+            .max_by_key(|w| w.percent)
+    }
+
+    /// Every window the host could put a number on, in its order. The same
+    /// rule as [`Allowance::nearest`]: one with no number is left out rather
+    /// than shown as `0%`.
+    pub fn all(windows: &[atomcode_host_api::UsageWindow], now: Timestamp) -> Vec<Self> {
         windows
             .iter()
-            .filter_map(|w| w.used_percent.map(|percent| (w, percent)))
-            .max_by_key(|(_, percent)| *percent)
-            .map(|(w, percent)| Self {
-                label: w.label.clone(),
-                percent: percent.min(100),
-                resets_at: w.resets_at.clone(),
-                resets_by: (w.resets_in_seconds > 0).then(|| {
-                    Timestamp::millis(
-                        now.as_millis()
-                            .saturating_add((w.resets_in_seconds as u64).saturating_mul(1000)),
-                    )
-                }),
+            .filter_map(|w| {
+                w.used_percent.map(|percent| Self {
+                    label: w.label.clone(),
+                    percent: percent.min(100),
+                    resets_at: w.resets_at.clone(),
+                    resets_by: (w.resets_in_seconds > 0).then(|| {
+                        Timestamp::millis(
+                            now.as_millis()
+                                .saturating_add((w.resets_in_seconds as u64).saturating_mul(1000)),
+                        )
+                    }),
+                })
             })
+            .collect()
     }
 
     /// The window that has actually run out, out of what the host answered.
@@ -853,6 +863,10 @@ pub struct Moment {
     /// (`crate::modules::status`). `None` is "never got an answer" — a host
     /// that meters nothing, or a check that has not happened yet.
     pub allowance: Option<Allowance>,
+    /// Every window the same answer reported, in the host's order — what the
+    /// status row's `quota` field lists. Empty for the same reasons
+    /// [`Moment::allowance`] is `None`.
+    pub quota: Vec<Allowance>,
     /// How much this session may do without asking, as the host last said.
     ///
     /// Here for the reason [`Moment::autonomy`] is: an execution mode is not a
