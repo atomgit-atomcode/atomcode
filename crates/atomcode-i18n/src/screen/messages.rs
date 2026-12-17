@@ -1880,6 +1880,16 @@ pub enum Msg<'a> {
     SessionCached {
         pct: u64,
     },
+    /// The session's tokens sent and received, on the status row
+    /// (`[ui.footer]` field `tokens`). Both already formatted (`1.2M`).
+    StatusTokens {
+        input: &'a str,
+        output: &'a str,
+    },
+    /// The session's turn count, on the status row (field `turns`).
+    StatusTurns {
+        turns: u64,
+    },
     StopProviderError,
     ProviderBusy,
     ProviderUnavailable,

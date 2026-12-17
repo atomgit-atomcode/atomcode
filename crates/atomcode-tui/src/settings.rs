@@ -46,6 +46,9 @@ pub const MODE_SWITCH_KEY: &str = "ui.mode_switch_key";
 /// Config catalog id interpreted only as a shortcut editing gesture.
 pub const NEWLINE_KEYS: &str = "ui.keybindings.newline";
 pub const QUESTION_EDIT_KEY: &str = "ui.keybindings.question_edit";
+/// The status row's fields and colours (`crate::footer`).
+pub const FOOTER_SEGMENTS: &str = "ui.footer.segments";
+pub const FOOTER_COLORS: &str = "ui.footer.colors";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeybindingMode {

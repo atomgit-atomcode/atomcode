@@ -464,6 +464,37 @@ pub static SETTINGS: &[SettingSpec] = &[
         kind: SettingKind::Choice(MODE_SWITCH_KEYS),
         apply: ApplyPolicy::ImmediateUi,
     },
+    // Fields of the terminal's status row, in display order, as a comma list
+    // (`mode, model, cwd`); `default` puts the built-in row back. Ids are
+    // `crate::footer::SEGMENTS`. Stored as an array, like the newline keys.
+    SettingSpec {
+        id: "ui.footer.segments",
+        path: &["ui", "footer", "segments"],
+        label_en: "Status bar fields",
+        label_zh: "状态栏字段",
+        aliases: &["footer", "status", "statusline", "底栏", "状态栏", "字段"],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::ImmediateUi,
+    },
+    // `field=colour` pairs (`model=accent, branch=#a6e3a1, separator=240`).
+    // Colours are a theme role, `0`-`255`, `#rrggbb` or `auto`.
+    SettingSpec {
+        id: "ui.footer.colors",
+        path: &["ui", "footer", "colors"],
+        label_en: "Status bar colors",
+        label_zh: "状态栏颜色",
+        aliases: &[
+            "footer",
+            "status",
+            "color",
+            "colour",
+            "底栏",
+            "状态栏",
+            "颜色",
+        ],
+        kind: SettingKind::Text,
+        apply: ApplyPolicy::ImmediateUi,
+    },
     bool_setting(
         "ui.auto_copy_code_blocks",
         &["ui", "auto_copy_code_blocks"],
@@ -699,6 +730,21 @@ impl SettingSpec {
                 .question_edit
                 .clone()
                 .unwrap_or_else(|| "ctrl+e".into()),
+            "ui.footer.segments" => config
+                .ui
+                .footer
+                .segments
+                .as_ref()
+                .map(|ids| ids.join(", "))
+                .unwrap_or_else(|| "default".into()),
+            "ui.footer.colors" => config
+                .ui
+                .footer
+                .colors
+                .iter()
+                .map(|(id, color)| format!("{id}={color}"))
+                .collect::<Vec<_>>()
+                .join(", "),
             "ui.mode_switch_key" => match config.ui.mode_switch_key {
                 crate::config::ModeSwitchKey::ShiftTab => "shift_tab",
                 crate::config::ModeSwitchKey::Tab => "tab",
@@ -749,6 +795,32 @@ impl SettingSpec {
                     }
                 }
                 set_path(document, self.path, value(keys));
+            }
+            return Ok(());
+        }
+        if self.id == "ui.footer.segments" {
+            let input = input.trim();
+            if input.is_empty() || input == "default" {
+                self.reset(document);
+            } else {
+                let mut ids = toml_edit::Array::new();
+                for id in crate::footer::parse_segments(input).map_err(anyhow::Error::msg)? {
+                    ids.push(id);
+                }
+                set_path(document, self.path, value(ids));
+            }
+            return Ok(());
+        }
+        if self.id == "ui.footer.colors" {
+            let pairs = crate::footer::parse_colors(input).map_err(anyhow::Error::msg)?;
+            if pairs.is_empty() {
+                self.reset(document);
+            } else {
+                let mut table = toml_edit::InlineTable::new();
+                for (id, color) in pairs {
+                    table.insert(&id, color.into());
+                }
+                set_path(document, self.path, value(table));
             }
             return Ok(());
         }
@@ -941,6 +1013,51 @@ pub fn patch_selection_retry_max_attempts(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_status_row_is_configured_as_lists_and_refuses_typos() {
+        use super::*;
+        let spec = |id: &str| SETTINGS.iter().find(|spec| spec.id == id).unwrap();
+        let (segments, colors) = (spec("ui.footer.segments"), spec("ui.footer.colors"));
+        let mut document = "# keep me\n[ui]\nmouse = true\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(segments.value(&config), "default");
+        assert_eq!(colors.value(&config), "");
+
+        segments
+            .patch(&mut document, "model, Branch, clock")
+            .unwrap();
+        colors
+            .patch(&mut document, "model=accent, separator=240, branch=#a6e3a1")
+            .unwrap();
+        assert!(segments.patch(&mut document, "model, modle").is_err());
+        assert!(colors.patch(&mut document, "model=purple").is_err());
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert_eq!(
+            config.ui.footer.segments.as_deref(),
+            Some(&["model".to_string(), "branch".into(), "clock".into()][..])
+        );
+        assert_eq!(segments.value(&config), "model, branch, clock");
+        assert_eq!(
+            colors.value(&config),
+            "branch=#a6e3a1, model=accent, separator=240"
+        );
+
+        // A bare index typed into the file is read, not a reason to refuse it.
+        let typed: Config =
+            toml::from_str("[ui.footer]\ncolors = { clock = 244, model = \"accent\" }\n").unwrap();
+        assert_eq!(colors.value(&typed), "clock=244, model=accent");
+
+        segments.patch(&mut document, "default").unwrap();
+        colors.patch(&mut document, "").unwrap();
+        let config: Config = toml::from_str(&document.to_string()).unwrap();
+        assert!(config.ui.footer.is_empty());
+        assert!(document
+            .to_string()
+            .starts_with("# keep me\n[ui]\nmouse = true\n"));
+    }
+
     #[test]
     fn webui_settings_patch_and_reset_without_rewriting_other_fields() {
         use super::*;

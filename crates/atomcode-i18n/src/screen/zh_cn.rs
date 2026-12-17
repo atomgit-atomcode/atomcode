@@ -1158,6 +1158,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TurnTools { tools } => format!("{tools} 工具").into(),
         Msg::TurnCached { pct } => format!("本轮缓存 {pct}%").into(),
         Msg::SessionCached { pct } => format!("缓存 {pct}%").into(),
+        Msg::StatusTokens { input, output } => format!("输入 {input} / 输出 {output}").into(),
+        Msg::StatusTurns { turns } => format!("{turns} 回合").into(),
         Msg::StopProviderError => "模型服务错误 · 本次模型请求失败".into(),
         Msg::ProviderBusy => "模型服务繁忙".into(),
         Msg::ProviderUnavailable => "模型服务暂不可用".into(),

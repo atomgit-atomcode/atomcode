@@ -3,6 +3,7 @@
 use crate::i18n::{t, Msg};
 use atomcode_harness::session::SessionEvent;
 
+use crate::footer::Field;
 // One frame per tick, shared with the live line above the composer: two panels
 // cycling two different sets, or the same set out of phase, is two front ends
 // on one screen. Which set is the terminal's answer, so it comes from `caps`.
@@ -154,96 +155,66 @@ impl View for Status {
         // does (`model │ cwd │ …`), not the middle dot the rest of the screen uses
         // between inline figures — so the fields read as columns. ASCII `|` where
         // the terminal cannot draw box-drawing. Its measured width feeds
-        // `fit_status_segments`, so the fitting counts the same gaps the row draws.
+        // `fit_parts`, so the fitting counts the same gaps the row draws.
         let sep_text = format!(" {} ", caps.g(crate::caps::Glyph::Vertical));
         let sep_w = width::str_width(&sep_text);
 
-        let mut row: Vec<El> = Vec::new();
-        // Width already spoken for by the parts that sit outside the fitted info
-        // group: the mode badge at the head of the row, the member prefix after
-        // it, and the activity indicator at the tail.
-        let mut reserved = 0usize;
+        let footer = &vp.moment.footer;
+        let sep_style = footer.separator.map_or(dim, |c| Style::new().fg(c));
 
-        // How much this session may do without asking — at the head of the row,
-        // which is where tuix draws its mode badge and where the eye lands
-        // first: it is the one thing on this line that a person *did*, and the
-        // rest of the row (model, directory, fill) is what the session *is*.
-        //
-        // `None` for `ask`, where every session starts: a badge for it would be
-        // permanent chrome on every screen and would stop meaning "somebody
-        // changed something".
-        if let Some((text, style)) = mode_badge(vp.moment.mode, caps) {
-            reserved += width::str_width(&text) + sep_w;
-            row.push(El::styled(text, style));
-            row.push(El::styled(sep_text.clone(), dim));
-        }
+        // How much this session may do without asking — at the head of the row
+        // by default, which is where tuix draws its mode badge and where the eye
+        // lands first. `None` for `ask`, where every session starts: a badge for
+        // it would be permanent chrome and would stop meaning "somebody changed
+        // something".
+        let mode = footer
+            .shows(Field::Mode)
+            .then(|| mode_badge(vp.moment.mode, caps))
+            .flatten()
+            .map(|(text, style)| Part::kept(text, style));
 
         // Whose screen this is, when it is a team member's rather than the
         // lead's: everything below and everything typed is that member's.
         let viewing = &vp.moment.viewing;
-        if !viewing.is_empty() && *viewing != vp.moment.lead {
-            let member = t(Msg::StatusMember {
-                name: viewing.rsplit('/').next().unwrap_or(viewing),
-            })
-            .into_owned();
-            reserved += width::str_width(&member) + sep_w;
-            row.push(El::styled(member, theme::fg(Role::Accent)));
-            row.push(El::styled(sep_text.clone(), dim));
-        }
+        let member =
+            (footer.shows(Field::Member) && !viewing.is_empty() && *viewing != vp.moment.lead)
+                .then(|| {
+                    let name = t(Msg::StatusMember {
+                        name: viewing.rsplit('/').next().unwrap_or(viewing),
+                    })
+                    .into_owned();
+                    Part::kept(name, theme::fg(Role::Accent))
+                });
 
-        // The activity indicator is appended after the info group, but its width
-        // is reserved now so the group degrades to leave room for it rather than
-        // shoving it off the edge. The phase comes from the injected tick, never
-        // a clock (docs/adr/0008).
-        let activity: Option<(String, Style)> = match vp.moment.activity {
-            // The warning gold, for identifiability: the terminal's own white blended
-            // into the quiet figures beside it, so the running indicator carries the
-            // gold that makes "it is still going" read at a glance.
-            Activity::Working => Some((working_indicator(vp.moment), theme::fg(Role::Warning))),
-            // The live line already says the turn is stopping.
+        // The cat while a turn runs, in the warning gold so "it is still going"
+        // reads at a glance. The phase comes from the injected tick, never a
+        // clock (docs/adr/0008). The live line already says a turn is stopping.
+        let activity = match vp.moment.activity {
+            Activity::Working => Some(Part::kept(
+                working_indicator(vp.moment),
+                theme::fg(Role::Warning),
+            )),
             Activity::Stopping | Activity::Idle => None,
         };
-        if let Some((text, _)) = &activity {
-            reserved += width::str_width(text) + sep_w;
-        }
-        // A repeating `/loop` still reports here. `/goal` deliberately does
-        // not: its compact `Goal active` badge lives on the tip row above the composer, aligned
-        // to the right, where autonomous goal state is visible without
-        // squeezing model, cwd, context and cache out of this row.
-        //
-        // Reserved beside the activity indicator and for the same reason: it
-        // sits outside the fitted group, so the group has to degrade to leave
-        // room for it rather than shove it off the edge.
+        // A repeating `/loop` still reports here. `/goal` deliberately does not:
+        // its compact `Goal active` badge lives on the tip row above the
+        // composer, where autonomous goal state is visible without squeezing
+        // model, cwd, context and cache out of this row.
         let autonomy = vp
             .moment
             .autonomy
             .as_ref()
             .filter(|running| running.kind != "goal")
-            .map(autonomy_badge);
-        if let Some(text) = &autonomy {
-            reserved += width::str_width(text) + sep_w;
-        }
+            .map(|running| Part::kept(autonomy_badge(running), theme::fg(Role::Accent)));
         // No block for background sessions (2026-09-29, the user's call): the
         // row is for this conversation. What runs out of view is said where it
-        // needs the person — a session waiting on an answer on the tip row
-        // (`bg.waiting_caption`), this conversation's own background work on
-        // the live line (`live::waiting_on_background`) — and the rest is one
+        // needs the person — the tip row, the live line — and the rest is one
         // ← (or `/bg`) away in the panel.
-        // The mouse handed back to the terminal (ctrl+g, `[ui] mouse = false`):
-        // said for as long as it lasts, because it is the state the wheel's
-        // oddities come from — the terminal turns the wheel into arrow keys —
-        // and the one-off line said when it was handed back has scrolled away
-        // by the time the wheel is reached for.
         //
-        // **Last, and only where it fits.** Not reserved: for someone who set
-        // `mouse = false` on purpose (a phone, a narrow pane) it is a standing
-        // state, not news, and it must never squeeze the model, the directory
-        // or the context usage off the row. Placed after everything else, it
-        // is drawn only in the room left over.
         // `!` shell mode, said on the row while the line starts with `!` — the
         // same words tuix puts in its footer: what the bare `!` did, then what
-        // Enter will do once there is a command after it. Reserved: it is about
-        // the very next key.
+        // Enter will do once there is a command after it. Not a configurable
+        // field: it is about the very next key, so it is always said.
         let shell_hint = (vp.moment.secret.is_none()
             && crate::shell::in_shell_mode(&vp.moment.input))
         .then(|| {
@@ -253,22 +224,26 @@ impl View for Status {
             } else {
                 PMsg::ShellModeHint
             };
-            pt(msg).into_owned()
+            Part {
+                full: vec![(pt(msg).into_owned(), theme::fg(Role::Brand))],
+                short: None,
+                fit: Fit::Keep,
+            }
         });
-        if let Some(text) = &shell_hint {
-            reserved += width::str_width(text) + sep_w;
-        }
         // How much allowance is left, but only once it is close enough to
-        // change what a person does. Below that it is a number nobody acts on,
-        // and a row that always carries one has that much less room for the
-        // things that change.
-        let allowance =
-            vp.moment.allowance.as_ref().and_then(|left| {
-                allowance_badge(left, vp.moment.now).map(|text| (text, left.percent))
-            });
-        if let Some((text, _)) = &allowance {
-            reserved += width::str_width(text) + sep_w;
-        }
+        // change what a person does. Warning while there is still room to
+        // change course; error once there is not — the same two steps the usage
+        // page's bar takes, so one glance and the other agree.
+        let allowance = vp.moment.allowance.as_ref().and_then(|left| {
+            allowance_badge(left, vp.moment.now).map(|text| {
+                let role = if left.percent >= ALLOWANCE_SPENT {
+                    Role::Error
+                } else {
+                    Role::Warning
+                };
+                Part::kept(text, theme::fg(role))
+            })
+        });
 
         // Prefer the description's model — the configured name the welcome shows
         // — over the folded one from the last `RequestHeader`. The description is
@@ -324,129 +299,196 @@ impl View for Status {
         if let Some(level) = vp.moment.effort {
             model_str.push_str(&format!(" [{}]", level.as_str()));
         }
-        let cwd = vp.moment.member_cwd.as_deref().unwrap_or(&vp.moment.cwd);
-        let cwd_full = crate::text::collapse_home(cwd);
-        let (cwd_full, cwd_base, branch_suffix) = match crate::git_branch::worktree_branch(cwd) {
-            Some((root, branch)) => {
-                let project = root
-                    .file_name()
-                    .unwrap_or(root.as_os_str())
-                    .to_string_lossy();
-                let suffix = format!(" [{branch}]");
-                let label = format!("{project}{suffix}");
-                (label.clone(), label, suffix)
+
+        // Where: the directory, shrinking to its project name on a narrow row,
+        // with the branch in the brand colour when it is a git worktree. Asked
+        // of git only when a field that says it is shown.
+        let place = (footer.shows(Field::Cwd)
+            || footer.shows(Field::Project)
+            || footer.shows(Field::Branch))
+        .then(|| {
+            let cwd = vp.moment.member_cwd.as_deref().unwrap_or(&vp.moment.cwd);
+            let cwd_full = crate::text::collapse_home(cwd);
+            match crate::git_branch::worktree_branch(cwd) {
+                Some((root, branch)) => {
+                    let project = root
+                        .file_name()
+                        .unwrap_or(root.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    let label = format!("{project} [{branch}]");
+                    (label.clone(), label, project, Some(branch))
+                }
+                None => {
+                    let base = path_basename(&cwd_full).to_owned();
+                    (cwd_full, base.clone(), base, None)
+                }
             }
-            None => {
-                let base = path_basename(&cwd_full).to_owned();
-                (cwd_full, base, String::new())
+        });
+        let cwd_spans = |text: &str, branch: Option<&String>| {
+            let suffix = branch.map(|b| format!(" [{b}]")).unwrap_or_default();
+            match text.strip_suffix(&suffix).filter(|_| !suffix.is_empty()) {
+                Some(path) => vec![
+                    (path.to_string(), dim),
+                    (suffix.clone(), theme::fg(Role::Brand)),
+                ],
+                None => vec![(text.to_string(), dim)],
             }
         };
+
         // What the model is carrying now: the last request's prompt, or — when a
         // fold has shrunk the view since it was reported — what the fold left.
+        // Green, shifting to yellow then red as the window fills toward the
+        // auto-compaction threshold. Only what means something: it appears once
+        // there are tokens or a window to report, never as a bare zero.
         let used = gauge_tokens(state, vp.moment);
-        // Only what means something: a context usage segment appears once there
-        // are tokens or a window to report, never as a bare zero.
-        let ctx_str = if used > 0 || vp.moment.ctx_window > 0 {
-            format_ctx_usage(used as usize, vp.moment.ctx_window as usize)
-        } else {
-            String::new()
-        };
-        let cache_str =
-            cache_indicator(state.session_cached, state.session_prompt).unwrap_or_default();
-
-        let budget = (w as usize).saturating_sub(reserved);
-        let segs = fit_status_segments(
-            &model_str, &cwd_full, &cwd_base, &ctx_str, &cache_str, budget, sep_w,
-        );
-        // What the row takes before the update nudge, to know whether the nudge
-        // fits after it.
-        let taken = reserved
-            + segs
-                .iter()
-                .map(|(_, text)| width::str_width(text))
-                .sum::<usize>()
-            + sep_w * segs.len().saturating_sub(1);
-
-        // Each part carries its own colour: the model in the theme accent, the cwd
-        // muted grey, the cache ratio gold, and the context usage green — shifting
-        // to yellow then red as the window fills toward the auto-compaction
-        // threshold. Separators stay muted.
         let ctx_style = match ctx_fill_pct(used, vp.moment.ctx_window) {
             p if p >= 90 => theme::fg(Role::Error),
             p if p >= 70 => theme::fg(Role::Warning),
             _ => theme::fg(Role::Success),
         };
-        let style_for = |seg: StatusSeg| match seg {
-            StatusSeg::Model => theme::fg(Role::Accent),
-            StatusSeg::Cwd => dim,
-            StatusSeg::Ctx => ctx_style,
-            StatusSeg::Cache => theme::fg(Role::Warning),
-        };
-        for (i, (seg, text)) in segs.iter().enumerate() {
-            if i > 0 {
-                row.push(El::styled(sep_text.clone(), dim));
-            }
-            if matches!(seg, StatusSeg::Ctx) {
-                if let Some((usage, count)) = text.split_once(" · ") {
-                    row.push(El::styled(usage.to_string(), style_for(*seg)));
-                    row.push(El::styled(format!(" · {count}"), dim));
-                    continue;
-                }
-            }
-            if matches!(seg, StatusSeg::Cwd) && !branch_suffix.is_empty() {
-                if let Some(path) = text.strip_suffix(&branch_suffix) {
-                    row.push(El::styled(path.to_string(), dim));
-                    row.push(El::styled(branch_suffix.clone(), theme::fg(Role::Brand)));
-                    continue;
-                }
-            }
-            row.push(El::styled(text.clone(), style_for(*seg)));
-        }
 
-        if let Some(text) = shell_hint {
-            row.push(El::styled(sep_text.clone(), dim));
-            row.push(El::styled(text, theme::fg(Role::Brand)));
-        }
-        if let Some(text) = autonomy {
-            row.push(El::styled(sep_text.clone(), dim));
-            row.push(El::styled(text, theme::fg(Role::Accent)));
-        }
-
-        if let Some((text, percent)) = allowance {
-            row.push(El::styled(sep_text.clone(), dim));
-            // Warning while there is still room to change course; error once
-            // there is not. The same two steps the usage page's bar takes, so
-            // one glance and the other agree about how bad it is.
-            let role = if percent >= ALLOWANCE_SPENT {
-                Role::Error
-            } else {
-                Role::Warning
+        let mut parts: Vec<Part> = Vec::new();
+        let mut shell_hint = shell_hint;
+        let (mut mode, mut member, mut activity, mut autonomy, mut allowance) =
+            (mode, member, activity, autonomy, allowance);
+        for &field in &footer.fields {
+            // The shell hint goes where the info group ends: before the first
+            // of the status badges, or at the end of a row that has none.
+            if matches!(
+                field,
+                Field::Loop | Field::Allowance | Field::Activity | Field::Update | Field::Jobs
+            ) {
+                parts.extend(shell_hint.take());
+            }
+            let part = match field {
+                Field::Mode => mode.take(),
+                Field::Member => member.take(),
+                Field::Activity => activity.take(),
+                Field::Loop => autonomy.take(),
+                Field::Allowance => allowance.take(),
+                Field::Model => Some(Part::kept(model_str.clone(), theme::fg(Role::Accent))),
+                Field::Cwd => place.as_ref().filter(|(full, ..)| !full.is_empty()).map(
+                    |(full, base, _, branch)| Part {
+                        full: cwd_spans(full, branch.as_ref()),
+                        short: Some(cwd_spans(base, branch.as_ref())),
+                        fit: Fit::Keep,
+                    },
+                ),
+                Field::Project => place
+                    .as_ref()
+                    .map(|(_, _, project, _)| Part::extra(project.clone(), dim)),
+                Field::Branch => place
+                    .as_ref()
+                    .and_then(|(_, _, _, branch)| branch.clone())
+                    .map(|branch| Part::extra(branch, theme::fg(Role::Brand))),
+                Field::Ctx => (used > 0 || vp.moment.ctx_window > 0).then(|| {
+                    let text = format_ctx_usage(used as usize, vp.moment.ctx_window as usize);
+                    let full = match text.split_once(" · ") {
+                        Some((usage, count)) => {
+                            vec![(usage.to_string(), ctx_style), (format!(" · {count}"), dim)]
+                        }
+                        None => vec![(text, ctx_style)],
+                    };
+                    Part {
+                        full,
+                        short: None,
+                        fit: Fit::Drop(1),
+                    }
+                }),
+                Field::Cache => {
+                    cache_indicator(state.session_cached, state.session_prompt).map(|text| Part {
+                        full: vec![(text, theme::fg(Role::Warning))],
+                        short: None,
+                        fit: Fit::Drop(2),
+                    })
+                }
+                Field::Tokens => {
+                    (state.session_prompt > 0 || state.completion_tokens > 0).then(|| {
+                        let text = t(Msg::StatusTokens {
+                            input: &format_tok_count(state.session_prompt as usize, false),
+                            output: &format_tok_count(state.completion_tokens as usize, false),
+                        })
+                        .into_owned();
+                        Part::extra(text, dim)
+                    })
+                }
+                Field::Turns => (state.turns > 0).then(|| {
+                    let text = t(Msg::StatusTurns { turns: state.turns }).into_owned();
+                    Part::extra(text, dim)
+                }),
+                Field::Tools => (state.tool_calls > 0).then(|| {
+                    let text = t(Msg::TurnTools {
+                        tools: state.tool_calls,
+                    })
+                    .into_owned();
+                    Part::extra(text, dim)
+                }),
+                Field::Elapsed => turn_elapsed(vp.moment)
+                    .map(|ms| Part::extra(crate::text::compact_duration(ms), dim)),
+                Field::Clock => vp
+                    .moment
+                    .unix_ms
+                    .and_then(crate::content::clock_of)
+                    .map(|clock| Part::extra(clock, dim)),
+                Field::Session => vp
+                    .moment
+                    .title
+                    .as_ref()
+                    .filter(|title| !title.trim().is_empty())
+                    .map(|title| Part::extra(title.clone(), dim)),
+                Field::Version => Some(Part::extra(format!("v{}", env!("CARGO_PKG_VERSION")), dim)),
+                // A newer build: a nudge, so only in the room left over — the
+                // way tuix gives it the lowest place in its footer. Never pushes
+                // the model or the directory off the row.
+                Field::Update => vp.moment.update.as_ref().map(|text| Part {
+                    full: vec![(text.clone(), dim)],
+                    short: None,
+                    fit: Fit::IfRoom,
+                }),
+                // Drawn at the right edge below, wherever it is listed.
+                Field::Jobs => None,
             };
-            row.push(El::styled(text, theme::fg(role)));
+            if let Some(mut part) = part {
+                if let Some(color) = footer.color(field) {
+                    for (_, style) in &mut part.full {
+                        *style = Style::new().fg(color);
+                    }
+                    for (_, style) in part.short.iter_mut().flatten() {
+                        *style = Style::new().fg(color);
+                    }
+                }
+                parts.push(part);
+            }
         }
-        if let Some((text, style)) = activity {
-            row.push(El::styled(sep_text.clone(), dim));
-            row.push(El::styled(text, style));
-        }
-        // A newer build: a nudge, so last and only in the room left over — the
-        // way tuix gives it the lowest place in its footer. Never pushes the
-        // model or the directory off the row.
-        if let Some(text) = &vp.moment.update {
-            if taken + sep_w + width::str_width(text) <= w as usize {
-                row.push(El::styled(sep_text.clone(), dim));
-                row.push(El::styled(text.clone(), dim));
+        parts.extend(shell_hint);
+
+        let (on, short) = fit_parts(&parts, w as usize, sep_w);
+        let mut row: Vec<El> = Vec::new();
+        for (part, _) in parts.iter().zip(&on).filter(|(_, on)| **on) {
+            if !row.is_empty() {
+                row.push(El::styled(sep_text.clone(), sep_style));
+            }
+            for (text, style) in part.spans(short) {
+                row.push(El::styled(text.clone(), *style));
             }
         }
         let mut lines = El::row(row).lay(w);
         let count = vp.moment.running_shell_jobs;
-        if let Some(line) = lines.first_mut().filter(|_| count > 0) {
+        if let Some(line) = lines
+            .first_mut()
+            .filter(|_| count > 0 && footer.shows(Field::Jobs))
+        {
             let badge = t(Msg::WorkRunningStatus { count }).into_owned();
+            let style = footer
+                .color(Field::Jobs)
+                .map_or(theme::fg(Role::Warning), |c| Style::new().fg(c));
             // Leave one cell at the edge and a gap after the existing status.
             // Measure the laid-out line so the badge never pushes anything off.
             let gap = (w as usize).saturating_sub(line.width() + width::str_width(&badge) + 1);
             if gap >= 2 {
                 line.push(Span::raw(" ".repeat(gap)).decoration());
-                line.push(Span::styled(badge, theme::fg(Role::Warning)));
+                line.push(Span::styled(badge, style));
                 line.push(Span::raw(" ").decoration());
             }
         }
@@ -463,15 +505,6 @@ impl View for Status {
     fn tick() -> Option<std::time::Duration> {
         Some(std::time::Duration::from_millis(110))
     }
-}
-
-/// One colour-differentiated part of the status row's info group.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StatusSeg {
-    Model,
-    Cwd,
-    Ctx,
-    Cache,
 }
 
 /// Last non-empty path segment — the project name shown when a narrow row cannot
@@ -556,60 +589,127 @@ fn cache_indicator(cached: u64, prompt: u64) -> Option<String> {
     })
 }
 
-/// Joined display width of a segment list, counting the separators (` │ `) drawn
-/// between adjacent parts.
-fn status_segments_width(segs: &[(StatusSeg, String)], sep_w: usize) -> usize {
-    if segs.is_empty() {
-        return 0;
-    }
-    let text: usize = segs.iter().map(|(_, t)| width::str_width(t)).sum();
-    text + sep_w * (segs.len() - 1)
+/// How a part gives way on a narrow row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// Stays; the cwd shrinks to its `short` form, the model is truncated by
+    /// `El` only as an absolute last resort.
+    Keep,
+    /// Leaves, lowest rank first: the fields a person added (0), then the
+    /// context usage (1), then the cache ratio (2).
+    Drop(u8),
+    /// Only in the room left once everything else is placed.
+    IfRoom,
 }
 
-/// Choose which info-group parts fit within `budget`, degrading in tuix's order
-/// for a narrow terminal: shorten the cwd to its project name, then drop the
-/// context usage, then drop the cache ratio. The model is always kept; the caller
-/// lets `El` truncate it only as an absolute last resort. `sep_w` is the width of
-/// the separator `render` draws between parts, so the fitting counts the same
-/// gaps the row will.
-fn fit_status_segments(
-    model: &str,
-    cwd_full: &str,
-    cwd_base: &str,
-    ctx: &str,
-    cache: &str,
-    budget: usize,
-    sep_w: usize,
-) -> Vec<(StatusSeg, String)> {
-    let build = |cwd: &str, ctx_on: bool, cache_on: bool| {
-        let mut v: Vec<(StatusSeg, String)> = Vec::with_capacity(4);
-        if !model.is_empty() {
-            v.push((StatusSeg::Model, model.to_string()));
-        }
-        if !cwd.is_empty() {
-            v.push((StatusSeg::Cwd, cwd.to_string()));
-        }
-        if ctx_on && !ctx.is_empty() {
-            v.push((StatusSeg::Ctx, ctx.to_string()));
-        }
-        if cache_on && !cache.is_empty() {
-            v.push((StatusSeg::Cache, cache.to_string()));
-        }
-        v
-    };
-    let stages = [
-        build(cwd_full, true, true),
-        build(cwd_base, true, true),   // 1. cwd → project name
-        build(cwd_base, false, true),  // 2. drop the usage
-        build(cwd_base, false, false), // 3. drop the cache
-    ];
-    for stage in &stages {
-        if status_segments_width(stage, sep_w) <= budget {
-            return stage.clone();
+/// One field of the row, as coloured spans.
+struct Part {
+    full: Vec<(String, Style)>,
+    /// The narrower form a crowded row uses (the cwd's project name).
+    short: Option<Vec<(String, Style)>>,
+    fit: Fit,
+}
+
+impl Part {
+    fn kept(text: String, style: Style) -> Part {
+        Part {
+            full: vec![(text, style)],
+            short: None,
+            fit: Fit::Keep,
         }
     }
-    // Nothing fits cleanly — hand back the leanest set; `El` truncates it.
-    build(cwd_base, false, false)
+
+    /// A field beyond the built-in row: the first to go when space is short.
+    fn extra(text: String, style: Style) -> Part {
+        Part {
+            full: vec![(text, style)],
+            short: None,
+            fit: Fit::Drop(0),
+        }
+    }
+
+    fn spans(&self, short: bool) -> &[(String, Style)] {
+        match (&self.short, short) {
+            (Some(spans), true) => spans,
+            _ => &self.full,
+        }
+    }
+
+    fn width(&self, short: bool) -> usize {
+        self.spans(short)
+            .iter()
+            .map(|(text, _)| width::str_width(text))
+            .sum()
+    }
+}
+
+/// Which parts fit in `w`, and whether the cwd is shortened.
+///
+/// Degrades in tuix's order for a narrow terminal, after first letting go of
+/// any field a person added, last listed first: shorten the cwd to its project
+/// name, then drop the context usage, then the cache ratio. What is kept stays
+/// even when it does not fit — `El` truncates it. A part that only takes the
+/// room left over is placed last, the way the update nudge always was.
+/// `sep_w` is the separator `render` draws between parts, so the fitting counts
+/// the same gaps the row will.
+fn fit_parts(parts: &[Part], w: usize, sep_w: usize) -> (Vec<bool>, bool) {
+    let taken = |on: &[bool], short: bool| {
+        let placed: Vec<usize> = parts
+            .iter()
+            .zip(on)
+            .filter(|(part, on)| **on && part.fit != Fit::IfRoom)
+            .map(|(part, _)| part.width(short))
+            .collect();
+        placed.iter().sum::<usize>() + sep_w * placed.len().saturating_sub(1)
+    };
+    let mut on = vec![true; parts.len()];
+    let mut short = false;
+    for i in (0..parts.len()).rev() {
+        if taken(&on, short) <= w {
+            break;
+        }
+        if parts[i].fit == Fit::Drop(0) {
+            on[i] = false;
+        }
+    }
+    if taken(&on, short) > w {
+        short = true;
+    }
+    for rank in [1, 2] {
+        if taken(&on, short) <= w {
+            break;
+        }
+        for (part, on) in parts.iter().zip(on.iter_mut()) {
+            if part.fit == Fit::Drop(rank) {
+                *on = false;
+            }
+        }
+    }
+    let mut used = taken(&on, short);
+    for (part, on) in parts.iter().zip(on.iter_mut()) {
+        if part.fit == Fit::IfRoom {
+            let need = sep_w + part.width(short);
+            if used + need <= w {
+                used += need;
+            } else {
+                *on = false;
+            }
+        }
+    }
+    (on, short)
+}
+
+/// How long the turn in flight has run, from the committed start when there
+/// is one — the same reading the live line takes, without the goal clock.
+fn turn_elapsed(moment: &Moment) -> Option<u64> {
+    if moment.activity != Activity::Working {
+        return None;
+    }
+    if let (Some(now), Some(started)) = (moment.unix_ms, moment.turn_started_unix_ms) {
+        return Some(now.saturating_sub(started));
+    }
+    let started = moment.turn_started?;
+    Some(moment.now.as_millis().saturating_sub(started.as_millis()))
 }
 
 /// What the status line says about how much this session may do without asking.
@@ -2291,5 +2391,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    use crate::frame::Color;
+    use atomcode_kernel::stream::TokenUsage;
+
+    fn configured(segments: &str, colors: &str) -> Moment {
+        let (footer, problems) = crate::footer::Footer::read(segments, colors);
+        assert!(problems.is_empty(), "{problems:?}");
+        Moment {
+            model: "test-model".into(),
+            cwd: "/projects/somewhere".into(),
+            ctx_window: 512_000,
+            unix_ms: Some(0),
+            footer,
+            ..Default::default()
+        }
+    }
+
+    fn turned(state: &mut State) {
+        Status::absorb(state, &SessionEvent::TurnStart { turn: 3 });
+    }
+
+    #[test]
+    fn the_row_shows_the_fields_a_person_chose_in_their_order() {
+        let _locale = crate::i18n::test_lock();
+        let mut state = State::default();
+        turned(&mut state);
+        let moment = configured("turns, model, version", "");
+        let line = draw::<Status>(&state, 160, &moment);
+        let turns = line.find('3').expect(&line);
+        let model = line.find("test-model").expect(&line);
+        let version = line.find(env!("CARGO_PKG_VERSION")).expect(&line);
+        assert!(turns < model && model < version, "{line}");
+        // What was left out is not drawn.
+        assert!(!line.contains("somewhere"), "{line}");
+        assert!(!line.contains("tok"), "{line}");
+    }
+
+    #[test]
+    fn a_chosen_colour_replaces_the_fields_own() {
+        let state = State::default();
+        let moment = configured("model, cwd", "model=#a6e3a1, separator=244, cwd=error");
+        let vp = Viewport::new(Rect::sized(160, 1), &moment);
+        let line = Status::render(&state, &vp).remove(0);
+        let style_of = |text: &str| {
+            line.spans
+                .iter()
+                .find(|span| span.text.contains(text))
+                .map(|span| span.style.fg)
+                .expect(text)
+        };
+        assert_eq!(
+            style_of("test-model"),
+            Some(Color::chosen(0xa6, 0xe3, 0xa1))
+        );
+        assert_eq!(style_of("somewhere"), Some(Color::role(Role::Error)));
+        let sep = caps_sep(&moment);
+        assert_eq!(style_of(&sep), Some(Color::picture(244)));
+    }
+
+    fn caps_sep(moment: &Moment) -> String {
+        moment.caps.g(crate::caps::Glyph::Vertical).to_string()
+    }
+
+    #[test]
+    fn a_narrow_row_lets_go_of_added_fields_before_the_built_in_ones() {
+        let _locale = crate::i18n::test_lock();
+        let mut state = State::default();
+        turned(&mut state);
+        Status::absorb(
+            &mut state,
+            &SessionEvent::Usage {
+                turn: 3,
+                round: 1,
+                usage: TokenUsage {
+                    prompt: 49_000,
+                    completion: 10,
+                    cached: 40_000,
+                },
+            },
+        );
+        let moment = configured("model, cwd, ctx, cache, turns, version", "");
+        let wide = draw::<Status>(&state, 200, &moment);
+        assert!(wide.contains(env!("CARGO_PKG_VERSION")), "{wide}");
+        // Room for the built-in row but not the extras: they go, last first,
+        // and the built-in fields stay whole.
+        let builtin = configured("model, cwd, ctx, cache", "");
+        let room = width::str_width(&draw::<Status>(&state, 200, &builtin));
+        let narrow = draw::<Status>(&state, room as u16, &moment);
+        assert!(!narrow.contains(env!("CARGO_PKG_VERSION")), "{narrow}");
+        assert!(narrow.contains("/projects/somewhere"), "{narrow}");
+        assert!(narrow.contains("tok"), "{narrow}");
+        // The model is the last thing standing.
+        let tiny = draw::<Status>(&state, 12, &moment);
+        assert!(tiny.starts_with("test-model"), "{tiny}");
+    }
+
+    #[test]
+    fn running_jobs_are_left_out_when_the_field_is() {
+        let _locale = crate::i18n::test_lock();
+        let state = State::default();
+        let mut moment = configured("model", "");
+        moment.running_shell_jobs = 2;
+        let line = draw::<Status>(&state, 160, &moment);
+        let badge = t(Msg::WorkRunningStatus { count: 2 }).into_owned();
+        assert!(!line.contains(&badge), "{line}");
+        moment.footer.fields.push(crate::footer::Field::Jobs);
+        let line = draw::<Status>(&state, 160, &moment);
+        assert!(line.contains(&badge), "{line}");
     }
 }

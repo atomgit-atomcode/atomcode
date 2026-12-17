@@ -1221,6 +1221,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::TurnTools { tools } => format!("{tools} tools").into(),
         Msg::TurnCached { pct } => format!("{pct}% cached").into(),
         Msg::SessionCached { pct } => format!("cache {pct}%").into(),
+        Msg::StatusTokens { input, output } => format!("{input} in / {output} out").into(),
+        Msg::StatusTurns { turns } => format!("{turns} turns").into(),
         Msg::StopProviderError => "Model service error · this model request failed".into(),
         Msg::ProviderBusy => "Model service is busy".into(),
         Msg::ProviderUnavailable => "Model service is unavailable".into(),

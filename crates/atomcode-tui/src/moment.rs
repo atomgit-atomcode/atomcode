@@ -595,6 +595,9 @@ pub struct Moment {
     pub provider_retry_started: Option<Timestamp>,
     /// The lead session's working directory.
     pub cwd: String,
+    /// What the status row shows and in what colours (`[ui.footer]`), read
+    /// from the settings rows at start and after every `/config` write.
+    pub footer: crate::footer::Footer,
     /// The directory shown in the status bar for a member with its own checkout.
     pub member_cwd: Option<String>,
     /// The model the screen agent runs on, from its description — known before

@@ -5037,6 +5037,24 @@ impl Tui {
                 sheet.set_diff_wrap(wrap);
             }
         }
+        // `[ui.footer]`: read here, with the other rows, so a `/config` change
+        // shows on the very next frame. `/config` refuses a bad word before it
+        // is written; one typed into the file by hand is skipped and logged.
+        let value_of = |id: &str| {
+            view.rows()
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| row.value.as_str())
+                .unwrap_or_default()
+        };
+        let (footer, problems) = crate::footer::Footer::read(
+            value_of(crate::settings::FOOTER_SEGMENTS),
+            value_of(crate::settings::FOOTER_COLORS),
+        );
+        for problem in problems {
+            tracing::warn!(target: "atomcode::tui", "[ui.footer]: {problem}; skipped");
+        }
+        moment.footer = footer;
         if moment.settings == view {
             return false;
         }

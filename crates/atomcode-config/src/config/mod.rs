@@ -1087,6 +1087,58 @@ pub struct UiConfig {
     /// gesture that marks a directory, never by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cd_bookmarks: Vec<String>,
+    /// The terminal's status row: which fields, in what order, in what colour.
+    #[serde(default, skip_serializing_if = "UiFooter::is_empty")]
+    pub footer: UiFooter,
+}
+
+/// `[ui.footer]`. Ids and colours are the ones in [`crate::footer`]; the TUI
+/// skips one it does not know rather than refusing the whole file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiFooter {
+    /// Fields in display order; `None` is the built-in row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<String>>,
+    /// Field id (or `separator`) to colour; a field left out keeps its own.
+    /// A 256-colour index may be written bare (`clock = 244`): it is what a
+    /// person types, and refusing it would refuse the whole file.
+    #[serde(
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "footer_colors"
+    )]
+    pub colors: std::collections::BTreeMap<String, String>,
+}
+
+fn footer_colors<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Text(String),
+        Index(i64),
+    }
+    let written = std::collections::BTreeMap::<String, Written>::deserialize(deserializer)?;
+    Ok(written
+        .into_iter()
+        .map(|(id, color)| {
+            let color = match color {
+                Written::Text(text) => text,
+                Written::Index(index) => index.to_string(),
+            };
+            (id, color)
+        })
+        .collect())
+}
+
+impl UiFooter {
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_none() && self.colors.is_empty()
+    }
 }
 
 /// Shortcut names are interpreted by the terminal driver, not the runtime.
@@ -1121,6 +1173,7 @@ impl Default for UiConfig {
             oauth_provider_name: default_oauth_provider_name(),
             mode_switch_key: ModeSwitchKey::default(),
             cd_bookmarks: Vec::new(),
+            footer: UiFooter::default(),
         }
     }
 }

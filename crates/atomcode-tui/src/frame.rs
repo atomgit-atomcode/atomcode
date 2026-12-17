@@ -162,6 +162,12 @@ pub enum Color {
     /// holds the capabilities — resolves it, passing 202 through where the cube
     /// exists and taking the nearest real slot where it does not.
     Picture(u8),
+    /// An exact colour **a person chose** in their configuration
+    /// (`[ui.footer] colors`, `#rrggbb`). Like [`Color::Picture`] it is resolved
+    /// by the encoder through [`crate::theme::exact_colour`], so a terminal
+    /// without true colour gets the nearest one it has rather than a sequence
+    /// it cannot draw.
+    Chosen(u8, u8, u8),
     /// The terminal's own background, as a colour to draw *with*.
     ///
     /// As a background it is no colour at all — the cell's own. It exists for the
@@ -181,6 +187,11 @@ impl Color {
     /// A picture's own index. See [`Color::Picture`].
     pub const fn picture(index: u8) -> Color {
         Color::Picture(index)
+    }
+
+    /// A person's own colour. See [`Color::Chosen`].
+    pub const fn chosen(r: u8, g: u8, b: u8) -> Color {
+        Color::Chosen(r, g, b)
     }
 
     /// An exact colour, from a measured triple. Only the palette resolver

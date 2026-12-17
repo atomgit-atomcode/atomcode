@@ -948,6 +948,51 @@ reasoning_effort_levels=["low","high"]
     }
 
     #[test]
+    fn the_status_row_reads_what_config_writes() {
+        // `/config` checks the footer words in the config crate and the screen
+        // reads them in its own (it may not depend on the config crate). The
+        // two lists must be the same words, or a value `/config` accepted would
+        // be skipped on screen, or one the screen draws refused by `/config`.
+        use atomcode_config::footer as config;
+        use atomcode_tui::footer as screen;
+        let fields: Vec<&str> = screen::Field::ALL.iter().map(|(_, id)| *id).collect();
+        assert_eq!(fields, config::SEGMENTS);
+        let defaults: Vec<&str> = screen::DEFAULT_FIELDS.iter().map(|f| f.id()).collect();
+        assert_eq!(defaults, config::DEFAULT_SEGMENTS);
+        let roles: Vec<&str> = screen::ROLES.iter().map(|(name, _)| *name).collect();
+        assert_eq!(roles, config::ROLES);
+
+        // And what the panel writes comes back as the row the screen draws.
+        let path = scratch("footer");
+        let port = ConfigSettings::new(path);
+        port.set("ui.footer.segments", "model, branch, clock")
+            .unwrap();
+        port.set("ui.footer.colors", "model=accent, clock=#a6e3a1")
+            .unwrap();
+        assert!(port.set("ui.footer.segments", "model, modle").is_err());
+        let rows = port.rows();
+        let value = |id: &str| {
+            rows.rows()
+                .iter()
+                .find(|row| row.id == id)
+                .map(|row| row.value.clone())
+                .unwrap()
+        };
+        let (footer, problems) =
+            screen::Footer::read(&value("ui.footer.segments"), &value("ui.footer.colors"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            footer.fields,
+            [
+                screen::Field::Model,
+                screen::Field::Branch,
+                screen::Field::Clock
+            ]
+        );
+        assert!(footer.color(screen::Field::Clock).is_some());
+    }
+
+    #[test]
     fn an_unreadable_file_shows_the_builds_defaults_rather_than_refusing() {
         // A person whose config will not parse still has to be able to open the
         // panel and see what the build would do — refusing would leave them with

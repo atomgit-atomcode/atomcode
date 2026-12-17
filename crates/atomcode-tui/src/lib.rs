@@ -50,6 +50,7 @@ pub mod conformance;
 pub mod content;
 pub mod diff;
 pub mod el;
+pub mod footer;
 pub mod frame;
 pub mod history;
 pub mod host;

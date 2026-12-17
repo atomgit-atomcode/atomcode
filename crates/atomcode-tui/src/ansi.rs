@@ -457,6 +457,7 @@ fn write_sgr(out: &mut String, style: &Style, caps: crate::caps::Caps) -> bool {
                 Some(crate::theme::exact_colour(caps.palette.background(), caps))
             }
             Some(Color::Picture(index)) => Some(crate::theme::indexed_colour(index, caps)),
+            Some(Color::Chosen(r, g, b)) => Some(crate::theme::exact_colour((r, g, b), caps)),
             other => other,
         };
         let selector = if background { 48 } else { 38 };
@@ -854,6 +855,11 @@ mod tests {
                 Color::Rgb(r, g, b) => parts.push(format!("38;2;{r};{g};{b}")),
                 _ => {}
             },
+            Some(Color::Chosen(r, g, b)) => match crate::theme::exact_colour((r, g, b), caps) {
+                Color::Ansi(n) => parts.push(format!("38;5;{n}")),
+                Color::Rgb(r, g, b) => parts.push(format!("38;2;{r};{g};{b}")),
+                _ => {}
+            },
             // The one place a role becomes a colour, against the palette that was
             // actually measured. A role with no colour means "the terminal's own
             // foreground" — the absence of an SGR, not a colour that looks like it.
@@ -874,6 +880,11 @@ mod tests {
         match style.bg {
             Some(Color::Ansi(n)) => parts.push(format!("48;5;{n}")),
             Some(Color::Picture(n)) => match crate::theme::indexed_colour(n, caps) {
+                Color::Ansi(n) => parts.push(format!("48;5;{n}")),
+                Color::Rgb(r, g, b) => parts.push(format!("48;2;{r};{g};{b}")),
+                _ => {}
+            },
+            Some(Color::Chosen(r, g, b)) => match crate::theme::exact_colour((r, g, b), caps) {
                 Color::Ansi(n) => parts.push(format!("48;5;{n}")),
                 Color::Rgb(r, g, b) => parts.push(format!("48;2;{r};{g};{b}")),
                 _ => {}
