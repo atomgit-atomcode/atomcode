@@ -51,38 +51,6 @@ pub fn platform_refresh_url() -> String {
     format!("{}/oauth/refresh", platform_base_url())
 }
 
-/// Blocking HTTP client pre-configured with `ATOMCODE_USER_AGENT`. Every
-/// OAuth-side request must carry the token or AtomGit's gate rejects it.
-/// Centralized so a future UA format change (e.g. append install-id)
-/// happens in one spot rather than at each `Client::new()` site.
-/// Apply the process proxy policy to a blocking reqwest client builder: honor `no_proxy`
-/// mode, otherwise leave reqwest's env-based proxy detection intact. Inlined from the former
-/// `atomcode_core::proxy` so this crate stays a leaf — it reads only the `atomcode_config::proxy`
-/// env contract (no HTTP-stack glue that would pull in core).
-fn apply_blocking_proxy_policy(
-    builder: reqwest::blocking::ClientBuilder,
-    force_tls12: bool,
-) -> reqwest::blocking::ClientBuilder {
-    let builder = crate::dns::apply_blocking(builder);
-    atomcode_config::proxy::ensure_runtime_initialized();
-    let builder = if std::env::var(atomcode_config::proxy::MODE_ENV)
-        .ok()
-        .as_deref()
-        == Some(atomcode_config::proxy::ProxyMode::NoProxy.as_str())
-    {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    // Cap at TLS 1.2 when a TLS-1.3-hostile network has been detected/requested
-    // (some paths RST the TLS 1.3 handshake to acs.atomgit.com → os error 10054).
-    if force_tls12 {
-        builder.max_tls_version(reqwest::tls::Version::TLS_1_2)
-    } else {
-        builder
-    }
-}
-
 /// Path the statically linked Linux artifacts' resolver reads. musl compiles it
 /// in, and there is no environment override for the nameserver list.
 #[cfg(target_os = "linux")]
@@ -131,6 +99,11 @@ fn connect_hint_message(resolver_unreadable: bool) -> atomcode_config::i18n::Msg
 /// browser may still work — usually a proxy/firewall difference, unless the
 /// resolver configuration itself is missing.
 fn network_connect_hint(err: &reqwest::Error) -> Option<std::borrow::Cow<'static, str>> {
+    if crate::http::proxy_refused(err) {
+        return Some(atomcode_config::i18n::t(
+            atomcode_config::i18n::Msg::LoginProxyRefused,
+        ));
+    }
     if err.is_connect() || err.is_timeout() {
         Some(atomcode_config::i18n::t(connect_hint_message(
             resolver_config_unreadable(),
@@ -155,28 +128,14 @@ fn with_login_context<T>(result: reqwest::Result<T>, ctx: &'static str) -> Resul
     })
 }
 
-fn blocking_client() -> Result<reqwest::blocking::Client> {
-    blocking_client_with_tls12(atomcode_config::tls::should_cap_url(platform_base_url()))
+fn blocking_client() -> Result<crate::http::BrokerClient> {
+    crate::http::BrokerClient::new(atomcode_config::tls::should_cap_url(platform_base_url()))
 }
 
 pub(crate) fn blocking_client_with_tls12(force_tls12: bool) -> Result<reqwest::blocking::Client> {
-    // Hard timeouts here too — the `get_valid_token` path calls
-    // `refresh_access_token` synchronously whenever a stored token
-    // looks expired, and that runs on the main TUI thread (via
-    // `Client::from_stored_auth` → `/status`, drift monitor, etc.).
-    // Without a cap, a slow or unreachable OAuth server would hang
-    // the UI indefinitely. Same budget as the coding-plan client.
-    //
-    // Return `Result` rather than falling back to `Client::new()`: that
-    // helper *panics* on TLS/resolver init failure, and with `panic =
-    // "abort"` that takes down the whole process. `build()` reports the
-    // same failure as a catchable `Err` — propagate it.
-    apply_blocking_proxy_policy(reqwest::blocking::Client::builder(), force_tls12)
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(10))
-        .user_agent(crate::ATOMCODE_USER_AGENT)
-        .build()
-        .context("failed to build OAuth HTTP client")
+    Ok(crate::http::BrokerClient::new(force_tls12)?
+        .client()
+        .clone())
 }
 
 fn pending_invite_for_login(user_dir: &Path) -> (Option<String>, Option<uuid::Uuid>) {
@@ -416,12 +375,10 @@ pub enum PollOutcome {
 }
 
 /// One blocking check. Only a successful response can report authorization.
-fn check_once(client: &reqwest::blocking::Client, url: &str, state: &str) -> Result<PollOutcome> {
+fn check_once(client: &crate::http::BrokerClient, url: &str, state: &str) -> Result<PollOutcome> {
     let response = with_login_context(
         client
-            .get(url)
-            .query(&[("state", state)])
-            .send()
+            .send(|http| http.get(url).query(&[("state", state)]))
             .map_err(reqwest::Error::without_url),
         "Failed to call /auth/check",
     )?;
@@ -490,7 +447,7 @@ fn drive_login_poller(
 pub struct LoginSession {
     state: String,
     login_url: String,
-    client: Option<reqwest::blocking::Client>,
+    client: Option<crate::http::BrokerClient>,
 }
 
 impl Drop for LoginSession {
@@ -531,9 +488,15 @@ impl LoginSession {
             None => return Ok(PollOutcome::Pending),
         };
         let state = self.state.clone();
-        std::thread::spawn(move || check_once(&client, &platform_check_url(), &state))
-            .join()
-            .map_err(|_| anyhow::anyhow!("poll_once thread panicked"))?
+        std::thread::spawn(move || {
+            check_once(
+                &client.for_request(atomcode_config::tls::should_cap_url(platform_base_url()))?,
+                &platform_check_url(),
+                &state,
+            )
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("poll_once thread panicked"))?
     }
 
     /// Spawn a DETACHED background thread that polls `/auth/check` every
@@ -569,7 +532,12 @@ impl LoginSession {
                 Some(c) => c,
             };
             drive_login_poller(tx, interval, || {
-                check_once(&client, &platform_check_url(), &state)
+                check_once(
+                    &client
+                        .for_request(atomcode_config::tls::should_cap_url(platform_base_url()))?,
+                    &platform_check_url(),
+                    &state,
+                )
             });
         });
         rx
@@ -585,14 +553,15 @@ impl LoginSession {
         let user_dir = user_dir.to_path_buf();
         std::thread::spawn(move || {
             let client = match client {
-                Some(c) => c,
+                Some(c) => {
+                    c.for_request(atomcode_config::tls::should_cap_url(platform_base_url()))?
+                }
                 None => blocking_client()?,
             };
             let resp = with_login_context(
                 client
-                    .get(platform_token_url())
-                    .query(&[("state", &state)])
-                    .send(),
+                    .send(|http| http.get(platform_token_url()).query(&[("state", &state)]))
+                    .map_err(reqwest::Error::without_url),
                 "Failed to call /auth/token",
             )?;
             let token_resp: PlatformTokenResponse = resp
@@ -672,7 +641,7 @@ pub fn start_login() -> Result<LoginSession> {
                 if atomcode_config::tls::should_try_fallback(
                     &login_url,
                     was_capped,
-                    is_connect_error(&first),
+                    warrants_tls_retry(&first),
                 ) =>
             {
                 match attempt_login(true) {
@@ -680,9 +649,7 @@ pub fn start_login() -> Result<LoginSession> {
                         atomcode_config::tls::latch_managed_tls12();
                         Ok(session)
                     }
-                    Err(fallback) => Err(fallback.context(format!(
-                        "TLS 1.2 fallback also failed after initial error: {first:#}"
-                    ))),
+                    Err(fallback) => Err(fallback.context("TLS 1.2 fallback also failed")),
                 }
             }
             other => other,
@@ -697,11 +664,11 @@ pub fn start_login() -> Result<LoginSession> {
 /// with `panic = "abort"` that aborts the process before the QR can even render,
 /// so `blocking_client()` builds fallibly and we surface a recoverable error.
 fn attempt_login(force_tls12: bool) -> Result<LoginSession> {
-    let client = blocking_client_with_tls12(force_tls12)?;
-    let sent = client
-        .get(platform_login_url())
-        .query(&[("provider", "atomgit")])
-        .send();
+    let client = crate::http::BrokerClient::new(force_tls12)?;
+    let sent = client.send(|http| {
+        http.get(platform_login_url())
+            .query(&[("provider", "atomgit")])
+    });
     let resp = with_login_context(sent, "Failed to call /auth/login")?;
     let resp: PlatformLoginResponse = resp
         .json()
@@ -713,14 +680,14 @@ fn attempt_login(force_tls12: bool) -> Result<LoginSession> {
     })
 }
 
-/// True iff the error chain carries a reqwest connect-level failure — the class
+/// True iff the error chain carries a potential handshake failure — the class
 /// that includes a TLS-handshake RST (`os error 10054`). Used to decide whether a
 /// TLS 1.2 downgrade retry is worth attempting; a status/parse error is not.
-fn is_connect_error(err: &anyhow::Error) -> bool {
+fn warrants_tls_retry(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect())
+            .is_some_and(crate::http::warrants_tls_retry)
     })
 }
 
@@ -926,6 +893,10 @@ pub fn refresh_access_token(user_dir: &Path, auth: &AuthInfo) -> Result<AuthInfo
 struct MissingRefreshToken;
 
 #[derive(Debug, thiserror::Error)]
+#[error("Invalid auth.toml — please use /login first")]
+struct EmptyAccessToken;
+
+#[derive(Debug, thiserror::Error)]
 #[error("Token refresh failed ({status}): {body}")]
 struct RefreshHttpStatus {
     status: u16,
@@ -952,20 +923,18 @@ pub enum AuthRecoveryFailureKind {
 /// require `/login`; filesystem/account consistency errors are local failures.
 pub fn classify_auth_recovery_error(error: &anyhow::Error) -> AuthRecoveryFailureKind {
     for cause in error.chain() {
-        if cause.downcast_ref::<MissingRefreshToken>().is_some() {
+        if cause.is::<MissingRefreshToken>() || cause.is::<EmptyAccessToken>() {
             return AuthRecoveryFailureKind::ReauthenticationRequired;
         }
         if cause.downcast_ref::<UnexpectedBrokerResponse>().is_some() {
             return AuthRecoveryFailureKind::ReauthenticationRequired;
         }
         if let Some(status) = cause.downcast_ref::<RefreshHttpStatus>() {
-            // Intentionally broader than the OPEN loop's `retry::is_retryable_status`
-            // set: recovery only answers "retry vs re-login", so every 5xx is
-            // transient and every other rejecting status maps to a `/login` prompt
-            // rather than an opaque local error (a relocated broker returning 404,
-            // a proxy 511, etc.). This deliberately does NOT mirror the retry
-            // module — the two answer different questions, so no sync is required.
-            return if matches!(status.status, 408 | 425 | 429) || status.status >= 500 {
+            // A proxy challenge concerns the network configuration. Repeating
+            // OAuth cannot supply the proxy's credentials.
+            return if status.status == 407 {
+                AuthRecoveryFailureKind::Local
+            } else if matches!(status.status, 408 | 425 | 429) || status.status >= 500 {
                 AuthRecoveryFailureKind::Transient
             } else if status.status >= 400 {
                 AuthRecoveryFailureKind::ReauthenticationRequired
@@ -1000,15 +969,21 @@ fn refresh_access_token_unlocked(user_dir: &Path, auth: &AuthInfo) -> Result<Aut
         let client = blocking_client()?;
 
         // Call Platform Broker API for refresh
-        let response = client
-            .post(platform_refresh_url())
-            .json(&serde_json::json!({ "refresh_token": refresh_token }))
-            .send()
-            .context("Failed to send refresh token request to broker")?;
+        let response = with_login_context(
+            client.send(|http| {
+                http.post(platform_refresh_url())
+                    .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            }),
+            "Failed to send refresh token request to broker",
+        )?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().unwrap_or_default();
+            let body = if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                "Proxy authentication required — check /proxy".to_owned()
+            } else {
+                response.text().unwrap_or_default()
+            };
             return Err(anyhow::Error::new(RefreshHttpStatus {
                 status: status.as_u16(),
                 body,
@@ -1144,10 +1119,8 @@ fn get_valid_auth_info(user_dir: &Path) -> Result<AuthInfo> {
         if token_needs_refresh(auth.created_at, expires_in, now) {
             // Token expired or about to expire — serialize refresh-token
             // consumption and re-check auth.toml after taking the lock.
-            match refresh_auth_if_current(user_dir, &auth.access_token, None) {
-                Ok(new_auth) => return Ok(new_auth),
-                Err(e) => anyhow::bail!("Token expired and refresh failed: {}", e),
-            }
+            return refresh_auth_if_current(user_dir, &auth.access_token, None)
+                .context("Token expired and refresh failed");
         }
     } else if auth.created_at == 0 {
         // Legacy auth.toml without created_at — no way to know if expired,
@@ -1181,7 +1154,7 @@ pub fn get_valid_auth_session(user_dir: &Path) -> Result<ValidAuthSession> {
 pub fn get_valid_token(user_dir: &Path) -> Result<String> {
     let auth = get_valid_auth_info(user_dir)?;
     if auth.access_token.trim().is_empty() {
-        anyhow::bail!("Invalid auth.toml — please use /login first");
+        return Err(EmptyAccessToken.into());
     }
     Ok(auth.access_token)
 }
@@ -1380,11 +1353,7 @@ mod tests {
             }
         });
 
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        let client = crate::http::BrokerClient::direct_for_test();
         let error = check_once(&client, &url, "private-state").unwrap_err();
         let message = format!("{error:#}");
         assert!(message.contains("HTTP 503"));
@@ -1505,6 +1474,16 @@ mod tests {
         assert_eq!(
             classify_auth_recovery_error(&rejected),
             AuthRecoveryFailureKind::ReauthenticationRequired
+        );
+
+        let proxy_challenge = anyhow::Error::new(RefreshHttpStatus {
+            status: 407,
+            body: "proxy authentication required".to_string(),
+        })
+        .context("Token expired and refresh failed");
+        assert_eq!(
+            classify_auth_recovery_error(&proxy_challenge),
+            AuthRecoveryFailureKind::Local
         );
 
         // An unlisted 5xx (e.g. 501/505) is still transient; an unlisted 4xx

@@ -11,6 +11,7 @@ pub mod dns;
 pub mod gateway_crypto;
 pub mod git_ssh;
 pub mod grape;
+pub mod http;
 pub mod oauth;
 pub mod openrouter;
 

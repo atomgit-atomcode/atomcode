@@ -1072,7 +1072,7 @@ fn step_login(
 ///   errored / claimed) so users can see the full picture instead
 ///   of just the winner.
 /// * `auth_expired` — true iff the failure was a 401/403 from
-///   `claim-v2` (or a `from_stored_auth` refresh failure). Bubbled
+///   `claim-v2` (or stored credentials require reauthentication). Bubbled
 ///   up to `SetupReport.auth_expired` so the shell knows to
 ///   re-OAuth and retry instead of just printing the failure.
 fn step_claim(user_dir: &std::path::Path) -> (StepResult<ClaimInfo>, Vec<TierAttempt>, bool) {

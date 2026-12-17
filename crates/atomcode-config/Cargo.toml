@@ -31,7 +31,9 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # Read HKCU Internet Settings (the per-user static proxy the system browser uses).
 winreg = "0.55"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }
+# Inspect pending errors on nonblocking loopback proxy probes.
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices"] }
 
 [features]
 test-util = []

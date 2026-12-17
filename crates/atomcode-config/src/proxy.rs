@@ -4,6 +4,9 @@
 //! Crates that own HTTP clients apply the resulting process policy to their own
 //! reqwest builders.
 
+mod loopback;
+pub use loopback::is_loopback_proxy;
+
 use std::env;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -228,7 +231,8 @@ fn follow_system_env(
     }
 }
 
-/// A fresh, request-local policy for automatic network recovery. Explicit
+/// A fresh, request-local policy for automatic network recovery. Run on a
+/// blocking thread: this reads OS settings and probes local proxy listeners. Explicit
 /// environment proxies keep their startup precedence over OS settings. Does not
 /// mutate the process environment or persist a temporary direct route.
 ///
@@ -241,7 +245,10 @@ pub fn refreshed_follow_system_config() -> anyhow::Result<Option<ProxyConfig>> {
     else {
         return Ok(None);
     };
-    Ok(Some(follow_system_config(startup_env(), &system)))
+    Ok(Some(loopback::usable_routes(follow_system_config(
+        startup_env(),
+        &system,
+    ))))
 }
 
 fn refresh_system_proxy_for_mode(
