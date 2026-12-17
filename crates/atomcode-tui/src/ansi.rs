@@ -690,7 +690,7 @@ impl Lines {
                 Some(p) if !dirty[i] => p.rows.rows[i].clone(),
                 _ => {
                     #[cfg(test)]
-                    ROWS_ENCODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ROWS_ENCODED.with(|n| n.set(n.get() + 1));
                     String::from(ERASE_LINE)
                 }
             })
@@ -779,13 +779,30 @@ impl Lines {
     }
 }
 
-/// Rows encoded, ever. Test-only, so a test can assert that an unchanged frame
-/// encodes none of them — the property this whole type exists for, and one that
-/// equality of output cannot show, because re-encoding an unchanged row would
-/// produce the same bytes.
 #[cfg(test)]
-pub(crate) static ROWS_ENCODED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Rows encoded on this thread, ever. Test-only, so a test can assert that
+    /// an unchanged frame encodes none of them — the property this whole type
+    /// exists for, and one that equality of output cannot show, because
+    /// re-encoding an unchanged row would produce the same bytes.
+    ///
+    /// Per thread, because encoding is synchronous on the caller's thread and
+    /// every other test that draws a frame encodes rows too: a process-wide
+    /// count let those land between a test's reset and its read.
+    static ROWS_ENCODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Rows this thread has encoded. See `ROWS_ENCODED`.
+#[cfg(test)]
+pub(crate) fn rows_encoded() -> usize {
+    ROWS_ENCODED.with(std::cell::Cell::get)
+}
+
+/// Start this thread's count of encoded rows again.
+#[cfg(test)]
+pub(crate) fn reset_rows_encoded() {
+    ROWS_ENCODED.with(|n| n.set(0));
+}
 
 /// Encode a frame row by row. See [`Rows`].
 pub fn encode_rows(frame: &Frame, caps: crate::caps::Caps) -> Rows {
@@ -1108,17 +1125,6 @@ mod tests {
     use super::*;
     use crate::frame::{Rect, Span};
 
-    /// [`ROWS_ENCODED`] is process-global, so the tests that read it must not
-    /// run beside each other. Held rather than asserted, and poisoning is
-    /// ignored: a panic in one is the report, not a second failure here.
-    static ENCODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn counting_alone() -> std::sync::MutexGuard<'static, ()> {
-        ENCODE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     #[test]
     fn a_plain_frame_positions_every_part_absolutely() {
         let mut f = Frame::new(20, 3);
@@ -1230,9 +1236,6 @@ mod tests {
     /// be compared against bytes that never came from the same place.
     #[test]
     fn a_first_paint_is_byte_for_byte_the_encoder_it_replaced() {
-        // It encodes, so it moves the shared counter: hold the lock the tests
-        // that read it hold.
-        let _alone = counting_alone();
         let caps = crate::caps::Caps::default();
         let mut f = Frame::new(20, 4);
         f.place(
@@ -1256,20 +1259,15 @@ mod tests {
     /// is the only way to hold the property the whole type exists for.
     #[test]
     fn an_unchanged_frame_does_not_encode_a_single_row() {
-        let _alone = counting_alone();
         let caps = crate::caps::Caps::default();
         let mut f = Frame::new(12, 3);
         f.place("b", Rect::new(0, 0, 12, 1), vec![Line::raw("body")]);
         f.place("s", Rect::new(0, 2, 12, 1), vec![Line::raw("status")]);
         let first = Lines::of(&f, caps, None);
 
-        ROWS_ENCODED.store(0, std::sync::atomic::Ordering::Relaxed);
+        reset_rows_encoded();
         let again = Lines::of(&f, caps, Some(&first));
-        assert_eq!(
-            ROWS_ENCODED.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "an identical frame re-encoded a row"
-        );
+        assert_eq!(rows_encoded(), 0, "an identical frame re-encoded a row");
         assert!(again.patch_from(Some(&first)).is_empty());
     }
 
@@ -1302,7 +1300,6 @@ mod tests {
 
     #[test]
     fn only_the_row_that_moved_is_encoded() {
-        let _alone = counting_alone();
         let caps = crate::caps::Caps::default();
         let mut f = Frame::new(12, 3);
         f.place("b", Rect::new(0, 0, 12, 1), vec![Line::raw("body")]);
@@ -1312,10 +1309,10 @@ mod tests {
         let mut moved = Frame::new(12, 3);
         moved.place("b", Rect::new(0, 0, 12, 1), vec![Line::raw("body")]);
         moved.place("s", Rect::new(0, 2, 12, 1), vec![Line::raw("⋯ thinking")]);
-        ROWS_ENCODED.store(0, std::sync::atomic::Ordering::Relaxed);
+        reset_rows_encoded();
         let next = Lines::of(&moved, caps, Some(&first));
         assert_eq!(
-            ROWS_ENCODED.load(std::sync::atomic::Ordering::Relaxed),
+            rows_encoded(),
             1,
             "a one-row change encoded more than that row"
         );
@@ -1326,7 +1323,6 @@ mod tests {
 
     #[test]
     fn a_resize_encodes_every_row_rather_than_reusing_a_reflow() {
-        let _alone = counting_alone();
         let caps = crate::caps::Caps::default();
         let mut small = Frame::new(12, 3);
         small.place("b", Rect::new(0, 0, 12, 1), vec![Line::raw("body")]);
@@ -1334,13 +1330,9 @@ mod tests {
 
         let mut big = Frame::new(12, 5);
         big.place("b", Rect::new(0, 0, 12, 1), vec![Line::raw("body")]);
-        ROWS_ENCODED.store(0, std::sync::atomic::Ordering::Relaxed);
+        reset_rows_encoded();
         let next = Lines::of(&big, caps, Some(&first));
-        assert_eq!(
-            ROWS_ENCODED.load(std::sync::atomic::Ordering::Relaxed),
-            5,
-            "a reflowed screen is not a diff"
-        );
+        assert_eq!(rows_encoded(), 5, "a reflowed screen is not a diff");
         assert_eq!(next.patch_from(Some(&first)), next.full());
     }
 

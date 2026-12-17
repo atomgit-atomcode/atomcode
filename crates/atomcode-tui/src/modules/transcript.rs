@@ -1422,15 +1422,16 @@ mod tests {
 
     #[test]
     fn incomplete_memory_is_visible_even_when_the_injection_is_folded() {
+        // Asserted in this binary's Chinese: moving the process-wide locale
+        // to English here was seen by tests reading it unlocked.
         let _locale = atomcode_i18n::test_lock();
-        atomcode_i18n::set_locale(atomcode_i18n::Locale::En);
         for text in [
             "=== MEMORY ===\nMemory warning: 48 entries omitted to fit the budget; run /memory to review.\n- kept",
             "=== MEMORY ===\n- kept\n[... 48 older memory entries omitted to fit the budget; run /memory to review]",
         ] {
             let stream = fold(&[SessionEvent::Injected { turn: 1, text: text.into(), origin: InjectionOrigin::Memory }]);
             let summary = stream.slots()[0].block().content.summary(&crate::block::RenderCtx::bare(100)).plain();
-            assert!(summary.contains("Memory incompletely loaded"), "{summary}");
+            assert!(summary.contains("记忆未完整加载"), "{summary}");
             assert!(summary.contains("/memory"), "{summary}");
             let body = stream.slots()[0].block().content.lines(&crate::block::RenderCtx::bare(300))
                 .iter().map(|line| line.plain()).collect::<Vec<_>>().join("\n");
@@ -1769,8 +1770,8 @@ mod tests {
     #[test]
     fn repeated_skills_have_fact_derived_notices_and_rewind_removes_the_history() {
         use atomcode_harness::session::RewindScope;
+        // Asserted in this binary's Chinese, without moving the locale.
         let _locale = crate::i18n::test_lock();
-        crate::i18n::set_locale(crate::i18n::Locale::En);
         let skill = |turn, name: &str| SessionEvent::Injected {
             turn,
             text: "body".into(),
@@ -1820,7 +1821,7 @@ mod tests {
             skill(3, "review"),
             user(3),
         ]);
-        assert!(!last_command(&facts).contains("inject it again"));
+        assert!(!last_command(&facts).contains("再次注入"));
         // A custom command with the same name never establishes skill history.
         assert!(!last_command(&[
             SessionEvent::TurnStart { turn: 1 },
@@ -1830,7 +1831,7 @@ mod tests {
             skill(2, "review"),
             user(2)
         ])
-        .contains("inject it again"));
+        .contains("再次注入"));
     }
 
     #[test]

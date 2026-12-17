@@ -1251,10 +1251,11 @@ mod tests {
     #[tokio::test]
     async fn a_required_command_refuses_a_bare_dispatch() {
         use atomcode_kernel::agent::ArgsRequirement;
-        // The refusal message is localized; lock an English locale so the
-        // assertion on the message's wording is deterministic.
+        // The refusal message is localized. This binary asserts in Chinese
+        // (`_tests_assert_in_chinese`) and must not move the process-wide
+        // locale: under `cargo test` the other tests read it unlocked, and a
+        // switch to English here was seen by them mid-assertion.
         let _locale = crate::i18n::test_lock();
-        crate::i18n::set_locale(crate::i18n::Locale::En);
         let c = Commands::new();
         // `Fake` keeps a `&'static [Command]`, so a stack-built array must be
         // leaked to satisfy that lifetime. The test runs in its own process,
@@ -1274,26 +1275,22 @@ mod tests {
         );
         let ctx = app.context();
 
-        // Required + bare → refused. The message is localized, so both
-        // locales are asserted against their own full wording — a translation
-        // that falls back to the other language, or loses the usage tail,
-        // must be caught here rather than only seen on screen.
-        crate::i18n::set_locale(crate::i18n::Locale::En);
-        let en = match c.dispatch("/rename", &ctx).await {
-            Outcome::Refused(msg) => msg,
-            other => panic!("expected refusal, got {other:?}"),
-        };
-        assert_eq!(
-            en,
-            "/rename requires an argument. Usage: /rename <your-input>"
-        );
-        crate::i18n::set_locale(crate::i18n::Locale::ZhCn);
+        // Required + bare → refused, in full wording. The English wording is
+        // asserted against its table directly, without moving the locale — a
+        // translation that falls back to the other language, or loses the
+        // usage tail, must be caught here rather than only seen on screen.
         let zh = match c.dispatch("/rename", &ctx).await {
             Outcome::Refused(msg) => msg,
             other => panic!("expected refusal, got {other:?}"),
         };
         assert_eq!(zh, "/rename 需要提供参数。用法：/rename <你的输入>");
-        crate::i18n::set_locale(crate::i18n::Locale::En);
+        assert_eq!(
+            crate::i18n::product::t_with(
+                crate::i18n::Locale::En,
+                crate::i18n::product::Msg::CmdCustomArgRequired { name: "rename" }
+            ),
+            "/rename requires an argument. Usage: /rename <your-input>"
+        );
         // Required + a whitespace-only argument is still a bare dispatch.
         match c.dispatch("/rename   ", &ctx).await {
             Outcome::Refused(_) => {}

@@ -10215,22 +10215,21 @@ mod tests {
 
     #[test]
     fn an_unchanged_bitmap_encodes_no_row_and_a_write_encodes_only_its_own() {
-        // `ROWS_ENCODED` counts the rows a frame had to *encode*, which equality
+        // `rows_encoded` counts the rows a frame had to *encode*, which equality
         // of the picture cannot show: re-encoding an unchanged row emits the same
         // bytes. So this is the only way to assert "only what moved is redrawn".
-        use std::sync::atomic::Ordering;
         let h = host_with_raster(6, 3);
         let size = (8u16, 4u16);
         let caps = crate::caps::Caps::default();
 
         // A first paint draws everything, and is the baseline.
         let a = crate::ansi::Lines::of(&h.compose(size), caps, None);
-        let after_first = crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed);
+        let after_first = crate::ansi::rows_encoded();
 
         // Nothing moved: a frame composes the same picture, and encodes no row.
         let b = crate::ansi::Lines::of(&h.compose(size), caps, Some(&a));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed),
+            crate::ansi::rows_encoded(),
             after_first,
             "an unchanged bitmap must not re-encode a single row"
         );
@@ -10249,7 +10248,7 @@ mod tests {
             .expect("a write of the mounted size");
         let c = crate::ansi::Lines::of(&h.compose(size), caps, Some(&b));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed) - after_first,
+            crate::ansi::rows_encoded() - after_first,
             1,
             "only the bitmap row that changed may be re-encoded"
         );
@@ -10265,12 +10264,11 @@ mod tests {
         // because the comparison is on the laid-out lines rather than on the
         // table's revision. Without this, a widget that repaints itself at 60Hz
         // with an identical frame would push the whole pane every time.
-        use std::sync::atomic::Ordering;
         let h = host_with_raster(4, 2);
         let size = (6u16, 3u16);
         let caps = crate::caps::Caps::default();
         let a = crate::ansi::Lines::of(&h.compose(size), caps, None);
-        let before = crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed);
+        let before = crate::ansi::rows_encoded();
         h.rasters
             .write(
                 crate::modules::raster::ID,
@@ -10280,7 +10278,7 @@ mod tests {
             .expect("a write of the mounted size");
         let b = crate::ansi::Lines::of(&h.compose(size), caps, Some(&a));
         assert_eq!(
-            crate::ansi::ROWS_ENCODED.load(Ordering::Relaxed),
+            crate::ansi::rows_encoded(),
             before,
             "the same cells must not cost a repaint"
         );
