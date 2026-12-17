@@ -211,7 +211,11 @@ manifest=$($_fetch "$REPO_LATEST_MANIFEST" 2>/dev/null || true)
 manifest_version=$(printf '%s\n' "$manifest" | release_tag version)
 published_sha=""
 if [ -n "$manifest_version" ] && [ "$manifest_version" = "$VERSION" ]; then
-    entry=$(printf '%s\n' "$manifest" | grep -F "\"$target_key\":" | head -n 1 || true)
+    # The manifest may be single-line or pretty-printed (multi-line). Flatten
+    # newlines first, then match the target's whole brace block so sha256 and
+    # size are found regardless of how the JSON is wrapped.
+    manifest_flat=$(printf '%s' "$manifest" | tr -d '\r\n')
+    entry=$(printf '%s' "$manifest_flat" | sed -n 's/.*"'"$target_key"'"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p' | head -n 1)
     published_sha=$(printf '%s' "$entry" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-fA-F]\{64\}\)".*/\1/p')
 fi
 actual_sha=""

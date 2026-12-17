@@ -883,6 +883,25 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
     if codingplan_model_names(config, &[]).is_empty() {
         return RefreshOutcome::Skipped(RefreshSkip::NotSetUp);
     }
+    fetch_and_install(config, user_dir)
+}
+
+/// Restore the CodingPlan model catalogue for a signed-in account at startup.
+///
+/// Unlike [`refresh_models`], this also installs a list into a configuration
+/// that holds no CodingPlan models yet: a person who signed in before (the
+/// token is on disk) should see the models `/models` serves without having to
+/// run `/login` again. It is still the read-only half of `/login` — it never
+/// signs in and never claims a plan; the tier comes from status-v2 and the
+/// models-v3 list is only asked for when a plan is already in force, so a
+/// person without one is left untouched.
+pub fn sync_models_on_startup(config: &mut Config, user_dir: &std::path::Path) -> RefreshOutcome {
+    fetch_and_install(config, user_dir)
+}
+
+/// Ask status-v2 which plan is in force, then install its models-v3 list.
+/// Never claims; skips when signed out or when no known plan is active.
+fn fetch_and_install(config: &mut Config, user_dir: &std::path::Path) -> RefreshOutcome {
     if !auth::is_logged_in(user_dir) {
         return RefreshOutcome::Skipped(RefreshSkip::NotSignedIn);
     }
@@ -906,7 +925,7 @@ pub fn refresh_models(config: &mut Config, user_dir: &std::path::Path) -> Refres
         Ok(v) => v,
         Err(e) => return failed("list models-v3", e),
     };
-    refreshed(
+    install_models(
         config,
         status,
         all_models,
@@ -931,8 +950,12 @@ fn signed_in_as(user_dir: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// Install a fetched list as a refresh — [`refresh_models`] without the network.
-fn refreshed(
+/// Install a fetched models-v3 list — [`refresh_models`] without the network.
+///
+/// Never claims; the caller supplies the plan already in force and the list it
+/// was served. Exposed so the startup sync can persist a first-install list
+/// through the same merge path as a refresh.
+pub fn install_models(
     config: &mut Config,
     status: StatusResponse,
     all_models: Vec<ModelEntry>,
@@ -3449,7 +3472,7 @@ mod tests {
     /// does, and return what it reported and the configuration it saved.
     fn refresh_against(on_disk: &Config, served: &[&str]) -> (CatalogChange, Config) {
         let mut prepared = on_disk.clone();
-        let RefreshOutcome::Refreshed(report) = refreshed(
+        let RefreshOutcome::Refreshed(report) = install_models(
             &mut prepared,
             status_with_plan(Some("CodingPlan Pro")),
             served.iter().map(|m| entry(m)).collect(),
@@ -3625,6 +3648,34 @@ mod tests {
     }
 
     #[test]
+    fn a_startup_sync_does_not_gate_on_a_previously_set_up_list() {
+        // Unlike a background refresh, startup sync is allowed to first-install
+        // a list; without a token it still answers before any request.
+        let home = tempfile::tempdir().unwrap();
+        let mut config = blank_config();
+        assert!(matches!(
+            sync_models_on_startup(&mut config, home.path()),
+            RefreshOutcome::Skipped(RefreshSkip::NotSignedIn)
+        ));
+    }
+
+    #[test]
+    fn a_startup_install_fills_an_empty_configuration() {
+        let mut config = blank_config();
+        let RefreshOutcome::Refreshed(report) = install_models(
+            &mut config,
+            status_with_plan(Some("CodingPlan Pro")),
+            vec![entry("GLM-5.3"), entry("qwen-x")],
+            PlanType::Pro,
+            "theo".into(),
+        ) else {
+            panic!("a served list must install into an empty configuration");
+        };
+        assert!(report.should_persist_config());
+        assert!(config.providers.contains_key(&pxn("GLM-5.3")));
+    }
+
+    #[test]
     fn a_refresh_keeps_the_chosen_model_and_reports_what_was_added() {
         let on_disk = set_up_on(&["glm-5", "kimi-k2"], "kimi-k2");
         let (change, saved) = refresh_against(&on_disk, &["glm-5", "qwen-4", "kimi-k2"]);
@@ -3671,7 +3722,7 @@ mod tests {
         let mut locked = entry("glm-5");
         locked.plan_available = false;
         assert!(matches!(
-            refreshed(
+            install_models(
                 &mut config,
                 status_with_plan(Some("CodingPlan Pro")),
                 vec![locked],
