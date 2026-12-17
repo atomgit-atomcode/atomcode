@@ -12,7 +12,9 @@ import '/src/styles/app.css';
 import '/src/index.css';
 window.show = (collapsed = false) => render(h(SettingsProvider, null, h(Sidebar, {
   open: true, collapsed, activeSessionId: null, onOpenRemote() { window.remoteOpened = true; }, onNew() {},
-  onSelect() {}, onOpenSettings() {}, onToggleCollapse() { window.show(!collapsed); },
+  onOpenSourceControl() { window.gitOpens = (window.gitOpens || 0) + 1; },
+  onOpenPackages() { window.packageOpens = (window.packageOpens || 0) + 1; },
+  onOpenCwd() {}, onSelect() {}, onOpenSettings() {}, onToggleCollapse() { window.show(!collapsed); },
 })), document.getElementById('root'));
 window.show();
 `;
@@ -57,6 +59,12 @@ try {
     const refresh = () => panel.locator('button').click();
     await ring.waitFor();
     assert.match(await ring.getAttribute('aria-label'), /66%/);
+    const git = page.getByRole('button', { name: mobile ? 'Source control' : '源代码管理', exact: true });
+    const runtimes = page.getByRole('button', { name: mobile ? 'Runtime environments' : '运行环境', exact: true });
+    assert.equal(await runtimes.count(), 0);
+    assert(await git.evaluate(el => !!el.closest('.session-group-header')));
+    await git.click();
+    assert.equal(await page.evaluate(() => window.gitOpens), 1);
     const account = page.locator('.sidebar-account');
     await account.click();
     await page.locator('.settings-plan').getByText('Pro').waitFor();
@@ -66,11 +74,22 @@ try {
     await page.locator('.settings-menu').getByText(mobile ? 'Remote access' : '远程访问').click();
     await page.locator('.settings-menu').waitFor({ state: 'detached' });
     assert.equal(await page.evaluate(() => window.remoteOpened), true);
+    await account.click();
+    await runtimes.click();
+    await page.locator('.settings-menu').waitFor({ state: 'detached' });
+    assert.equal(await page.evaluate(() => window.packageOpens), 1);
     if (!mobile) {
       await ring.hover();
       assert.match(await page.locator('.quota-hint').innerText(), /5 小时限额 · 剩余 66%/);
       await page.locator('.session-list').evaluate(el => el.style.width = '180px');
       assert(await page.locator('.sidebar-bottom').evaluate(el => el.scrollWidth <= el.clientWidth));
+      const header = page.locator('.session-group-header');
+      assert(await header.evaluate(el => el.scrollWidth <= el.clientWidth));
+      await header.getByRole('button', { name: '分组方式' }).click();
+      assert(await page.locator('.group-by-menu').evaluate(el => el.getBoundingClientRect().left >= 0));
+      await page.getByRole('menuitemradio', { name: '单列表' }).click();
+      await git.click();
+      assert.equal(await page.evaluate(() => window.gitOpens), 2);
       await ring.click();
     } else await ring.tap();
     await panel.waitFor();
@@ -94,12 +113,18 @@ try {
     await panel.waitFor({ state: 'detached' });
     if (!mobile) {
       await page.locator('.sidebar-collapse-btn').click();
+      assert.equal(await runtimes.count(), 0);
+      await git.click();
+      assert.equal(await page.evaluate(() => window.gitOpens), 3);
       await page.locator('.sidebar-rail-bottom .quota-ring').click();
       await panel.waitFor();
       await page.mouse.click(500, 200);
       await panel.waitFor({ state: 'detached' });
     }
     const trigger = page.locator('.sidebar-settings-btn, .rail-btn-settings');
+    await trigger.click();
+    await runtimes.click();
+    assert.equal(await page.evaluate(() => window.packageOpens), 2);
     await trigger.click();
     await page.locator('.settings-menu').waitFor();
     await page.keyboard.press('Escape');
@@ -133,6 +158,9 @@ try {
     await page.locator('.sidebar-account-btn').waitFor();
     assert.equal(await ring.count(), 0);
     assert.equal(reads, before);
+    await trigger.click();
+    await runtimes.click();
+    assert.equal(await page.evaluate(() => window.packageOpens), 1);
     assert.deepEqual(errors, []);
     await page.close();
   }

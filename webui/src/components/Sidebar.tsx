@@ -1287,6 +1287,12 @@ export function Sidebar({
           <ModelGlyph />
           <span>{t('settings.menuModel')}</span>
         </button>
+        {onOpenPackages && (
+          <button class="item-menu-row" onClick={() => { setSettingsMenuOpen(false); onOpenPackages(); }}>
+            <PackageIcon />
+            <span>{t('pkg.title')}</span>
+          </button>
+        )}
         <button class="item-menu-row" onClick={() => chooseSettings('plugins')}>
           <PluginGlyph />
           <span>{t('plugins.title')}</span>
@@ -1571,16 +1577,6 @@ export function Sidebar({
               <BranchIcon />
             </button>
           )}
-          {onOpenPackages && (
-            <button
-              class="rail-btn"
-              onClick={onOpenPackages}
-              title={t('sidebar.packages')}
-              aria-label={t('sidebar.packages')}
-            >
-              <PackageIcon />
-            </button>
-          )}
         </nav>
         <div class="sidebar-rail-bottom">
           {ring}
@@ -1652,25 +1648,22 @@ export function Sidebar({
           {mcpCount > 0 && <span class="sidebar-action-badge">{mcpCount}</span>}
           <span class="sidebar-action-caret"><ChevronDownIcon /></span>
         </button>
-        {onOpenSourceControl && (
-          <button class="sidebar-action" onClick={onOpenSourceControl}>
-            <span class="sidebar-action-icon"><BranchIcon /></span>
-            <span class="sidebar-action-label">{t('sidebar.sourceControl')}</span>
-          </button>
-        )}
-        {onOpenPackages && (
-          <button class="sidebar-action" onClick={onOpenPackages}>
-            <span class="sidebar-action-icon"><PackageIcon /></span>
-            <span class="sidebar-action-label">{t('sidebar.packages')}</span>
-          </button>
-        )}
       </div>
 
       <div class="session-group-header">
         <span class="session-group-label">
           {t(viewMode === 'workspace' ? 'sidebar.workspace' : 'sidebar.sessions')}
         </span>
-        <span class="session-group-spacer" />
+        {onOpenSourceControl && (
+          <button
+            class="group-by-btn"
+            onClick={() => { setViewMenuOpen(false); onOpenSourceControl(); }}
+            title={t('sidebar.sourceControl')}
+            aria-label={t('sidebar.sourceControl')}
+          >
+            <BranchIcon />
+          </button>
+        )}
         <div class="group-by-control" ref={viewMenuRef}>
           <button
             class={'group-by-btn' + (viewMenuOpen ? ' on' : '')}
