@@ -239,7 +239,14 @@ pub fn register_embedded_runtime(
     let headless_owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if !headless_owner.is_empty() {
+    // Headless runtimes may be live for other sessions: the WebUI can open a
+    // second conversation while the TUI shares its own. Only a runtime already
+    // holding **this** session is in the way — two owners of one session are
+    // still refused.
+    if headless_owner
+        .values()
+        .any(|runtime| headless_session(runtime) == session_id)
+    {
         return Err(HubError::RuntimeUnavailable);
     }
     // Into the hub that speaks for THIS session, not the current one: the
@@ -276,7 +283,12 @@ pub fn register_embedded_live_view(
     let owner = headless()
         .try_lock()
         .map_err(|_| HubError::RuntimeUnavailable)?;
-    if !owner.is_empty() {
+    // Headless runtimes may be live for other sessions (parallel WebUI
+    // conversations); only one for **this** session is in the way.
+    if owner
+        .values()
+        .any(|runtime| headless_session(runtime) == view.session_id)
+    {
         return Err(HubError::RuntimeUnavailable);
     }
     // Into the hub that speaks for THIS session, not the current one — the
@@ -296,6 +308,16 @@ pub fn embedded_binding() -> Option<LiveBinding> {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+/// Whether the embedded runtime serves a request about `requested`.
+///
+/// A request that names no session is about the current one, which the embedded
+/// runtime is; a request that names its session is too. A request for a
+/// **different** session is a second conversation: it is served by a headless
+/// runtime so both can run at once without navigating the terminal's runtime.
+fn requested_is_embedded(requested: Option<&str>, embedded_session: &str) -> bool {
+    requested.is_none_or(|requested| requested == embedded_session)
 }
 
 pub fn replace_embedded_live_view(
@@ -1122,18 +1144,19 @@ pub async fn ensure_headless_runtime(
     requested_session_id: Option<String>,
 ) -> Result<LiveJoin, LiveJoinError> {
     if let Some(binding) = embedded_binding() {
-        if requested_session_id
-            .as_deref()
-            .is_some_and(|requested| requested != binding.session_id)
-        {
-            return Err(format!(
-                "embedded runtime is bound to session {:?}, requested {:?}",
-                binding.session_id,
-                requested_session_id.as_deref().unwrap_or_default()
-            )
-            .into());
+        // The embedded runtime belongs to the in-process TUI. A request about
+        // its session joins that view; a request about **another** session is
+        // a second conversation, and it gets a headless runtime of its own
+        // below. That is the same parallel-session behaviour the daemon has:
+        // one runtime per session, each browser window on its own. The TUI's
+        // runtime is not navigated, so neither window interrupts the other.
+        if requested_is_embedded(requested_session_id.as_deref(), &binding.session_id) {
+            // Join the embedded session's own hub, not the registry's current
+            // one: serving another session headlessly moves `current` there,
+            // and an unscoped request (`GET /live`) still means the TUI's view.
+            return join_for(&binding.session_id)
+                .map_err(|error| format!("live hub join failed: {error:?}").into());
         }
-        return join().map_err(|error| format!("live hub join failed: {error:?}").into());
     }
 
     // Which session this request is about: the one it names, or the current
@@ -1438,6 +1461,19 @@ mod tests {
             serde_json::to_value(&other).unwrap(),
             serde_json::json!("provider \"x\" not found")
         );
+    }
+
+    /// A request about the embedded session joins it; a request that names a
+    /// different session is a second conversation and gets its own runtime
+    /// instead of being refused.
+    #[test]
+    fn only_the_embedded_session_is_served_by_the_embedded_runtime() {
+        assert!(super::requested_is_embedded(None, "session-a"));
+        assert!(super::requested_is_embedded(Some("session-a"), "session-a"));
+        assert!(!super::requested_is_embedded(
+            Some("session-b"),
+            "session-a"
+        ));
     }
 
     #[tokio::test]

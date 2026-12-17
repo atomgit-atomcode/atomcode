@@ -3411,31 +3411,36 @@ pub(crate) async fn live_goal_start(
         return Json(serde_json::json!({"accepted": false, "error": "goal condition is empty"}));
     }
     let sid = parse_session_id(req.session_id);
-    let binding = if let Some(binding) = crate::native_live::embedded_binding() {
-        // Keep unscoped mobile requests on the existing TUI command path.
-        // A named request must keep its generation through command execution.
-        if sid.is_none() {
-            let command = format!("/goal {condition}");
-            let accepted = crate::native_live::send_remote_command(command);
-            return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+    let binding = match crate::native_live::embedded_binding() {
+        // A goal for the embedded session (or an unscoped one, which means the
+        // current session) stays on the TUI command path.
+        Some(binding) if sid.as_deref().is_none_or(|id| id == binding.session_id) => {
+            if sid.is_none() {
+                let command = format!("/goal {condition}");
+                let accepted = crate::native_live::send_remote_command(command);
+                return Json(serde_json::json!({"accepted": accepted, "delegated": accepted}));
+            }
+            binding
         }
-        binding
-    } else {
-        let working_dir = { state.project.read().await.working_dir.clone() };
-        // A request that names a session is served from that session's own
-        // directory, not from the daemon's current one — `ensure_headless_runtime`
-        // then resolves the session's isolated directory on top of it.
-        match crate::native_live::ensure_headless_runtime(
-            live_working_dir_for(sid.as_deref(), &working_dir),
-            state.telemetry.clone(),
-            live_current_provider(),
-            native_runtime_mode(live_current_approval_mode()),
-            sid.clone(),
-        )
-        .await
-        {
-            Ok(join) => join.binding,
-            Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+        // A goal for another session is that session's own headless runtime,
+        // just like its messages: it must not land on the terminal's runtime.
+        _ => {
+            let working_dir = { state.project.read().await.working_dir.clone() };
+            // A request that names a session is served from that session's own
+            // directory, not from the daemon's current one — `ensure_headless_runtime`
+            // then resolves the session's isolated directory on top of it.
+            match crate::native_live::ensure_headless_runtime(
+                live_working_dir_for(sid.as_deref(), &working_dir),
+                state.telemetry.clone(),
+                live_current_provider(),
+                native_runtime_mode(live_current_approval_mode()),
+                sid.clone(),
+            )
+            .await
+            {
+                Ok(join) => join.binding,
+                Err(error) => return Json(serde_json::json!({"accepted": false, "error": error})),
+            }
         }
     };
     if sid.as_ref().is_some_and(|id| id != &binding.session_id) {
