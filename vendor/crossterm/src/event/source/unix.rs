@@ -679,7 +679,8 @@ mod tests {
         p.advance(b"\x1b[200~ab", false);
         let started = p.paste_started.expect("the paste records when it began");
         assert!(
-            p.deadline.map_or(false, |d| d <= started + Parser::PASTE_LIMIT),
+            p.deadline
+                .map_or(false, |d| d <= started + Parser::PASTE_LIMIT),
             "the idle deadline never reaches past the limit"
         );
         p.paste_started = Some(Instant::now() - Parser::PASTE_LIMIT);
