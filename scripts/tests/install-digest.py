@@ -117,6 +117,26 @@ echo VERIFIED_OK
         self.assertIn("installing unverified", result.stderr)
         self.assertIn("VERIFIED_OK", result.stdout)
 
+    def test_pretty_printed_manifest_installs(self):
+        """A pretty-printed (multi-line) manifest must still resolve the digest."""
+        sha = hashlib.sha256(PAYLOAD).hexdigest()
+        body = (
+            '{\n'
+            '  "version": "v9.9.9",\n'
+            '  "released_at": "y",\n'
+            '  "binaries": {\n'
+            '    "linux-x64": {\n'
+            f'      "sha256": "{sha}",\n'
+            f'      "size": {len(PAYLOAD)}\n'
+            '    }\n'
+            '  }\n'
+            '}\n'
+        )
+        result = self.run_verifier(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Digest verified", result.stdout)
+        self.assertIn("VERIFIED_OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
