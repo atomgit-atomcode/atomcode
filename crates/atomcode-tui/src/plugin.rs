@@ -1414,6 +1414,17 @@ pub const ALLOWANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(
 /// Give slow host replies time to land beyond one polling interval.
 const ALLOWANCE_HOST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Drops an ask's in-flight count whenever its spawned task ends — landed,
+/// failed, superseded or timed out — so the next beat may ask again whatever
+/// path the task took.
+struct AskDone(Arc<AtomicU64>);
+
+impl Drop for AskDone {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Where a key goes while an approval or question panel waits: the panel, or —
 /// when the composer is still on screen AND holds text the person was
 /// mid-typing — the composer, so the tail of an interrupted IME composition
@@ -2058,6 +2069,12 @@ pub struct Tui {
     /// does — the answer is the same figures, and a burst of turns is one
     /// question rather than one per turn.
     usage_checked: Mutex<Option<tokio::time::Instant>>,
+    /// How many Usage-page asks are out, so the beat does not ask over one.
+    ///
+    /// An ask that rides the current generation would otherwise land out of
+    /// order with its twin — the reason `allowance_asks_out` exists for the
+    /// badge, mirrored here because the page re-asks on the same kind of beat.
+    usage_asks_out: Arc<AtomicU64>,
     /// Invalidates a Usage reply that a newer ask has already superseded, and
     /// keeps a late answer for a session this screen has left off the page: the
     /// page draws one session's figures, and the turn-end re-ask means a reply
@@ -7356,14 +7373,6 @@ impl Tui {
         // when the ask's task ends — landed, failed, stale or superseded.
         self.allowance_asks_out.fetch_add(1, Ordering::SeqCst);
         let ask_out = self.allowance_asks_out.clone();
-        // Drops the in-flight count whenever the spawned task ends, so the
-        // next idle beat can ask again whatever path the task takes.
-        struct AskDone(std::sync::Arc<std::sync::atomic::AtomicU64>);
-        impl Drop for AskDone {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
         let session = self.client.session();
         let host = self.host.clone();
         let nudged = self.allowance_nudged.clone();
@@ -7474,6 +7483,25 @@ impl Tui {
     /// on them would stop painting; the repaint seam is how the answer gets
     /// drawn, since nothing about it came from a keystroke.
     fn fetch_usage(&self) {
+        self.ask_usage(true);
+    }
+
+    /// The beat's re-ask of a page nobody has just asked for.
+    ///
+    /// It rides the current generation instead of bumping it, for the reason the
+    /// badge's idle beat does (`check_allowance`): consecutive re-asks sit
+    /// [`ALLOWANCE_EVERY`] apart, so a reply slower than that would be retired by
+    /// the next re-ask's bump and a slow host's page would never follow the turns
+    /// it exists to follow. Nothing else is out when it goes (see
+    /// [`Self::refresh_usage_if_visible`]), so riding cannot be drawn out of
+    /// order with a twin either.
+    fn reask_usage(&self) {
+        self.ask_usage(false);
+    }
+
+    /// **`supersede`** decides who retires whom: somebody asking for the page
+    /// retires whatever is in flight, while the beat's own re-ask rides it.
+    fn ask_usage(&self, supersede: bool) {
         let Some(ctx) = self.ctx.lock().expect("ctx poisoned").clone() else {
             return;
         };
@@ -7481,20 +7509,28 @@ impl Tui {
             return;
         };
         let session = self.client.session();
-        // Newest ask wins. The page draws one session's figures, and a reply
-        // that a later ask (or a session switch) has already superseded would
-        // draw the previous ones over them.
-        let generation = self.usage_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Newest ask wins, for the asks a person made. The page draws one
+        // session's figures, and a reply that a later ask (or a session switch)
+        // has already superseded would draw the previous ones over them.
+        let generation = if supersede {
+            self.usage_generation.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.usage_generation.load(Ordering::SeqCst)
+        };
         *self.usage_checked.lock().expect("usage poisoned") = Some(tokio::time::Instant::now());
+        self.usage_asks_out.fetch_add(1, Ordering::SeqCst);
+        let ask_out = self.usage_asks_out.clone();
         let host = self.host.clone();
         let client = self.client.clone();
         let usage_generation = self.usage_generation.clone();
         let addressed = session.clone();
         let repaint = ctx.service::<RepaintSvc>();
         tokio::spawn(async move {
+            let _ask_done = AskDone(ask_out);
             // One budget for the pair: a host that answers neither question
             // leaves the page as it was rather than blanking figures somebody
-            // is reading.
+            // is reading — and a host slow enough that the pair overruns the
+            // deadline leaves the same page, still as it was.
             let answered = tokio::time::timeout(ALLOWANCE_HOST_TIMEOUT, async {
                 let context = match control
                     .call(HostCommand::Context {
@@ -7594,10 +7630,21 @@ impl Tui {
     /// fetched when it was opened until it was opened again. Throttled by
     /// [`ALLOWANCE_EVERY`] like the badge's own re-ask: the same figures come
     /// back inside half a minute, and a run of turns is one question rather
-    /// than one per turn. The open and tab-switch paths are not throttled —
-    /// there somebody asked for the page, which is a different moment.
+    /// than one per turn. One at a time too: an ask still out holds the next
+    /// one back rather than being retired by it, which is what keeps a slow
+    /// host's answer from being thrown away every interval. The open and
+    /// tab-switch paths are not throttled — there somebody asked for the page,
+    /// which is a different moment.
     fn refresh_usage_if_visible(&self) {
         if !self.usage_page_visible() {
+            return;
+        }
+        // One ask at a time, like the badge's beat: a second one launched while
+        // the first is still out would ride the same generation, and its twin
+        // could land out of order. On a slow host it is worse than that — every
+        // re-ask would retire the reply the previous one is still carrying, and
+        // the page would never follow a turn at all.
+        if self.usage_asks_out.load(Ordering::SeqCst) != 0 {
             return;
         }
         {
@@ -7608,7 +7655,7 @@ impl Tui {
             }
             *last = Some(now);
         }
-        self.fetch_usage();
+        self.reask_usage();
     }
 
     /// Bring the Usage page's figures in when somebody just moved onto it.
@@ -13414,6 +13461,7 @@ pub fn assemble(surface: Arc<dyn Surface>) -> (Arc<Host>, Tui) {
             allowance_nudged: Arc::new(AtomicBool::new(false)),
             reasoning_hinted: AtomicBool::new(false),
             usage_checked: Mutex::new(None),
+            usage_asks_out: Arc::new(AtomicU64::new(0)),
             usage_generation: Arc::new(AtomicU64::new(0)),
             asks_ledger: Mutex::new(crate::ask::Ledger::default()),
             history_asked: Mutex::new(false),
@@ -21710,6 +21758,167 @@ mod usage_page_tests {
         tui.on_event(turn(3));
         settled().await;
         assert_eq!(page_asks(&asked), 2);
+    }
+
+    /// A host that answers only when the test says so — what a slow host looks
+    /// like without waiting for one, and the only way to hold a reply past the
+    /// throttle a re-ask rides.
+    struct Deferred {
+        requests: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<HostReply>>,
+    }
+
+    #[async_trait]
+    impl HostControl for Deferred {
+        async fn call(
+            &self,
+            command: HostCommand,
+        ) -> Result<HostReply, atomcode_host_api::HostError> {
+            if !matches!(
+                command,
+                HostCommand::Context { .. } | HostCommand::Usage { .. }
+            ) {
+                return Ok(HostReply::Done);
+            }
+            let (send, receive) = tokio::sync::oneshot::channel();
+            self.requests.send(send).unwrap();
+            Ok(receive.await.unwrap())
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<HostEvent> {
+            mpsc::unbounded_channel().1
+        }
+    }
+
+    /// The real screen, wired to the deferred host: every question it asks is
+    /// handed to the test, in the order it was asked.
+    fn deferred() -> (
+        Arc<Host>,
+        Tui,
+        App,
+        mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<HostReply>>,
+    ) {
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let app = App::new(PluginRegistry::new(), ConfigTree::default());
+        *tui.ctx.lock().unwrap() = Some(app.context());
+        tui.client.follow("lead");
+        let (commands, _received) = mpsc::unbounded_channel();
+        let (requests, pending) = mpsc::unbounded_channel();
+        tui.client
+            .connect(commands, Arc::new(Deferred { requests }));
+        (host, tui, app, pending)
+    }
+
+    fn usage_reply(windows: Vec<atomcode_host_api::UsageWindow>) -> HostReply {
+        HostReply::Usage {
+            windows,
+            plan: None,
+            stats: None,
+            unavailable: None,
+            stats_unavailable: None,
+        }
+    }
+
+    fn page(windows: Vec<atomcode_host_api::UsageWindow>) -> crate::settings::UsagePage {
+        crate::settings::UsagePage {
+            context: None,
+            windows,
+            plan: None,
+            stats: None,
+            unavailable: None,
+            stats_unavailable: None,
+        }
+    }
+
+    /// The figure the page draws for its first window — `None` is "not asked".
+    fn shown(host: &Host) -> Option<u8> {
+        host.moment
+            .read()
+            .unwrap()
+            .usage
+            .as_ref()
+            .and_then(|page| page.windows.first())
+            .and_then(|window| window.used_percent)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_slow_reply_still_lands_on_the_page() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let windows = pending.recv().await.unwrap();
+        // The windows question is still out when the throttle expires: the
+        // beat's re-ask must not retire the reply it is still carrying.
+        tokio::time::advance(ALLOWANCE_EVERY).await;
+        tui.idle_beat();
+        settled().await;
+        assert!(
+            pending.try_recv().is_err(),
+            "one page ask in flight at a time — a second would be its twin"
+        );
+        windows.send(usage_reply(vec![window(42)])).unwrap();
+        settled().await;
+        assert_eq!(
+            shown(&host),
+            Some(42),
+            "a reply slower than the throttle still reaches the page"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_the_page_has_moved_past_does_not_overwrite_it() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let older = pending.recv().await.unwrap();
+        // Asked again before the first answer comes back.
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let newer = pending.recv().await.unwrap();
+        newer.send(usage_reply(vec![window(37)])).unwrap();
+        settled().await;
+        assert_eq!(shown(&host), Some(37));
+        older.send(usage_reply(vec![window(12)])).unwrap();
+        settled().await;
+        assert_eq!(
+            shown(&host),
+            Some(37),
+            "the superseded reply is dropped rather than drawn over it"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_reply_for_a_session_this_screen_left_does_not_land() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        tui.fetch_usage();
+        pending.recv().await.unwrap().send(HostReply::Done).unwrap();
+        let windows = pending.recv().await.unwrap();
+        tui.client.follow("member");
+        windows.send(usage_reply(vec![window(55)])).unwrap();
+        settled().await;
+        assert_eq!(
+            shown(&host),
+            None,
+            "another session's figures are not written on this page"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_host_that_answers_neither_question_leaves_the_page_as_it_was() {
+        let (host, tui, _app, mut pending) = deferred();
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        host.moment.write().unwrap().usage = Some(page(vec![window(9)]));
+        tui.fetch_usage();
+        let asked = pending.recv().await.unwrap();
+        tokio::time::advance(ALLOWANCE_HOST_TIMEOUT).await;
+        settled().await;
+        assert!(asked.is_closed(), "the ask gave up at its deadline");
+        assert_eq!(
+            shown(&host),
+            Some(9),
+            "the page kept what it had rather than blanking"
+        );
     }
 }
 
