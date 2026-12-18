@@ -56,6 +56,7 @@ pub mod frame;
 pub mod history;
 pub mod host;
 pub mod image_cache;
+mod image_preview;
 pub mod migration;
 mod tmux;
 mod tmux_mouse;

@@ -381,7 +381,7 @@ impl Line {
         Line {
             spans: out,
             background: self.background,
-            image: self.image,
+            image: self.image.clone(),
         }
     }
 }
@@ -439,7 +439,7 @@ impl Line {
         Line {
             spans: out,
             background: self.background,
-            image: self.image,
+            image: self.image.clone(),
         }
     }
 }

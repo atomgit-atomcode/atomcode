@@ -810,7 +810,7 @@ fn mascot(ctx: &RenderCtx, content_w: usize, art: Option<&Mascot>) -> Vec<Line> 
                 crate::terminal_image::MASCOT_WIDTH,
                 crate::terminal_image::MASCOT_HEIGHT,
             ),
-            png: crate::terminal_image::MASCOT_PNG,
+            png: crate::terminal_image::Png::Static(crate::terminal_image::MASCOT_PNG),
         });
         return rows;
     }
@@ -4924,7 +4924,7 @@ mod tests {
             let rows = welcome().lines(&ctx);
             let image = rows
                 .iter()
-                .find_map(|row| row.image)
+                .find_map(|row| row.image.clone())
                 .expect("image placement");
             assert_eq!((image.rect.w, image.rect.h), (18, 8));
             assert!(!rows.iter().any(|row| row.plain().contains('▀')));

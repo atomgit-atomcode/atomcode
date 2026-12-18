@@ -18918,14 +18918,14 @@ mod paste_habit_tests {
             crate::terminal_image::visible(&host.compose((60, 24)))
                 .unwrap()
                 .png,
-            crate::terminal_image::MASCOT_WAIT_PNG
+            crate::terminal_image::Png::Static(crate::terminal_image::MASCOT_WAIT_PNG)
         );
         host.moment.write().unwrap().now = Timestamp::millis(1800);
         assert_eq!(
             crate::terminal_image::visible(&host.compose((60, 24)))
                 .unwrap()
                 .png,
-            crate::terminal_image::MASCOT_GO_PNG
+            crate::terminal_image::Png::Static(crate::terminal_image::MASCOT_GO_PNG)
         );
         tui.act(Action::ClickAt(rect.x + 1, rect.y + 1), &tui.client);
         assert_eq!(

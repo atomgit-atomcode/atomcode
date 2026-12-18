@@ -52,8 +52,8 @@ pub(crate) fn animate(
     for part in &mut frame.parts {
         for line in &mut part.lines {
             if let Some(image) = line.image.as_mut() {
-                if image.png == MASCOT_PNG {
-                    image.png = png;
+                if image.png.is(MASCOT_PNG) {
+                    image.png = Png::Static(png);
                 }
             }
         }
@@ -64,17 +64,74 @@ pub(crate) fn mascot_at(frame: &Frame, graphics: Graphics, x: u16, y: u16) -> bo
     supported(graphics)
         && visible(frame).is_some_and(|image| {
             image.rect.contains(x, y)
-                && [MASCOT_PNG, MASCOT_WAIT_PNG, MASCOT_GO_PNG].contains(&image.png)
+                && [MASCOT_PNG, MASCOT_WAIT_PNG, MASCOT_GO_PNG]
+                    .iter()
+                    .any(|mascot| image.png.is(mascot))
         })
 }
 
 // A single decorative image slot, owned by this application, not a global delete.
 const IMAGE_ID: u32 = 0x41544f4d;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Image {
     pub rect: Rect,
-    pub png: &'static [u8],
+    pub png: Png,
+}
+
+/// The PNG an [`Image`] draws: a picture built into the program, or one made
+/// at run time (the composer's attachment preview).
+///
+/// A built-in one compares by its bytes, as it always has. A run-time one
+/// compares by **which** buffer it is: the frame diff compares the row that
+/// carries it on every frame, and comparing a preview's bytes each time would
+/// read tens of kilobytes to learn that the cached thumbnail is still the
+/// cached thumbnail.
+#[derive(Clone)]
+pub enum Png {
+    Static(&'static [u8]),
+    Shared(std::sync::Arc<[u8]>),
+}
+
+impl Png {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Png::Static(bytes) => bytes,
+            Png::Shared(bytes) => bytes,
+        }
+    }
+
+    /// Whether this is the built-in picture `bytes`.
+    pub fn is(&self, bytes: &[u8]) -> bool {
+        matches!(self, Png::Static(own) if *own == bytes)
+    }
+}
+
+impl PartialEq for Png {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Png::Static(a), Png::Static(b)) => a == b,
+            (Png::Shared(a), Png::Shared(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Png {}
+
+impl std::hash::Hash for Png {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Png::Static(bytes) => bytes.hash(state),
+            Png::Shared(bytes) => std::sync::Arc::as_ptr(bytes).cast::<u8>().hash(state),
+        }
+    }
+}
+
+impl std::fmt::Debug for Png {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Png({} bytes)", self.bytes().len())
+    }
 }
 
 pub fn supported(protocol: Graphics) -> bool {
@@ -87,10 +144,15 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 
 /// Only complete, unobscured placements can be emitted. In particular a menu
 /// must never end up behind a terminal image drawn after the text pass.
+///
+/// One image is drawn per frame: the **last** placed one that qualifies. A part
+/// placed later is drawn over the ones before it — the composer's attachment
+/// preview over the welcome mascot — so it is the one on top.
 pub(crate) fn visible(frame: &Frame) -> Option<Image> {
+    let mut shown = None;
     for (index, part) in frame.parts.iter().enumerate() {
         for (row, line) in part.lines.iter().take(part.rect.h as usize).enumerate() {
-            let Some(mut image) = line.image else {
+            let Some(mut image) = line.image.clone() else {
                 continue;
             };
             let local = image.rect;
@@ -116,10 +178,10 @@ pub(crate) fn visible(frame: &Frame) -> Option<Image> {
             {
                 continue;
             }
-            return Some(image);
+            shown = Some(image);
         }
     }
-    None
+    shown
 }
 
 pub(crate) fn delete(protocol: Graphics) -> String {
@@ -130,15 +192,16 @@ pub(crate) fn delete(protocol: Graphics) -> String {
     }
 }
 
-pub(crate) fn draw(image: Image, protocol: Graphics) -> String {
+pub(crate) fn draw(image: &Image, protocol: Graphics) -> String {
     let r = image.rect;
-    let data = STANDARD.encode(image.png);
+    let png = image.png.bytes();
+    let data = STANDARD.encode(png);
     let mut out = format!("\x1b7\x1b[{};{}H", r.y + 1, r.x + 1);
     match protocol {
         Graphics::ITerm2 => {
             out.push_str(&format!(
                 "\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=1:{}\x07",
-                image.png.len(),
+                png.len(),
                 r.w,
                 r.h,
                 data
@@ -179,7 +242,7 @@ mod tests {
         let mut rows = vec![Line::raw(" ".repeat(20)); 8];
         rows[0].image = Some(Image {
             rect: Rect::new(2, 0, 18, 8),
-            png: MASCOT_PNG,
+            png: Png::Static(MASCOT_PNG),
         });
         frame.place("welcome", Rect::new(0, 2, 80, 8), rows);
         frame.place("status", Rect::new(0, 23, 80, 1), vec![Line::raw("idle")]);
@@ -203,7 +266,7 @@ mod tests {
             let mut scene = frame();
             animate(&mut scene, started, now);
             let image = visible(&scene).unwrap();
-            assert_eq!(image.png, expected);
+            assert!(image.png.is(expected));
             assert_eq!(image.rect, rect, "animation must not change layout");
             assert_eq!(next_change(started, now).map(|d| d.as_millis()), next_ms);
             assert!(mascot_at(&scene, Graphics::ITerm2, rect.x, rect.y));
@@ -233,7 +296,7 @@ mod tests {
     #[test]
     fn protocol_payloads_are_the_original_png_and_preserve_the_cursor() {
         let image = visible(&frame()).unwrap();
-        let iterm = draw(image, Graphics::ITerm2);
+        let iterm = draw(&image, Graphics::ITerm2);
         assert!(iterm.contains(";width=18;height=8;preserveAspectRatio=1:"));
         let encoded = iterm
             .split_once(':')
@@ -243,7 +306,7 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(STANDARD.decode(encoded).unwrap(), MASCOT_PNG);
-        let kitty = draw(image, Graphics::Kitty);
+        let kitty = draw(&image, Graphics::Kitty);
         assert!(kitty.contains("a=T,f=100,t=d,"));
         let payloads: Vec<_> = kitty
             .split("\x1b_G")
@@ -264,7 +327,7 @@ mod tests {
             assert!(bytes.starts_with("\x1b7\x1b[3;3H"));
             assert!(bytes.ends_with("\x1b8"));
         }
-        assert!(draw(image, Graphics::None).is_empty());
+        assert!(draw(&image, Graphics::None).is_empty());
     }
 
     #[test]

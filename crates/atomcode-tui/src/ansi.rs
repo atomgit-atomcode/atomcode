@@ -747,7 +747,7 @@ impl Lines {
         } else {
             self.rows.patch_from(prev.map(|p| &p.rows))
         };
-        let image_dirty = self.image.is_some_and(|image| {
+        let image_dirty = self.image.as_ref().is_some_and(|image| {
             image_changed
                 || prev.is_none_or(|p| {
                     (image.rect.y..image.rect.bottom()).any(|row| {
@@ -770,7 +770,7 @@ impl Lines {
         out.push_str(text);
         if image_dirty {
             out.push_str(&crate::terminal_image::draw(
-                self.image.unwrap(),
+                self.image.as_ref().unwrap(),
                 self.graphics,
             ));
         }

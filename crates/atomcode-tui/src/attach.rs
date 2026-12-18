@@ -46,7 +46,7 @@ struct Inner {
 }
 
 /// The `[Image #N]` marker for one number.
-fn marker(n: usize) -> String {
+pub(crate) fn marker(n: usize) -> String {
     format!("[Image #{n}]")
 }
 
@@ -203,7 +203,7 @@ impl Attachments {
 
     /// The shared handle behind [`image_at`], so re-attaching a recalled picture
     /// can reuse the bytes instead of cloning them.
-    fn image_shared(&self, n: usize) -> Option<Arc<ImageContent>> {
+    pub(crate) fn image_shared(&self, n: usize) -> Option<Arc<ImageContent>> {
         self.inner
             .gallery
             .iter()

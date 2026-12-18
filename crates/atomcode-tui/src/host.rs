@@ -793,7 +793,7 @@ fn set_in_row(line: &Line, lead: Span, w: u16) -> Line {
     // `Line::truncate` copies unconditionally and this is a row of a frame.
     let mut out = Line::from_spans(spans);
     out.background = line.background;
-    out.image = line.image.map(|mut image| {
+    out.image = line.image.clone().map(|mut image| {
         image.rect.x = image.rect.x.saturating_add(inset);
         image
     });
@@ -1554,6 +1554,15 @@ pub struct Host {
     /// through `RastersSvc`, and every frame takes a snapshot of it into
     /// `Moment` for the modules to draw. See `docs/adr/0027`.
     pub rasters: Arc<crate::raster::Rasters>,
+    /// The thumbnail of the composer's last attached picture, and the picture
+    /// it was made from: made once per picture, not on every frame. Holding the
+    /// picture keeps its address from being reused by another one.
+    attachment_preview: Mutex<
+        Option<(
+            Arc<atomcode_kernel::message::ImageContent>,
+            Option<crate::image_preview::Thumbnail>,
+        )>,
+    >,
     pub modules: Arc<Modules>,
     pub layout: Arc<crate::layout::Layout>,
     pub moment: RwLock<Moment>,
@@ -1839,6 +1848,7 @@ impl Host {
             provider_adding: Mutex::new(std::collections::BTreeSet::new()),
             sheet_picks: std::sync::atomic::AtomicU64::new(1),
             rasters: Arc::new(crate::raster::Rasters::new()),
+            attachment_preview: Mutex::new(None),
             modules: modules.clone(),
             layout: layout_svc.clone(),
             moment: RwLock::new(Moment::default()),
@@ -7253,6 +7263,80 @@ impl Host {
         self.compose_with_approval(size).0
     }
 
+    /// Show the last picture the composer holds, small, above the field.
+    ///
+    /// Only on a terminal that draws images: a panel of blank cells on one that
+    /// cannot would hide the conversation for nothing. Only when it fits whole
+    /// above the field and leaves the field's own width mostly free.
+    fn place_attachment_preview(&self, frame: &mut Frame, moment: &Moment) {
+        if !crate::terminal_image::supported(moment.caps.graphics) || moment.secret.is_some() {
+            return;
+        }
+        let Some(field) = frame.part(crate::modules::input::ID).map(|part| part.rect) else {
+            return;
+        };
+        let Some((marker, picture)) =
+            crate::image_preview::last_marker(&moment.input, &moment.attachments)
+        else {
+            return;
+        };
+        let thumb = {
+            let mut cached = self
+                .attachment_preview
+                .lock()
+                .expect("attachment preview poisoned");
+            match cached.as_ref() {
+                Some((made_from, thumb)) if Arc::ptr_eq(made_from, &picture) => thumb.clone(),
+                _ => {
+                    let thumb = crate::image_preview::thumbnail(&picture);
+                    *cached = Some((picture, thumb.clone()));
+                    thumb
+                }
+            }
+        };
+        let Some(thumb) = thumb else {
+            return;
+        };
+        // A cell of padding all round; a third of the field's width at most,
+        // and what is left above the field.
+        let max_cols = (field.w / 3)
+            .saturating_sub(2)
+            .min(crate::image_preview::MAX_COLS);
+        let max_rows = field
+            .y
+            .saturating_sub(2)
+            .min(crate::image_preview::MAX_ROWS);
+        let Some((cols, rows)) =
+            crate::image_preview::cells(thumb.width, thumb.height, max_cols, max_rows)
+        else {
+            return;
+        };
+        if cols < 4 || rows < 2 {
+            return;
+        }
+        let (w, h) = (cols + 2, rows + 2);
+        let rect = Rect::new(field.right().saturating_sub(w + 1), field.y - h, w, h);
+        let style = crate::theme::bg(crate::theme::Role::PanelBg)
+            .under(crate::theme::fg(crate::theme::Role::PanelFg));
+        let width = usize::from(w);
+        // Which picture it is, on the top padding row when it fits: the text
+        // may hold several markers and the panel shows the last.
+        let label = format!(" {}", crate::attach::marker(marker));
+        let top = if crate::width::str_width(&label) < width {
+            let pad = width - crate::width::str_width(&label);
+            format!("{label}{}", " ".repeat(pad))
+        } else {
+            " ".repeat(width)
+        };
+        let mut lines = vec![Line::styled(top, style)];
+        lines.extend((0..=rows).map(|_| Line::styled(" ".repeat(width), style)));
+        lines[1].image = Some(crate::terminal_image::Image {
+            rect: Rect::new(1, 0, cols, rows),
+            png: crate::terminal_image::Png::Shared(thumb.png),
+        });
+        frame.place("attachment-preview", rect, lines);
+    }
+
     pub(crate) fn compose_with_approval(
         &self,
         size: (u16, u16),
@@ -7553,6 +7637,13 @@ impl Host {
                     }
                 }
             }
+        }
+
+        // The picture about to be sent, over the conversation at the field's
+        // top right — never over a menu or a search, which hang from the same
+        // edge and are what the person is working with.
+        if frame.part("menu").is_none() && frame.part("history-search").is_none() {
+            self.place_attachment_preview(&mut frame, &moment);
         }
 
         // Reserve the right end of the composer's upper rule so the badge
@@ -9089,6 +9180,115 @@ mod tests {
             panic!("draft");
         };
         assert!(form.discovery.is_none());
+    }
+
+    fn picture(width: u32, height: u32) -> atomcode_kernel::message::ImageContent {
+        use base64::Engine as _;
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([30, 120, 200]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(pixels)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        atomcode_kernel::message::ImageContent {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+
+    #[test]
+    fn the_last_attached_picture_is_previewed_above_the_field() {
+        let h = host();
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caps.graphics = crate::caps::Graphics::Kitty;
+            let first = m.attachments.add(picture(40, 40));
+            let second = m.attachments.add(picture(1600, 800));
+            m.input = format!("{first} next to {second}");
+            m.caret = m.input.len();
+        }
+        let frame = h.compose((120, 40));
+        let panel = frame
+            .part("attachment-preview")
+            .expect("the picture about to be sent is shown");
+        let field = frame.part(crate::modules::input::ID).unwrap().rect;
+        assert_eq!(panel.rect.bottom(), field.y, "it hangs off the field's top");
+        assert!(panel.rect.right() < field.right(), "at the right");
+        assert!(
+            panel.lines[0].plain().contains("[Image #2]"),
+            "the last marker, named: {:?}",
+            panel.lines[0].plain()
+        );
+        let shown = crate::terminal_image::visible(&frame).expect("drawn");
+        assert!(matches!(shown.png, crate::terminal_image::Png::Shared(_)));
+        // 2:1 picture on cells twice as tall as wide: a quarter as many rows.
+        assert_eq!(shown.rect.w, 4 * shown.rect.h);
+        // Made once: the next frame draws the very same thumbnail, so the
+        // terminal is not sent the picture again.
+        let again = crate::terminal_image::visible(&h.compose((120, 40))).unwrap();
+        assert_eq!(again, shown);
+
+        // Deleting the last marker shows the one before it.
+        {
+            let mut m = h.moment.write().unwrap();
+            m.input = "[Image #1] only".into();
+            m.caret = m.input.len();
+        }
+        let frame = h.compose((120, 40));
+        assert!(frame.part("attachment-preview").unwrap().lines[0]
+            .plain()
+            .contains("[Image #1]"));
+
+        // A terminal that cannot draw pictures is not covered with an empty panel.
+        h.moment.write().unwrap().caps.graphics = crate::caps::Graphics::None;
+        assert!(h.compose((120, 40)).part("attachment-preview").is_none());
+    }
+
+    #[test]
+    fn the_preview_is_drawn_over_the_welcome_mascot() {
+        let h = host();
+        let block = crate::content::WelcomeBlock {
+            cwd: "project".into(),
+            model: None,
+            version: "test",
+            heading: "Tips".into(),
+            tips: Vec::new(),
+            brand: Arc::new(crate::content::Brand::default()),
+            note: None,
+            model_setup: None,
+        };
+        h.stream
+            .write()
+            .unwrap()
+            .writer("welcome")
+            .emit(crate::block::Coord::default(), Arc::new(block));
+        {
+            let mut m = h.moment.write().unwrap();
+            m.caps.graphics = crate::caps::Graphics::Kitty;
+            let marker = m.attachments.add(picture(300, 300));
+            m.input = marker;
+        }
+        // One picture per frame, and it is the one the person just attached.
+        let shown = crate::terminal_image::visible(&h.compose((120, 40))).unwrap();
+        assert!(matches!(shown.png, crate::terminal_image::Png::Shared(_)));
+    }
+
+    #[test]
+    fn no_preview_without_a_picture_or_room() {
+        let h = host();
+        h.moment.write().unwrap().caps.graphics = crate::caps::Graphics::ITerm2;
+        h.moment.write().unwrap().input = "just words".into();
+        assert!(h.compose((120, 40)).part("attachment-preview").is_none());
+        {
+            let mut m = h.moment.write().unwrap();
+            let marker = m.attachments.add(picture(100, 100));
+            m.input = marker;
+        }
+        // Too narrow to leave the field its width.
+        assert!(h.compose((12, 40)).part("attachment-preview").is_none());
+        assert!(h.compose((120, 40)).part("attachment-preview").is_some());
     }
 
     #[test]
