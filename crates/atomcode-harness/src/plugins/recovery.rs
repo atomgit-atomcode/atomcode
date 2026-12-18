@@ -253,6 +253,11 @@ fn default_attempts() -> u32 {
     3
 }
 
+/// The next step a person can actually take when every safe compaction rung
+/// has been exhausted and the request still does not fit.
+const OVERFLOW_RECOVERY_STEPS: &str =
+    "Run /compact to summarize earlier turns, clear or start a new session, or switch to a model with a larger context window before retrying.";
+
 /// Compact and retry when the history no longer fits.
 ///
 /// Distinct from the threshold-driven compaction, which acts on *measured*
@@ -284,7 +289,7 @@ impl OverflowLadder {
             self.ctx.service::<CompactionSvc>(),
         ) else {
             return Err(format!(
-                "no compaction provider is mounted, so this cannot recover; {}",
+                "no compaction provider is mounted, so this cannot recover; {}; {OVERFLOW_RECOVERY_STEPS}",
                 self.request_sizes(req)
             ));
         };
@@ -368,7 +373,10 @@ impl OverflowLadder {
             }
             None => "no further safe reduction is available",
         };
-        Err(format!("{why}; {}", self.request_sizes(req)))
+        Err(format!(
+            "{why}; {}; {OVERFLOW_RECOVERY_STEPS}",
+            self.request_sizes(req)
+        ))
     }
 
     fn request_sizes(&self, req: &ModelRequest) -> String {
@@ -521,7 +529,7 @@ impl Waterfall<AgentRequest> for OverflowLadder {
                         code: Some("context_length_exceeded".into()),
                         ..RequestError::message(format!(
                             "The request still exceeds the usable context window after safe compaction ({why}; estimated_messages_before={before} tokens). \
-                             Conversation history was retained. Check the compaction reason and model context/output settings before retrying."
+                             Conversation history was retained."
                         ))
                     });
                 }
@@ -995,5 +1003,246 @@ impl Plugin for StreamRecoveryPlugin {
             false,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seams::{Compaction, CompactionDecision};
+    use atomcode_capabilities::compaction::{OverflowCompaction, StubCompaction};
+    use atomcode_kernel::message::CompactionDiagnostic;
+    use atomcode_kernel::provider::ChatOptions;
+    use atomcode_kernel::stream::{ProviderError, StreamEvent};
+    use atomcode_kernel::tool::{ToolCall, ToolDef};
+    use futures::stream::BoxStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FixedWindow(u32);
+
+    #[async_trait]
+    impl atomcode_kernel::provider::LlmProvider for FixedWindow {
+        fn model_name(&self) -> &str {
+            "fixed-window"
+        }
+        fn context_window(&self) -> u32 {
+            self.0
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Err(ProviderError {
+                message: "the test request does not reach the model".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    struct TruncatedSummary {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl atomcode_kernel::provider::LlmProvider for TruncatedSummary {
+        fn model_name(&self) -> &str {
+            "truncated-summary"
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolDef],
+            _: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::iter(vec![
+                StreamEvent::TextDelta("incomplete summary".into()),
+                StreamEvent::Done { truncated: true },
+            ])))
+        }
+    }
+
+    struct StrategyCompaction(OverflowCompaction);
+
+    #[async_trait]
+    impl Compaction for StrategyCompaction {
+        fn describe(&self) -> String {
+            "test overflow strategy".into()
+        }
+        async fn compact(
+            &self,
+            log: &crate::session::SessionLog,
+            ask: &CompactionAsk,
+        ) -> Option<CompactionDecision> {
+            self.compact_attempt(log, ask).await.decision
+        }
+        async fn compact_attempt(
+            &self,
+            log: &crate::session::SessionLog,
+            ask: &CompactionAsk,
+        ) -> crate::seams::CompactionAttempt {
+            crate::plugins::compaction::attempt_with_strategy(&self.0, log, ask).await
+        }
+        fn calls_model(&self, log: &crate::session::SessionLog, ask: &CompactionAsk) -> bool {
+            crate::plugins::compaction::strategy_would_summarize(&self.0, log, ask)
+        }
+    }
+
+    fn realm(
+        window: u32,
+        summary_calls: Arc<AtomicUsize>,
+    ) -> (
+        atomcode_plexus::App,
+        Context,
+        Arc<crate::session::SessionLog>,
+    ) {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let _ = ctx
+            .provide::<SessionSvc>(Arc::new(crate::session::SessionLog::new("overflow-test")))
+            .unwrap();
+        let _ = ctx
+            .provide::<LlmSvc>(Arc::new(FixedWindow(window)))
+            .unwrap();
+        let strategy = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(TruncatedSummary {
+                calls: summary_calls,
+            })),
+        );
+        let _ = ctx
+            .provide::<CompactionSvc>(Arc::new(StrategyCompaction(strategy)))
+            .unwrap();
+        let log = ctx.service::<SessionSvc>().expect("session log");
+        (app, ctx, log)
+    }
+
+    fn request(log: &crate::session::SessionLog) -> ModelRequest {
+        ModelRequest {
+            messages: log.derive_messages(),
+            tools: Vec::new(),
+            options: ChatOptions::default(),
+            turn: log.current_turn(),
+            round: 0,
+            answering_a_nudge: false,
+            omitted_reasoning_rounds: Vec::new(),
+            empty_bad_requests: 0,
+            images: Default::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn overflow_ladder_falls_back_when_the_summary_is_incomplete() {
+        let witness = Arc::new(AtomicUsize::new(0));
+        let (app, ctx, log) = realm(8_000, witness.clone());
+        for turn in 1..=8u64 {
+            log.next_turn();
+            log.append(SessionEvent::TurnStart { turn });
+            log.append(SessionEvent::UserMessage {
+                turn,
+                text: format!("request {turn}"),
+                images: Vec::new(),
+            });
+            let call_id = format!("call-{turn}");
+            log.append(SessionEvent::AssistantMessage {
+                turn,
+                round: 1,
+                text: format!("analysis {turn}: {}", "a".repeat(4_000)),
+                reasoning: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: call_id.clone(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+            log.append(SessionEvent::ToolResultLogged {
+                turn,
+                round: 1,
+                call_id,
+                content: format!("output {turn}\n{}", "z".repeat(3_000)),
+                is_error: false,
+                images: Vec::new(),
+            });
+        }
+        let latest = log.next_turn();
+        log.append(SessionEvent::TurnStart { turn: latest });
+        log.append(SessionEvent::UserMessage {
+            turn: latest,
+            text: "latest request".into(),
+            images: Vec::new(),
+        });
+
+        let ladder = OverflowLadder {
+            ctx: ctx.clone(),
+            max_attempts: 3,
+        };
+        let mut req = request(&log);
+        let before = ladder.projected(&req.messages);
+        assert!(ladder.would_not_fit(&req, 8_000), "fixture must overflow");
+        let mut attempt = 0;
+        let mut diagnostic = None;
+        while ladder.would_not_fit(&req, 8_000) {
+            ladder
+                .shrink(
+                    &mut req,
+                    &mut attempt,
+                    &mut diagnostic,
+                    "the request would not fit",
+                )
+                .await
+                .expect("an incomplete summary must fall back, not fail the ladder");
+        }
+        let after = ladder.projected(&req.messages);
+        assert!(after < before, "request must shrink: {before} → {after}");
+        assert!(!ladder.would_not_fit(&req, 8_000));
+        assert!(
+            witness.load(Ordering::SeqCst) >= 1,
+            "summary path was exercised"
+        );
+        assert_eq!(diagnostic, Some(CompactionDiagnostic::SummaryIncomplete));
+        assert!(req.messages.iter().any(|m| m.text == "latest request"));
+        drop(app);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn overflow_ladder_exhaustion_names_an_actionable_next_step() {
+        let witness = Arc::new(AtomicUsize::new(0));
+        let (_app, ctx, log) = realm(8_000, witness);
+        let turn = log.next_turn();
+        log.append(SessionEvent::TurnStart { turn });
+        log.append(SessionEvent::UserMessage {
+            turn,
+            text: format!("protected first request {}", "x".repeat(40_000)),
+            images: Vec::new(),
+        });
+        let ladder = OverflowLadder {
+            ctx: ctx.clone(),
+            max_attempts: 3,
+        };
+        let mut req = request(&log);
+        assert!(ladder.would_not_fit(&req, 8_000));
+        let mut attempt = 0;
+        let mut diagnostic = None;
+        let error = ladder
+            .shrink(
+                &mut req,
+                &mut attempt,
+                &mut diagnostic,
+                "the request would not fit",
+            )
+            .await
+            .expect_err("a protected over-window prompt cannot be compacted");
+        assert!(error.contains("/compact"), "{error}");
+        assert!(error.contains("new session"), "{error}");
+        assert!(error.contains("larger context window"), "{error}");
+        assert!(error.contains("context_window=8000"), "{error}");
+        assert_eq!(diagnostic, None);
     }
 }
