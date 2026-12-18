@@ -21,6 +21,7 @@ use atomcode::git_auth_cmd;
 mod grape_cmd;
 mod headless_json;
 mod lsp_cmd;
+mod model_cmd;
 mod review;
 mod schedule_cmd;
 mod sessions_cmd;
@@ -830,6 +831,18 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect configured models or change the default for future runs.
+    #[command(subcommand)]
+    Model(model_cmd::ModelCli),
+    /// Show CodingPlan quota or recorded token usage for one session.
+    Usage {
+        /// Exact saved session ID from sessions list.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Print a single versioned JSON document.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect locally saved sessions.
     #[command(subcommand)]
     Sessions(sessions_cmd::SessionsCli),
@@ -1439,6 +1452,8 @@ fn workload_of(command: Option<&Commands>) -> atomcode::worker_threads::Workload
             | Commands::Askpass { .. }
             | Commands::Skill(_)
             | Commands::Schedule(_)
+            | Commands::Model(_)
+            | Commands::Usage { .. }
             | Commands::Sessions(_)
             | Commands::AcpLogin,
         ) => Workload::Local,
@@ -1625,11 +1640,24 @@ async fn async_main(
         let local_result = match cli.command {
             Some(Commands::Browser(command)) => Some(browser_cmd::handle(command).await),
             Some(Commands::GitAuth(command)) => Some(git_auth_cmd::handle(command).await),
+            Some(Commands::Model(command)) => Some(model_cmd::handle(command, cli.config)),
+            Some(Commands::Usage {
+                session: Some(id),
+                json,
+            }) => Some(sessions_cmd::usage(
+                &atomcode_coding::config::product_dirs_from_env(),
+                &id,
+                json,
+            )),
+            Some(Commands::Usage {
+                session: None,
+                json,
+            }) => Some(status_cmd::run(cli.config, json).await),
             Some(Commands::Sessions(command)) => Some(sessions_cmd::handle(
                 command,
                 &atomcode_coding::config::product_dirs_from_env(),
             )),
-            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config).await),
+            Some(Commands::Status { json: true }) => Some(status_cmd::run(cli.config, true).await),
             Some(Commands::Skill(command)) => {
                 std::process::exit(skill_cmd::run(command, cli.config.as_deref()));
             }
@@ -4614,6 +4642,7 @@ async fn handle_command(
             println!("  You have been logged out.");
             Ok(())
         }
+        Commands::Model(_) | Commands::Usage { .. } => unreachable!("handled in async_main"),
         Commands::Sessions(_) => unreachable!("Sessions is handled in async_main"),
         Commands::Status { json: true } => unreachable!("JSON status is handled in async_main"),
         Commands::Status { json: false } => {

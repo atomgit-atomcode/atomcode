@@ -45,10 +45,53 @@ struct UsageWindow {
     quota_exhausted: bool,
 }
 
-pub(crate) async fn run(config: Option<PathBuf>) -> anyhow::Result<()> {
+pub(crate) async fn run(config: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let dirs = atomcode_coding::config::product_dirs_from_env();
     let status = tokio::task::spawn_blocking(move || query(dirs.user(), config.as_deref())).await?;
-    writeln!(io::stdout().lock(), "{}", serde_json::to_string(&status)?)?;
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::to_string(&status)?)?;
+    } else if let Some(plan) = status.codingplan {
+        writeln!(
+            out,
+            "CodingPlan {} (expires {})",
+            plan.plan.escape_debug(),
+            plan.expires_at
+                .as_deref()
+                .unwrap_or("unknown")
+                .escape_debug()
+        )?;
+        if plan.usage_windows.is_empty() {
+            writeln!(out, "No quota windows reported.")?;
+        }
+        for window in plan.usage_windows {
+            writeln!(
+                out,
+                "{}h {}  {:.2}% used{}  resets {}",
+                window.window_hours,
+                window.metric,
+                window.used_percent,
+                if window.quota_exhausted {
+                    " (exhausted)"
+                } else {
+                    ""
+                },
+                window
+                    .resets_at
+                    .as_deref()
+                    .unwrap_or("unknown")
+                    .escape_debug()
+            )?;
+        }
+    } else {
+        writeln!(
+            out,
+            "CodingPlan: {}",
+            serde_json::to_value(status.codingplan_status)?
+                .as_str()
+                .unwrap_or("unknown")
+        )?;
+    }
     Ok(())
 }
 

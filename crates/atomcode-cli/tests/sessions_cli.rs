@@ -191,3 +191,95 @@ fn json_lists_pre_event_sessions_with_metadata_and_a_transcript() {
     assert_eq!(result["sessions"][0]["legacy"], false);
     assert!(!manager.events_path("previous").unwrap().exists());
 }
+
+#[test]
+fn session_usage_sums_recorded_calls_without_counting_cached_tokens_twice() {
+    use atomcode_kernel::{
+        session::{LoggedEvent, SessionEvent},
+        stream::TokenUsage,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("product");
+    let root = SessionManager::sessions_root(&dirs(&home));
+    let manager = SessionManager::with_root(root.join("0000000000000001"));
+    save_session(&manager, "metered", temp.path(), 1, None, false);
+    let lease = manager.acquire_lease("metered").unwrap();
+    let events = [1, 2].map(|seq| LoggedEvent {
+        seq,
+        at: seq,
+        event: SessionEvent::Usage {
+            turn: 1,
+            round: seq as u32,
+            usage: TokenUsage {
+                prompt: 100,
+                completion: 10,
+                cached: 50,
+            },
+        },
+    });
+    manager.append_events(&lease, &events).unwrap();
+    let run = |id: &str| command_for_usage(&home, id);
+    let output = run("metered").success().stderr("");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.get_output().stdout).unwrap(),
+        json!({
+            "schema_version":1, "session_id":"metered", "usage_records":2,
+            "prompt_tokens":200, "completion_tokens":20, "cached_tokens":100, "total_tokens":220
+        })
+    );
+    run("unknown").code(1).stdout("");
+    let other = SessionManager::with_root(root.join("0000000000000002"));
+    save_session(&other, "metered", temp.path(), 2, None, true);
+    run("metered").code(1).stdout("");
+}
+
+#[test]
+fn fork_usage_excludes_parent_calls_and_rejects_a_missing_header() {
+    use atomcode_kernel::{
+        session::{LoggedEvent, SessionEvent},
+        stream::TokenUsage,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("product");
+    let manager = SessionManager::with_root(
+        SessionManager::sessions_root(&dirs(&home)).join("0000000000000001"),
+    );
+    let mut header = SessionHeader::new("fork");
+    header.parent = Some("source".into());
+    header.inherited = 1;
+    let mut meta = SessionMeta::new("fork", temp.path().to_string_lossy(), 1);
+    meta.owner = StorageOwner::Native;
+    meta.message_count = 1;
+    let lease = manager.acquire_lease("fork").unwrap();
+    manager
+        .create_event_session(&lease, &header, &meta)
+        .unwrap();
+    let events = [1, 2].map(|seq| LoggedEvent {
+        seq,
+        at: seq,
+        event: SessionEvent::Usage {
+            turn: seq,
+            round: 1,
+            usage: TokenUsage {
+                prompt: seq as u32 * 10,
+                completion: 1,
+                cached: 0,
+            },
+        },
+    });
+    manager.append_events(&lease, &events).unwrap();
+    let run = || command_for_usage(&home, "fork");
+    let output = run().success().stderr("");
+    let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(report["usage_records"], 1);
+    assert_eq!(report["total_tokens"], 21);
+    std::fs::write(manager.events_path("fork").unwrap(), "").unwrap();
+    run().code(1).stdout("");
+}
+
+fn command_for_usage(home: &Path, id: &str) -> assert_cmd::assert::Assert {
+    assert_cmd::Command::new(env!("CARGO_BIN_EXE_atomcode"))
+        .env("ATOMCODE_HOME", home)
+        .args(["usage", "--session", id, "--json"])
+        .assert()
+}

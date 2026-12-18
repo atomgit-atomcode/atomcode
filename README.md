@@ -422,6 +422,8 @@ atomcode -p "Compare these screenshots" --image before.png --image after.png
 PNG, JPEG, GIF, and WebP images can be up to 20 MiB each.
 Relative paths are resolved from the directory where you invoke AtomCode.
 
+For integrations, use `atomcode model list --json` to discover configured IDs, `atomcode model current --json` to inspect the default, and `atomcode model set <id> --json` to change it for future runs. Query CodingPlan quota with `atomcode usage --json` or recorded tokens with `atomcode usage --session <id> --json`.
+
 Run one preset after a task normally finishes with
 `atomcode -p "Implement the fix" --follow-up "Review the changes and run relevant tests"`.
 TUI/WebUI expose `/followup set/show/clear`; see [one-shot follow-ups](docs/follow-up.md).
