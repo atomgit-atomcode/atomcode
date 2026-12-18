@@ -1725,6 +1725,54 @@ fn origin_matches_authority(origin: &str, host: &str) -> bool {
     (scheme == "http" || scheme == "https") && same_authority(authority, host, scheme)
 }
 
+/// The relay forwards the browser Origin but addresses the daemon on loopback.
+/// Trust only this running WebUI's published pairing origin. Require an explicit
+/// bearer credential so a cross-site cookie can never authorize the exception.
+/// The inner require_webui_token layer still validates it and rate-limits failures.
+#[derive(Clone)]
+struct RelayGuard {
+    port: u16,
+    tokens: auth_token::WebuiTokenStore,
+}
+
+impl RelayGuard {
+    fn for_server(state: &AppState) -> Option<Self> {
+        state.enforce_token.then(|| Self {
+            port: state.bind_port,
+            tokens: state.webui_tokens.clone(),
+        })
+    }
+}
+
+fn active_relay_request(
+    server: Option<&RelayGuard>,
+    origin: &str,
+    host: &str,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Some(server) = server else {
+        return false;
+    };
+    if normalize_authority(host, "http").map(|(_, p)| p) != Some(server.port)
+        || auth_token::token_from_request_headers(headers).is_none()
+    {
+        return false;
+    }
+    let guard = WEBUI.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .filter(|h| {
+            h.port == server.port
+                && h.tokens.same_instance(&server.tokens)
+                && !h.abort.is_finished()
+        })
+        .and_then(|h| h.relay_url.as_deref())
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| {
+            matches!(url.scheme(), "https" | "http") && url.origin().ascii_serialization() == origin
+        })
+}
+
 /// Refuse a request that a **different** origin sent — GET included.
 ///
 /// The CORS layer only decides what the browser may read: after the preflight it
@@ -1743,22 +1791,37 @@ fn origin_matches_authority(origin: &str, host: &str) -> bool {
 /// artifacts, best-effort sweeps. Closing it fully would mean per-route CSRF
 /// tokens on reads, which the token+cookie handoff does not justify.
 async fn same_origin_guard(
+    axum::extract::State(server): axum::extract::State<Option<RelayGuard>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     // OPTIONS is the preflight's business (CORS answers it); every other
     // method — GET included — is checked when it carries an `Origin`.
     if req.method() != Method::OPTIONS {
-        let origin = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        let host = req
-            .headers()
+        let headers = req.headers();
+        // Check both forms when present: an absolute URI must not mask a
+        // loopback Host, and HTTP/2 can supply only :authority.
+        let authority = req.uri().authority().map(|a| a.as_str());
+        let host = headers
             .get(header::HOST)
             .and_then(|value| value.to_str().ok());
-        if let (Some(origin), Some(host)) = (origin, host) {
-            if is_loopback_authority(host) && !origin_matches_authority(origin, host) {
+        for host in [authority, host]
+            .into_iter()
+            .flatten()
+            .filter(|h| is_loopback_authority(h))
+        {
+            let mut origins = headers.get_all(header::ORIGIN).iter();
+            let allowed = match origins.next() {
+                None => true,
+                Some(value) => {
+                    origins.next().is_none()
+                        && value.to_str().is_ok_and(|origin| {
+                            origin_matches_authority(origin, host)
+                                || active_relay_request(server.as_ref(), origin, host, headers)
+                        })
+                }
+            };
+            if !allowed {
                 return (
                     StatusCode::FORBIDDEN,
                     "cross-origin request refused: this origin is not the server's own",
@@ -9738,7 +9801,10 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         // 跨源保护：CORS 只决定页面能读到什么，同站（同 IP 不同端口）的请求仍会
         // 带着 cookie 发出去，这一步是真正拦住副作用的地方——GET 带 Origin 时同样
         // 要查（有些 GET 自带副作用：helper 下载、录音清扫、包探测）。
-        .route_layer(axum::middleware::from_fn(same_origin_guard));
+        .route_layer(axum::middleware::from_fn_with_state(
+            RelayGuard::for_server(&state),
+            same_origin_guard,
+        ));
 
     let active_chats = state.active_chats.clone();
     // Android has no system scheduler this app can register with, so a task that
@@ -13779,6 +13845,7 @@ done
                 })
             })),
         });
+        check_relay_chat_origin(&state, &token).await;
         let cookie = format!("{}={token}", state.webui_cookie_name);
         let app = axum::Router::new()
             .route("/tunnel/start", post(start_webui_relay))
@@ -14109,6 +14176,106 @@ done
         assert!(!origin_is_allowed("null", Some("127.0.0.1:8787")));
     }
 
+    // Reuse the running WebUI fixture above so tests never compete for WEBUI.
+    async fn check_relay_chat_origin(state: &AppState, token: &str) {
+        use tower::ServiceExt;
+        let target = WebuiRelayTarget {
+            port: state.bind_port,
+            endpoint: format!("http://127.0.0.1:{}", state.bind_port),
+            token: token.into(),
+        };
+        let app = Router::new()
+            .route("/chat", post(|| async { StatusCode::OK }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            .route_layer(axum::middleware::from_fn_with_state(
+                RelayGuard::for_server(state),
+                same_origin_guard,
+            ));
+        let request = |origin: &str, bearer: Option<&str>| {
+            let mut req = axum::http::Request::post("/chat")
+                .header(header::HOST, format!("127.0.0.1:{}", state.bind_port))
+                .header(header::ORIGIN, origin)
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", state.webui_cookie_name),
+                );
+            if let Some(value) = bearer {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {value}"));
+            }
+            app.clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        let origin = "https://relay.example";
+        set_webui_relay_access(
+            &target,
+            Some(format!("{origin}/webui/#relay=route&token=dummy")),
+            None,
+        );
+        for (source, bearer, expected) in [
+            (origin, Some(token), StatusCode::OK),
+            (origin, None, StatusCode::FORBIDDEN),
+            (origin, Some("invalid"), StatusCode::UNAUTHORIZED),
+            (
+                "https://relay.example.evil.test",
+                Some(token),
+                StatusCode::FORBIDDEN,
+            ),
+            ("http://relay.example", Some(token), StatusCode::FORBIDDEN),
+            (
+                "https://relay.example:8443",
+                Some(token),
+                StatusCode::FORBIDDEN,
+            ),
+            ("null", Some(token), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request(source, bearer).await.unwrap().status(),
+                expected,
+                "{source}"
+            );
+        }
+        let host = format!("127.0.0.1:{}", state.bind_port);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-atomcode-daemon-authorization",
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let server = RelayGuard::for_server(state).unwrap();
+        assert!(active_relay_request(Some(&server), origin, &host, &headers));
+        assert!(!active_relay_request(None, origin, &host, &headers));
+        assert!(!active_relay_request(
+            Some(&server),
+            origin,
+            "127.0.0.1:1",
+            &headers
+        ));
+        let other = RelayGuard {
+            port: server.port,
+            tokens: auth_token::WebuiTokenStore::new(),
+        };
+        assert!(!active_relay_request(Some(&other), origin, &host, &headers));
+
+        let duplicate = axum::http::Request::post("/chat")
+            .header(header::HOST, &host)
+            .header(header::ORIGIN, format!("http://{host}"))
+            .header(header::ORIGIN, origin)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(duplicate).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        clear_webui_relay_access();
+        assert_eq!(
+            request(origin, Some(token)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
     #[tokio::test]
     async fn same_origin_guard_refuses_a_foreign_origin() {
         use tower::ServiceExt as _;
@@ -14118,7 +14285,10 @@ done
         }
         let app = Router::new()
             .route("/write", axum::routing::get(ok).post(ok))
-            .layer(axum::middleware::from_fn(same_origin_guard));
+            .layer(axum::middleware::from_fn_with_state(
+                None::<RelayGuard>,
+                same_origin_guard,
+            ));
         let request = |method: &'static str, origin: Option<&'static str>, host: &'static str| {
             let mut builder = axum::http::Request::builder()
                 .method(method)
@@ -14141,6 +14311,30 @@ done
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+
+        let mut malformed = request("POST", None, "127.0.0.1:8787");
+        malformed
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_bytes(&[0xff]).unwrap());
+        assert_eq!(
+            app.clone().oneshot(malformed).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        for (uri, host) in [
+            ("http://127.0.0.1:8787/write", None),
+            ("http://remote.example/write", Some("127.0.0.1:8787")),
+        ] {
+            let mut req =
+                axum::http::Request::post(uri).header(header::ORIGIN, "https://foreign.example");
+            if let Some(host) = host {
+                req = req.header(header::HOST, host);
+            }
+            let req = req.body(axum::body::Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
 
         // Another loopback port: the preflight would pass, so the effect has to
         // be refused here.
