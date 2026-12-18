@@ -1043,13 +1043,9 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 /// itself, or — when another atomcode process holds it — a copy of it, the same
 /// way [`resume_or_fork_session`] answers for the session being navigated.
 ///
-/// Returns that session's id and, for a copy, the id it was copied from. The
-/// lease taken to look is let go: the runtime that opens the session takes its
-/// own, and a copy has an id nobody else knows yet.
-pub fn session_to_open_beside(
-    session: &str,
-    around: &Path,
-) -> Result<(String, Option<String>), HubError> {
+/// The lease taken to look is let go: the runtime that opens the session takes
+/// its own, and a copy has an id nobody else knows yet.
+pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside, HubError> {
     let project_bucket = atomcode_capabilities::session::SessionManager::project_hash(
         around,
         &atomcode_coding::config::product_dirs_from_env(),
@@ -1068,9 +1064,43 @@ pub fn session_to_open_beside(
                 })?
         }
     };
-    let opened = prepared.view.meta.id.clone();
+    let opened = OpenBeside {
+        id: prepared.view.meta.id.clone(),
+        forked_from: prepared.forked_from,
+        working_dir: PathBuf::from(&prepared.view.meta.working_dir),
+    };
     drop(prepared.lease);
-    Ok((opened, prepared.forked_from))
+    Ok(opened)
+}
+
+/// What [`session_to_open_beside`] found: the session to open, and — for a copy —
+/// the one it was copied from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenBeside {
+    pub id: String,
+    pub forked_from: Option<String>,
+    working_dir: PathBuf,
+}
+
+impl OpenBeside {
+    /// Take back a copy nothing could be opened on, so a failed open leaves no
+    /// conversation behind that the person never saw. The session itself, when
+    /// it was not a copy, is not this call's to delete.
+    pub fn discard_copy(&self) {
+        if self.forked_from.is_none() {
+            return;
+        }
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            &self.working_dir,
+            &atomcode_coding::config::product_dirs_from_env(),
+        );
+        let deleted = manager
+            .acquire_lease(&self.id)
+            .and_then(|lease| manager.delete(&lease));
+        if let Err(error) = deleted {
+            tracing::warn!(copy = %self.id, %error, "could not take back an unopened session copy");
+        }
+    }
 }
 
 /// Move the bound runtime to a fresh staged session. This is the only safe way
@@ -1221,6 +1251,10 @@ where
 pub struct LiveJoinError {
     message: String,
     occupant: Option<LiveOccupant>,
+    /// The session's lease is held by another runtime — another atomcode
+    /// process, as a rule. Known from the store's own error, not its wording:
+    /// it is what lets a caller open a copy, and only this refusal may.
+    session_in_use: bool,
 }
 
 /// The runtime that holds the live binding a request wanted.
@@ -1235,6 +1269,35 @@ impl LiveJoinError {
     pub fn occupant(&self) -> Option<&LiveOccupant> {
         self.occupant.as_ref()
     }
+
+    /// Whether the runtime was refused because another runtime holds the
+    /// session's lease.
+    pub fn session_in_use(&self) -> bool {
+        self.session_in_use
+    }
+
+    fn from_start(error: atomcode_coding::RuntimeStartError) -> Self {
+        let session_in_use = match &error {
+            atomcode_coding::RuntimeStartError::SessionInUse { .. } => true,
+            atomcode_coding::RuntimeStartError::Prepare(error) => error
+                .get_ref()
+                .and_then(|source| {
+                    source.downcast_ref::<atomcode_capabilities::session::SessionStoreError>()
+                })
+                .is_some_and(|error| {
+                    matches!(
+                        error,
+                        atomcode_capabilities::session::SessionStoreError::SessionInUse { .. }
+                    )
+                }),
+            _ => false,
+        };
+        Self {
+            message: error.to_string(),
+            occupant: None,
+            session_in_use,
+        }
+    }
 }
 
 impl From<String> for LiveJoinError {
@@ -1242,6 +1305,7 @@ impl From<String> for LiveJoinError {
         Self {
             message,
             occupant: None,
+            session_in_use: false,
         }
     }
 }
@@ -1278,6 +1342,7 @@ fn occupied_by(binding: &LiveBinding, phase: RuntimePhase) -> LiveJoinError {
             working_dir: binding.working_dir.display().to_string(),
             phase,
         }),
+        session_in_use: false,
     }
 }
 
@@ -1428,7 +1493,7 @@ pub async fn ensure_headless_runtime(
     };
     let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(LiveJoinError::from_start)?;
     let CodingRuntime {
         handle,
         mut events,

@@ -354,6 +354,58 @@ api_key = "test"
         "the terminal's mode stayed"
     );
 
+    // A mode chosen while the tab's own stream is still starting the session's
+    // runtime. The stream gets there first and starts it under the mode it
+    // has; the mode request then finds that runtime rather than starting one.
+    // It used to answer "plan" over a runtime left in build. A server that
+    // takes a second to fail makes every runtime start that slowly, so the
+    // order is not left to chance.
+    let mcp_config = profile.path().join("mcp.json");
+    std::fs::write(
+        &mcp_config,
+        r#"{"mcpServers":{"slow":{"command":"sh","args":["-c","sleep 1"]}}}"#,
+    )
+    .unwrap();
+    let fresh = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let stream = tokio::spawn(
+        client
+            .get(format!("http://{addr}/live?session_id={fresh}"))
+            .send(),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let set: serde_json::Value = client
+        .post(format!("http://{addr}/approval_mode"))
+        .json(&serde_json::json!({ "mode": "plan", "session_id": fresh }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(set["mode"], "plan");
+    assert_eq!(
+        stream.await.unwrap().unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    std::fs::remove_file(&mcp_config).unwrap();
+    eventually("the runtime runs in the mode that was answered", || {
+        let mode = mode(format!("?session_id={fresh}"));
+        async move { mode.await == "plan" }
+    })
+    .await;
+
     // Two conversations beside the terminal talk to the model at the same
     // time, and `/health` counts both — not only the terminal's idle one.
     let health = || {
@@ -442,6 +494,78 @@ api_key = "test"
     assert_eq!(copied["ok"], true, "{copied}");
     assert_eq!(copied["forked_from"], busy.as_str());
     assert_ne!(copied["session_id"], busy.as_str());
+
+    // Held elsewhere but refused for another reason (here: no provider to run
+    // it on): that refusal is the answer, and no copy is left on disk.
+    // Every conversation on disk, by id, in whichever form it has yet: a new
+    // one is a snapshot until it is first opened, then an event log.
+    let sessions_on_disk = || {
+        fn walk(dir: &std::path::Path, ids: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, ids);
+                } else if path.extension().is_some_and(|ext| {
+                    ["events", "index", "meta", "snapshot"]
+                        .iter()
+                        .any(|kind| ext == *kind)
+                }) {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    ids.insert(name.split('.').next().unwrap().to_string());
+                }
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        walk(
+            &atomcode_capabilities::session::SessionManager::sessions_root(
+                &atomcode_coding::config::product_dirs_from_env(),
+            ),
+            &mut ids,
+        );
+        ids
+    };
+    // A session never copied before: copying a source again takes back its
+    // earlier unused copy, so the one above would hide a new copy in the count.
+    let held = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let held_elsewhere = atomcode_capabilities::session::SessionManager::for_project(
+        &project,
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .acquire_lease(&held)
+    .expect("another process holds the session");
+    let config_path = atomcode_config::Config::default_path();
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, "default_provider = \"local-test\"\n").unwrap();
+    let before = sessions_on_disk();
+    assert!(before.contains(&held));
+    let refused: serde_json::Value = client
+        .post(format!("http://{addr}/live/switch_session"))
+        .json(&serde_json::json!({ "session_id": held }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains("not found"),
+        "{refused}"
+    );
+    assert_eq!(sessions_on_disk(), before, "no copy was made for it");
+    std::fs::write(&config_path, config).unwrap();
+    drop(held_elsewhere);
     drop(elsewhere);
     assert_eq!(terminal(), "embedded-session");
 

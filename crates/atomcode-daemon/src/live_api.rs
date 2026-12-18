@@ -216,14 +216,21 @@ pub(crate) async fn open_beside_terminal(
     };
     // Refused because another atomcode holds it (a terminal window, VS Code):
     // open a copy, as switching to such a session always did. Any other refusal
-    // — and a session that turns out not to be held — is answered as it was.
-    match crate::native_live::session_to_open_beside(session, &terminal.working_dir) {
-        Ok((copy, Some(original))) => Some(
-            open(copy)
-                .await
-                .map(|join| (join.binding.session_id, Some(original))),
-        ),
-        Ok((_, None)) | Err(_) => Some(Err(refused)),
+    // (a provider that is gone, a session that cannot be read) is answered as
+    // it is — copying would leave a conversation on disk for nothing.
+    if !refused.session_in_use() {
+        return Some(Err(refused));
+    }
+    let copy = match crate::native_live::session_to_open_beside(session, &terminal.working_dir) {
+        Ok(copy) if copy.forked_from.is_some() => copy,
+        Ok(_) | Err(_) => return Some(Err(refused)),
+    };
+    match open(copy.id.clone()).await {
+        Ok(join) => Some(Ok((join.binding.session_id, copy.forked_from))),
+        Err(error) => {
+            copy.discard_copy();
+            Some(Err(error))
+        }
     }
 }
 
@@ -2998,6 +3005,16 @@ async fn apply_session_mode(
             )
             .await
             .map_err(|error| error.to_string())?;
+            // Set it again on whatever runtime is there now. The one just asked
+            // for may not be the one serving the session: a request that got
+            // there first (the tab's own stream, opening the same session)
+            // started it under the mode it had, and the ensure above joined
+            // that one rather than starting another. Answered only once the
+            // runtime took it — "plan" must not be reported over a runtime
+            // still running in build.
+            crate::native_live::set_mode_in(&session, native_runtime_mode(mode))
+                .await
+                .map_err(|error| format!("{error:?}"))?;
         }
         Err(error) => return Err(format!("{error:?}")),
     }
