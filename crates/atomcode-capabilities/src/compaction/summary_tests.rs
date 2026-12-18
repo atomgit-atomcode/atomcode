@@ -311,11 +311,10 @@ async fn terminal_failures_are_not_retried() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_later_window_failure_keeps_the_entire_original_history_in_every_mode() {
+async fn a_later_window_failure_keeps_history_or_falls_back_on_overflow() {
     for trigger in [
         CompactTrigger::Manual { focus: None },
         CompactTrigger::Auto { utilization: 1.0 },
-        CompactTrigger::Overflow { attempt: 2 },
     ] {
         let provider = Arc::new(Probe {
             window: 32_000,
@@ -353,6 +352,54 @@ async fn a_later_window_failure_keeps_the_entire_original_history_in_every_mode(
         conversation.apply_plan(plan, floor);
         assert_eq!(conversation.messages, before);
     }
+
+    let provider = Arc::new(Probe {
+        window: 32_000,
+        replies: Mutex::new(VecDeque::from([
+            answer("FIRST WINDOW ONLY"),
+            Err(failure("unauthorized", false)),
+        ])),
+        ..Default::default()
+    });
+    let strategy = OverflowCompaction::new(StubCompaction::default(), Some(provider.clone()))
+        .with_auto_token_limit(Some(1));
+    let mut conversation = atomcode_kernel::message::Conversation::new();
+    conversation.messages = vec![
+        Message::system("persona"),
+        Message::user("keep the design"),
+        Message::assistant("detail".repeat(100_000), vec![]),
+        Message::user("continue"),
+    ];
+    let floor = conversation.sacred_floor();
+    let before: usize = conversation
+        .messages
+        .iter()
+        .map(|m| m.estimate_tokens() as usize)
+        .sum();
+    let plan = strategy
+        .plan(&CompactionView {
+            messages: &conversation.messages,
+            trigger: CompactTrigger::Overflow { attempt: 2 },
+            ctx_window: 32_000,
+            used_tokens: 0,
+            utilization: 1.0,
+            sacred_floor: floor,
+            parent: None,
+        })
+        .await;
+    assert_eq!(provider.sent.lock().unwrap().len(), 2);
+    assert!(plan
+        .summary
+        .as_deref()
+        .is_some_and(|s| s.starts_with(super::ANCHOR_SENTINEL)));
+    conversation.apply_plan(plan, floor);
+    let after: usize = conversation
+        .messages
+        .iter()
+        .map(|m| m.estimate_tokens() as usize)
+        .sum();
+    assert!(after < before, "overflow fallback must shrink the history");
+    assert!(conversation.messages.iter().any(|m| m.text == "continue"));
 }
 
 struct LongThinking;

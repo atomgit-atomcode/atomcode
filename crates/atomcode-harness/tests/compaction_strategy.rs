@@ -661,23 +661,55 @@ async fn failed_summaries_keep_agreed_design_in_the_native_session_projection() 
                 _ => overflow(2, 16_000),
             };
             assert!(strategy_would_summarize(&strategy, &writer.log, &request));
+            let before: usize = writer
+                .seen()
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
             if let Some(decision) = decide_with_strategy(&strategy, &writer.log, &request).await {
-                assert_eq!(
-                    decision.through, 0,
-                    "failure must not replace conversation history"
-                );
+                if mode < 2 {
+                    assert_eq!(
+                        decision.through, 0,
+                        "manual/auto failure must not replace conversation history"
+                    );
+                } else {
+                    assert_ne!(
+                        decision.through, 0,
+                        "overflow summary failure falls back to a deterministic fold"
+                    );
+                    assert!(decision
+                        .summary
+                        .starts_with(atomcode_capabilities::compaction::ANCHOR_SENTINEL));
+                }
                 writer.apply(decision);
+            } else {
+                assert!(mode < 2, "overflow must not fail on a summary outage");
             }
             assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
             let visible = writer.seen();
-            assert!(visible.iter().any(
-                |message| message.role == Role::Assistant && message.text.starts_with(DECISION)
-            ));
-            assert!(!writer
-                .log
-                .events()
+            assert!(visible
                 .iter()
-                .any(|fact| matches!(fact.event, SessionEvent::Compacted { .. })));
+                .any(|message| message.role == Role::User
+                    && message.text == "Return the final tables."));
+            if mode < 2 {
+                assert!(visible
+                    .iter()
+                    .any(|message| message.role == Role::Assistant
+                        && message.text.starts_with(DECISION)));
+                assert!(!writer
+                    .log
+                    .events()
+                    .iter()
+                    .any(|fact| matches!(fact.event, SessionEvent::Compacted { .. })));
+            } else {
+                let after: usize = visible.iter().map(|m| m.estimate_tokens() as usize).sum();
+                assert!(after < before, "overflow fallback must reduce tokens");
+                assert!(writer
+                    .log
+                    .events()
+                    .iter()
+                    .any(|fact| matches!(fact.event, SessionEvent::Compacted { .. })));
+            }
             no_orphan_results(&visible).unwrap();
         }
     }

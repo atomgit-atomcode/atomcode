@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use atomcode_kernel::message::{
-    CompactTrigger, CompactionPlan, CompactionStrategy, CompactionView, Message,
+    CompactTrigger, CompactionPlan, CompactionStrategy, CompactionView, Conversation, Message,
     ParentPromptContext, Role,
 };
 use atomcode_kernel::provider::{
@@ -379,6 +379,112 @@ impl OverflowCompaction {
         out
     }
 
+    /// Deepen an already-started overflow cut when the LLM summary is unavailable.
+    ///
+    /// Prefer folding the old span into a model-free deterministic summary; if the
+    /// recent keep window alone is still over budget, move the boundary forward
+    /// over complete message groups (never splitting a call from its results),
+    /// and only then hard-truncate the surviving tool results. Every candidate is
+    /// checked through the kernel's own `apply_plan`, so the sacred floor,
+    /// pairing repair and net-loss guard remain authoritative.
+    fn deterministic_overflow_fallback(
+        &self,
+        msgs: &[Message],
+        floor: usize,
+        initial_boundary: usize,
+        ctx_window: u32,
+        error: &SummaryError,
+    ) -> Option<CompactionPlan> {
+        if initial_boundary <= floor || initial_boundary >= msgs.len() || floor >= msgs.len() {
+            return None;
+        }
+        let before = token_estimate(msgs);
+        if before == 0 {
+            return None;
+        }
+        let target = if ctx_window > 0 {
+            (atomcode_kernel::agent::effective_input_limit(ctx_window, None) as usize)
+                .saturating_sub(1)
+        } else {
+            before.saturating_sub(1)
+        };
+        let diagnostic = Some(error.diagnostic());
+        let mut best: Option<(usize, CompactionPlan)> = None;
+        let max_boundary = last_non_tool_index(msgs, floor).max(initial_boundary);
+        let mut boundary = initial_boundary;
+        loop {
+            if span_has_non_anchor(&msgs[floor..boundary]) {
+                let base_rewrites =
+                    Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), boundary);
+                for budget in [
+                    DETERMINISTIC_SUMMARY_MAX_BYTES,
+                    DETERMINISTIC_SUMMARY_SMALL_BYTES,
+                ] {
+                    let summary = deterministic_span_summary(&msgs[floor..boundary], budget);
+                    let plan = CompactionPlan {
+                        diagnostic,
+                        drain_from: floor,
+                        drain_to: boundary,
+                        summary: Some(summary),
+                        rewrites: base_rewrites.clone(),
+                        resume_note: None,
+                    };
+                    if let Some(found) =
+                        consider_fallback_plan(msgs, floor, target, plan, &mut best)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            if boundary >= max_boundary {
+                break;
+            }
+            match next_non_tool_boundary(msgs, boundary, max_boundary) {
+                Some(next) if next > boundary => boundary = next,
+                _ => break,
+            }
+        }
+
+        let boundary = max_boundary;
+        if boundary > floor && boundary < msgs.len() && span_has_non_anchor(&msgs[floor..boundary])
+        {
+            let summary =
+                deterministic_span_summary(&msgs[floor..boundary], DETERMINISTIC_SUMMARY_MAX_BYTES);
+            let rewrites = Self::aggressive_stub_rewrites(msgs, boundary, msgs.len(), usize::MAX);
+            if !rewrites.is_empty() {
+                let plan = CompactionPlan {
+                    diagnostic,
+                    drain_from: floor,
+                    drain_to: boundary,
+                    summary: Some(summary.clone()),
+                    rewrites,
+                    resume_note: None,
+                };
+                if let Some(found) = consider_fallback_plan(msgs, floor, target, plan, &mut best) {
+                    return Some(found);
+                }
+            }
+            for tool_budget in [240usize, 96, 32] {
+                let rewrites = deep_truncate_tool_rewrites(msgs, boundary, tool_budget);
+                if rewrites.is_empty() {
+                    continue;
+                }
+                let plan = CompactionPlan {
+                    diagnostic,
+                    drain_from: floor,
+                    drain_to: boundary,
+                    summary: Some(summary.clone()),
+                    rewrites,
+                    resume_note: None,
+                };
+                if let Some(found) = consider_fallback_plan(msgs, floor, target, plan, &mut best) {
+                    return Some(found);
+                }
+            }
+        }
+        best.map(|(_, plan)| plan)
+    }
+
     async fn overflow_plan(&self, view: &CompactionView<'_>, attempt: u8) -> CompactionPlan {
         let msgs = view.messages;
         let floor = view.sacred_floor;
@@ -473,6 +579,20 @@ impl OverflowCompaction {
                 {
                     Ok(summary) => summary,
                     Err(error) => {
+                        if let Some(plan) = self.deterministic_overflow_fallback(
+                            msgs,
+                            floor,
+                            drain_to,
+                            view.ctx_window,
+                            &error,
+                        ) {
+                            tracing::warn!(
+                                diagnostic = error.diagnostic().code(),
+                                http_status = error.http_status(),
+                                "overflow summary unavailable; compressed deterministically"
+                            );
+                            return plan;
+                        }
                         tracing::warn!(
                             diagnostic = error.diagnostic().code(),
                             reason = error.incomplete_reason(),
@@ -584,6 +704,184 @@ impl OverflowCompaction {
             .await
             .map(Some)
     }
+}
+
+const DETERMINISTIC_SUMMARY_MAX_BYTES: usize = 8 * 1024;
+const DETERMINISTIC_SUMMARY_SMALL_BYTES: usize = 1 * 1024;
+const DETERMINISTIC_PROMPT_CHARS: usize = 200;
+const DETERMINISTIC_MAX_PROMPTS: usize = 40;
+const FALLBACK_TRUNCATE_MARKER: &str = "\n[compacted: showing ";
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn clip_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// A model-free deterministic summary of a drained span: the prior anchor (if
+/// any), the user requests, and the tools used. Bounded so folding a large span
+/// still nets a real reduction even when a model summary is unavailable.
+fn deterministic_span_summary(span: &[Message], max_bytes: usize) -> String {
+    const HEADER: &str = "=== EARLIER IN THIS SESSION ===\nThese earlier turns were compacted without a model summary. What was asked:\n";
+    const FOOTER: &str =
+        "\nAsk again for any detail you need from before this point rather than assuming it.\n";
+    const TOOLS_PREFIX: &str = "Tools used: ";
+    let max_bytes = max_bytes.max(512);
+    let mut prompts = Vec::new();
+    let mut tools = std::collections::BTreeSet::new();
+    for m in span {
+        match m.role {
+            Role::User if !m.synthetic => {
+                let flat = m.text.replace('\n', " ");
+                let flat = flat.trim();
+                if !flat.is_empty() {
+                    prompts.push(clip_chars(flat, DETERMINISTIC_PROMPT_CHARS));
+                }
+            }
+            Role::Assistant => tools.extend(m.tool_calls.iter().map(|c| c.name.clone())),
+            _ => {}
+        }
+    }
+    let mut omitted = 0usize;
+    if prompts.len() > DETERMINISTIC_MAX_PROMPTS {
+        omitted += prompts.len() - DETERMINISTIC_MAX_PROMPTS;
+        prompts.drain(..omitted);
+    }
+    let prior = find_prior_anchor(span).map(|p| clip_bytes(p, max_bytes / 2));
+    let tools_line = if tools.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{TOOLS_PREFIX}{}\n",
+            clip_chars(&tools.into_iter().collect::<Vec<_>>().join(", "), 300)
+        )
+    };
+    loop {
+        let mut out = String::new();
+        out.push_str(ANCHOR_SENTINEL);
+        out.push('\n');
+        out.push_str(SUMMARY_FRAMING);
+        out.push('\n');
+        if let Some(prior) = &prior {
+            out.push_str(prior);
+            out.push_str("\n\n");
+        }
+        out.push_str(HEADER);
+        if omitted > 0 {
+            out.push_str(&format!("- ({omitted} earlier requests not listed)\n"));
+        }
+        for prompt in &prompts {
+            out.push_str("- ");
+            out.push_str(prompt);
+            out.push('\n');
+        }
+        out.push_str(&tools_line);
+        out.push_str(FOOTER);
+        if out.len() <= max_bytes {
+            return out;
+        }
+        if prompts.is_empty() {
+            return clip_bytes(&out, max_bytes);
+        }
+        prompts.remove(0);
+        omitted += 1;
+    }
+}
+
+fn token_estimate(messages: &[Message]) -> usize {
+    messages.iter().map(|m| m.estimate_tokens() as usize).sum()
+}
+
+fn plan_reduces_tokens(messages: &[Message], floor: usize, plan: &CompactionPlan) -> Option<usize> {
+    let before = token_estimate(messages);
+    let mut candidate = Conversation {
+        messages: messages.to_vec(),
+        cache_epoch: 0,
+    };
+    let report = candidate.apply_plan(plan.clone(), floor);
+    if !report.committed {
+        return None;
+    }
+    let after = token_estimate(&candidate.messages);
+    (after < before).then_some(after)
+}
+
+fn consider_fallback_plan(
+    messages: &[Message],
+    floor: usize,
+    target: usize,
+    plan: CompactionPlan,
+    best: &mut Option<(usize, CompactionPlan)>,
+) -> Option<CompactionPlan> {
+    let after = plan_reduces_tokens(messages, floor, &plan)?;
+    if after <= target {
+        return Some(plan);
+    }
+    if best
+        .as_ref()
+        .is_none_or(|(best_after, _)| after < *best_after)
+    {
+        *best = Some((after, plan));
+    }
+    None
+}
+
+fn last_non_tool_index(messages: &[Message], floor: usize) -> usize {
+    let mut last = messages.len();
+    while last > floor {
+        let index = last - 1;
+        if messages[index].role == Role::Tool {
+            last -= 1;
+        } else {
+            return index;
+        }
+    }
+    floor
+}
+
+fn next_non_tool_boundary(messages: &[Message], boundary: usize, max: usize) -> Option<usize> {
+    let mut next = boundary.saturating_add(1);
+    while next < messages.len() && next <= max && messages[next].role == Role::Tool {
+        next += 1;
+    }
+    (next <= max && next < messages.len()).then_some(next)
+}
+
+fn deep_truncate_tool_rewrites(
+    msgs: &[Message],
+    from: usize,
+    budget_chars: usize,
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (i, m) in msgs.iter().enumerate().skip(from) {
+        if m.role != Role::Tool || m.text.contains(FALLBACK_TRUNCATE_MARKER) {
+            continue;
+        }
+        let total = m.text.chars().count();
+        if total <= budget_chars {
+            continue;
+        }
+        let head: String = m.text.chars().take(budget_chars).collect();
+        let text = format!("{head}{FALLBACK_TRUNCATE_MARKER}{budget_chars} of {total} chars]");
+        if text.chars().count() < total {
+            out.push((i, text));
+        }
+    }
+    out
 }
 
 /// Failures retain their provider classification until the strategy decides how to recover.
@@ -2653,7 +2951,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn overflow_preserves_oversized_dialogue_when_the_summary_fails() {
+    async fn overflow_falls_back_to_deterministic_compression_when_the_summary_fails() {
         let messages = vec![
             Message::system("persona"),
             Message::user("keep confirmed decisions"),
@@ -2663,11 +2961,12 @@ mod tests {
         let mut conversation = Conversation::new();
         conversation.messages = messages.clone();
         let floor = conversation.sacred_floor();
+        let before: usize = messages.iter().map(|m| m.estimate_tokens() as usize).sum();
         let strategy = OverflowCompaction::new(
             StubCompaction::default(),
             Some(Arc::new(FailedSummaryProvider(0))),
         );
-        for attempt in 0..3 {
+        for attempt in 0..2 {
             let plan = strategy
                 .plan(&overflow_view(&conversation.messages, floor, attempt, 8000))
                 .await;
@@ -2682,6 +2981,167 @@ mod tests {
             messages.iter().map(|m| &m.text).collect::<Vec<_>>(),
             "earlier recovery tiers must not truncate dialogue before the summary fails"
         );
+        let plan = strategy
+            .plan(&overflow_view(&conversation.messages, floor, 2, 8000))
+            .await;
+        assert_eq!(
+            plan.diagnostic,
+            Some(atomcode_kernel::message::CompactionDiagnostic::SummaryAuthenticationFailed)
+        );
+        let report = conversation.apply_plan(plan, floor);
+        assert!(
+            report.committed,
+            "overflow fallback must reduce the dialogue"
+        );
+        let after: usize = conversation
+            .messages
+            .iter()
+            .map(|m| m.estimate_tokens() as usize)
+            .sum();
+        assert!(after < before, "deterministic fallback must shrink tokens");
+        assert_eq!(
+            conversation.messages[0].text, "persona",
+            "sacred prefix must survive"
+        );
+        assert_eq!(
+            conversation.messages[1].text, "keep confirmed decisions",
+            "sacred prefix must survive"
+        );
+        assert!(
+            conversation
+                .messages
+                .iter()
+                .any(|m| m.text == messages[3].text),
+            "the most recent message must be kept intact"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn overflow_summary_incomplete_reduces_tokens_and_keeps_recent_pairing() {
+        for failure in [1u8, 3, 4, 5] {
+            let mut messages = vec![
+                Message::system("persona"),
+                Message::user("first confirmed requirement"),
+            ];
+            for i in 0..8 {
+                messages.push(Message::user(&format!("old request {i}")));
+                messages.push(asst_call(&format!("call-{i}"), "grep"));
+                messages.push(Message::tool_result(
+                    &format!("call-{i}"),
+                    &format!("old output {i}\n{}", "z".repeat(3_000)),
+                    false,
+                ));
+                messages.push(Message::assistant(
+                    &format!("answer {i}: {}", "a".repeat(1_200)),
+                    vec![],
+                ));
+            }
+            let latest_user = format!("latest request {}", "q".repeat(40));
+            let latest_answer = format!("latest answer {}", "b".repeat(200));
+            messages.push(Message::user(&latest_user));
+            messages.push(asst_call("recent-call", "read_file"));
+            messages.push(Message::tool_result(
+                "recent-call",
+                &format!("recent file contents\n{}", "r".repeat(3_000)),
+                false,
+            ));
+            messages.push(Message::assistant(&latest_answer, vec![]));
+
+            let mut conversation = Conversation::new();
+            conversation.messages = messages;
+            let floor = conversation.sacred_floor();
+            let before: usize = conversation
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                before >= atomcode_kernel::agent::effective_input_limit(8000, None) as usize,
+                "failure={failure}: fixture must be over the usable input limit"
+            );
+            let strategy = OverflowCompaction::new(
+                StubCompaction::default(),
+                Some(Arc::new(FailedSummaryProvider(failure))),
+            );
+            let plan = strategy
+                .plan(&overflow_view(&conversation.messages, floor, 2, 8000))
+                .await;
+            assert_eq!(
+                plan.diagnostic,
+                Some(atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete),
+                "failure={failure}: empty/truncated/incomplete summary"
+            );
+            let report = conversation.apply_plan(plan, floor);
+            assert!(
+                report.committed,
+                "failure={failure}: the deterministic fallback must be committed"
+            );
+            let after: usize = conversation
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                after < before,
+                "failure={failure}: compressed tokens {after} must be below {before}"
+            );
+            assert!(
+                after < atomcode_kernel::agent::effective_input_limit(8000, None) as usize,
+                "failure={failure}: fallback should fit the usable input limit"
+            );
+            assert_eq!(
+                conversation.messages[0].text, "persona",
+                "failure={failure}: sacred prefix must survive"
+            );
+            assert_eq!(
+                conversation.messages[1].text, "first confirmed requirement",
+                "failure={failure}: sacred prefix must survive"
+            );
+            assert!(
+                conversation.messages.iter().any(|m| m.text == latest_user),
+                "failure={failure}: the latest user message must survive"
+            );
+            assert!(
+                conversation
+                    .messages
+                    .iter()
+                    .any(|m| m.text == latest_answer),
+                "failure={failure}: the latest answer must survive"
+            );
+            let recent_call = conversation
+                .messages
+                .iter()
+                .position(|m| {
+                    m.role == Role::Assistant
+                        && m.tool_calls.iter().any(|call| call.id == "recent-call")
+                })
+                .expect("recent tool call must survive");
+            let recent_result = conversation
+                .messages
+                .iter()
+                .position(|m| {
+                    m.role == Role::Tool && m.tool_call_id.as_deref() == Some("recent-call")
+                })
+                .expect("recent tool result must survive");
+            assert!(
+                recent_result > recent_call,
+                "failure={failure}: the recent call/result pair must stay ordered"
+            );
+            let called: std::collections::HashSet<&str> = conversation
+                .messages
+                .iter()
+                .flat_map(|m| m.tool_calls.iter().map(|c| c.id.as_str()))
+                .collect();
+            assert!(
+                conversation.messages.iter().all(|m| {
+                    m.role != Role::Tool
+                        || m.tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| called.contains(id))
+                }),
+                "failure={failure}: no orphan tool result may survive"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2857,7 +3317,7 @@ mod tests {
         conversation.messages = messages.clone();
         let floor = conversation.sacred_floor();
         for failure in 0..6 {
-            for mode in 0..3 {
+            for mode in 0..2 {
                 let strategy = OverflowCompaction::new(
                     StubCompaction::default(),
                     Some(Arc::new(FailedSummaryProvider(failure))),
@@ -2868,9 +3328,6 @@ mod tests {
                     view.trigger = CompactTrigger::Auto { utilization: 1.0 };
                     view.utilization = 1.0;
                     view.used_tokens = 0;
-                }
-                if mode == 2 {
-                    view.trigger = CompactTrigger::Overflow { attempt: 2 };
                 }
                 let plan = strategy.plan(&view).await;
                 assert_eq!(
@@ -2893,6 +3350,52 @@ mod tests {
                     "the assistant's agreed field definitions must survive"
                 );
             }
+            let before: usize = messages.iter().map(|m| m.estimate_tokens() as usize).sum();
+            let strategy = OverflowCompaction::new(
+                StubCompaction::default(),
+                Some(Arc::new(FailedSummaryProvider(failure))),
+            )
+            .with_auto_token_limit(Some(1));
+            let view = overflow_view(&messages, floor, 2, 8000);
+            let plan = strategy.plan(&view).await;
+            assert_eq!(
+                plan.diagnostic,
+                Some(if matches!(failure, 0 | 2) {
+                    atomcode_kernel::message::CompactionDiagnostic::SummaryAuthenticationFailed
+                } else {
+                    atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete
+                }),
+                "failure={failure}: overflow records why the model summary was unavailable"
+            );
+            assert!(
+                plan.summary
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(ANCHOR_SENTINEL)),
+                "failure={failure}: overflow falls back to a deterministic anchor"
+            );
+            let mut retained = Conversation::new();
+            retained.messages = messages.clone();
+            let report = retained.apply_plan(plan, floor);
+            assert!(
+                report.committed,
+                "failure={failure}: overflow fallback must shrink the history"
+            );
+            let after: usize = retained
+                .messages
+                .iter()
+                .map(|m| m.estimate_tokens() as usize)
+                .sum();
+            assert!(
+                after < before,
+                "failure={failure}: token estimate must drop"
+            );
+            assert!(
+                retained
+                    .messages
+                    .iter()
+                    .any(|message| message.text == "continue"),
+                "failure={failure}: recent user message must survive"
+            );
         }
     }
 
@@ -3035,13 +3538,25 @@ mod tests {
         let plan = strat
             .plan(&overflow_view(&conv.messages, floor, 2, 8000))
             .await;
+        let summary = plan
+            .summary
+            .as_deref()
+            .expect("overflow falls back to a deterministic anchor");
         assert!(
-            plan.summary.is_none(),
-            "an oversized answer must not become a partial anchor"
+            summary.starts_with(ANCHOR_SENTINEL),
+            "the fallback summary is a recognizable anchored summary"
+        );
+        assert!(
+            !summary.contains('你'),
+            "an incomplete oversized answer must never become the partial anchor"
         );
         assert_eq!(
-            plan.drain_to, 0,
-            "a rejected summary must not drain history"
+            plan.diagnostic,
+            Some(atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete)
+        );
+        assert!(
+            plan.drain_to > floor,
+            "the deterministic fallback drains old span"
         );
         // SOFT cap was actually forwarded (not masked by the byte hard-cap / dropped like the
         // historical v2 max_tokens regression).
