@@ -725,19 +725,25 @@ body {
    status with its own icon. No card chrome — only a subtle hover background. */
 .tool-body {
   margin: 0;
+  width: 100%;
   max-width: 100%;
+  min-width: 0;
   font-size: 1em;
 }
 
 .tool-header {
   display: flex;
   align-items: center;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 5px 6px;
   gap: 8px;
   border-radius: var(--corner-radius-small);
   cursor: pointer;
   user-select: none;
   min-width: 0;
+  overflow: hidden;
 }
 
 .tool-header:hover { background: var(--app-list-hover-background); }
@@ -765,15 +771,24 @@ body {
   font-size: 0.875rem;
   color: var(--app-primary-foreground);
   /* No text-transform: `displayToolName` already cases names correctly
-     (PascalCase for builtins, lowercase `mcp · server · tool` for MCP). */
-  flex-shrink: 0;
+     (PascalCase for builtins, lowercase `mcp · server · tool` for MCP).
+     Shrinkable and capped to half the row: a long intent heading must not push
+     the command preview or the status past the container edge. */
+  flex: 0 1 auto;
+  max-width: 50%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-name-secondary {
   /* Grow to fill the row between the tool name and the status so the command
      preview uses the available width (no big blank gap) and shows as much as
-     fits; CSS ellipsis trims the rest. Full args are available on expand. */
-  flex: 1 1 auto;
+     fits; CSS ellipsis trims the rest. Full args are available on expand.
+     Zero basis keeps the preview from claiming intrinsic width before the
+     name has had its share on narrow screens. */
+  flex: 1 1 0%;
   color: var(--app-tertiary-foreground);
   font-size: 0.8125rem;
   font-family: var(--app-monospace-font-family);

@@ -6,7 +6,7 @@
 use crate::i18n::{t, Msg};
 use atomcode_harness::session::SessionEvent;
 
-use crate::frame::Line;
+use crate::frame::{Line, Span, Style};
 use crate::module::{Height, View};
 use crate::moment::{Activity, Viewport};
 use crate::theme::{self, Role};
@@ -564,7 +564,7 @@ impl View for Input {
         let prompt = format!("{} ", vp.moment.caps.g(crate::caps::Glyph::Prompt));
         let body = draft_width(w, shell);
         let (text, at) = shown(vp.moment);
-        let (typed, (caret_row, _), _) = lay(&text, at, body);
+        let (typed, (caret_row, caret_col), _) = lay(&text, at, body);
         let room = typed_room(vp.rect.h);
         let first = caret_row.saturating_sub(room.saturating_sub(1));
         for (i, piece) in typed.iter().skip(first).take(room).enumerate() {
@@ -612,9 +612,9 @@ impl View for Input {
                     && vp.moment.search.is_none()
                     && vp.moment.history_at.is_none()
                 {
-                    // Leave one empty cell for the native cursor. Over the
-                    // first wide glyph of a hint, terminals can draw a
-                    // two-cell cursor when unfocused and a thin one when focused.
+                    // Leave one empty cell for the painted cursor. Over the
+                    // first wide glyph of a hint, a self-drawn block would sit
+                    // on only part of that glyph.
                     let hint = t(Msg::ComposerPlaceholder);
                     row.push(El::raw(" "));
                     row.push(El::styled(
@@ -642,7 +642,13 @@ impl View for Input {
         // it as it appears. It is now a floating part the host stacks over the
         // layout: it rises out of the prompt and covers what is above it, and
         // nothing else on screen moves. See `Host::menu_rect`.
-        El::col(rows).lay(w)
+        let mut lines = El::col(rows).lay(w);
+        let visual_row = RULE + (caret_row - first);
+        let cursor_col = prompt_width(shell) + caret_col;
+        if let Some(line) = lines.get_mut(visual_row) {
+            paint_caret(line, cursor_col, w as usize);
+        }
+        lines
     }
 
     /// The rule, the typed text, and nothing else.
@@ -658,6 +664,41 @@ impl View for Input {
         // The guess at what to say next adds no row: it is drawn inside the
         // field, on the row the caret is already on.
         Height::Hug((RULES + typed.max(1)) as u16)
+    }
+}
+
+/// Paint the caret as a reversed cell in the row we drew.
+///
+/// The terminal's own cursor is still positioned by the host, but some
+/// terminals — HarmonyOS's system Terminal among them — do not show it. A
+/// reverse-video cell travels with the frame, so the insertion point stays
+/// visible there without depending on that hint. The whole grapheme at the
+/// caret is reversed, so a wide character or emoji keeps its two cells and the
+/// cursor never splits it; past the last drawn cell one reversed space is
+/// reserved, which is why the line still stays within the field.
+fn paint_caret(line: &mut Line, col: usize, max_width: usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if col >= max_width {
+        return;
+    }
+    let mut used = 0usize;
+    for g in line.plain().graphemes(true) {
+        let w = width::str_width(g);
+        if used == col && w > 0 {
+            *line = line.restyle(col, col + w, |style| style.reverse());
+            return;
+        }
+        if used > col {
+            break;
+        }
+        used += w;
+    }
+    if used <= col {
+        if col > used {
+            line.push(Span::raw(" ".repeat(col - used)));
+        }
+        line.push(Span::styled(" ", Style::new().reverse()));
     }
 }
 
@@ -701,6 +742,133 @@ mod tests {
             .iter()
             .map(|l| l.plain())
             .collect()
+    }
+
+    fn cell_reversed(line: &Line, col: usize) -> bool {
+        let mut at = 0usize;
+        for span in &line.spans {
+            let end = at + span.width();
+            if col >= at && col < end {
+                return span.style.reverse;
+            }
+            at = end;
+        }
+        false
+    }
+
+    fn reversed_cells(line: &Line) -> usize {
+        line.spans
+            .iter()
+            .filter(|span| span.style.reverse)
+            .map(|span| span.width())
+            .sum()
+    }
+
+    fn reversed_run_width(line: &Line, col: usize) -> usize {
+        let mut at = 0usize;
+        let mut run = 0usize;
+        let mut stopped = false;
+        for span in &line.spans {
+            let width = span.width();
+            let (lo, hi) = (at, at + width);
+            at = hi;
+            if hi <= col {
+                continue;
+            }
+            if lo < col {
+                continue;
+            }
+            if span.style.reverse && !stopped {
+                run += width;
+            } else {
+                stopped = true;
+            }
+        }
+        run
+    }
+
+    #[test]
+    fn the_composer_paints_its_own_caret_even_without_a_native_cursor() {
+        let state = State::default();
+        let rect = Rect::sized(60, 6);
+        for text in ["", "ffcc", "宽字符 mixed with 🙂"] {
+            let mut moment = Moment::default().typing(text);
+            for caret in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
+                moment.caret = caret;
+                let lines = Input::render(&state, &Viewport::new(rect, &moment));
+                let (x, y) = super::caret(&moment, rect);
+                let line = &lines[y as usize];
+                assert!(
+                    cell_reversed(line, x as usize),
+                    "no painted caret for {text:?}@{caret}: {line:?}"
+                );
+                assert!(
+                    width::str_width(&line.plain()) <= rect.w as usize,
+                    "{text:?}@{caret} drew past the field: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_painted_caret_covers_a_wide_grapheme_and_never_splits_it() {
+        let state = State::default();
+        let rect = Rect::sized(60, 6);
+        let mut moment = Moment::default().typing("a宽🙂b");
+
+        for (caret, cells) in [("a".len(), 2), ("a宽".len(), 2)] {
+            moment.caret = caret;
+            let lines = Input::render(&state, &Viewport::new(rect, &moment));
+            let (x, y) = super::caret(&moment, rect);
+            let line = &lines[y as usize];
+            assert_eq!(
+                reversed_run_width(line, x as usize),
+                cells,
+                "the caret must cover the whole wide grapheme at byte {caret}: {line:?}"
+            );
+            assert_eq!(reversed_cells(line), cells, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn moving_the_caret_leaves_no_reversed_cell_behind() {
+        let state = State::default();
+        let rect = Rect::sized(60, 4);
+        let mut moment = Moment::default().typing("abc");
+        moment.caret = moment.input.len();
+        let lines = Input::render(&state, &Viewport::new(rect, &moment));
+        let old = super::caret(&moment, rect);
+        let old_line = &lines[old.1 as usize];
+        assert!(cell_reversed(old_line, old.0 as usize), "{old_line:?}");
+        assert_eq!(reversed_cells(old_line), 1, "{old_line:?}");
+
+        moment.caret = 0;
+        let lines = Input::render(&state, &Viewport::new(rect, &moment));
+        let new = super::caret(&moment, rect);
+        let new_line = &lines[new.1 as usize];
+        assert!(cell_reversed(new_line, new.0 as usize), "{new_line:?}");
+        assert!(
+            !cell_reversed(new_line, old.0 as usize),
+            "the old caret cell stayed painted: {new_line:?}"
+        );
+        assert_eq!(reversed_cells(new_line), 1, "{new_line:?}");
+    }
+
+    #[test]
+    fn a_caret_after_a_full_row_moves_to_the_next_row_with_its_own_cell() {
+        let state = State::default();
+        let rect = Rect::sized(20, 4); // body width 18
+        let mut moment = Moment::default().typing("x".repeat(18));
+        moment.caret = moment.input.len();
+        let lines = Input::render(&state, &Viewport::new(rect, &moment));
+        let (x, y) = super::caret(&moment, rect);
+        assert_eq!((x, y), (2, 2), "the caret wraps onto the next text row");
+        let line = &lines[y as usize];
+        assert!(cell_reversed(line, x as usize), "{line:?}");
+        assert!(
+            width::str_width(&line.plain()) <= rect.w as usize,
+            "{line:?}"
+        );
     }
 
     #[test]
@@ -1019,7 +1187,11 @@ mod tests {
         let out = draw_it(&shell);
         let row = &out[1];
         let plain: String = row.spans.iter().map(|s| s.text.as_str()).collect();
-        assert!(plain.ends_with("!git status"), "reads as typed: {plain:?}");
+        assert_eq!(
+            plain.trim_end(),
+            "!git status",
+            "reads as typed with the painted caret cell after it: {plain:?}"
+        );
         assert_eq!(row.spans[0].style.fg, brand, "the prompt: {row:?}");
         let bang = row
             .spans
