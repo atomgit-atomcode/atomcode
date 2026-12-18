@@ -9247,7 +9247,7 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_is_drawn_over_the_welcome_mascot() {
+    fn the_preview_and_the_welcome_mascot_are_drawn_together() {
         let h = host();
         let block = crate::content::WelcomeBlock {
             cwd: "project".into(),
@@ -9270,9 +9270,21 @@ mod tests {
             let marker = m.attachments.add(picture(300, 300));
             m.input = marker;
         }
-        // One picture per frame, and it is the one the person just attached.
-        let shown = crate::terminal_image::visible(&h.compose((120, 40))).unwrap();
-        assert!(matches!(shown.png, crate::terminal_image::Png::Shared(_)));
+        // Attaching a picture used to take the only picture slot from the
+        // mascot, which vanished from the top of the screen.
+        let frame = h.compose((120, 40));
+        let shown = crate::terminal_image::all_visible(&frame);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown[0].png.is(crate::terminal_image::MASCOT_PNG));
+        assert!(matches!(
+            shown[1].png,
+            crate::terminal_image::Png::Shared(_)
+        ));
+        // Two kitty ids, or the second picture would replace the first.
+        let caps = h.moment.read().unwrap().caps;
+        let painted = crate::ansi::Lines::of(&frame, caps, None).full();
+        assert_eq!(painted.matches("\x1b_Ga=T").count(), 2, "both are sent");
+        assert!(painted.contains("i=1096044365,") && painted.contains("i=1096044366,"));
     }
 
     #[test]

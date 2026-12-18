@@ -62,7 +62,7 @@ pub(crate) fn animate(
 
 pub(crate) fn mascot_at(frame: &Frame, graphics: Graphics, x: u16, y: u16) -> bool {
     supported(graphics)
-        && visible(frame).is_some_and(|image| {
+        && all_visible(frame).iter().any(|image| {
             image.rect.contains(x, y)
                 && [MASCOT_PNG, MASCOT_WAIT_PNG, MASCOT_GO_PNG]
                     .iter()
@@ -70,8 +70,12 @@ pub(crate) fn mascot_at(frame: &Frame, graphics: Graphics, x: u16, y: u16) -> bo
         })
 }
 
-// A single decorative image slot, owned by this application, not a global delete.
+// The kitty image ids this application owns, one per picture on screen, from
+// here up — so a delete names our pictures and never is a global one.
 const IMAGE_ID: u32 = 0x41544f4d;
+/// The most pictures drawn at once. Two are used (the mascot, the attachment
+/// preview); a frame that offers more draws the first ones.
+const MAX_IMAGES: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Image {
@@ -145,11 +149,15 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 /// Only complete, unobscured placements can be emitted. In particular a menu
 /// must never end up behind a terminal image drawn after the text pass.
 ///
-/// One image is drawn per frame: the **last** placed one that qualifies. A part
-/// placed later is drawn over the ones before it — the composer's attachment
-/// preview over the welcome mascot — so it is the one on top.
+/// The first one, in paint order.
 pub(crate) fn visible(frame: &Frame) -> Option<Image> {
-    let mut shown = None;
+    all_visible(frame).into_iter().next()
+}
+
+/// Every image that can be drawn, in paint order: the welcome mascot and the
+/// composer's attachment preview are on screen together.
+pub(crate) fn all_visible(frame: &Frame) -> Vec<Image> {
+    let mut shown = Vec::new();
     for (index, part) in frame.parts.iter().enumerate() {
         for (row, line) in part.lines.iter().take(part.rect.h as usize).enumerate() {
             let Some(mut image) = line.image.clone() else {
@@ -178,21 +186,31 @@ pub(crate) fn visible(frame: &Frame) -> Option<Image> {
             {
                 continue;
             }
-            shown = Some(image);
+            shown.push(image);
         }
     }
+    shown.truncate(MAX_IMAGES);
     shown
 }
 
+/// Take down every picture this application may have drawn.
 pub(crate) fn delete(protocol: Graphics) -> String {
     if protocol == Graphics::Kitty {
-        format!("\x1b_Ga=d,d=I,i={IMAGE_ID},q=2;\x1b\\")
+        (0..MAX_IMAGES)
+            .map(|slot| format!("\x1b_Ga=d,d=I,i={},q=2;\x1b\\", image_id(slot)))
+            .collect()
     } else {
         String::new()
     }
 }
 
-pub(crate) fn draw(image: &Image, protocol: Graphics) -> String {
+fn image_id(slot: usize) -> u32 {
+    IMAGE_ID + slot as u32
+}
+
+/// Draw `image` in picture slot `slot`: two pictures on screen at once need two
+/// kitty ids, or the second would replace the first.
+pub(crate) fn draw(image: &Image, protocol: Graphics, slot: usize) -> String {
     let r = image.rect;
     let png = image.png.bytes();
     let data = STANDARD.encode(png);
@@ -216,8 +234,10 @@ pub(crate) fn draw(image: &Image, protocol: Graphics) -> String {
                 let more = usize::from(index + 1 < count);
                 if index == 0 {
                     out.push_str(&format!(
-                        "\x1b_Ga=T,f=100,t=d,i={IMAGE_ID},c={},r={},C=1,q=2,m={more};",
-                        r.w, r.h
+                        "\x1b_Ga=T,f=100,t=d,i={},c={},r={},C=1,q=2,m={more};",
+                        image_id(slot),
+                        r.w,
+                        r.h
                     ));
                 } else {
                     out.push_str(&format!("\x1b_Gq=2,m={more};"));
@@ -296,7 +316,7 @@ mod tests {
     #[test]
     fn protocol_payloads_are_the_original_png_and_preserve_the_cursor() {
         let image = visible(&frame()).unwrap();
-        let iterm = draw(&image, Graphics::ITerm2);
+        let iterm = draw(&image, Graphics::ITerm2, 0);
         assert!(iterm.contains(";width=18;height=8;preserveAspectRatio=1:"));
         let encoded = iterm
             .split_once(':')
@@ -306,7 +326,7 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(STANDARD.decode(encoded).unwrap(), MASCOT_PNG);
-        let kitty = draw(&image, Graphics::Kitty);
+        let kitty = draw(&image, Graphics::Kitty, 0);
         assert!(kitty.contains("a=T,f=100,t=d,"));
         let payloads: Vec<_> = kitty
             .split("\x1b_G")
@@ -327,7 +347,7 @@ mod tests {
             assert!(bytes.starts_with("\x1b7\x1b[3;3H"));
             assert!(bytes.ends_with("\x1b8"));
         }
-        assert!(draw(&image, Graphics::None).is_empty());
+        assert!(draw(&image, Graphics::None, 0).is_empty());
     }
 
     #[test]

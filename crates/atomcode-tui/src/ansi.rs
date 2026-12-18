@@ -653,7 +653,7 @@ impl Rows {
 pub struct Lines {
     lines: Vec<Vec<(u16, u16, Line)>>,
     rows: Rows,
-    image: Option<crate::terminal_image::Image>,
+    images: Vec<crate::terminal_image::Image>,
     graphics: crate::caps::Graphics,
 }
 
@@ -717,9 +717,11 @@ impl Lines {
             None => "\x1b[?25l".to_string(),
         };
         Lines {
-            image: crate::terminal_image::supported(caps.graphics)
-                .then(|| crate::terminal_image::visible(frame))
-                .flatten(),
+            images: if crate::terminal_image::supported(caps.graphics) {
+                crate::terminal_image::all_visible(frame)
+            } else {
+                Vec::new()
+            },
             graphics: caps.graphics,
             lines,
             rows: Rows {
@@ -739,28 +741,34 @@ impl Lines {
     /// Erase old image rows even when their text payload happened to stay blank.
     pub fn patch_from(&self, prev: Option<&Lines>) -> String {
         let image_changed = prev.is_none_or(|p| {
-            p.image != self.image || p.graphics != self.graphics || p.rows.size != self.rows.size
+            p.images != self.images || p.graphics != self.graphics || p.rows.size != self.rows.size
         });
-        let erase_old = image_changed && prev.is_some_and(|p| p.image.is_some());
+        let erase_old = image_changed && prev.is_some_and(|p| !p.images.is_empty());
         let text = if erase_old {
             self.rows.full()
         } else {
             self.rows.patch_from(prev.map(|p| &p.rows))
         };
-        let image_dirty = self.image.as_ref().is_some_and(|image| {
-            image_changed
-                || prev.is_none_or(|p| {
-                    (image.rect.y..image.rect.bottom()).any(|row| {
-                        self.rows.rows.get(row as usize) != p.rows.rows.get(row as usize)
+        // Each picture on its own: text streaming under the attachment preview
+        // repaints the preview, not the mascot at the top of the screen too.
+        let dirty: Vec<bool> = self
+            .images
+            .iter()
+            .map(|image| {
+                image_changed
+                    || prev.is_none_or(|p| {
+                        (image.rect.y..image.rect.bottom()).any(|row| {
+                            self.rows.rows.get(row as usize) != p.rows.rows.get(row as usize)
+                        })
                     })
-                })
-        });
+            })
+            .collect();
         let cleanup = if image_changed {
             crate::terminal_image::delete(prev.map_or(self.graphics, |p| p.graphics))
         } else {
             String::new()
         };
-        if text.is_empty() && !image_dirty && cleanup.is_empty() {
+        if text.is_empty() && !dirty.contains(&true) && cleanup.is_empty() {
             return String::new();
         }
         let text = text.strip_prefix(SYNC_BEGIN).unwrap_or(&text);
@@ -768,11 +776,10 @@ impl Lines {
         let mut out = String::from(SYNC_BEGIN);
         out.push_str(&cleanup);
         out.push_str(text);
-        if image_dirty {
-            out.push_str(&crate::terminal_image::draw(
-                self.image.as_ref().unwrap(),
-                self.graphics,
-            ));
+        for (slot, image) in self.images.iter().enumerate() {
+            if dirty[slot] {
+                out.push_str(&crate::terminal_image::draw(image, self.graphics, slot));
+            }
         }
         out.push_str(SYNC_END);
         out
