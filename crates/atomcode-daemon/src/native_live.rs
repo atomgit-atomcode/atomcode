@@ -492,8 +492,36 @@ pub fn binding() -> Result<LiveBinding, HubError> {
 /// Number of live turns currently executing or parked for an interaction.
 /// This is a read-only projection for host resource management; joining the
 /// live stream would create a runtime when none exists and is not equivalent.
+///
+/// Every live session's, not only the current one's: with the terminal's
+/// session and the WebUI's other conversations running side by side, a host
+/// that read one hub would think the daemon idle while another session is
+/// mid-turn.
 pub fn active_count() -> usize {
-    usize::from(hub().turn_in_progress())
+    live_hubs()
+        .iter()
+        .filter(|hub| hub.turn_in_progress())
+        .count()
+}
+
+/// The hubs of every live session — the registry's, and the one an unscoped
+/// request reaches — each once.
+fn live_hubs() -> Vec<Arc<LiveViewHub>> {
+    let mut all = hubs().distinct();
+    let unscoped = hub();
+    if !all.iter().any(|seen| Arc::ptr_eq(seen, &unscoped)) {
+        all.push(unscoped);
+    }
+    all
+}
+
+/// The hub that speaks for `session` now: registered under that name **and**
+/// still bound to it. A hub that moved leaves its old name behind.
+fn bound_hub(session: &str) -> Option<Arc<LiveViewHub>> {
+    hubs().existing(session).filter(|hub| {
+        hub.binding()
+            .is_ok_and(|binding| binding.session_id == session)
+    })
 }
 
 /// The working directory of the session `session`, when it has one.
@@ -619,8 +647,13 @@ pub fn pending_of_kind(
 }
 
 /// How many live-runtime requests of `kind` are blocked waiting for a person.
+/// Across every live session, for the same reason [`active_count`] is: an
+/// approval waiting in a conversation beside the terminal's is still waiting.
 pub fn pending_count_of_kind(kind: &str) -> usize {
-    hub().pending_count_of_kind(kind)
+    live_hubs()
+        .iter()
+        .map(|hub| hub.pending_count_of_kind(kind))
+        .sum()
 }
 
 pub fn cancel() -> Result<(), HubError> {
@@ -831,6 +864,33 @@ pub async fn set_mode(mode: RuntimeMode) -> Result<(), HubError> {
     hub().set_mode(mode).await
 }
 
+/// The approval mode of the session `session` names, if it is live.
+pub fn current_mode_of(session: &str) -> Option<RuntimeMode> {
+    bound_hub(session)?.current_mode()
+}
+
+/// Set the approval mode of the session `session` names — only that one.
+///
+/// The mode decides what runs without asking, so it is the one setting that
+/// must never reach another conversation: a WebUI tab switching its own
+/// session to Auto must not switch the terminal's.
+pub async fn set_mode_in(session: &str, mode: RuntimeMode) -> Result<(), HubError> {
+    bound_hub(session)
+        .ok_or(HubError::Unbound)?
+        .set_mode(mode)
+        .await
+}
+
+/// The model the session `session` names is on, if it is live.
+pub async fn model_selection_of(
+    session: &str,
+) -> Result<atomcode_config::mode_models::ModeSelection, HubError> {
+    bound_hub(session)
+        .ok_or(HubError::Unbound)?
+        .model_selection()
+        .await
+}
+
 pub async fn select_provider(
     expected: &LiveBinding,
     next: atomcode_coding::CodingAgentConfig,
@@ -977,6 +1037,40 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
         changed,
         forked_from: prepared.forked_from,
     })
+}
+
+/// The session a conversation opened beside the terminal runs in: `session`
+/// itself, or — when another atomcode process holds it — a copy of it, the same
+/// way [`resume_or_fork_session`] answers for the session being navigated.
+///
+/// Returns that session's id and, for a copy, the id it was copied from. The
+/// lease taken to look is let go: the runtime that opens the session takes its
+/// own, and a copy has an id nobody else knows yet.
+pub fn session_to_open_beside(
+    session: &str,
+    around: &Path,
+) -> Result<(String, Option<String>), HubError> {
+    let project_bucket = atomcode_capabilities::session::SessionManager::project_hash(
+        around,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let prepared = match crate::legacy_convert::prepare_catalog_session_resume_or_fork_in_project(
+        &project_bucket,
+        session,
+    ) {
+        Ok(Some(prepared)) => prepared,
+        Err(error) => return Err(HubError::RuntimeRejected(error.to_string())),
+        Ok(None) => {
+            crate::legacy_convert::prepare_catalog_session_resume_or_fork_any_project(session)
+                .map_err(|error| HubError::RuntimeRejected(error.to_string()))?
+                .ok_or_else(|| {
+                    HubError::RuntimeRejected(format!("session {session:?} not found in catalog"))
+                })?
+        }
+    };
+    let opened = prepared.view.meta.id.clone();
+    drop(prepared.lease);
+    Ok((opened, prepared.forked_from))
 }
 
 /// Move the bound runtime to a fresh staged session. This is the only safe way

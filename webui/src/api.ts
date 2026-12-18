@@ -1587,6 +1587,8 @@ export interface ModeSelection {model:string;reasoning_effort:string|null}
 export interface ModeSelectionResult {ok:boolean;mode:ApprovalMode;error?:string;selection?:ModeSelection}
 export async function postModeSelection(mode: ApprovalMode, context: {
   independent?: boolean; current_model?: ModeSelection; return_model?: ModeSelection; previous_mode?: ApprovalMode; running?: boolean;
+  /** The session whose mode this is; without it the live view's (the terminal's, when one shares). */
+  session_id?: string;
 } = {}): Promise<ModeSelectionResult> {
   const resp = await apiFetch('/approval_mode', {method:'POST', headers:{'Content-Type':'application/json',...authHeaders()}, body:JSON.stringify({mode,...context})});
   const body = await readJson<ModeSelectionResult>(resp);

@@ -281,6 +281,21 @@ impl HubRegistry {
         }
     }
 
+    /// Every hub this registry holds, each once.
+    ///
+    /// A hub that moved to another session is reachable under its old name and
+    /// its new one, so the names are not the hubs: counting through them would
+    /// count a runtime twice.
+    pub fn distinct(&self) -> Vec<Arc<LiveViewHub>> {
+        let mut hubs: Vec<Arc<LiveViewHub>> = Vec::new();
+        for hub in self.lock().hubs.values() {
+            if !hubs.iter().any(|seen| Arc::ptr_eq(seen, hub)) {
+                hubs.push(hub.clone());
+            }
+        }
+        hubs
+    }
+
     /// The current session id, if there is one.
     pub fn current_session(&self) -> Option<String> {
         self.lock().current.clone()

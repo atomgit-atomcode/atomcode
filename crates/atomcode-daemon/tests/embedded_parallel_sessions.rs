@@ -79,23 +79,84 @@ async fn first_sse_event(mut response: reqwest::Response) -> serde_json::Value {
     }
 }
 
+/// A model endpoint that holds every request until it is let go, counting the
+/// ones that arrived: two counted at once is two conversations in flight.
+struct HeldModel {
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    release: tokio::sync::watch::Sender<bool>,
+    base_url: String,
+}
+
+async fn held_model() -> HeldModel {
+    use axum::response::IntoResponse;
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post({
+            let arrived = arrived.clone();
+            move |_: axum::body::Bytes| {
+                let arrived = arrived.clone();
+                let mut released = released.clone();
+                async move {
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = released.wait_for(|go| *go).await;
+                    let chunk = serde_json::json!({
+                        "choices": [{ "delta": { "content": "done" }, "finish_reason": "stop" }]
+                    });
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    HeldModel {
+        arrived,
+        release,
+        base_url: format!("http://{addr}/v1"),
+    }
+}
+
+/// Poll `probe` until it holds, for at most ten seconds.
+async fn eventually<F, Fut>(what: &str, mut probe: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !probe().await {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_second_session_gets_its_own_runtime_while_the_tui_keeps_its_view() {
     let profile = tempfile::tempdir().unwrap();
     let project = profile.path().join("project");
     std::fs::create_dir(&project).unwrap();
     std::env::set_var("ATOMCODE_HOME", profile.path());
+    let model = held_model().await;
     std::fs::write(
         atomcode_config::Config::default_path(),
-        r#"
+        format!(
+            r#"
 default_provider = "local-test"
 
 [providers.local-test]
 type = "openai"
 model = "test"
-base_url = "http://127.0.0.1:1/v1"
+base_url = "{}"
 api_key = "test"
 "#,
+            model.base_url
+        ),
     )
     .unwrap();
 
@@ -251,6 +312,138 @@ api_key = "test"
             .session_id,
         "embedded-session"
     );
+
+    // The approval mode is one conversation's alone. Before, a tab switching
+    // its own session to Plan switched the live view — the terminal's runtime —
+    // and left its own session as it was.
+    let mode = |query: String| {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/approval_mode{query}"))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["mode"]
+                .clone()
+        }
+    };
+    let terminal_mode = mode(String::new()).await;
+    let set: serde_json::Value = client
+        .post(format!("http://{addr}/approval_mode"))
+        .json(&serde_json::json!({ "mode": "plan", "session_id": second }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(set["ok"], true, "{set}");
+    assert_eq!(set["mode"], "plan");
+    eventually("the session's view shows its new mode", || {
+        let mode = mode(format!("?session_id={second}"));
+        async move { mode.await == "plan" }
+    })
+    .await;
+    assert_ne!(terminal_mode, "plan");
+    assert_eq!(
+        mode(String::new()).await,
+        terminal_mode,
+        "the terminal's mode stayed"
+    );
+
+    // Two conversations beside the terminal talk to the model at the same
+    // time, and `/health` counts both — not only the terminal's idle one.
+    let health = || {
+        let client = client.clone();
+        async move {
+            client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    for session in [&second, &third] {
+        let sent: serde_json::Value = client
+            .post(format!("http://{addr}/live/message"))
+            .json(&serde_json::json!({ "message": "hello", "session_id": session }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sent["accepted"], true, "{sent}");
+    }
+    eventually("both requests reach the model together", || {
+        let arrived = model.arrived.clone();
+        async move { arrived.load(std::sync::atomic::Ordering::SeqCst) >= 2 }
+    })
+    .await;
+    assert_eq!(health().await["active_live"], 2);
+    // Stopping one stops that one: the other is still waiting on the model.
+    let stopped: serde_json::Value = client
+        .post(format!("http://{addr}/live/stop"))
+        .json(&serde_json::json!({ "session_id": second }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped["accepted"], true, "{stopped}");
+    eventually("only the stopped conversation ends", || {
+        let health = health();
+        async move { health.await["active_live"] == 1 }
+    })
+    .await;
+    model.release.send(true).unwrap();
+    eventually("the other conversation finishes its turn", || {
+        let health = health();
+        async move { health.await["active_live"] == 0 }
+    })
+    .await;
+
+    // A session another atomcode holds is opened as a copy, as switching to
+    // one always did, instead of failing with "already in use".
+    let busy = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let elsewhere = atomcode_capabilities::session::SessionManager::for_project(
+        &project,
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .acquire_lease(&busy)
+    .expect("another process holds the session");
+    let copied: serde_json::Value = client
+        .post(format!("http://{addr}/live/switch_session"))
+        .json(&serde_json::json!({ "session_id": busy }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copied["ok"], true, "{copied}");
+    assert_eq!(copied["forked_from"], busy.as_str());
+    assert_ne!(copied["session_id"], busy.as_str());
+    drop(elsewhere);
+    assert_eq!(terminal(), "embedded-session");
 
     // The escape hatch: a wedged conversation beside the terminal can be
     // released, the terminal's own runtime cannot — named or not.

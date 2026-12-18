@@ -338,6 +338,25 @@ test('postLivePolicyInterventionResolution correlates the typed recovery action'
   }
 });
 
+test('postModeSelection names the session whose mode it is', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return new Response('{"ok":true,"mode":"plan"}', { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const { postModeSelection } = await import('./api.ts');
+    const result = await postModeSelection('plan', { session_id: 'session-b' });
+    assert.equal(result.mode, 'plan');
+    assert.equal(calls[0].url, '/approval_mode');
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { mode: 'plan', session_id: 'session-b' });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('postChatUserInput correlates the answer by session and native request id', async () => {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const originalFetch = globalThis.fetch;

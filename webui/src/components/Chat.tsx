@@ -2605,7 +2605,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     void (async () => {
       const beforeEffort = knownEffort !== undefined ? knownEffort
         : (!sync && selectedBefore ? (await getModels()).find(model => model.provider === selectedBefore)?.reasoning_effort ?? null : null);
+      // Sync mode: this tab's own session, so the mode never lands on another
+      // conversation — the terminal's included — that happens to be the live view.
       const result = await postModeSelection(m, {independent:!sync, previous_mode:beforeMode, running:busyRef.current,
+        ...(sync && activeIdRef.current ? {session_id:activeIdRef.current} : {}),
         ...(selectedBefore?{current_model:{model:selectedBefore,reasoning_effort:beforeEffort}}:{}),
         ...(prePlanModel.current?{return_model:prePlanModel.current}:{})});
       return {result,beforeEffort};

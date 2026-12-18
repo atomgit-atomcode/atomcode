@@ -192,21 +192,39 @@ pub fn live_set_working_dir(dir: std::path::PathBuf) {
 pub(crate) async fn open_beside_terminal(
     state: &AppState,
     session: &str,
-) -> Option<Result<String, crate::native_live::LiveJoinError>> {
+) -> Option<Result<(String, Option<String>), crate::native_live::LiveJoinError>> {
     let terminal = crate::native_live::embedded_binding()?;
     if terminal.session_id == session || crate::native_live::terminal_holds(session) {
         return None;
     }
     let working_dir = { state.project.read().await.working_dir.clone() };
-    let opened = crate::native_live::ensure_headless_runtime(
-        live_working_dir_for(Some(session), &working_dir),
-        state.telemetry.clone(),
-        live_current_provider(),
-        native_runtime_mode(live_current_approval_mode()),
-        Some(session.to_string()),
-    )
-    .await;
-    Some(opened.map(|join| join.binding.session_id))
+    let open = |target: String| {
+        crate::native_live::ensure_headless_runtime(
+            live_working_dir_for(Some(&target), &working_dir),
+            state.telemetry.clone(),
+            live_current_provider(),
+            native_runtime_mode(live_current_approval_mode()),
+            Some(target),
+        )
+    };
+    // The session itself first: one this daemon already runs beside the
+    // terminal is joined under the same lock that started it, so a tab that
+    // opens it at the same moment cannot make it look taken.
+    let refused = match open(session.to_string()).await {
+        Ok(join) => return Some(Ok((join.binding.session_id, None))),
+        Err(refused) => refused,
+    };
+    // Refused because another atomcode holds it (a terminal window, VS Code):
+    // open a copy, as switching to such a session always did. Any other refusal
+    // — and a session that turns out not to be held — is answered as it was.
+    match crate::native_live::session_to_open_beside(session, &terminal.working_dir) {
+        Ok((copy, Some(original))) => Some(
+            open(copy)
+                .await
+                .map(|join| (join.binding.session_id, Some(original))),
+        ),
+        Ok((_, None)) | Err(_) => Some(Err(refused)),
+    }
 }
 
 /// 请求当前 Coding Runtime 恢复指定会话。
@@ -2751,10 +2769,10 @@ pub(crate) async fn live_switch_session_endpoint(
     // daemon's project view stays the terminal's, too.
     if let Some(opened) = open_beside_terminal(&state, &req.session_id).await {
         return Json(match opened {
-            Ok(session_id) => serde_json::json!({
+            Ok((session_id, forked_from)) => serde_json::json!({
                 "ok": true,
                 "session_id": session_id,
-                "forked_from": null,
+                "forked_from": forked_from,
             }),
             Err(error) => serde_json::json!({
                 "ok": false,
@@ -2896,6 +2914,10 @@ pub(crate) async fn live_provider(
 pub(crate) struct LiveModeReq {
     /// "build" | "accept_edits" | "bypass" | "plan"
     pub mode: ApprovalMode,
+    /// The session whose mode this is. Named, it is that session's alone; left
+    /// out, it is the live view's — the terminal's when one shares its own.
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub independent: bool,
     #[serde(default)]
@@ -2918,13 +2940,76 @@ pub(crate) struct ApprovalModeResp {
     pub selection: Option<atomcode_config::mode_models::ModeSelection>,
 }
 
-pub(crate) async fn approval_mode_get() -> impl IntoResponse {
+#[derive(serde::Deserialize)]
+pub(crate) struct ApprovalModeQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+pub(crate) async fn approval_mode_get(
+    axum::extract::Query(query): axum::extract::Query<ApprovalModeQuery>,
+) -> impl IntoResponse {
+    let mode = match mode_scope(query.session_id) {
+        Some(session) => crate::native_live::current_mode_of(&session),
+        None => crate::native_live::current_mode(),
+    };
     Json(ApprovalModeResp {
         ok: true,
-        mode: crate::native_live::current_mode().unwrap_or_else(live_current_approval_mode),
+        mode: mode.unwrap_or_else(live_current_approval_mode),
         error: None,
         selection: None,
     })
+}
+
+/// The session a mode request is scoped to, or `None` for the live view's.
+///
+/// A named session is that session — except the terminal's own, which is the
+/// live view a request that names none already reaches, so the TUI and the
+/// shared tab keep one mode between them, as before.
+fn mode_scope(session_id: Option<String>) -> Option<String> {
+    let session = parse_session_id(session_id)?;
+    match crate::native_live::embedded_binding() {
+        Some(terminal) if terminal.session_id == session => None,
+        _ => Some(session),
+    }
+}
+
+/// Set the mode of one session and of no other.
+///
+/// The session's runtime is started for it when it has none yet: a WebUI tab
+/// opens a conversation before it sends anything, and a mode chosen then must
+/// be the one its first turn runs under — not land on the terminal's runtime
+/// for want of a runtime of its own.
+async fn apply_session_mode(
+    state: &AppState,
+    session: String,
+    mode: ApprovalMode,
+) -> Result<ApprovalMode, String> {
+    match crate::native_live::set_mode_in(&session, native_runtime_mode(mode)).await {
+        Ok(()) => {}
+        Err(crate::live_hub::HubError::Unbound) => {
+            let working_dir = { state.project.read().await.working_dir.clone() };
+            crate::native_live::ensure_headless_runtime(
+                live_working_dir_for(Some(&session), &working_dir),
+                state.telemetry.clone(),
+                live_current_provider(),
+                native_runtime_mode(mode),
+                Some(session.clone()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        Err(error) => return Err(format!("{error:?}")),
+    }
+    // With no terminal sharing, the daemon's mode is the default the next
+    // conversation starts under, and the last one chosen is what the person
+    // expects there. With one sharing it is the terminal's, and stays so.
+    if crate::native_live::embedded_binding().is_none() {
+        *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+    // The runtime acknowledged `SetMode`; its observation reaches the session's
+    // view a moment later, so the view is not the answer yet.
+    Ok(mode)
 }
 async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     match crate::native_live::binding() {
@@ -2937,7 +3022,8 @@ async fn apply_live_mode(mode: ApprovalMode) -> Result<(), String> {
     live_set_mode(mode);
     Ok(())
 }
-async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
+async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeResp {
+    let scope = mode_scope(req.session_id.clone());
     let selected = (|| -> Result<_, String> {
         if !req.independent || req.previous_mode == Some(req.mode) {
             return Ok(None);
@@ -2979,16 +3065,25 @@ async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
             error: Some(error),
             selection: None,
         },
-        Ok(selection) => match apply_live_mode(req.mode).await {
-            Ok(()) => {
+        Ok(selection) => match match scope.clone() {
+            Some(session) => apply_session_mode(state, session, req.mode).await,
+            None => apply_live_mode(req.mode)
+                .await
+                .map(|()| live_current_approval_mode()),
+        } {
+            Ok(mode) => {
                 let selection = if req.independent {
                     selection
                 } else {
-                    crate::native_live::model_selection().await.ok()
+                    match scope.as_deref() {
+                        Some(session) => crate::native_live::model_selection_of(session).await,
+                        None => crate::native_live::model_selection().await,
+                    }
+                    .ok()
                 };
                 ApprovalModeResp {
                     ok: true,
-                    mode: live_current_approval_mode(),
+                    mode,
                     error: None,
                     selection,
                 }
@@ -3002,11 +3097,17 @@ async fn apply_mode_request(req: LiveModeReq) -> ApprovalModeResp {
         },
     }
 }
-pub(crate) async fn approval_mode_set(Json(req): Json<LiveModeReq>) -> impl IntoResponse {
-    Json(apply_mode_request(req).await)
+pub(crate) async fn approval_mode_set(
+    State(state): State<AppState>,
+    Json(req): Json<LiveModeReq>,
+) -> impl IntoResponse {
+    Json(apply_mode_request(&state, req).await)
 }
-pub(crate) async fn live_mode(Json(req): Json<LiveModeReq>) -> impl IntoResponse {
-    Json(apply_mode_request(req).await)
+pub(crate) async fn live_mode(
+    State(state): State<AppState>,
+    Json(req): Json<LiveModeReq>,
+) -> impl IntoResponse {
+    Json(apply_mode_request(&state, req).await)
 }
 
 #[derive(serde::Deserialize)]
@@ -4194,7 +4295,10 @@ mod tests {
         let _mode_guard = ScopedApprovalModeForTest::new();
         live_set_mode(ApprovalMode::Auto);
 
-        let response = approval_mode_get().await.into_response();
+        let response =
+            approval_mode_get(axum::extract::Query(ApprovalModeQuery { session_id: None }))
+                .await
+                .into_response();
         assert_eq!(response.status().as_u16(), 200);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
