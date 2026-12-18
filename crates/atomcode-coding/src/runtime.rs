@@ -2428,7 +2428,7 @@ impl CodingRuntimeHandle {
                 let (done, _result) = oneshot::channel();
                 CodingRuntimeControl::Submit {
                     invocation: None,
-                    generation,
+                    generation: SubmitGeneration::Live(generation),
                     input,
                     receipt: None,
                     extra_context: None,
@@ -2592,7 +2592,7 @@ impl CodingRuntimeHandle {
         let sent = self
             .tx
             .send(CodingRuntimeControl::Submit {
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input,
                 invocation: Some((session.clone(), name)),
                 receipt: Some(receipt),
@@ -2621,7 +2621,7 @@ impl CodingRuntimeHandle {
         generation: u64,
         input: UserInput,
     ) -> Result<SubmitReceipt, RuntimeError> {
-        self.deliver_at_generation(generation, None, input, None)
+        self.deliver_at_generation(SubmitGeneration::Pinned(generation), None, input, None)
             .await
     }
 
@@ -2656,7 +2656,7 @@ impl CodingRuntimeHandle {
     ) -> Result<SubmitReceipt, RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
         self.deliver_at_generation(
-            runtime_state_generation(state),
+            SubmitGeneration::Live(runtime_state_generation(state)),
             receipt,
             input,
             extra_context,
@@ -2666,7 +2666,7 @@ impl CodingRuntimeHandle {
 
     async fn deliver_at_generation(
         &self,
-        generation: u64,
+        generation: SubmitGeneration,
         receipt: Option<atomcode_kernel::event::CommandId>,
         input: UserInput,
         extra_context: Option<String>,
@@ -2712,7 +2712,7 @@ impl CodingRuntimeHandle {
         self.tx
             .send(CodingRuntimeControl::Submit {
                 invocation: None,
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input: UserInput::from(text),
                 receipt: None,
                 extra_context: None,
@@ -2738,7 +2738,7 @@ impl CodingRuntimeHandle {
         self.tx
             .send(CodingRuntimeControl::Submit {
                 invocation: None,
-                generation: runtime_state_generation(state),
+                generation: SubmitGeneration::Pinned(runtime_state_generation(state)),
                 input: UserInput::from(text),
                 receipt: None,
                 extra_context: None,
@@ -4489,6 +4489,33 @@ impl CodingRuntimeControlReceiver {
     }
 }
 
+/// Only live driver input can follow an in-place provider patch. Prepared
+/// requests, peer notes and controller work belong to their exact generation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum SubmitGeneration {
+    Live(u64),
+    Pinned(u64),
+}
+
+impl SubmitGeneration {
+    fn requested(self) -> u64 {
+        match self {
+            Self::Pinned(generation) | Self::Live(generation) => generation,
+        }
+    }
+
+    fn accepts(self, current: u64, switches: &std::ops::RangeInclusive<u64>) -> bool {
+        match self {
+            Self::Pinned(requested) => requested == current,
+            Self::Live(requested) => {
+                requested == current
+                    || (*switches.end() == current && switches.contains(&requested))
+            }
+        }
+    }
+}
+
 /// Internal control envelope consumed by the current runtime owner.
 ///
 /// Drivers should use capability methods on [`CodingRuntimeHandle`].
@@ -4511,7 +4538,7 @@ pub enum CodingRuntimeControl {
         generation: u64,
     },
     Submit {
-        generation: u64,
+        generation: SubmitGeneration,
         input: UserInput,
         invocation: Option<(String, String)>,
         /// Runtime-authored context admitted with this exact input.
@@ -5268,6 +5295,9 @@ fn spawn_runtime_owner_with_optional_agent(
             .set_event_sender(team_event_tx.clone());
     }
     let mut generation = 0;
+    // Only the in-place provider swap extends this range. Any other generation
+    // bump invalidates it automatically, even if the session id stays the same.
+    let mut model_generations = generation..=generation;
     let event_generation = Arc::new(AtomicU64::new(generation));
     let runtime_event_tx = RuntimeEventEmitter::new(
         runtime_event_tx,
@@ -6471,8 +6501,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         followup_terminal,
                         done,
                     }) => {
-                        tracing::debug!(phase = "runtime_submit_received", generation = request_generation, process_id = std::process::id(), "request preparation timing");
-                        if !native_protocol || request_generation != generation {
+                        tracing::debug!(phase = "runtime_submit_received", generation = request_generation.requested(), current_generation = generation, process_id = std::process::id(), "request preparation timing");
+                        if !native_protocol || !request_generation.accepts(generation, &model_generations) {
+                            tracing::warn!(requested = ?request_generation, current_generation = generation, native_protocol, "runtime submit refused");
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
@@ -7000,7 +7031,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let Some(tx) = controls.submit_tx.upgrade() else { let _ = done.send(Err(RuntimeError::Unavailable)); continue; };
                             let (submitted, accepted) = oneshot::channel();
                             let expected_session = resources.as_ref().and_then(|r| r.parts.session.as_ref()).map(|s| s.id.clone());
-                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation, input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
+                            if tx.send(CodingRuntimeControl::Submit { invocation: None, generation: SubmitGeneration::Pinned(generation), input, extra_context: Some(goal_questions::GoalQuestions::reply_context(question)), receipt: None, from: None, expected_session, followup_terminal: None, done: submitted }).is_err() {
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             }
@@ -8691,7 +8722,13 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // Keep the generation receipt ordered even when two
                                 // drivers select concurrently. This is the same agent,
                                 // so its active steer correlations remain valid.
+                                let first = if *model_generations.end() == generation {
+                                    *model_generations.start()
+                                } else {
+                                    generation
+                                };
                                 generation = generation.wrapping_add(1);
+                                model_generations = first..=generation;
                                 if active_turn.is_none() {
                                     pending_steer_acknowledgements.clear();
                                 }
@@ -10536,8 +10573,8 @@ fn spawn_runtime_owner_with_optional_agent(
                             // to "what is a turn".
                             let (started, _) = oneshot::channel();
                             let _ = recovery_tx.send(CodingRuntimeControl::Submit {
-                        invocation: None,
-                                generation: request_generation,
+                                invocation: None,
+                                generation: SubmitGeneration::Pinned(request_generation),
                                 input: UserInput { text: condition, images },
                                 receipt: None,
                                 extra_context: None,
@@ -10690,8 +10727,8 @@ fn spawn_runtime_owner_with_optional_agent(
                             // at all in the model-paced form.
                             let (started, _) = oneshot::channel();
                             let _ = recovery_tx.send(CodingRuntimeControl::Submit {
-                        invocation: None,
-                                generation: request_generation,
+                                invocation: None,
+                                generation: SubmitGeneration::Pinned(request_generation),
                                 input: UserInput::from(prompt),
                                 receipt: None,
                                 extra_context: None,
@@ -13941,7 +13978,7 @@ impl RuntimeCommands for CodingRuntimeHandle {
         let (done, receipt) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
-                generation,
+                generation: SubmitGeneration::Pinned(generation),
                 input: UserInput::from(text),
                 invocation: None,
                 receipt: None,

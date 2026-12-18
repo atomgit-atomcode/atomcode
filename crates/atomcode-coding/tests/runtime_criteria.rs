@@ -2775,6 +2775,84 @@ async fn configured_request_options_reach_the_provider_and_follow_a_model_switch
     runtime.handle.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_live_send_queued_behind_a_model_switch_is_taken_once_by_the_new_model() {
+    use atomcode_coding::{RuntimeError, SubmitReceipt};
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    next.chat_options.max_tokens = Some(1234);
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    turn(&mut runtime, "first").await;
+    let old = runtime.handle.status().generation;
+    // Queue the switch and both sends before the owner polls its FIFO.
+    let (switch, send, prepared) = tokio::join!(biased;
+        runtime.handle.reassemble_provider(next),
+        runtime.handle.submit_tagged("tui-2".into(), UserInput::from("overlap")),
+        runtime.handle.submit_at_generation(old, UserInput::from("pinned")),
+    );
+    let current = switch.unwrap().0;
+    assert_ne!(old, current);
+    assert!(
+        matches!(send, Ok(SubmitReceipt::Started { generation, .. }) if generation == current),
+        "{send:?}"
+    );
+    assert_eq!(prepared, Err(RuntimeError::Unavailable));
+    let mut accepted = 0;
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event.event {
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Accepted {
+                command,
+                ..
+            }) if command == "tui-2" => accepted += 1,
+            CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Rejected {
+                command,
+                ..
+            }) if command == "tui-2" => panic!("live send rejected"),
+            CodingRuntimeEvent::TurnFinished(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(accepted, 1);
+    assert_eq!(
+        user_texts(&recorder.last_turn_request()),
+        ["first", "overlap"]
+    );
+    assert_eq!(
+        recorder.options.lock().unwrap().last().unwrap().max_tokens,
+        Some(1234)
+    );
+    runtime.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[serial_test::serial(engine)]
+async fn a_live_send_cannot_follow_a_model_switch_across_a_fresh_session() {
+    let env = env();
+    let recorder = Arc::new(Recorder::default());
+    let start = start(env.project.path(), &recorder, SessionMode::Fresh);
+    let mut next = start.agent.clone();
+    next.model = "recorder-two".into();
+    let mut runtime = CodingRuntime::start(start).await.unwrap();
+    runtime.handle.reassemble_provider(next).await.unwrap();
+    let (changed, send) = tokio::join!(biased;
+        runtime.handle.fresh_session(),
+        runtime.handle.submit_tagged("tui-old".into(), UserInput::from("old session")),
+    );
+    changed.unwrap();
+    assert_eq!(send, Err(atomcode_coding::RuntimeError::Unavailable));
+    turn(&mut runtime, "new session").await;
+    assert_eq!(user_texts(&recorder.last_turn_request()), ["new session"]);
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A model switch is something the model is told happened, not only who it is now.
 ///
 /// The persona's identity line follows the switch, so the model always knows the
@@ -7799,10 +7877,10 @@ async fn a_live_view_is_available_before_the_running_turn_finishes() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[serial_test::serial(engine)]
 async fn a_model_only_runtime_keeps_an_empty_catalog_across_rebuilds() {
-    let project = tempfile::tempdir().unwrap();
+    let env = env();
     let other = tempfile::tempdir().unwrap();
     let recorder = Arc::new(Recorder::default());
-    let mut setup = start(project.path(), &recorder, SessionMode::Disabled);
+    let mut setup = start(env.project.path(), &recorder, SessionMode::Disabled);
     setup.prepare.tools = false;
     // Opting out of tools is stronger than a host asking to include a tool.
     setup.prepare.host_plugins = atomcode_coding::host::HostPlugins::new().with_layer(
