@@ -146,16 +146,14 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
 }
 
-/// Only complete, unobscured placements can be emitted. In particular a menu
-/// must never end up behind a terminal image drawn after the text pass.
-///
-/// The first one, in paint order.
+/// The first visible image in paint order.
+#[cfg(test)]
 pub(crate) fn visible(frame: &Frame) -> Option<Image> {
     all_visible(frame).into_iter().next()
 }
 
-/// Every image that can be drawn, in paint order: the welcome mascot and the
-/// composer's attachment preview are on screen together.
+/// Every complete, unobscured image in paint order. A menu must never end up
+/// behind a terminal image drawn after the text pass.
 pub(crate) fn all_visible(frame: &Frame) -> Vec<Image> {
     let mut shown = Vec::new();
     for (index, part) in frame.parts.iter().enumerate() {
