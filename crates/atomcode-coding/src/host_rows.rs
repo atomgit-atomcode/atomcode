@@ -2487,6 +2487,10 @@ impl atomcode_harness::seams::Compaction for CodingCompaction {
         ask: &atomcode_harness::seams::CompactionAsk,
     ) -> atomcode_harness::seams::CompactionAttempt {
         let (strategy, provider) = self.strategy();
+        let strategy = strategy.with_overflow_budget(
+            ask.history_limit,
+            provider.as_ref().is_none_or(|p| p.replays_reasoning()),
+        );
         atomcode_harness::plugins::compaction::attempt_with_sent_prompt(
             &strategy,
             log,

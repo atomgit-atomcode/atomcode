@@ -1066,6 +1066,7 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         }
 
         let ask = CompactionAsk {
+            history_limit: None,
             trigger: atomcode_kernel::message::CompactTrigger::Auto {
                 utilization: used as f32 / window as f32,
             },

@@ -490,6 +490,7 @@ async fn a_later_compaction_keeps_what_the_earlier_summary_said() {
 
     let compaction = app.context().service::<CompactionSvc>().unwrap();
     let pressure = atomcode_harness::seams::CompactionAsk {
+        history_limit: None,
         trigger: atomcode_kernel::message::CompactTrigger::Auto { utilization: 0.8 },
         window: 128_000,
         used_tokens: 102_400,

@@ -1978,6 +1978,7 @@ async fn compact(
     // never shrinks.
     let (count_before, bytes_before) = measure_compaction_context(&log.derive_messages());
     let ask = crate::seams::CompactionAsk {
+        history_limit: None,
         trigger: trigger.clone(),
         window: ctx
             .service::<LlmSvc>()

@@ -489,10 +489,25 @@ pub async fn attempt_with_sent_prompt(
         };
     }
     let before = context_size(&crate::session::derive_messages(&events));
-    let after = context_size(&crate::session::derive_messages(&with_decision(
-        &events, &decision,
-    )));
-    if after < before {
+    let projected = crate::session::derive_messages(&with_decision(&events, &decision));
+    // Source-order mapping and pairing protection can move the cut. Refuse
+    // a lossy fallback if the actual log projection still cannot be sent.
+    if decision.through != 0 && diagnostic == Some(CompactionDiagnostic::SummaryIncomplete) {
+        if let Some(limit) = ask.history_limit {
+            let replay = provider.is_none_or(|p| p.replays_reasoning());
+            let size: u64 = projected
+                .iter()
+                .map(|m| u64::from(m.estimate_wire_tokens(replay)))
+                .sum();
+            if size >= u64::from(limit) {
+                return CompactionAttempt {
+                    decision: None,
+                    diagnostic,
+                };
+            }
+        }
+    }
+    if context_size(&projected) < before {
         CompactionAttempt {
             decision: Some(decision),
             diagnostic,

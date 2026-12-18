@@ -1100,6 +1100,9 @@ impl CompactionDecision {
 /// Why compaction is being asked for, and the pressure it answers to.
 #[derive(Clone, Debug)]
 pub struct CompactionAsk {
+    /// Exclusive budget for session messages after reserving the request's
+    /// system prefix, output and estimation margin. None outside preflight/retry.
+    pub history_limit: Option<u32>,
     /// Pressure before a request, the provider refusing one as too long, or a
     /// person asking (with the topic they gave).
     pub trigger: atomcode_kernel::message::CompactTrigger,
