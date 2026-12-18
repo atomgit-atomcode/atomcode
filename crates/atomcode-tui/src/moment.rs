@@ -1064,9 +1064,11 @@ pub struct Moment {
     ///
     /// Asked for rather than pushed: an allowance window changes on the
     /// server's clock, not on anything this screen does, so it is fetched when
-    /// the page is opened and left alone until it is opened again. `None` is
-    /// "not asked yet" and draws as such — an empty list means the host does
-    /// not meter, which is a different thing and says so.
+    /// the page is opened, when somebody moves onto it, and again at the end of
+    /// a turn while it is the page on screen (`Tui::refresh_usage_if_visible`)
+    /// — the figures on it are what a turn just spent. `None` is "not asked
+    /// yet" and draws as such — an empty list means the host does not meter,
+    /// which is a different thing and says so.
     pub usage: Option<crate::settings::UsagePage>,
     /// What the Status page draws. `None` until the host has answered — which
     /// the page says, rather than drawing an empty form.
