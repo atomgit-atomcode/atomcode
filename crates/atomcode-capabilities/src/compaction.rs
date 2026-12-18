@@ -217,7 +217,20 @@ fn recent_keep_budget(ctx_window: u32) -> usize {
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 /// Soft cap forwarded to the summary provider (≈ `MAX_SUMMARY_BYTES`/4). Stops a runaway
 /// generation early; the byte cap above is the backstop if the gateway ignores it.
+/// A reasoning model counts its thinking against this cap too: a window whose
+/// thinking runs into it is asked once more with [`escalated_summary_tokens`].
 const MAX_SUMMARY_TOKENS: u32 = 16_000;
+
+/// The output cap for the one retry of a window whose reply ran out of room
+/// while the model was reasoning, or `None` when it would not be larger than
+/// `first`. The summary text is still held to [`MAX_SUMMARY_BYTES`]; the extra
+/// room is for thinking. An eighth of the window is what the transcript sizing
+/// already leaves free beside a window of input. The first request keeps the
+/// smaller cap, so a gateway that refuses a large `max_tokens` only ever sees
+/// it after the small one has already failed.
+fn escalated_summary_tokens(window: u32, first: u32) -> Option<u32> {
+    Some(window / 8).filter(|&cap| cap > first)
+}
 /// Summary calls use the provider's configured first-content and idle watchdogs.
 /// Active reasoning or text can continue indefinitely; there is no total deadline.
 const SUMMARY_TIMEOUT_NOTE: &str =
@@ -462,6 +475,7 @@ impl OverflowCompaction {
                     Err(error) => {
                         tracing::warn!(
                             diagnostic = error.diagnostic().code(),
+                            reason = error.incomplete_reason(),
                             http_status = error.http_status(),
                             "overflow summary unavailable; retaining conversation history"
                         );
@@ -530,6 +544,7 @@ impl OverflowCompaction {
             Err(error) => {
                 tracing::warn!(
                     diagnostic = error.diagnostic().code(),
+                    reason = error.incomplete_reason(),
                     http_status = error.http_status(),
                     "compaction summary unavailable; retaining conversation history"
                 );
@@ -576,8 +591,48 @@ impl OverflowCompaction {
 #[derive(Debug)]
 pub enum SummaryError {
     Provider(ProviderError),
-    Incomplete,
+    Incomplete(IncompleteReason),
     InputTooLarge,
+}
+
+/// Why a summary reply could not be used. All of these surface as
+/// [`SummaryIncomplete`](atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete);
+/// the reason is for the log, where it tells a thinking budget from a broken
+/// stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncompleteReason {
+    /// The output limit ended the reply after the model had reasoned: its
+    /// thinking took the room the summary needed.
+    ReasoningTruncated,
+    /// The output limit ended a reply that had no reasoning.
+    Truncated,
+    /// The reply finished without any summary text.
+    EmptyBody,
+    /// The summary text ran past the summary byte cap.
+    Oversized,
+    /// The stream ended without a finish.
+    NoFinish,
+    /// The model asked for a tool instead of answering.
+    ToolCall,
+    /// A fork boundary split a tool exchange.
+    UnpairedPrefix,
+    /// The request recovery budget was spent.
+    AttemptsExhausted,
+}
+
+impl IncompleteReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ReasoningTruncated => "reasoning_truncated",
+            Self::Truncated => "truncated",
+            Self::EmptyBody => "empty_body",
+            Self::Oversized => "oversized",
+            Self::NoFinish => "no_finish",
+            Self::ToolCall => "tool_call",
+            Self::UnpairedPrefix => "unpaired_prefix",
+            Self::AttemptsExhausted => "attempts_exhausted",
+        }
+    }
 }
 
 impl SummaryError {
@@ -601,7 +656,7 @@ impl SummaryError {
             }
             Self::Provider(e) if summary_retryable(e) => D::SummaryRequestFailed,
             Self::Provider(_) => D::SummaryFailed,
-            Self::Incomplete => D::SummaryIncomplete,
+            Self::Incomplete(_) => D::SummaryIncomplete,
             Self::InputTooLarge => D::SummaryContextExceeded,
         }
     }
@@ -611,6 +666,14 @@ impl SummaryError {
     fn http_status(&self) -> Option<u16> {
         match self {
             Self::Provider(e) => e.http_status,
+            _ => None,
+        }
+    }
+
+    /// What exactly was wrong with an incomplete reply, for the log.
+    fn incomplete_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Incomplete(reason) => Some(reason.code()),
             _ => None,
         }
     }
@@ -709,7 +772,8 @@ pub async fn summarize_span(
             }
         }
         let prompt = summary_prompt(previous.as_deref(), &remaining[..end], focus);
-        match summarize_window(provider, &prompt, &[], max_output, None).await {
+        let escalate_to = escalated_summary_tokens(window, max_output);
+        match summarize_window(provider, &prompt, &[], max_output, escalate_to, None).await {
             Ok(summary) => {
                 previous = Some(summary);
                 remaining = &remaining[end..];
@@ -724,7 +788,7 @@ pub async fn summarize_span(
             Err(error) => return Err(error),
         }
     }
-    let body = previous.ok_or(SummaryError::Incomplete)?;
+    let body = previous.ok_or(SummaryError::Incomplete(IncompleteReason::EmptyBody))?;
     Ok(format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}"))
 }
 
@@ -776,14 +840,18 @@ async fn summarize_span_fork(
     let prefix_len = prompt.len();
     atomcode_kernel::message::Conversation::repair_pairing(&mut prompt);
     if prompt.len() != prefix_len || prompt != prefix {
-        return Err(SummaryError::Incomplete);
+        return Err(SummaryError::Incomplete(IncompleteReason::UnpairedPrefix));
     }
     prompt.push(instruction);
+    // No larger retry here: a failed fork already falls back to the windowed
+    // transcript path, which has it, and replaying the whole prefix twice
+    // would bill the largest request there is a second time.
     summarize_window(
         provider,
         &prompt,
         &parent.tools,
         max_output,
+        None,
         reasoning_effort,
     )
     .await
@@ -814,7 +882,42 @@ fn summary_retryable(error: &ProviderError) -> bool {
         )
 }
 
+/// One summary request, with bounded transient retries; and when its thinking
+/// ran into `max_output`, one more request at `escalate_to`. A gateway that
+/// refuses the larger cap leaves the first failure as the answer: the refusal
+/// is about the retry, not about the summary.
 async fn summarize_window(
+    provider: &dyn LlmProvider,
+    prompt: &[Message],
+    tools: &[ToolDef],
+    max_output: u32,
+    escalate_to: Option<u32>,
+    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
+) -> Result<String, SummaryError> {
+    let first = summarize_attempts(provider, prompt, tools, max_output, reasoning_effort).await;
+    let (Err(SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)), Some(larger)) =
+        (&first, escalate_to)
+    else {
+        return first;
+    };
+    tracing::info!(
+        max_output,
+        retry_max_output = larger,
+        "summary thinking used the whole output limit; retrying once with more room"
+    );
+    match summarize_attempts(provider, prompt, tools, larger, reasoning_effort).await {
+        Err(SummaryError::Provider(error)) if summary_request_rejected(&error) => {
+            tracing::info!(
+                http_status = error.http_status,
+                "the provider refused the larger summary output limit"
+            );
+            first
+        }
+        retried => retried,
+    }
+}
+
+async fn summarize_attempts(
     provider: &dyn LlmProvider,
     prompt: &[Message],
     tools: &[ToolDef],
@@ -832,7 +935,9 @@ async fn summarize_window(
         ..ChatOptions::default()
     };
     loop {
-        budget.try_attempt().map_err(|_| SummaryError::Incomplete)?;
+        budget
+            .try_attempt()
+            .map_err(|_| SummaryError::Incomplete(IncompleteReason::AttemptsExhausted))?;
         let result = collect_summary(provider, prompt, tools, &options).await;
         if let Err(SummaryError::Provider(error)) = &result {
             // Replaying a summary has no tool side effects. Never replay auth,
@@ -860,19 +965,44 @@ async fn collect_summary(
         .await
         .map_err(SummaryError::Provider)?;
     let mut out = String::new();
+    let mut reasoning_bytes = 0usize;
     let mut completed = false;
     let body_budget =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
+    let incomplete = |reason: IncompleteReason, text_bytes: usize, reasoning_bytes: usize| {
+        // Sizes only: the text itself is conversation content.
+        tracing::info!(
+            reason = reason.code(),
+            text_bytes,
+            reasoning_bytes,
+            max_output = options.max_tokens,
+            "summary reply unusable"
+        );
+        Err(SummaryError::Incomplete(reason))
+    };
     while let Some(event) = stream.next().await {
         match event {
             StreamEvent::Error(error) => return Err(SummaryError::Provider(error)),
-            StreamEvent::ToolCall(_)
-            | StreamEvent::ToolCallDelta { .. }
-            | StreamEvent::Done { truncated: true } => return Err(SummaryError::Incomplete),
+            StreamEvent::ToolCall(_) | StreamEvent::ToolCallDelta { .. } => {
+                return incomplete(IncompleteReason::ToolCall, out.len(), reasoning_bytes);
+            }
+            StreamEvent::Done { truncated: true } => {
+                let reason = if reasoning_bytes > 0 {
+                    IncompleteReason::ReasoningTruncated
+                } else {
+                    IncompleteReason::Truncated
+                };
+                return incomplete(reason, out.len(), reasoning_bytes);
+            }
             StreamEvent::Done { truncated: false } => completed = true,
+            StreamEvent::Reasoning(text) => reasoning_bytes += text.len(),
             StreamEvent::TextDelta(text) => {
                 if text.len() > body_budget.saturating_sub(out.len()) {
-                    return Err(SummaryError::Incomplete);
+                    return incomplete(
+                        IncompleteReason::Oversized,
+                        out.len() + text.len(),
+                        reasoning_bytes,
+                    );
                 }
                 out.push_str(&text);
             }
@@ -880,7 +1010,7 @@ async fn collect_summary(
         }
     }
     if !completed {
-        return Err(SummaryError::Incomplete);
+        return incomplete(IncompleteReason::NoFinish, out.len(), reasoning_bytes);
     }
     let body = out.trim();
     let body = body
@@ -892,7 +1022,7 @@ async fn collect_summary(
         .map(str::trim_start)
         .unwrap_or(body);
     if body.is_empty() {
-        return Err(SummaryError::Incomplete);
+        return incomplete(IncompleteReason::EmptyBody, 0, reasoning_bytes);
     }
     Ok(body.to_owned())
 }

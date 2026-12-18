@@ -11,6 +11,7 @@ struct Probe {
     replies: Mutex<VecDeque<Reply>>,
     sent: Mutex<Vec<Vec<Message>>>,
     sent_tools: Mutex<Vec<Vec<String>>>,
+    sent_max_tokens: Mutex<Vec<Option<u32>>>,
 }
 
 fn answer(text: &str) -> Reply {
@@ -54,6 +55,10 @@ impl LlmProvider for Probe {
             options.reasoning_effort, None,
             "do not silently lower effort"
         );
+        self.sent_max_tokens
+            .lock()
+            .unwrap()
+            .push(options.max_tokens);
         let count = {
             let mut sent = self.sent.lock().unwrap();
             sent.push(messages.to_vec());
@@ -618,4 +623,115 @@ async fn summarize_span_fork_rejects_tool_calls_with_text_and_falls_back() {
             &[vec![tool.name.clone()], vec![]]
         );
     }
+}
+
+/// A reasoning model that spends the whole output limit thinking.
+fn thought_until_the_limit() -> Reply {
+    Ok(vec![
+        StreamEvent::Reasoning("weighing what to keep".into()),
+        StreamEvent::Done { truncated: true },
+    ])
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn thinking_that_runs_into_the_limit_gets_one_retry_with_more_room() {
+    let provider = Probe {
+        window: 512_000,
+        replies: Mutex::new(VecDeque::from([thought_until_the_limit()])),
+        ..Default::default()
+    };
+    let summary = summarize_span(&provider, &[Message::user("design")], None, None, None)
+        .await
+        .unwrap();
+    assert!(summary.ends_with("summary-2"));
+    assert_eq!(
+        *provider.sent_max_tokens.lock().unwrap(),
+        [Some(MAX_SUMMARY_TOKENS), Some(64_000)],
+        "the small cap first, then an eighth of the window"
+    );
+    let sent = provider.sent.lock().unwrap();
+    assert_eq!(sent[0], sent[1], "the same window is asked again");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_refused_larger_limit_reports_the_thinking_that_ran_out() {
+    let provider = Probe {
+        window: 512_000,
+        replies: Mutex::new(VecDeque::from([
+            thought_until_the_limit(),
+            Err(ProviderError {
+                http_status: Some(400),
+                ..failure("invalid_request_error", false)
+            }),
+        ])),
+        ..Default::default()
+    };
+    let error = summarize_span(&provider, &[Message::user("design")], None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)
+    ));
+    assert_eq!(
+        error.diagnostic(),
+        atomcode_kernel::message::CompactionDiagnostic::SummaryIncomplete
+    );
+    assert_eq!(provider.sent.lock().unwrap().len(), 2, "no further retries");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn only_a_truncation_after_thinking_is_retried_larger() {
+    // Text alone running into the limit is a runaway summary, not thinking.
+    let provider = Probe {
+        window: 512_000,
+        replies: Mutex::new(VecDeque::from([Ok(vec![
+            StreamEvent::TextDelta("partial".into()),
+            StreamEvent::Done { truncated: true },
+        ])])),
+        ..Default::default()
+    };
+    let error = summarize_span(&provider, &[Message::user("design")], None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SummaryError::Incomplete(IncompleteReason::Truncated)
+    ));
+    assert_eq!(provider.sent.lock().unwrap().len(), 1);
+
+    // A window whose eighth is no larger than the first cap has no room to add.
+    let provider = Probe {
+        window: 128_000,
+        replies: Mutex::new(VecDeque::from([thought_until_the_limit()])),
+        ..Default::default()
+    };
+    let error = summarize_span(&provider, &[Message::user("design")], None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)
+    ));
+    assert_eq!(provider.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_finished_reply_with_only_thinking_is_an_empty_body() {
+    let provider = Probe {
+        window: 512_000,
+        replies: Mutex::new(VecDeque::from([Ok(vec![
+            StreamEvent::Reasoning("thought".into()),
+            StreamEvent::Done { truncated: false },
+        ])])),
+        ..Default::default()
+    };
+    let error = summarize_span(&provider, &[Message::user("design")], None, None, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        SummaryError::Incomplete(IncompleteReason::EmptyBody)
+    ));
+    assert_eq!(provider.sent.lock().unwrap().len(), 1);
 }
