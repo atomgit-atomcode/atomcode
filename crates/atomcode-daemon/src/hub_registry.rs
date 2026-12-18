@@ -55,7 +55,7 @@ pub fn registry() -> &'static HubRegistry {
 ///
 /// It carries a broadcast channel, so building one per request would allocate
 /// and drop a channel for nothing.
-fn unbound_hub() -> Arc<LiveViewHub> {
+pub(crate) fn unbound_hub() -> Arc<LiveViewHub> {
     static UNBOUND: OnceLock<Arc<LiveViewHub>> = OnceLock::new();
     UNBOUND.get_or_init(|| Arc::new(LiveViewHub::new())).clone()
 }

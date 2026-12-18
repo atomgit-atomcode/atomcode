@@ -45,6 +45,13 @@ fn embedded_sessions() -> Option<Arc<dyn EmbeddedSessions>> {
         .upgrade()
 }
 
+/// Whether the terminal holds `session` — on screen or in one of its
+/// background slots. Those are the terminal's conversations: switching to one
+/// brings it to the terminal's front, it is never opened a second time beside.
+pub fn terminal_holds(session: &str) -> bool {
+    embedded_sessions().is_some_and(|owner| owner.owns(session))
+}
+
 pub fn background_session_hidden(session: &str) -> bool {
     embedded_sessions().is_some_and(|owner| owner.hidden(session))
 }
@@ -88,8 +95,30 @@ fn hubs() -> &'static HubRegistry {
 ///
 /// Owned rather than borrowed: the current hub changes as sessions come and
 /// go, so there is no one `&'static` hub to hand out. The registry owns it.
+///
+/// **With the terminal's runtime embedded, it is the terminal's session**, not
+/// whichever the daemon served last. The WebUI can keep other conversations
+/// running beside the terminal's, each on a headless runtime of its own, and
+/// serving one of those moves the registry's "current" to it. A request that
+/// names no session comes from a client that only knows the terminal's
+/// conversation — the phone's stop button, an answer without a session id, the
+/// terminal echoing what was typed into it — and landing it on another
+/// conversation would stop, answer or show the wrong one.
 fn hub() -> Arc<LiveViewHub> {
-    hubs().current()
+    match embedded_binding() {
+        // A terminal whose hub is gone has nothing to speak for: the empty hub
+        // answers `Unbound` rather than handing the request to another session.
+        Some(binding) => hub_of(&binding).unwrap_or_else(|_| crate::hub_registry::unbound_hub()),
+        None => hubs().current(),
+    }
+}
+
+/// The session a request that names none is about — see [`hub`].
+fn unscoped_session() -> Option<String> {
+    match embedded_binding() {
+        Some(binding) => Some(binding.session_id),
+        None => hubs().current_session(),
+    }
 }
 
 /// Whether the daemon is holding more headless runtimes than it should.
@@ -557,6 +586,29 @@ pub async fn resolve_policy_intervention(
         .await
 }
 
+/// Resolve a security intervention in the session that raised it.
+///
+/// An intervention id is counted per runtime, like a request id: with more
+/// than one conversation live, resolving it in "the current" session could
+/// skip or retry a step in a conversation nobody was looking at.
+pub async fn resolve_policy_intervention_in(
+    session: &str,
+    intervention_id: u64,
+    action: atomcode_kernel::event::PolicyRecoveryAction,
+) -> Result<(), HubError> {
+    // The hub registered under that name must still be **that** session's: a hub
+    // that moved leaves its old name behind.
+    let hub = hubs()
+        .existing(session)
+        .filter(|hub| {
+            hub.binding()
+                .is_ok_and(|binding| binding.session_id == session)
+        })
+        .ok_or(HubError::Unbound)?;
+    hub.resolve_policy_intervention(intervention_id, action)
+        .await
+}
+
 /// The pending request of `kind` as the runtime raised it (id and payload).
 ///
 /// In the current session's hub — see [`respond`].
@@ -639,21 +691,20 @@ pub async fn cancel_confirmed() -> Result<(), HubError> {
 /// escape hatch and got the other window's runtime killed instead, leaving its
 /// own wedge in place. A caller that knows its session should say so.
 pub async fn force_release(session: Option<String>) -> Result<bool, String> {
-    if embedded_binding().is_some() {
+    // The runtime this call is about: the session it names, or the one a
+    // request naming none is about. Another session's runtime is none of this
+    // caller's business: it may be mid-turn on another project.
+    let Some(session) = session.or_else(unscoped_session) else {
+        return Ok(false);
+    };
+    // The terminal's runtime is the terminal's to own, not the daemon's to kill.
+    // The conversations the WebUI runs beside it are the daemon's, and a wedged
+    // one still needs this way out.
+    if embedded_binding().is_some_and(|binding| binding.session_id == session) {
         return Err("live runtime is owned by the in-process TUI; not force-releasing it".into());
     }
     let old = {
         let mut owner = headless().lock().await;
-        // The runtime this call is about: the session it names, or the current
-        // one. Another session's runtime is none of this caller's business: it
-        // may be mid-turn on another project.
-        let session = match session {
-            Some(session) => session,
-            None => match hubs().current_session() {
-                Some(session) => session,
-                None => return Ok(false),
-            },
-        };
         // Found by the session its hub now names: a runtime that switched
         // sessions is still the current session's runtime, and a map keyed by
         // the session id it was bound under would no longer find it.

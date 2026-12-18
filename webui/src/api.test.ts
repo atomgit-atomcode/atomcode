@@ -326,6 +326,13 @@ test('postLivePolicyInterventionResolution correlates the typed recovery action'
       intervention_id: 42,
       action: 'skip_step',
     });
+    // The conversation that raised it, when the page knows which one that is.
+    await postLivePolicyInterventionResolution(7, 'end_task', 'session-b');
+    assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
+      intervention_id: 7,
+      action: 'end_task',
+      session_id: 'session-b',
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }

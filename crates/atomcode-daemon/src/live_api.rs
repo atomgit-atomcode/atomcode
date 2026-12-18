@@ -178,6 +178,37 @@ pub fn live_set_working_dir(dir: std::path::PathBuf) {
     }
 }
 
+/// Open `session` as a conversation of its own beside the terminal's.
+///
+/// With the terminal's runtime embedded, only the terminal's own session is
+/// shared with it: a WebUI that opens or starts **another** conversation gets a
+/// headless runtime for it, and the terminal stays where it is — so the two can
+/// run at once instead of taking turns with one runtime.
+///
+/// `None` when there is no embedded terminal or the terminal holds `session`
+/// (on screen or in a background slot): the caller keeps its usual path, which
+/// brings a held session to the terminal's front. Otherwise where the
+/// conversation now runs, or why it could not be opened.
+pub(crate) async fn open_beside_terminal(
+    state: &AppState,
+    session: &str,
+) -> Option<Result<String, crate::native_live::LiveJoinError>> {
+    let terminal = crate::native_live::embedded_binding()?;
+    if terminal.session_id == session || crate::native_live::terminal_holds(session) {
+        return None;
+    }
+    let working_dir = { state.project.read().await.working_dir.clone() };
+    let opened = crate::native_live::ensure_headless_runtime(
+        live_working_dir_for(Some(session), &working_dir),
+        state.telemetry.clone(),
+        live_current_provider(),
+        native_runtime_mode(live_current_approval_mode()),
+        Some(session.to_string()),
+    )
+    .await;
+    Some(opened.map(|join| join.binding.session_id))
+}
+
 /// 请求当前 Coding Runtime 恢复指定会话。
 pub async fn live_switch_session(
     session_id: String,
@@ -2715,6 +2746,23 @@ pub(crate) async fn live_switch_session_endpoint(
     State(state): State<AppState>,
     Json(req): Json<LiveSwitchSessionReq>,
 ) -> impl IntoResponse {
+    // A terminal shares only its own session: another one is opened beside it
+    // rather than navigating the terminal away from what it is doing. The
+    // daemon's project view stays the terminal's, too.
+    if let Some(opened) = open_beside_terminal(&state, &req.session_id).await {
+        return Json(match opened {
+            Ok(session_id) => serde_json::json!({
+                "ok": true,
+                "session_id": session_id,
+                "forked_from": null,
+            }),
+            Err(error) => serde_json::json!({
+                "ok": false,
+                "active_turn": false,
+                "error": format!("session switch rejected: {error}"),
+            }),
+        });
+    }
     match crate::native_live::resume_or_fork_session(req.session_id).await {
         Ok(resumed) => {
             crate::update_project_state(
@@ -3351,6 +3399,10 @@ pub(crate) async fn live_user_input(
 pub(crate) struct PolicyInterventionResolutionReq {
     pub intervention_id: u64,
     pub action: atomcode_kernel::event::PolicyRecoveryAction,
+    /// The conversation that raised it. Without one, the session a request
+    /// naming none is about (the terminal's, when one is embedded).
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// Resolve a pending security intervention without creating model input.
@@ -3358,7 +3410,20 @@ pub(crate) async fn live_policy_intervention_resolution(
     State(_state): State<AppState>,
     Json(req): Json<PolicyInterventionResolutionReq>,
 ) -> impl IntoResponse {
-    match crate::native_live::resolve_policy_intervention(req.intervention_id, req.action).await {
+    let resolved = match parse_session_id(req.session_id) {
+        Some(session) => {
+            crate::native_live::resolve_policy_intervention_in(
+                &session,
+                req.intervention_id,
+                req.action,
+            )
+            .await
+        }
+        None => {
+            crate::native_live::resolve_policy_intervention(req.intervention_id, req.action).await
+        }
+    };
+    match resolved {
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,

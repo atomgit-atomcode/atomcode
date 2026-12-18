@@ -5136,7 +5136,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       onClose={() => setPolicyIntervention(null)}
       onResolve={async (action) => {
         if (sync) {
-          await postLivePolicyInterventionResolution(policyIntervention.intervention_id, action);
+          await postLivePolicyInterventionResolution(
+            policyIntervention.intervention_id,
+            action,
+            activeIdRef.current,
+          );
         }
         pushCommandNotice(t(
           action === 'complete_externally'

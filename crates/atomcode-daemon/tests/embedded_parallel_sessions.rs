@@ -12,7 +12,8 @@ use std::sync::Arc;
 use atomcode_coding::{
     CodingRuntimeHandle, DriverCommand, RuntimePhase, RuntimeStatus, RuntimeUnavailable,
 };
-use atomcode_daemon::live_hub::LiveRuntimeControl;
+use atomcode_daemon::live_hub::{HubError, LiveRuntimeControl};
+use atomcode_daemon::native_live::{EmbeddedSessions, Resumed};
 use atomcode_kernel::message::SessionSnapshot;
 
 struct IdleControl;
@@ -31,6 +32,33 @@ impl LiveRuntimeControl for IdleControl {
 
     fn handle(&self) -> Option<CodingRuntimeHandle> {
         None
+    }
+}
+
+/// The terminal's session owner: its own session on screen and one in a
+/// background slot. Remembers where it was asked to switch.
+struct Terminal {
+    switched_to: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl EmbeddedSessions for Terminal {
+    fn owns(&self, session: &str) -> bool {
+        matches!(session, "embedded-session" | "background-slot")
+    }
+    fn hidden(&self, _session: &str) -> bool {
+        false
+    }
+    async fn switch(&self, _expected: String, session: String) -> Result<Resumed, HubError> {
+        self.switched_to.lock().unwrap().push(session.clone());
+        Ok(Resumed {
+            changed: atomcode_coding::SessionChanged {
+                generation: atomcode_coding::RuntimeGeneration(1),
+                session_id: Some(session),
+                working_dir: std::path::PathBuf::new(),
+            },
+            forked_from: None,
+        })
     }
 }
 
@@ -144,6 +172,113 @@ api_key = "test"
     assert_eq!(embedded_view.status(), reqwest::StatusCode::OK);
     let embedded_snapshot = first_sse_event(embedded_view).await;
     assert_eq!(embedded_snapshot["session_id"], "embedded-session");
+
+    // What the page actually does in sync mode: "new conversation" creates the
+    // session with `sync`, then switches to it. Neither may move the terminal —
+    // it shares only its own session — and the new one runs beside it.
+    let created = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project, "sync": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        created.status(),
+        reqwest::StatusCode::CREATED,
+        "a sync-mode new conversation is not a request to move the terminal"
+    );
+    let third = created.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let switched: serde_json::Value = client
+        .post(format!("http://{addr}/live/switch_session"))
+        .json(&serde_json::json!({ "session_id": third }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched["ok"], true, "{switched}");
+    assert_eq!(switched["session_id"], third.as_str());
+    let terminal = || {
+        atomcode_daemon::native_live::embedded_binding()
+            .expect("the terminal is still sharing")
+            .session_id
+    };
+    assert_eq!(terminal(), "embedded-session", "the terminal stayed put");
+    // Back to the terminal's own session: that is the shared one, already there.
+    let back: serde_json::Value = client
+        .post(format!("http://{addr}/live/switch_session"))
+        .json(&serde_json::json!({ "session_id": "embedded-session" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["session_id"], "embedded-session");
+
+    // A session in one of the terminal's background slots is the terminal's
+    // too: switching to it brings it to the terminal's front, as before —
+    // opening it beside would collide with the lease the slot holds.
+    let owner: Arc<Terminal> = Arc::new(Terminal {
+        switched_to: Default::default(),
+    });
+    let weak: std::sync::Weak<dyn EmbeddedSessions> = Arc::downgrade(&owner) as _;
+    atomcode_daemon::native_live::register_embedded_sessions(weak);
+    let slot: serde_json::Value = client
+        .post(format!("http://{addr}/live/switch_session"))
+        .json(&serde_json::json!({ "session_id": "background-slot" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(slot["ok"], true, "{slot}");
+    assert_eq!(slot["session_id"], "background-slot");
+    assert_eq!(*owner.switched_to.lock().unwrap(), ["background-slot"]);
+
+    // Serving the other conversations moved the registry's "current" session,
+    // but a request that names none — the phone's stop, an unscoped answer,
+    // the terminal echoing its input — is still about the terminal's.
+    assert_eq!(
+        atomcode_daemon::native_live::binding()
+            .expect("the terminal's binding")
+            .session_id,
+        "embedded-session"
+    );
+
+    // The escape hatch: a wedged conversation beside the terminal can be
+    // released, the terminal's own runtime cannot — named or not.
+    let release = |body: serde_json::Value| {
+        let client = client.clone();
+        async move {
+            client
+                .post(format!("http://{addr}/live/release"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let refused = release(serde_json::json!({})).await;
+    assert_eq!(refused["released"], false);
+    assert!(refused["error"]
+        .as_str()
+        .unwrap()
+        .contains("in-process TUI"));
+    let refused = release(serde_json::json!({ "session_id": "embedded-session" })).await;
+    assert_eq!(refused["released"], false);
+    let released = release(serde_json::json!({ "session_id": third })).await;
+    assert_eq!(released["released"], true, "{released}");
+    assert_eq!(terminal(), "embedded-session");
 
     // Sharing can still be (re)attached after a headless runtime exists: only
     // a runtime on the *same* session is in the way.

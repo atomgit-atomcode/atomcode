@@ -4015,7 +4015,11 @@ async fn create_session(
     // Broadcast new session creation to other views (sync-mode TUI / other webui tabs)
     // so they follow: create new session with the same ID. Only when the caller has
     // sync enabled — sync-off webui新建对话不应牵连 TUI 新建（issue #850）。
-    if req.sync {
+    //
+    // A terminal sharing its runtime shares only its own session: a conversation
+    // started in the WebUI runs beside it (the page's `/live/switch_session` opens
+    // its runtime) instead of moving the terminal to an empty session.
+    if req.sync && crate::native_live::embedded_binding().is_none() {
         if let Err(error) = crate::live_api::live_switch_session(id).await {
             let message = format!("Session created, but live switch failed: {error:?}");
             return (StatusCode::CONFLICT, Json(message)).into_response();

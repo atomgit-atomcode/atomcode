@@ -1727,14 +1727,21 @@ export async function postLiveUserInput(
   return result;
 }
 
+/** `sessionId` names the conversation that raised the intervention: with
+ *  several live at once, an unscoped resolution lands on the terminal's. */
 export async function postLivePolicyInterventionResolution(
   interventionId: number,
   action: Exclude<PolicyRecoveryAction, 'view_safe_instructions'>,
+  sessionId?: string | null,
 ): Promise<{ accepted: boolean }> {
   const resp = await apiFetch('/live/policy-intervention', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ intervention_id: interventionId, action }),
+    body: JSON.stringify({
+      intervention_id: interventionId,
+      action,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   const result = await readJson(resp) as { accepted: boolean; error?: string };
   if (!result.accepted) {
