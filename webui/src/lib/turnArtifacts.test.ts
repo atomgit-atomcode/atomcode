@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { artifactDisplayPath, artifactsByAssistantIndex, resolveArtifactPath, workspaceRelativePath } from './turnArtifacts.ts';
+import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactDisplayPath, artifactsByAssistantIndex, resolveArtifactPath, workspaceRelativePath } from './turnArtifacts.ts';
 
 test('artifact labels use the workspace boundary and preserve outside paths', () => {
   assert.equal(artifactDisplayPath('/repo/src/file.ts', '/repo'), 'src/file.ts');
@@ -130,4 +130,40 @@ test('workspace opening stays inside the owning cwd across platform path forms',
     ['.', '/repo', null],
     ['/repo/中文 图片.png', '/repo', '中文 图片.png'],
   ] as const) assert.equal(workspaceRelativePath(path, cwd), expected, path);
+});
+
+test('recorded turn files override tool paths, preserve binary markers and distinguish old, empty and unavailable', () => {
+  const legacy = [{ path: 'guess.txt', label: 'guess.txt' }];
+  const file = { path: 'docs/说明.txt', additions: 5, deletions: 3, binary: false };
+  const image = { path: 'cover.png', additions: 0, deletions: 0, binary: true };
+  const changes: TurnFiles = { status: 'measured', files: [file, image] };
+  assert.deepEqual(recordedArtifacts(changes, legacy), [
+    { path: file.path, label: '说明.txt', measured: file },
+    { path: image.path, label: 'cover.png', measured: image },
+  ]);
+  assert.deepEqual(recordedArtifacts(undefined, legacy), legacy);
+  assert.deepEqual(recordedArtifacts({ status: 'measured', files: [] }, legacy), []);
+  assert.deepEqual(recordedArtifacts({ status: 'unavailable' }, legacy), legacy);
+});
+
+test('file changes bind by live ID or unique restored time and never by repeated prompt text', () => {
+  const a = { status: 'measured' as const, files: [] };
+  const b = { status: 'unavailable' as const };
+  const assistant = { role: 'assistant' as const, parts: [] };
+  const user = { role: 'user' as const, parts: [] };
+  const files = filesByAssistantIndex([
+    { ...user, turnId: 1, ts: 20 }, assistant, assistant,
+    { ...user, ts: 20 }, assistant,
+    { ...user, ts: 30 }, assistant,
+    { ...user, turnId: 5 }, assistant,
+    { ...user, turnId: 1, retainedHistory: true }, assistant,
+    user, assistant,
+  ], [
+    { turn_id: 1, started_at: 10, undone: false, file_changes: a },
+    { turn_id: 2, started_at: 20, undone: false, file_changes: b },
+    { turn_id: 3, started_at: 30, undone: false, file_changes: b },
+    { turn_id: 4, started_at: 30, undone: false, file_changes: a },
+    { turn_id: 5, started_at: 50, undone: true, file_changes: a },
+  ]);
+  assert.deepEqual([...files], [[1, a], [2, a], [4, b]]);
 });

@@ -13068,7 +13068,7 @@ fn harness_host_state(
 
     // Everything the chain's `prepare` + `assemble` hang on the kernel agent that
     // the rows do not already carry, as the same objects.
-    let hooks = crate::host_rows::HostHooks::new();
+    let hooks = crate::host_rows::HostHooks::with_snapshot(parts.snapshot_hook());
     // The current-date tail: a per-turn `<system-reminder>` carrying today's date, appended
     // AFTER the cached prefix. It is the SOLE date source — the persona no longer bakes a
     // wall-clock date into the system prompt, because a date at the FRONT of the request
@@ -13078,9 +13078,6 @@ fn harness_host_state(
         "status-reminder",
         Arc::new(atomcode_capabilities::session::StatusReminderHook::new()),
     );
-    if let Some(snapshot) = parts.snapshot_hook() {
-        hooks.insert("native-snapshot", snapshot);
-    }
     let mcp = parts.mcp_publication();
     let middleware = crate::host_rows::HostMiddleware::new();
     if let Some(telemetry) = &config.telemetry {

@@ -314,6 +314,7 @@ impl Producer for Transcript {
                 // Where the turn's clock starts, for the duration its summary
                 // reports. Read off the fact rather than a clock, so replay is
                 // deterministic.
+                open.stats.files = None;
                 open.started_at = Some(logged.at);
                 open.touched_plan = false;
                 open.last_reply.clear();
@@ -908,6 +909,14 @@ impl Producer for Transcript {
                 }
             }
 
+            SessionEvent::ExtensionFact { .. } => {
+                if let Some(observation) =
+                    atomcode_capabilities::session::events::TurnFiles::from_event(fact)
+                {
+                    open.stats.files =
+                        Some(crate::content::FileTotals::from_observation(observation));
+                }
+            }
             SessionEvent::TurnEnd { stop, error, .. } => {
                 // Anything still open never got its answer. Saying so is the
                 // honest ending: a call that was cut is not a call that failed.
@@ -2162,6 +2171,65 @@ mod tests {
             rendered[1][1].contains("失败"),
             "the failing one says so: {rendered:?}"
         );
+    }
+
+    #[test]
+    fn turn_file_summary_uses_only_the_checkpoint_and_does_not_leak_to_the_next_turn() {
+        use atomcode_capabilities::session::{events::TurnFiles, FileChangeSummary};
+        let end = |turn| SessionEvent::TurnEnd {
+            turn,
+            stop: atomcode_harness::seams::StopReason::Stopped,
+            error: None,
+        };
+        let s = fold(&[
+            SessionEvent::TurnStart { turn: 1 },
+            TurnFiles::Measured {
+                files: vec![
+                    FileChangeSummary {
+                        path: "a".into(),
+                        additions: 8,
+                        deletions: 3,
+                        binary: false,
+                    },
+                    FileChangeSummary {
+                        path: "b".into(),
+                        additions: 0,
+                        deletions: 0,
+                        binary: true,
+                    },
+                ],
+            }
+            .into_event("s", 1),
+            end(1),
+            SessionEvent::TurnStart { turn: 2 },
+            TurnFiles::Measured { files: vec![] }.into_event("s", 2),
+            end(2),
+            SessionEvent::TurnStart { turn: 3 },
+            TurnFiles::Unavailable.into_event("s", 3),
+            end(3),
+            SessionEvent::TurnStart { turn: 4 },
+            end(4),
+        ]);
+        let lines: Vec<String> = s
+            .slots()
+            .iter()
+            .filter(|x| x.block().kind() == "turn_end")
+            .map(|x| {
+                x.block()
+                    .content
+                    .lines(&crate::block::RenderCtx::bare(100))
+                    .iter()
+                    .map(|l| l.plain())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            lines[0].contains("2 个文件 +8 -3") && lines[0].contains("1 个二进制"),
+            "{lines:?}"
+        );
+        assert!(!lines[1].contains("文件"));
+        assert!(lines[2].contains("文件变更统计不可用"));
+        assert!(!lines[3].contains("文件"));
     }
 
     #[test]

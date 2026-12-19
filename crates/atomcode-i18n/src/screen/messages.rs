@@ -1902,6 +1902,13 @@ pub enum Msg<'a> {
         what: &'a str,
     },
     AskRefuseChoice,
+    TurnFiles {
+        count: usize,
+    },
+    TurnBinaryFiles {
+        count: usize,
+    },
+    TurnFilesUnavailable,
     TurnRounds {
         steps: u32,
     },

@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 #[derive(Serialize)]
 pub(super) struct TranscriptTurn {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_changes: Option<atomcode_capabilities::session::events::TurnFiles>,
     #[serde(flatten)]
     record: TurnRecord,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,6 +57,7 @@ pub(super) fn load(
                 );
                 record.user = shown.content;
                 TranscriptTurn {
+                    file_changes: None,
                     record,
                     steps: None,
                     user_truncated: false,
@@ -84,6 +87,17 @@ pub(super) fn load(
         selected
     };
     let records = atomcode_capabilities::session::events::turn_records(id, &events);
+    let mut changes: HashMap<_, _> = events
+        .iter()
+        .filter_map(|logged| {
+            let turn = logged.event.turn();
+            if !selected.is_empty() && !selected.contains(&turn) {
+                return None;
+            }
+            atomcode_capabilities::session::events::TurnFiles::from_event(&logged.event)
+                .map(|files| (turn, files))
+        })
+        .collect();
     let (identities, mut shown): (Vec<_>, Vec<_>) =
         project_user_display(&events, selected, include_images)
             .into_iter()
@@ -128,6 +142,7 @@ pub(super) fn load(
                 None
             };
             TranscriptTurn {
+                file_changes: changes.remove(&record.turn_id),
                 user_images: if include_images { shown.images } else { None },
                 record,
                 steps: parts,
@@ -391,6 +406,74 @@ mod tests {
         }
     }
     #[test]
+    fn turn_files_survive_more_than_a_hundred_turns_without_a_rewind_ledger() {
+        use atomcode_capabilities::session::{
+            events::TurnFiles, FileChangeSummary, SessionMeta, StorageOwner,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::with_root(root.path());
+        let id = "turn-files";
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut meta = SessionMeta::new(id, "/test", 1);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new(id),
+                &meta,
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        for turn in 1..=101 {
+            let files = match turn {
+                1 => TurnFiles::Measured {
+                    files: vec![FileChangeSummary {
+                        path: "real.txt".into(),
+                        additions: 2,
+                        deletions: 1,
+                        binary: false,
+                    }],
+                },
+                101 => TurnFiles::Unavailable,
+                _ => TurnFiles::Measured { files: Vec::new() },
+            };
+            for event in [
+                SessionEvent::TurnStart { turn },
+                SessionEvent::UserMessage {
+                    turn,
+                    text: "change it".into(),
+                    images: vec![],
+                },
+                assistant(turn, 1, "changed imaginary.txt", vec![]),
+                files.into_event(id, turn),
+                SessionEvent::TurnEnd {
+                    turn,
+                    stop: atomcode_kernel::event::StopReason::Stopped,
+                    error: None,
+                },
+            ] {
+                events.push(LoggedEvent {
+                    seq: events.len() as u64 + 1,
+                    at: turn,
+                    event,
+                });
+            }
+        }
+        manager.append_events(&lease, &events).unwrap();
+        let mut turns = load(&manager, id, &[], None, false, false).unwrap();
+        summarize(&mut turns);
+        let wire = serde_json::to_value(turns).unwrap();
+        assert_eq!(wire[0]["file_changes"]["files"][0]["path"], "real.txt");
+        assert_eq!(wire[1]["file_changes"]["files"], serde_json::json!([]));
+        assert_eq!(wire[100]["file_changes"]["status"], "unavailable");
+        let detail = load(&manager, id, &[1], None, true, true).unwrap();
+        assert_eq!(
+            serde_json::to_value(detail).unwrap()[0]["file_changes"],
+            wire[0]["file_changes"]
+        );
+    }
+
+    #[test]
     fn original_images_match_native_source_identity_and_text_not_prompt_order() {
         let dir = tempfile::tempdir().unwrap();
         let manager = SessionManager::with_root(dir.path());
@@ -452,6 +535,7 @@ mod tests {
             usage: Default::default(),
         };
         let wire = serde_json::to_value(TranscriptTurn {
+            file_changes: None,
             record,
             steps: None,
             user_truncated: false,
@@ -487,6 +571,7 @@ mod tests {
             usage: Default::default(),
         };
         let mut turns = vec![TranscriptTurn {
+            file_changes: None,
             record,
             steps: Some(vec![]),
             user_truncated: false,

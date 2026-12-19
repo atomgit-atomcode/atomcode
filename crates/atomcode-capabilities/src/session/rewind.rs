@@ -1526,6 +1526,7 @@ impl WorkspaceCheckpoint {
             [
                 "diff",
                 "--numstat",
+                "-z",
                 "--no-renames",
                 before,
                 after,
@@ -1536,7 +1537,7 @@ impl WorkspaceCheckpoint {
             limit,
         )?;
         let mut summaries = Vec::new();
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for line in String::from_utf8_lossy(&output.stdout).split_terminator('\0') {
             let mut fields = line.splitn(3, '\t');
             let additions = fields.next().unwrap_or_default();
             let deletions = fields.next().unwrap_or_default();

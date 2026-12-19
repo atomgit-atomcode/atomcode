@@ -250,6 +250,7 @@ impl Plugin for SessionNativePlugin {
 /// Host-built lifecycle hooks, by the name a `kernel-hooks` row asks for.
 #[derive(Default)]
 pub struct HostHooks {
+    snapshot: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
     hooks: RwLock<BTreeMap<String, Arc<dyn LifecycleHooks>>>,
     /// The log's projection with its stats, for the request being made — see
     /// [`HostHooks::logged_view`]. Weak: the bridges of the request in flight
@@ -267,6 +268,19 @@ type LoggedViewKey = (String, u64, u64, u32);
 impl HostHooks {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn with_snapshot(
+        snapshot: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
+    ) -> Arc<Self> {
+        let hooks = Arc::new(Self {
+            snapshot,
+            ..Self::default()
+        });
+        if let Some(snapshot) = &hooks.snapshot {
+            hooks.insert("native-snapshot", snapshot.clone());
+        }
+        hooks
     }
 
     pub fn insert(&self, name: impl Into<String>, hook: Arc<dyn LifecycleHooks>) {
@@ -676,6 +690,18 @@ impl Listener<TurnFinishing> for Bridge {
         let reason = outcome.stop.folded_for_runtime_drivers();
         let ctx = self.turn_ctx(&agent, outcome.turn, outcome.rounds);
         self.hook.turn_complete(&convo, &reason, &ctx).await;
+        // TurnFinishing precedes TurnEnd. Use the same commit path as other
+        // facts so live views and replay see identical order and write errors.
+        if self.hook_name == "native-snapshot" {
+            if let Some(snapshot) = &self.host.snapshot {
+                let files = snapshot.take_turn_files(outcome.turn);
+                atomcode_harness::session::commit(
+                    agent.ctx(),
+                    &agent.session(),
+                    files.into_event(agent.session_id(), outcome.turn),
+                );
+            }
+        }
         None
     }
 }

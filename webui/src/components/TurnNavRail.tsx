@@ -12,10 +12,11 @@ interface Props {
   streaming: boolean;
   onNavigate: (messageIndex: number) => void;
   onHistory: (turn: TranscriptTurn) => void;
+  onTranscript?: (turns: TranscriptTurn[]) => void;
 }
 
 /** Only the rail is windowed; it does not own or replace the conversation. */
-export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash, sessionId, streaming, onNavigate, onHistory }: Props) {
+export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash, sessionId, streaming, onNavigate, onHistory, onTranscript }: Props) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
   const history = !!(projectHash && sessionId);
@@ -66,7 +67,10 @@ export function TurnNavRail({ items, activeIndex, activeHistoryTurn, projectHash
     const controller = new AbortController();
     setBusy(true); setError('');
     getSessionTranscript(projectHash, sessionId, controller.signal, { index: true }).then(result => {
-      if (!controller.signal.aborted) setTurns(result.turns);
+      if (!controller.signal.aborted) {
+        setTurns(result.turns);
+        onTranscript?.(result.turns);
+      }
     }).catch(err => {
       if (!controller.signal.aborted) setError(String(err));
     }).finally(() => { if (!controller.signal.aborted) setBusy(false); });

@@ -1236,6 +1236,7 @@ export interface DshPresentation {
   window?: { round: number; start: LogPosition; asked: LogPosition; result: LogPosition; end: LogPosition & {stop: string} } | null;
 }
 export interface TranscriptTurn {
+  file_changes?: import('./lib/turnArtifacts').TurnFiles;
   user_images?: ImageData[];
   user_truncated?: boolean;
   started_at?: number;

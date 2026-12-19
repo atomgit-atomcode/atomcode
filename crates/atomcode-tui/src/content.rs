@@ -3658,6 +3658,7 @@ pub fn clock_of_with_date_against(at_ms: u64, now_ms: u64) -> Option<String> {
 /// said 66%. Summed, the line says `405.77K tokens · 66% cached`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TurnStats {
+    pub files: Option<FileTotals>,
     /// Model requests the turn ran. `step` and `round` are one counter in the
     /// turn loop, so this is both.
     pub steps: u32,
@@ -3678,6 +3679,70 @@ pub struct TurnStats {
     /// timing — a turn cut before it opened, or a replay of a log old enough not
     /// to have stamped one.
     pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileTotals {
+    Unavailable,
+    Measured {
+        count: usize,
+        added: u64,
+        removed: u64,
+        binary: usize,
+    },
+}
+
+impl FileTotals {
+    pub fn from_observation(
+        observation: atomcode_capabilities::session::events::TurnFiles,
+    ) -> Self {
+        use atomcode_capabilities::session::events::TurnFiles;
+        let TurnFiles::Measured { files } = observation else {
+            return Self::Unavailable;
+        };
+        let (added, removed) = files
+            .iter()
+            .filter(|f| !f.binary)
+            .fold((0u64, 0u64), |(a, d), f| {
+                (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+            });
+        Self::Measured {
+            count: files.len(),
+            added,
+            removed,
+            binary: files.iter().filter(|f| f.binary).count(),
+        }
+    }
+
+    fn line(self, width: usize) -> Option<Line> {
+        let mut line = match self {
+            Self::Unavailable => Line::styled(t(Msg::TurnFilesUnavailable), muted()),
+            Self::Measured { count: 0, .. } => return None,
+            Self::Measured {
+                count,
+                added,
+                removed,
+                binary,
+            } => {
+                let mut line = Line::styled(t(Msg::TurnFiles { count }), muted());
+                if count != binary {
+                    line.push(Span::styled(format!(" +{added}"), ok()));
+                    line.push(Span::styled(format!(" -{removed}"), bad()));
+                }
+                if binary > 0 {
+                    line.push(Span::styled(
+                        format!(" · {}", t(Msg::TurnBinaryFiles { count: binary })),
+                        muted(),
+                    ));
+                }
+                line
+            }
+        };
+        if line.width() > width {
+            line = line.truncate(width);
+        }
+        Some(line)
+    }
 }
 
 impl TurnStats {
@@ -4016,6 +4081,7 @@ impl Content for TurnEndBlock {
                 self.stats.elapsed_ms,
                 self.done_index,
             ),
+            &format!("{:?}", self.stats.files),
             &self.open_items.to_string(),
             self.ended_at.as_deref().unwrap_or(""),
         ])
@@ -4037,8 +4103,12 @@ impl Content for TurnEndBlock {
         // (`live::stopped_note`, driven by `moment.interrupted`), so the
         // transcript drops the centered separator for a cancel rather than draw
         // a boundary that line already draws.
+        let changes = self
+            .stats
+            .files
+            .and_then(|files| files.line(ctx.width as usize));
         if matches!(self.stop, StopReason::Cancelled) {
-            return Vec::new();
+            return changes.into_iter().collect();
         }
         let w = ctx.width;
         let caps = Caps::default();
@@ -4103,6 +4173,7 @@ impl Content for TurnEndBlock {
         for line in under {
             out.extend(wrapped(&line, w, muted(), "  "));
         }
+        out.extend(changes);
         out
     }
 }
@@ -4458,6 +4529,7 @@ mod tests {
             stop,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 1,
                 prompt: 2_700,
                 completion: 50,
@@ -5640,6 +5712,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 4,
                 prompt: 90_659,
                 completion: 4_200,
@@ -5678,6 +5751,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 1,
                 prompt: 6_223,
                 completion: 28,
@@ -5732,6 +5806,7 @@ mod tests {
             stop: StopReason::Stopped,
             error: None,
             stats: TurnStats {
+                files: None,
                 steps: 4,
                 prompt: 90_659,
                 completion: 4_200,
@@ -5771,6 +5846,7 @@ mod tests {
             stop: StopReason::MaxRounds,
             error: Some("context window exhausted mid-round".into()),
             stats: TurnStats {
+                files: None,
                 steps: 40,
                 prompt: 1_048_576,
                 completion: 123_456,
@@ -5866,6 +5942,7 @@ mod tests {
                 stop: StopReason::Stopped,
                 error: None,
                 stats: TurnStats {
+                    files: None,
                     steps: 12,
                     prompt: 128_456,
                     completion: 9_876,
@@ -5881,6 +5958,7 @@ mod tests {
                 stop: StopReason::ProviderError,
                 error: Some("connection reset by peer while reading the response body".into()),
                 stats: TurnStats {
+                    files: None,
                     steps: 3,
                     prompt: 62_120,
                     completion: 812,

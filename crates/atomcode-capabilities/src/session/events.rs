@@ -36,6 +36,56 @@ use super::manager::{
 };
 use super::transcript::TurnRecord;
 
+/// The checkpoint observation for a single turn. An empty measured diff is
+/// distinct from an unavailable capture and from an old log with no fact.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnFiles {
+    Measured {
+        files: Vec<super::FileChangeSummary>,
+    },
+    Unavailable,
+}
+
+impl TurnFiles {
+    const NS: &'static str = "atomcode.workspace";
+    const KIND: &'static str = "turn.files.v1";
+
+    pub fn into_event(self, session: &str, turn: u64) -> SessionEvent {
+        // Never let an unusually large checkout make an event unreadable.
+        let data = if serde_json::to_vec(&self)
+            .is_ok_and(|bytes| bytes.len() <= MAX_JSONL_LINE_BYTES / 2)
+        {
+            serde_json::json!(self)
+        } else {
+            serde_json::json!(Self::Unavailable)
+        };
+        SessionEvent::ExtensionFact {
+            turn,
+            ns: Self::NS.into(),
+            fact_id: format!("workspace-files-{turn}"),
+            agent: session.into(),
+            origin: serde_json::json!({"source":"checkpoint"}),
+            event_type: Self::KIND.into(),
+            data,
+        }
+    }
+
+    pub fn from_event(event: &SessionEvent) -> Option<Self> {
+        match event {
+            SessionEvent::ExtensionFact {
+                ns,
+                event_type,
+                data,
+                ..
+            } if ns == Self::NS && event_type == Self::KIND => {
+                Some(<Self as serde::Deserialize>::deserialize(data).unwrap_or(Self::Unavailable))
+            }
+            _ => None,
+        }
+    }
+}
+
 const PROMPT_PREVIEW_BYTES: u64 = 64 * 1024;
 /// How much of a log [`SessionManager::logs_a_prompt`] reads before giving
 /// up: room for the header and the context injected ahead of the prompt as

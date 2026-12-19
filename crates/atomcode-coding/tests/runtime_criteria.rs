@@ -1010,6 +1010,24 @@ async fn the_turn_is_stored_before_it_is_reported_finished() {
 
     turn(&mut runtime, "remember pineapple").await;
 
+    let log = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .load_events(&id)
+    .unwrap();
+    use atomcode_capabilities::session::events::TurnFiles;
+    let observations: Vec<_> = log
+        .iter()
+        .filter_map(|item| {
+            TurnFiles::from_event(&item.event).map(|files| (item.seq, item.event.turn(), files))
+        })
+        .collect();
+    assert_eq!(observations.len(), 1);
+    let (seq, turn_id, files) = &observations[0];
+    assert_eq!(files, &TurnFiles::Unavailable, "outside a repository");
+    assert!(log.iter().any(|item| item.seq > *seq && matches!(item.event, atomcode_kernel::session::SessionEvent::TurnEnd { turn, .. } if turn == *turn_id)));
+
     let stored = SessionManager::for_project(
         env.project.path(),
         &atomcode_coding::config::product_dirs_from_env(),
@@ -1027,6 +1045,64 @@ async fn the_turn_is_stored_before_it_is_reported_finished() {
         .iter()
         .any(|m| m.role == Role::Assistant && m.text == "answer 1"));
     runtime.handle.shutdown().await.unwrap();
+}
+
+async fn turn_files_are_workspace_relative_deltas_independent_of_later_edits() {
+    use atomcode_capabilities::session::{events::TurnFiles, FileChangeSummary};
+    let env = env();
+    let project = env.project.path();
+    git(project, &["init", "-q"]);
+    git(project, &["config", "user.email", "t@t"]);
+    git(project, &["config", "user.name", "t"]);
+    let subdir = project.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let project = subdir.as_path();
+    let path = "测试 file.txt";
+    std::fs::write(project.join(path), "one\ntwo\n").unwrap();
+    git(project, &["add", "."]);
+    git(project, &["commit", "-qm", "baseline"]);
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime = CodingRuntime::start(start_attended(project, &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    runtime
+        .handle
+        .set_mode(RuntimeMode::AcceptEdits)
+        .await
+        .unwrap();
+    let id = runtime.session.clone().unwrap().id;
+    turn(&mut runtime, &format!("read {path}")).await;
+    turn(&mut runtime, &format!("write {path}")).await;
+    assert_eq!(
+        std::fs::read_to_string(project.join(path)).unwrap(),
+        "written\n"
+    );
+    turn(&mut runtime, "nothing else").await;
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+    std::fs::write(project.join(path), "later\nchange\n").unwrap();
+    let manager =
+        SessionManager::for_project(project, &atomcode_coding::config::product_dirs_from_env());
+    let log = manager.load_events(&id).unwrap();
+    let facts: Vec<_> = log
+        .iter()
+        .filter_map(|entry| TurnFiles::from_event(&entry.event))
+        .collect();
+    assert_eq!(
+        facts,
+        vec![
+            TurnFiles::Measured { files: vec![] },
+            TurnFiles::Measured {
+                files: vec![FileChangeSummary {
+                    path: path.to_string(),
+                    additions: 1,
+                    deletions: 2,
+                    binary: false
+                }]
+            },
+            TurnFiles::Measured { files: vec![] },
+        ]
+    );
 }
 
 /// A resumed session shows the model what the session said before.
@@ -7659,6 +7735,7 @@ mod criteria {
     }
     criteria!(
         the_turn_is_stored_before_it_is_reported_finished,
+        turn_files_are_workspace_relative_deltas_independent_of_later_edits,
         a_resumed_session_continues_the_stored_conversation,
         a_resumed_session_is_its_log_and_nothing_else,
         a_session_a_released_build_stored_is_converted_when_resumed,

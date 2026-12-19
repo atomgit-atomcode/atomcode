@@ -79,7 +79,7 @@ import { isRetainedHistoryUserMessage } from '../lib/historyMessages';
 import { CompactionHistory } from './CompactionHistory';
 import { historyMessages } from '../lib/inlineHistory';
 import { TurnNavRail } from './TurnNavRail';
-import type { TranscriptTurn } from '../api';
+import { getSessionTranscript, type TranscriptTurn } from '../api';
 import { deriveTurnNavigation, createTurnNavigationIntent, turnAtReadingSpan } from '../lib/turnNavigation';
 import { ModelSelector } from './ModelSelector';
 import { mayFollowModelDefault, type RuntimeModelIdentity } from '../lib/modelIdentity';
@@ -160,7 +160,7 @@ import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyb
 import { randomId } from '../lib/randomId';
 import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
-import { artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
+import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
 
 import { visibleWebSources, webSourceUpdate, webSourceUpdates, webSourcesByTurnEnd, type WebSource, type WebSourceUpdate } from '../lib/webSources';
 
@@ -4472,6 +4472,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
   const matchRefs = useRef<Record<number, HTMLElement | null>>({});
   const navigationScope = `${activeSession?.project_hash ?? ''}/${sessionId ?? ''}`;
+  // Share the rail's existing transcript read, including after undo or resume.
+  const [recorded, setRecorded] = useState<{ scope: string; turns: TranscriptTurn[] }>();
+  const fileChanges = useMemo(() => filesByAssistantIndex(messages,
+    recorded?.scope === navigationScope ? recorded.turns : []), [messages, recorded, navigationScope]);
   // Live and resumed messages carry provider call IDs. The daemon can resolve
   // one unambiguous ID back to the exact journal turn, including after compaction.
   const turnTailAnchors = useMemo(() => {
@@ -5249,7 +5253,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'}
         renderMessages={(raw, viewport, executing) => <BrowseMessagesView messages={sessionMessagesToDisplay(raw, false)}
-          sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
+          projectHash={browseSession.project_hash} sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
           activity={held === 'waiting' ? 'waiting' : held === 'running' ? 'running' : 'syncing'} />} />
       <div class="input-container session-browse-composer">
         <div class="session-browse-notice session-browse-card" role="status">
@@ -5447,7 +5451,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                 lastIdx={lastIdx}
                 isLastInTurn={isLastInTurn}
                 copyText={() => copyAssistantTurn(origIdx)}
-                artifacts={turnArtifacts.get(origIdx) ?? []}
+                fileChanges={fileChanges.get(origIdx)} artifacts={turnArtifacts.get(origIdx) ?? []}
                 webSources={turnWebSources.get(origIdx)}
                 sessionId={sessionId}
                 cwd={cwd}
@@ -5520,6 +5524,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         items={navTurns} activeIndex={activeNavIndex} activeHistoryTurn={atBottomRef.current ? null : activeHistoryTurn}
         projectHash={activeSession?.id === sessionId ? activeSession.project_hash : undefined}
         sessionId={sessionId ?? undefined} streaming={busy}
+        onTranscript={turns => setRecorded({ scope: navigationScope, turns })}
         onNavigate={navigateTurn} onHistory={navigateHistoricalTurn} />
 
       {/* 浮动搜索框:默认隐藏,Cmd/Ctrl+F 呼出,Esc/× 关闭。仿浏览器 Find-in-page 样式:
@@ -5720,7 +5725,8 @@ function TodoProgressPanel({ items, projectHash, sessionId, sourceRevision }: { 
 }
 
 /** Display history with the live message components, without projecting runtime state. */
-function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, activity }: {
+function BrowseMessagesView({ messages, projectHash, sessionId, cwd, viewport, executing, activity }: {
+  projectHash: string;
   messages: Message[]; sessionId: string; cwd: string; viewport: () => HTMLElement | null;
   executing: boolean; activity: 'running' | 'waiting' | 'syncing';
 }) {
@@ -5728,6 +5734,15 @@ function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, act
   const [active, setActive] = useState(0);
   const refs = useRef<(HTMLElement | null)[]>([]);
   const turns = deriveTurnNavigation(messages);
+  const [records, setRecords] = useState<TranscriptTurn[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    getSessionTranscript(projectHash, sessionId, controller.signal, { index: true })
+      .then(result => { if (!controller.signal.aborted) setRecords(result.turns); })
+      .catch(() => { /* Older daemons may have no transcript. */ });
+    return () => controller.abort();
+  }, [projectHash, sessionId, executing]);
+  const fileChanges = filesByAssistantIndex(messages, records);
   const processes = turnProcesses(messages, executing);
   const current = browseActiveTurn(messages, executing);
   const ends = assistantTurnEndFlags(messages.map(message => message.role));
@@ -5781,7 +5796,7 @@ function BrowseMessagesView({ messages, sessionId, cwd, viewport, executing, act
           const turn = turns.find(turn => index >= turn.messageIndex && index <= turn.endIndex);
           return Promise.resolve(messages.slice(turn ? turn.messageIndex + 1 : index, index + 1)
             .filter(message => message.role === 'assistant').map(messageFullText).join('\n\n'));
-}} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
+}} fileChanges={fileChanges.get(index)} artifacts={artifacts.get(index) ?? []} webSources={turnWebSources.get(index)} sessionId={sessionId} cwd={cwd} searchRef={ref}
         timeLabel={formatMsgTime(msg.ts)} search="" isActiveSearchMatch={false} pollGroups={polls} /></Fragment>;
     })}
     {executing && <BrowseActivityStatus state={activity} startedAt={current.startedAt} />}
@@ -5864,14 +5879,14 @@ function HistoricalTurnView({ turn, compact, sessionId, cwd, search, viewport, o
     {folded && process ? <>
       <AssistantMessageView msg={{ ...messages[process.last], parts: process.finalParts }} isLast={false} busy={false} lastIdx={-1}
         isLastInTurn={true} copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(messages[process.last].ts)} search={search} isActiveSearchMatch={false} />
     </> : messages.slice(range.start, range.end).map((msg, offset) => <div key={range.start + offset} data-history-segment={range.start + offset}>
       {msg.role === 'user'
         ? null
         : <AssistantMessageView msg={msg} isLast={false} busy={false} lastIdx={-1}
             isLastInTurn={range.start + offset === messages.length - 1}
             copyText={() => Promise.resolve(messageFullText(historyMessages(turn)[1]))}
-artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
+fileChanges={turn.file_changes} artifacts={[]} webSources={webSources} sessionId={sessionId} cwd={cwd} timeLabel={formatMsgTime(msg.ts)} search={search} isActiveSearchMatch={false} />}
     </div>)}
     <SessionTurnTail turn={turn} sessionId={sessionId} />
   </div>;
@@ -5894,7 +5909,8 @@ function AssistantMessageView({
   busy,
   isLastInTurn,
   copyText,
-  artifacts,
+  artifacts: legacyArtifacts,
+  fileChanges,
   webSources,
   sessionId,
   cwd,
@@ -5911,6 +5927,7 @@ function AssistantMessageView({
   isLastInTurn: boolean;
   copyText: () => Promise<string>;
   artifacts: TurnArtifact[];
+  fileChanges?: TurnFiles;
   webSources?: WebSource[];
   sessionId: string | null;
   /** The working directory the turn ran in; relative artifacts resolve against it. */
@@ -5925,6 +5942,8 @@ function AssistantMessageView({
   const text = messageText(msg);
   const isError = hasChatErrorNotice(text);
   const streaming = isLast && busy;
+  const artifacts = isLastInTurn && !streaming ? recordedArtifacts(fileChanges, legacyArtifacts) : [];
+  const filesUnavailable = isLastInTurn && !streaming && fileChanges?.status === 'unavailable';
   const sources = isLastInTurn && !streaming && !isError && webSources
     ? visibleWebSources(webSources, text)
     : [];
@@ -5986,7 +6005,7 @@ function AssistantMessageView({
   const onlyHiddenPolls = msg.parts.every(part => part.kind === 'tool'
     ? groups.hidden.has(part.tool.id) : part.kind === 'text' && !part.text.trim());
   const recap = isLastInTurn && !streaming ? msg.recap : undefined;
-  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
+  if (onlyHiddenPolls && !streaming && !copyBtn && !showTimestamp && !filesUnavailable && artifacts.length === 0 && !msg.retryDiagnostics?.length && !recap) return null;
 
   return (
     <div class={cls} ref={searchRef}>
@@ -6027,6 +6046,7 @@ function AssistantMessageView({
           </ul>
         </section>
       )}
+      {filesUnavailable && <div class="tool-progress">{t('chat.filesUnavailable')}</div>}
       {isLastInTurn && !streaming && artifacts.length > 0 && (
         <TurnArtifactsCard artifacts={artifacts} sessionId={sessionId} cwd={cwd} />
       )}

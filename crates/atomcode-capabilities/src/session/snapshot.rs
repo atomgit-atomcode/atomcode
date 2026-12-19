@@ -106,6 +106,7 @@ pub struct SnapshotHook {
     dirs: crate::ProductDirs,
     session_id: String,
     working_dir: String,
+    workspace_prefix: Option<std::path::PathBuf>,
     lease: Option<SessionLease>,
     accum: Mutex<TurnAccum>,
     persistence_status: SnapshotPersistenceStatus,
@@ -117,6 +118,8 @@ type PendingCapture = Arc<Shared<BoxFuture<'static, Result<Option<String>, Strin
 
 #[derive(Default)]
 struct RewindState {
+    // Hand off this capture once, independently of rewind retention/GC.
+    observation: Option<(u64, super::events::TurnFiles)>,
     checkpoint: Option<Arc<WorkspaceCheckpoint>>,
     unavailable: Option<CodeRewindUnavailable>,
     transaction_unavailable: Option<String>,
@@ -234,6 +237,15 @@ struct ModelAttribution {
 }
 
 impl SnapshotHook {
+    pub fn take_turn_files(&self, turn: u64) -> super::events::TurnFiles {
+        let mut state = self.rewind.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .observation
+            .take()
+            .filter(|(id, _)| *id == turn)
+            .map_or(super::events::TurnFiles::Unavailable, |(_, files)| files)
+    }
+
     pub fn new(
         mgr: Arc<SessionManager>,
         session_id: impl Into<String>,
@@ -308,6 +320,15 @@ impl SnapshotHook {
             mgr,
             dirs: dirs.clone(),
             session_id,
+            // Rewind operates on the full repository. UI file links are scoped
+            // to the directory from which the session was opened.
+            workspace_prefix: rewind.checkpoint.as_ref().and_then(|cp| {
+                std::fs::canonicalize(&working_dir)
+                    .ok()?
+                    .strip_prefix(cp.worktree())
+                    .ok()
+                    .map(std::path::Path::to_owned)
+            }),
             working_dir,
             lease: None,
             accum: Mutex::new(TurnAccum::default()),
@@ -1327,6 +1348,29 @@ impl LifecycleHooks for SnapshotHook {
             }
             None => None,
         };
+        let observation = match (&completed_rewind, &self.workspace_prefix) {
+            (Some(point), Some(prefix))
+                if point.after_tree.is_some() && point.before_tree.is_some() =>
+            {
+                let files = point
+                    .files
+                    .iter()
+                    .filter_map(|file| {
+                        let path = std::path::Path::new(&file.path).strip_prefix(prefix).ok()?;
+                        Some(super::FileChangeSummary {
+                            path: path.to_str()?.to_owned(),
+                            ..file.clone()
+                        })
+                    })
+                    .collect();
+                super::events::TurnFiles::Measured { files }
+            }
+            _ => super::events::TurnFiles::Unavailable,
+        };
+        self.rewind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observation = Some((turn_id, observation));
         let now = now_ms();
         let (
             duration_ms,
@@ -1778,6 +1822,9 @@ mod tests {
         assert_eq!(points[1].turn_id, 2);
         assert!(points[1].before_tree.is_none() && points[1].after_tree.is_none());
         assert!(points[1].files.is_empty());
+        assert!(
+            matches!(hook.take_turn_files(2), super::super::events::TurnFiles::Measured {files} if files.len()==1 && files[0].path=="tracked.txt")
+        );
         assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
         assert!(!manager.has_inflight_snapshot(id));
         assert!(hook.persistence_status.take_auxiliary_warning().is_none());
