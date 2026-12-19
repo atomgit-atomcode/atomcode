@@ -30,25 +30,32 @@ pub(super) fn load(key: &Path, lifetime: Option<u32>, passphrase: &str) -> Resul
 
 /// The passphrase handshake, decoded from ssh-add's terminal output.
 ///
-/// Why this is a state machine and not free-floating substring sniffing: the
-/// PTY echoes back whatever is written to it, so a passphrase that itself
-/// contains a handshake marker ("Bad passphrase", "Enter passphrase") would
-/// otherwise match *before* ssh-add ever speaks, and a rejection decoded from
-/// that echo would abort a load that was about to succeed. [`Handshake`] keeps
-/// the two signals apart:
-///   - it only ever decides *when to supply the passphrase* (the prompt), and
-///     only while it is the FIRST thing this terminal produced, so a marker
-///     inside echoed output can never pose as the prompt;
-///   - it never decides *whether the passphrase was rejected*. That verdict is
-///     the child's exit code alone, checked first in the main loop. This is what
-///     makes the fix sound: a real rejection and an echoed marker can land in
-///     the same output window ("Enter passphrase …: Bad passphrase."), so no
-///     output-only state machine can tell them apart — but the exit code can.
+/// ssh-add reads the passphrase with terminal echo OFF, so the secret is never
+/// echoed back — a passphrase containing a handshake marker cannot be misread
+/// as output ssh-add produced. The decoder therefore decides BOTH signals from
+/// the output:
+///   - *when to supply the passphrase*: the prompt (`Enter passphrase …: `);
+///   - *whether it was rejected*: ssh-add does NOT exit on a wrong passphrase —
+///     it prints `Bad passphrase, try again for <key>: ` and reads again (up to
+///     3 times). Waiting for an exit code would hang until the 20s deadline and
+///     report a misleading timeout, so a retry prompt is decoded as a rejection
+///     and ends the load immediately.
+///
+/// The one real misread the old free-floating sniffing had was matching
+/// `Bad passphrase` ANYWHERE in the output — including inside the key path or
+/// key comment ssh-add prints in the prompt and the success line. A retry
+/// prompt is anchored to the START OF A LINE and requires the trailing `: `, so
+/// a path or comment containing those words (never at a line start ending in
+/// `: `) cannot pose as a rejection.
 #[derive(Default)]
 struct Handshake {
-    /// The prompt has been seen and the passphrase supplied; the reader then
-    /// stops decoding, because the exit code owns the verdict from here on.
+    /// The passphrase has been supplied. Only output AFTER this point is
+    /// scanned for a rejection, so a marker in ssh-add's initial prompt/banner
+    /// (before we ever wrote) is never read as a verdict on our secret.
     fed: bool,
+    /// The most recent line boundary in the accumulated tail, so a retry-prompt
+    /// match can require the line to START with the marker.
+    line_start: usize,
 }
 
 /// The handshake signal carried by ssh-add's output.
@@ -56,30 +63,46 @@ struct Handshake {
 enum HandshakeSignal {
     /// ssh-add is waiting for the passphrase; supply it.
     Prompt,
+    /// ssh-add asked for the passphrase again after our supply — it rejected
+    /// the passphrase. End the load now (it would otherwise retry and hang).
+    Rejected,
 }
 
 impl Handshake {
     /// Fold the accumulated output [`tail`] into the handshake state, returning
     /// the signal to act on once, or `None` while nothing is actionable.
     ///
-    /// Once the passphrase has been supplied the decoder is inert: every later
-    /// marker — a genuine "Bad passphrase" or one echoed back from the secret —
-    /// is ignored, and the main loop lets the child's exit code decide.
+    /// Before the passphrase is supplied, only the prompt is actionable (a
+    /// rejection marker here is output we have not earned trust for). After it
+    /// is supplied, only a LINE-START `Bad passphrase, try again` ending in `: `
+    /// is a rejection — ssh-add's retry prompt, not a marker inside the key path
+    /// or comment.
     fn observe(&mut self, tail: &[u8]) -> Option<HandshakeSignal> {
-        if self.fed {
+        // Track the start of the current (last, possibly incomplete) line.
+        self.line_start = match tail.iter().rposition(|&b| b == b'\n') {
+            Some(nl) => nl + 1,
+            None => 0,
+        };
+        if !self.fed {
+            if tail
+                .windows(b"Enter passphrase".len())
+                .any(|s| s == b"Enter passphrase")
+                && tail.ends_with(b": ")
+            {
+                self.fed = true;
+                return Some(HandshakeSignal::Prompt);
+            }
             return None;
         }
-        if tail
-            .windows(b"Enter passphrase".len())
-            .any(|s| s == b"Enter passphrase")
+        // After feeding: a retry prompt is ssh-add rejecting our passphrase.
+        // Anchor to the line start so a `Bad passphrase` inside the key path or
+        // comment (never at a line start ending in `: `) is not misread.
+        if tail[self.line_start..]
+            .starts_with(b"Bad passphrase, try again")
             && tail.ends_with(b": ")
         {
-            self.fed = true;
-            return Some(HandshakeSignal::Prompt);
+            return Some(HandshakeSignal::Rejected);
         }
-        // Before the prompt there is nothing to wait on: any marker here is
-        // output we have not earned trust for (a banner, or an echo of a marker
-        // the caller never wrote). Ignore it.
         None
     }
 }
@@ -190,10 +213,10 @@ fn load_at(
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut sent = false;
     let result = loop {
-        // The child's exit code is the final arbiter. A success here outranks
-        // any decoded signal — that is what keeps a marker-in-passphrase echo
-        // from turning a load that was about to succeed into a false
-        // "SSH passphrase was rejected".
+        // A success outranks any decoded signal. On a wrong passphrase ssh-add
+        // does NOT exit (it retries), so the exit-code check alone would hang
+        // until the deadline — the decoded [`HandshakeSignal::Rejected`] below
+        // is what ends the load promptly with the true reason.
         match child.try_wait() {
             Ok(Some(status)) => {
                 break if status.success() {
@@ -207,11 +230,6 @@ fn load_at(
             Err(_) => break Err(anyhow::anyhow!("Cannot inspect ssh-add completion")),
             _ => {}
         }
-        // [`Handshake::observe`] only decides *when* to supply the passphrase;
-        // it never decides whether the passphrase was rejected. That verdict is
-        // the exit code above, checked first — which is what keeps a marker
-        // echoed back from the secret itself from aborting a load that was
-        // about to succeed.
         match rx.try_recv() {
             Ok(HandshakeSignal::Prompt) if !sent => {
                 sent = true;
@@ -224,8 +242,15 @@ fn load_at(
                     break Err(anyhow::anyhow!("Cannot supply SSH passphrase"));
                 }
             }
-            // The prompt is emitted once per load; anything else (including a
-            // post-feed marker) is noise the exit code decides.
+            // ssh-add asked for the passphrase again after our supply: it
+            // rejected it. ssh-add would retry (and eventually hang), so end the
+            // load now with the true reason.
+            Ok(HandshakeSignal::Rejected) => {
+                break Err(anyhow::anyhow!(
+                    "SSH passphrase was rejected; no automatic retry"
+                ))
+            }
+            // The prompt is emitted once per load; a repeat is noise.
             Ok(HandshakeSignal::Prompt) | Err(_) => {}
         }
         if Instant::now() >= deadline {
@@ -286,7 +311,18 @@ mod tests {
         }
         assert!(socket.exists());
         let program = ssh_add().unwrap();
+        // A wrong passphrase must fail PROMPTLY: ssh-add does not exit on it (it
+        // retries), so a decoder that waits for the exit code would hang until
+        // the 20s deadline and report a misleading timeout. Bound the wrong
+        // attempt well under the deadline so a regression to that hang fails the
+        // test instead of passing slowly.
+        let wrong_start = Instant::now();
         assert!(load_at(&program, &key, Some(60), "wrong-secret", Some(&socket)).is_err());
+        assert!(
+            wrong_start.elapsed() < Duration::from_secs(5),
+            "a wrong passphrase must be rejected promptly, not hang to the deadline (took {:?})",
+            wrong_start.elapsed()
+        );
         load_at(&program, &key, Some(60), "test-only-secret", Some(&socket)).unwrap();
         load_at(&program, &key, None, "test-only-secret", Some(&socket)).unwrap();
         assert!(Command::new(program)
@@ -299,72 +335,70 @@ mod tests {
     }
 }
 
-/// Regression for the passphrase-echo race (#1887 A3): the PTY echoes back
-/// whatever is written to it, so a passphrase that itself contains a handshake
-/// marker used to be decoded as a rejection before ssh-add ever spoke, turning
-/// a load that was about to succeed into a false "SSH passphrase was rejected".
-/// The fix makes the decoder decide *only* when to supply the passphrase and
-/// leaves the reject verdict to the child's exit code, so no output sequence —
-/// echoed marker, genuine rejection, or both interleaved — can abort a load on
-/// a misread. These feed [`Handshake`] the exact output sequences the old
-/// free-floating sniffing misread. They exercise the decoder directly rather
-/// than a live PTY, so they run on every platform and are verified everywhere,
-/// not only on the Unix hosts that can spawn a real ssh-add.
+/// Regression for the SSH passphrase handshake (#1887 A3). ssh-add reads the
+/// passphrase with terminal echo OFF, so the secret is never echoed back — the
+/// decoder can act on both signals. It supplies the passphrase at the prompt and
+/// treats ssh-add's retry prompt (`Bad passphrase, try again …: `) as a
+/// rejection: ssh-add does NOT exit on a wrong passphrase, so waiting for an
+/// exit code would hang until the deadline and report a misleading timeout. The
+/// one misread the old free-floating sniffing had — matching `Bad passphrase`
+/// anywhere, including inside the key path or comment — is closed by anchoring
+/// the retry-prompt match to the START OF A LINE. These feed [`Handshake`] the
+/// exact output sequences ssh-add produces. They exercise the decoder directly
+/// rather than a live PTY, so they run on every platform and are verified
+/// everywhere, not only on the Unix hosts that can spawn a real ssh-add.
 #[cfg(test)]
 mod handshake_tests {
     use super::{Handshake, HandshakeSignal};
 
     #[test]
-    fn a_reject_marker_inside_the_echoed_passphrase_is_never_a_rejection() {
-        // ssh-add asks, we write the secret, the PTY echoes it back. The secret
-        // contains "Bad passphrase"; the echo must NOT be read as a rejection.
+    fn a_retry_prompt_after_the_feed_is_a_rejection() {
+        // ssh-add asks, we write the secret, it rejects it and asks again with
+        // a LINE-START retry prompt. That is the rejection — decoded now, not
+        // deferred to an exit code that never comes (ssh-add retries instead).
         let mut h = Handshake::default();
-        let prompt = b"Enter passphrase for key '/id_rsa': ";
-        assert_eq!(h.observe(prompt), Some(HandshakeSignal::Prompt));
-        // Once the passphrase is supplied the decoder is inert: neither the
-        // echoed marker nor a genuine "Bad passphrase" can signal a rejection.
         assert_eq!(
-            h.observe(b"Enter passphrase: Bad passphrase: correct"),
+            h.observe(b"Enter passphrase for key '/id_rsa': "),
+            Some(HandshakeSignal::Prompt)
+        );
+        assert_eq!(
+            h.observe(b"\nBad passphrase, try again for /id_rsa: "),
+            Some(HandshakeSignal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_marker_inside_the_key_path_or_comment_is_not_a_rejection() {
+        // The misread the old sniffing had: `Bad passphrase` matched ANYWHERE,
+        // so a key path or comment containing those words looked like a reject.
+        // A retry prompt is anchored to the line start, so the same words inside
+        // a path/comment (never at a line start ending in `: `) are not a
+        // rejection.
+        let mut h = Handshake::default();
+        assert_eq!(
+            h.observe(b"Enter passphrase for /keys/Bad passphrase notes/id_rsa: "),
+            Some(HandshakeSignal::Prompt)
+        );
+        // The marker mid-line (inside a path/comment) is not a line-start retry.
+        assert_eq!(
+            h.observe(b"\nIdentity added: /keys/Bad passphrase notes/id_rsa"),
             None
         );
-        assert_eq!(h.observe(b"Bad passphrase"), None);
-        // The verdict is the child's exit code alone, so a load that succeeds
-        // is not aborted by the echo above.
-    }
-
-    #[test]
-    fn a_prompt_marker_inside_the_echoed_passphrase_is_never_a_second_prompt() {
-        let mut h = Handshake::default();
+        // A line that merely CONTAINS the marker but does not start with it and
+        // end with `: ` is not a rejection either.
         assert_eq!(
-            h.observe(b"Enter passphrase for key: "),
-            Some(HandshakeSignal::Prompt)
+            h.observe(b"\nfoo Bad passphrase, try again bar\n"),
+            None
         );
-        // A second "Enter passphrase" appearing later (e.g. echoed back, or a
-        // retry prompt) must not re-trigger the feed.
-        assert_eq!(h.observe(b"Enter passphrase: again"), None);
-    }
-
-    #[test]
-    fn a_genuine_rejection_is_left_to_the_exit_code() {
-        // A genuinely wrong passphrase: the decoder supplies it once, then goes
-        // inert. The "Bad passphrase" output is NOT decoded as a rejection — the
-        // main loop's exit-code check owns that verdict.
-        let mut h = Handshake::default();
-        assert_eq!(
-            h.observe(b"Enter passphrase for key: "),
-            Some(HandshakeSignal::Prompt)
-        );
-        assert_eq!(h.observe(b"Bad passphrase."), None);
-        // A repeat is equally inert.
-        assert_eq!(h.observe(b"Bad passphrase."), None);
     }
 
     #[test]
     fn a_reject_marker_before_any_prompt_is_ignored() {
-        // Output that mentions the marker before ssh-add ever asks (banner, or
-        // an echo of a marker the caller never wrote) is not actionable.
+        // Before the passphrase is supplied, only the prompt is actionable — a
+        // retry marker here is output we have not earned trust for (a banner, or
+        // output preceding our write). It is not a verdict on our secret.
         let mut h = Handshake::default();
-        assert_eq!(h.observe(b"Bad passphrase, try again"), None);
+        assert_eq!(h.observe(b"Bad passphrase, try again for x: "), None);
         // The prompt still works afterwards.
         assert_eq!(
             h.observe(b"Enter passphrase: "),
@@ -373,20 +407,13 @@ mod handshake_tests {
     }
 
     #[test]
-    fn a_real_rejection_and_an_echoed_marker_in_one_window_still_load_on_success() {
-        // The hardest case: ssh-add's genuine "Bad passphrase" and the marker
-        // echoed back from a secret that itself contains it land in the SAME
-        // output window. No output-only state machine can separate them, which
-        // is exactly why the verdict is the exit code. The decoder supplies the
-        // passphrase once and stays inert through the whole window.
+    fn the_prompt_is_supplied_once_and_a_repeat_does_not_retrigger() {
         let mut h = Handshake::default();
         assert_eq!(
             h.observe(b"Enter passphrase for key: "),
             Some(HandshakeSignal::Prompt)
         );
-        assert_eq!(
-            h.observe(b"Enter passphrase: Bad passphrase: Bad passphrase."),
-            None
-        );
+        // A second prompt appearing later must not re-trigger the feed.
+        assert_eq!(h.observe(b"Enter passphrase: again"), None);
     }
 }
