@@ -11740,10 +11740,23 @@ async fn read_opens_a_terminal_reader_and_esc_returns_to_the_composer() {
     until(&s, "Esc 返回").await;
     assert!(s.term.last().unwrap().part("sheet").is_some());
     until(&s, "READ-OUTPUT-0").await;
+    // Where the sheet stands: the first row its header says is on screen.
+    let first_row = |screen: &str| -> usize {
+        screen
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("read"))
+            .and_then(|rest| rest.trim().split('-').next()?.parse().ok())
+            .unwrap_or_else(|| panic!("no reader header:\n{screen}"))
+    };
+    let first_page = first_row(&s.screen());
     s.term.press(KeyPress::ctrl('f'));
     s.quiet().await;
     let before_end = s.screen();
-    assert!(!before_end.contains("READ-OUTPUT-0"));
+    // A page forward, and not yet at the end. Checked on the header rather than
+    // on a reply row: the welcome block sits above the reply in the sheet, and
+    // its height is not this test's business.
+    assert!(first_row(&before_end) > first_page, "{before_end}");
+    assert!(!before_end.contains("READ-OUTPUT-99"), "{before_end}");
     s.term.press(KeyPress::plain(Key::End));
     until(&s, "READ-OUTPUT-99").await;
     s.term.press(KeyPress::plain(Key::Esc));
