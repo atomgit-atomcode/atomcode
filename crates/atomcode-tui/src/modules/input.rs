@@ -612,9 +612,10 @@ impl View for Input {
                     && vp.moment.search.is_none()
                     && vp.moment.history_at.is_none()
                 {
-                    // Leave one empty cell for the painted cursor. Over the
-                    // first wide glyph of a hint, a self-drawn block would sit
-                    // on only part of that glyph.
+                    // Leave one empty cell for the cursor. Over the first
+                    // wide glyph of a hint, terminals can draw a two-cell
+                    // cursor when unfocused and a thin one when focused, and a
+                    // painted caret would cover only half of the glyph.
                     let hint = t(Msg::ComposerPlaceholder);
                     row.push(El::raw(" "));
                     row.push(El::styled(
@@ -643,10 +644,12 @@ impl View for Input {
         // layout: it rises out of the prompt and covers what is above it, and
         // nothing else on screen moves. See `Host::menu_rect`.
         let mut lines = El::col(rows).lay(w);
-        let visual_row = RULE + (caret_row - first);
-        let cursor_col = prompt_width(shell) + caret_col;
-        if let Some(line) = lines.get_mut(visual_row) {
-            paint_caret(line, cursor_col, w as usize);
+        if paints_caret(&vp.moment.caps) {
+            let visual_row = RULE + (caret_row - first);
+            let cursor_col = prompt_width(shell) + caret_col;
+            if let Some(line) = lines.get_mut(visual_row) {
+                paint_caret(line, cursor_col, w as usize);
+            }
         }
         lines
     }
@@ -667,12 +670,26 @@ impl View for Input {
     }
 }
 
+/// Whether the composer draws its own caret: only where the terminal does not
+/// show the one the host positions ([`crate::caps::Caps::native_cursor`]).
+///
+/// Everywhere else the native cursor is the caret — a painted cell on top of it
+/// would be a second cursor, and one that does not blink or follow focus. The
+/// host keeps positioning the native cursor either way, because an input
+/// method places its candidates there.
+///
+/// Without SGR a reversed cell is a plain space, so nothing is painted then.
+/// HarmonyOS with colours turned off is left with no visible caret: the
+/// composer cannot insert a `|` the way `chrome.rs` fields do without moving
+/// the text away from where `caret` says it is.
+fn paints_caret(caps: &crate::caps::Caps) -> bool {
+    !caps.native_cursor && caps.colors != crate::caps::Colors::None
+}
+
 /// Paint the caret as a reversed cell in the row we drew.
 ///
-/// The terminal's own cursor is still positioned by the host, but some
-/// terminals — HarmonyOS's system Terminal among them — do not show it. A
-/// reverse-video cell travels with the frame, so the insertion point stays
-/// visible there without depending on that hint. The whole grapheme at the
+/// A reverse-video cell travels with the frame, so the insertion point stays
+/// visible on a terminal that hides its own cursor. The whole grapheme at the
 /// caret is reversed, so a wide character or emoji keeps its two cells and the
 /// cursor never splits it; past the last drawn cell one reversed space is
 /// reserved, which is why the line still stays within the field.
@@ -787,12 +804,50 @@ mod tests {
         run
     }
 
+    /// A moment on a terminal that positions its cursor but never shows it —
+    /// HarmonyOS's Terminal (#1908).
+    fn hidden_cursor(mut moment: Moment) -> Moment {
+        moment.caps.native_cursor = false;
+        moment
+    }
+
     #[test]
-    fn the_composer_paints_its_own_caret_even_without_a_native_cursor() {
+    fn a_terminal_that_shows_its_cursor_gets_no_second_painted_one() {
+        let state = State::default();
+        let rect = Rect::sized(60, 6);
+        for text in ["", "abc", "宽🙂"] {
+            let mut moment = Moment::default().typing(text);
+            for caret in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
+                moment.caret = caret;
+                let lines = Input::render(&state, &Viewport::new(rect, &moment));
+                for line in &lines {
+                    assert_eq!(reversed_cells(line), 0, "{text:?}@{caret}: {line:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn without_colours_no_invisible_caret_is_painted() {
+        // A reversed space without SGR is a blank: it would widen the row and
+        // mark nothing.
+        let state = State::default();
+        let rect = Rect::sized(60, 6);
+        let mut moment = hidden_cursor(Moment::default().typing("abc"));
+        moment.caps.colors = crate::caps::Colors::None;
+        moment.caret = moment.input.len();
+        let lines = Input::render(&state, &Viewport::new(rect, &moment));
+        let (_, y) = super::caret(&moment, rect);
+        let plain = lines[y as usize].plain();
+        assert!(plain.ends_with("abc"), "nothing after the text: {plain:?}");
+    }
+
+    #[test]
+    fn the_composer_paints_its_own_caret_where_the_terminal_hides_its_cursor() {
         let state = State::default();
         let rect = Rect::sized(60, 6);
         for text in ["", "ffcc", "宽字符 mixed with 🙂"] {
-            let mut moment = Moment::default().typing(text);
+            let mut moment = hidden_cursor(Moment::default().typing(text));
             for caret in (0..=text.len()).filter(|c| text.is_char_boundary(*c)) {
                 moment.caret = caret;
                 let lines = Input::render(&state, &Viewport::new(rect, &moment));
@@ -814,7 +869,7 @@ mod tests {
     fn the_painted_caret_covers_a_wide_grapheme_and_never_splits_it() {
         let state = State::default();
         let rect = Rect::sized(60, 6);
-        let mut moment = Moment::default().typing("a宽🙂b");
+        let mut moment = hidden_cursor(Moment::default().typing("a宽🙂b"));
 
         for (caret, cells) in [("a".len(), 2), ("a宽".len(), 2)] {
             moment.caret = caret;
@@ -834,7 +889,7 @@ mod tests {
     fn moving_the_caret_leaves_no_reversed_cell_behind() {
         let state = State::default();
         let rect = Rect::sized(60, 4);
-        let mut moment = Moment::default().typing("abc");
+        let mut moment = hidden_cursor(Moment::default().typing("abc"));
         moment.caret = moment.input.len();
         let lines = Input::render(&state, &Viewport::new(rect, &moment));
         let old = super::caret(&moment, rect);
@@ -858,7 +913,7 @@ mod tests {
     fn a_caret_after_a_full_row_moves_to_the_next_row_with_its_own_cell() {
         let state = State::default();
         let rect = Rect::sized(20, 4); // body width 18
-        let mut moment = Moment::default().typing("x".repeat(18));
+        let mut moment = hidden_cursor(Moment::default().typing("x".repeat(18)));
         moment.caret = moment.input.len();
         let lines = Input::render(&state, &Viewport::new(rect, &moment));
         let (x, y) = super::caret(&moment, rect);
@@ -1187,11 +1242,7 @@ mod tests {
         let out = draw_it(&shell);
         let row = &out[1];
         let plain: String = row.spans.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(
-            plain.trim_end(),
-            "!git status",
-            "reads as typed with the painted caret cell after it: {plain:?}"
-        );
+        assert!(plain.ends_with("!git status"), "reads as typed: {plain:?}");
         assert_eq!(row.spans[0].style.fg, brand, "the prompt: {row:?}");
         let bang = row
             .spans

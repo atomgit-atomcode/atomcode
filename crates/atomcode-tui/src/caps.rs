@@ -174,6 +174,15 @@ pub struct Caps {
     /// Which key takes a picture off the clipboard in this terminal — what a
     /// hint about one has to name.
     pub paste_image: PasteImage,
+    /// Whether the terminal draws its own cursor where the host puts it.
+    ///
+    /// True everywhere but HarmonyOS: its system Terminal positions the cursor
+    /// and never shows it, so the composer had no visible insertion point
+    /// (#1908). Where this is false the composer paints the caret into the
+    /// frame itself ([`crate::modules::input`]). It is not painted anywhere
+    /// else: on a terminal that shows its cursor a painted cell sits on top of
+    /// it, and the two read as two cursors.
+    pub native_cursor: bool,
 }
 
 /// How a picture on the clipboard gets onto the line.
@@ -206,6 +215,7 @@ impl Default for Caps {
             cell_background: true,
             graphics: Graphics::None,
             paste_image: PasteImage::CtrlV,
+            native_cursor: true,
         }
     }
 }
@@ -486,6 +496,7 @@ impl Caps {
             cell_background: false,
             graphics: Graphics::None,
             paste_image: PasteImage::CtrlV,
+            native_cursor: true,
         }
     }
 
@@ -542,6 +553,8 @@ impl Caps {
             } else {
                 PasteImage::CtrlV
             },
+            // See the field's docs.
+            native_cursor: !cfg!(target_env = "ohos"),
         }
     }
 
