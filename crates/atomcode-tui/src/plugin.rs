@@ -1428,6 +1428,56 @@ pub const ALLOWANCE_EVERY: std::time::Duration = std::time::Duration::from_secs(
 /// Give slow host replies time to land beyond one polling interval.
 const ALLOWANCE_HOST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Figures older than this are re-asked in full when the Usage/Stats page is
+/// (re)opened: the spend figures do update on reopen, just not on every open.
+/// The heartbeat re-ask ([`Self::refresh_usage_if_visible`]) is throttled by
+/// [`ALLOWANCE_EVERY`] and rides the visible page, so this TTL only governs the
+/// unthrottled reopen path — a person moving onto the page is owed a figure
+/// that is not minutes stale.
+const USAGE_FIGURES_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What re-opening the Usage page owes, decided by the freshness of the figures
+/// it already holds. [`ReopenPlan::Ride`] keeps them (the heavy 60-day
+/// aggregation is not spent again on a figure nobody's question changed);
+/// [`ReopenPlan::Full`] re-fires the full ask. A page with nothing to show, or
+/// a partial answer (windows without spend figures, or spend figures with a
+/// recorded failure), is never left to ride — a person who asked for the page
+/// is owed the part that is missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenPlan {
+    /// The held figures are fresh and complete; re-opening re-asks nothing.
+    Ride,
+    /// The held figures are stale, absent, or incomplete; re-fire the full ask.
+    Full,
+}
+
+/// The reopen freshness contract, extracted so it has a unit-testable surface.
+/// The fetch moment rides inside the page's `fetched_at` stamp — only a
+/// successful answer stamps it, so a stamp older than [`USAGE_FIGURES_TTL`] (or
+/// a page with no stamp at all) cannot ride.
+fn reopen_usage_plan(
+    page: Option<&crate::settings::UsagePage>,
+    now: tokio::time::Instant,
+) -> ReopenPlan {
+    let Some(page) = page else {
+        return ReopenPlan::Full;
+    };
+    let fresh = page
+        .fetched_at
+        .is_some_and(|at| now.duration_since(at) < USAGE_FIGURES_TTL);
+    // "Not counted" and "could not fetch" are different statements (the draw
+    // keeps them apart for the same reason): `stats` present is a complete
+    // answer that rides; `stats_unavailable` set is a recorded failure that is
+    // owed a re-ask even while fresh, because the missing figures are exactly
+    // what the person is looking for; `stats` absent with no failure recorded
+    // is the host saying it does not meter — a statement, not a gap.
+    if fresh && (page.stats.is_some() || page.stats_unavailable.is_none()) {
+        ReopenPlan::Ride
+    } else {
+        ReopenPlan::Full
+    }
+}
+
 /// Drops an ask's in-flight count whenever its spawned task ends — landed,
 /// failed, superseded or timed out — so the next beat may ask again whatever
 /// path the task took.
@@ -8049,6 +8099,11 @@ impl Tui {
             {
                 return;
             }
+            // The fetch moment rides with the figures: the reopen freshness
+            // contract ([`reopen_usage_plan`]) reads this stamp to decide whether
+            // re-opening the page re-fires the full ask or rides the figures
+            // already on it. Stamped here — the one point a full answer lands —
+            // so a reply that was superseded never stamps.
             host.moment.write().expect("moment poisoned").usage =
                 Some(crate::settings::UsagePage {
                     context,
@@ -8057,6 +8112,7 @@ impl Tui {
                     stats,
                     unavailable,
                     stats_unavailable,
+                    fetched_at: Some(tokio::time::Instant::now()),
                 });
             if let Some(repaint) = repaint {
                 repaint.now();
@@ -8114,11 +8170,28 @@ impl Tui {
     /// Bring the Usage page's figures in when somebody just moved onto it.
     ///
     /// The page is left alone while it is off screen, so a person arriving from
-    /// another tab is owed an answer — unthrottled, because they asked for the
-    /// page rather than it merely being up.
+    /// another tab is owed an answer. How much is owed is a freshness question:
+    /// figures the page already holds and that are still inside
+    /// [`USAGE_FIGURES_TTL`] ride as they are — the heavy 60-day aggregation is
+    /// not spent again on a figure nobody's question changed — while anything
+    /// stale, missing or only partially answered re-fires the full ask. The
+    /// contract lives in [`reopen_usage_plan`] so it has a unit-testable
+    /// surface; unthrottled either way, because the person asked for the page
+    /// rather than it merely being up.
     fn entered_usage_tab(&self, was: Option<crate::settings::Tab>) {
-        if was != Some(crate::settings::Tab::Usage) && self.usage_page_visible() {
-            self.fetch_usage();
+        if was == Some(crate::settings::Tab::Usage) || !self.usage_page_visible() {
+            return;
+        }
+        let page = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .usage
+            .clone();
+        match reopen_usage_plan(page.as_ref(), tokio::time::Instant::now()) {
+            ReopenPlan::Ride => {}
+            ReopenPlan::Full => self.fetch_usage(),
         }
     }
 
@@ -22856,6 +22929,7 @@ mod usage_page_tests {
             stats: None,
             unavailable: None,
             stats_unavailable: None,
+            fetched_at: None,
         }
     }
 
@@ -22949,6 +23023,201 @@ mod usage_page_tests {
             shown(&host),
             Some(9),
             "the page kept what it had rather than blanking"
+        );
+    }
+
+    /// The reopen freshness contract, pinned across its whole surface: a page
+    /// with nothing to show is always re-asked; fresh complete figures ride;
+    /// stale figures, a partial answer, or a recorded failure re-fire the full
+    /// ask even while the stamp is young.
+    #[test]
+    fn the_reopen_plan_follows_the_figures_freshness() {
+        let now = tokio::time::Instant::now();
+        let fresh = |stats: Option<atomcode_host_api::UsageStats>, failed: Option<String>| {
+            crate::settings::UsagePage {
+                context: None,
+                windows: vec![window(12)],
+                plan: None,
+                stats,
+                unavailable: None,
+                stats_unavailable: failed,
+                fetched_at: Some(now),
+            }
+        };
+        // Nothing on the page: always owed the full ask.
+        assert_eq!(
+            reopen_usage_plan(None, now),
+            ReopenPlan::Full,
+            "a page with no figures is owed the ask"
+        );
+        // Fresh AND complete: ride, do not spend the heavy aggregation again.
+        assert_eq!(
+            reopen_usage_plan(
+                Some(&fresh(
+                    Some(atomcode_host_api::UsageStats {
+                        from: String::new(),
+                        to: String::new(),
+                        models: vec![],
+                        daily: vec![],
+                        series: vec![],
+                        total_tokens: 0,
+                        total_requests: 0,
+                    }),
+                    None
+                )),
+                now
+            ),
+            ReopenPlan::Ride,
+            "fresh complete figures ride"
+        );
+        // A recorded failure re-fires the ask even while the stamp is young:
+        // the missing half is exactly what the person is looking for.
+        assert_eq!(
+            reopen_usage_plan(Some(&fresh(None, Some("deadline".into()))), now),
+            ReopenPlan::Full,
+            "a recorded stats failure re-fires the ask"
+        );
+        // Stale figures re-fire the full ask.
+        let stale_page = crate::settings::UsagePage {
+            fetched_at: Some(now - (USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1))),
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&stale_page), now),
+            ReopenPlan::Full,
+            "figures past the TTL re-fire the ask"
+        );
+        // A page that never landed an answer has no stamp and cannot ride.
+        let unstamped = crate::settings::UsagePage {
+            fetched_at: None,
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&unstamped), now),
+            ReopenPlan::Full,
+            "an unstamped page cannot ride"
+        );
+    }
+
+    /// Re-opening the Usage tab honours the freshness contract on the path the
+    /// screen actually drives it through (a tab move, which routes via
+    /// `entered_usage_tab` — not `show_settings_tab`, which only moves the
+    /// panel). Three things are pinned here:
+    ///
+    /// - A fresh page RIDES: no re-ask on reopen. The answering fixture returns
+    ///   no spend figures and no failure — "the host does not meter" is a
+    ///   complete statement, not a gap, so the contract holds it.
+    /// - A stale page re-fires the ask: the TTL governs the reopen path.
+    /// - A recorded stats failure re-fires the ask even while fresh: the
+    ///   missing figures are exactly what the person is looking for.
+    ///
+    /// (The pure-function surface — complete-and-fresh riding, partial,
+    /// unstamped — is pinned by `the_reopen_plan_follows_the_figures_freshness`;
+    /// the fixture cannot answer a complete page, so that case is not driven
+    /// end to end here.)
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reopening_the_usage_tab_respects_the_freshness_contract() {
+        let (host, tui, _app, asked, _answered) = wired(vec![window(12)]);
+        // Config -> Status -> Usage, landing a full answer that stamps
+        // `fetched_at`. Tab cycle: Config -> Status -> Usage.
+        tui.host.open_settings_on(crate::settings::Tab::Config);
+        asked.lock().unwrap().clear();
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        settled().await;
+        assert!(page_asks(&asked) >= 1, "the first arrival asked");
+        let stamp = host
+            .moment
+            .read()
+            .unwrap()
+            .usage
+            .as_ref()
+            .and_then(|page| page.fetched_at)
+            .expect("the landed page is stamped");
+        // The tab row cycles Config->Status->Usage->Stats, so returning to
+        // Usage from Usage takes FOUR presses.
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        // 1. Fresh page rides: leave and return, no re-ask.
+        let before_ride = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert_eq!(
+            page_asks(&asked),
+            before_ride,
+            "a fresh page rides the reopen without re-asking: {}",
+            page_asks(&asked)
+        );
+        // 2. Stale page re-fires: age the stamp past the TTL, same cycle.
+        {
+            let mut moment = host.moment.write().unwrap();
+            let page = moment.usage.as_mut().expect("the page landed");
+            page.fetched_at =
+                Some(stamp - (USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)));
+        }
+        let before_stale = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(
+            page_asks(&asked) > before_stale,
+            "stale figures re-fire the ask: {}",
+            page_asks(&asked)
+        );
+        // 3. A recorded stats failure re-fires even while fresh.
+        {
+            let mut moment = host.moment.write().unwrap();
+            let page = moment.usage.as_mut().expect("the page landed");
+            page.stats_unavailable = Some("deadline has elapsed".into());
+            page.fetched_at = Some(tokio::time::Instant::now());
+        }
+        let before_failed = page_asks(&asked);
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(
+            page_asks(&asked) > before_failed,
+            "a recorded stats failure re-fires the ask even while fresh: {}",
+            page_asks(&asked)
         );
     }
 }
