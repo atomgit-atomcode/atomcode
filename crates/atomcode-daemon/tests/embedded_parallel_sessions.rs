@@ -354,18 +354,9 @@ api_key = "test"
         "the terminal's mode stayed"
     );
 
-    // A mode chosen while the tab's own stream is still starting the session's
-    // runtime. The stream gets there first and starts it under the mode it
-    // has; the mode request then finds that runtime rather than starting one.
-    // It used to answer "plan" over a runtime left in build. A server that
-    // takes a second to fail makes every runtime start that slowly, so the
-    // order is not left to chance.
-    let mcp_config = profile.path().join("mcp.json");
-    std::fs::write(
-        &mcp_config,
-        r#"{"mcpServers":{"slow":{"command":"sh","args":["-c","sleep 1"]}}}"#,
-    )
-    .unwrap();
+    // Exercise the real stream and mode routes together. The unit test
+    // mode_request_applies_plan_after_joining_a_stream_started_in_build
+    // fixes the exact interleaving independently of HTTP scheduling.
     let fresh = client
         .post(format!("http://{addr}/sessions"))
         .json(&serde_json::json!({ "working_dir": project }))
@@ -383,7 +374,6 @@ api_key = "test"
             .get(format!("http://{addr}/live?session_id={fresh}"))
             .send(),
     );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let set: serde_json::Value = client
         .post(format!("http://{addr}/approval_mode"))
         .json(&serde_json::json!({ "mode": "plan", "session_id": fresh }))
@@ -399,7 +389,6 @@ api_key = "test"
         stream.await.unwrap().unwrap().status(),
         reqwest::StatusCode::OK
     );
-    std::fs::remove_file(&mcp_config).unwrap();
     eventually("the runtime runs in the mode that was answered", || {
         let mode = mode(format!("?session_id={fresh}"));
         async move { mode.await == "plan" }
@@ -482,6 +471,26 @@ api_key = "test"
     )
     .acquire_lease(&busy)
     .expect("another process holds the session");
+    // A second opener must not be able to write to a pending copy before
+    // the first opener either transfers the lease or discards the copy.
+    let manager = atomcode_capabilities::session::SessionManager::for_project(
+        &project,
+        &atomcode_coding::config::product_dirs_from_env(),
+    );
+    let pending = atomcode_daemon::native_live::session_to_open_beside(&busy, &project).unwrap();
+    let pending_id = pending.id.clone();
+    assert_eq!(pending.forked_from.as_deref(), Some(busy.as_str()));
+    assert!(manager.read_meta(&pending_id).is_ok());
+    assert!(matches!(
+        manager.acquire_lease(&pending_id),
+        Err(atomcode_capabilities::session::SessionStoreError::SessionInUse { .. })
+    ));
+    pending.discard_copy();
+    assert!(matches!(
+        manager.read_meta(&pending_id),
+        Err(atomcode_capabilities::session::SessionStoreError::NotFound { .. })
+    ));
+    assert!(manager.read_meta(&busy).is_ok());
     let copied: serde_json::Value = client
         .post(format!("http://{addr}/live/switch_session"))
         .json(&serde_json::json!({ "session_id": busy }))
@@ -494,6 +503,11 @@ api_key = "test"
     assert_eq!(copied["ok"], true, "{copied}");
     assert_eq!(copied["forked_from"], busy.as_str());
     assert_ne!(copied["session_id"], busy.as_str());
+    // After the response the runtime alone must still hold the copy.
+    assert!(matches!(
+        manager.acquire_lease(copied["session_id"].as_str().unwrap()),
+        Err(atomcode_capabilities::session::SessionStoreError::SessionInUse { .. })
+    ));
 
     // Held elsewhere but refused for another reason (here: no provider to run
     // it on): that refusal is the answer, and no copy is left on disk.

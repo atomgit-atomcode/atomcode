@@ -1043,8 +1043,7 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 /// itself, or — when another atomcode process holds it — a copy of it, the same
 /// way [`resume_or_fork_session`] answers for the session being navigated.
 ///
-/// The lease taken to look is let go: the runtime that opens the session takes
-/// its own, and a copy has an id nobody else knows yet.
+/// Keep the fork leased until the runtime takes over or cleanup finishes.
 pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside, HubError> {
     let project_bucket = atomcode_capabilities::session::SessionManager::project_hash(
         around,
@@ -1066,17 +1065,18 @@ pub fn session_to_open_beside(session: &str, around: &Path) -> Result<OpenBeside
     };
     let opened = OpenBeside {
         id: prepared.view.meta.id.clone(),
+        pending_lease: prepared.forked_from.as_ref().map(|_| prepared.lease),
         forked_from: prepared.forked_from,
         working_dir: PathBuf::from(&prepared.view.meta.working_dir),
     };
-    drop(prepared.lease);
     Ok(opened)
 }
 
 /// What [`session_to_open_beside`] found: the session to open, and — for a copy —
 /// the one it was copied from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct OpenBeside {
+    pending_lease: Option<atomcode_capabilities::session::SessionLease>,
     pub id: String,
     pub forked_from: Option<String>,
     working_dir: PathBuf,
@@ -1086,17 +1086,15 @@ impl OpenBeside {
     /// Take back a copy nothing could be opened on, so a failed open leaves no
     /// conversation behind that the person never saw. The session itself, when
     /// it was not a copy, is not this call's to delete.
-    pub fn discard_copy(&self) {
-        if self.forked_from.is_none() {
+    pub fn discard_copy(self) {
+        let Some(lease) = self.pending_lease else {
             return;
-        }
+        };
         let manager = atomcode_capabilities::session::SessionManager::for_project(
             &self.working_dir,
             &atomcode_coding::config::product_dirs_from_env(),
         );
-        let deleted = manager
-            .acquire_lease(&self.id)
-            .and_then(|lease| manager.delete(&lease));
+        let deleted = manager.delete(&lease);
         if let Err(error) = deleted {
             tracing::warn!(copy = %self.id, %error, "could not take back an unopened session copy");
         }
@@ -1353,6 +1351,25 @@ pub async fn ensure_headless_runtime(
     mode: RuntimeMode,
     requested_session_id: Option<String>,
 ) -> Result<LiveJoin, LiveJoinError> {
+    ensure_headless_with_lease(
+        working_dir,
+        telemetry,
+        provider_name,
+        mode,
+        requested_session_id,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn ensure_headless_with_lease(
+    working_dir: PathBuf,
+    telemetry: Arc<Telemetry>,
+    provider_name: String,
+    mode: RuntimeMode,
+    requested_session_id: Option<String>,
+    pending_copy: Option<&mut OpenBeside>,
+) -> Result<LiveJoin, LiveJoinError> {
     if let Some(binding) = embedded_binding() {
         // The embedded runtime belongs to the in-process TUI. A request about
         // its session joins that view; a request about **another** session is
@@ -1484,16 +1501,28 @@ pub async fn ensure_headless_runtime(
         &effective_working_dir,
         telemetry,
     );
-    let session_mode = match requested_session_id {
-        Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
-            snapshot: load_snapshot(&effective_working_dir, &id)?,
-            id,
-        },
-        None => atomcode_coding::SessionMode::Fresh,
-    };
-    let (runtime, _) = crate::start_native_runtime_with_session(runtime_config, session_mode)
-        .await
-        .map_err(LiveJoinError::from_start)?;
+    let (runtime, _) = if let Some(copy) = pending_copy.as_deref() {
+        let lease = copy
+            .pending_lease
+            .as_ref()
+            .ok_or_else(|| "missing pending fork lease".to_string())?;
+        if requested_session_id.as_deref() != Some(lease.id()) {
+            return Err("fork lease does not match requested session"
+                .to_string()
+                .into());
+        }
+        crate::kernel_runtime::start_fork_runtime(runtime_config, lease.clone()).await
+    } else {
+        let session_mode = match requested_session_id {
+            Some(id) => atomcode_coding::SessionMode::ExternalSnapshot {
+                snapshot: load_snapshot(&effective_working_dir, &id)?,
+                id,
+            },
+            None => atomcode_coding::SessionMode::Fresh,
+        };
+        crate::start_native_runtime_with_session(runtime_config, session_mode).await
+    }
+    .map_err(LiveJoinError::from_start)?;
     let CodingRuntime {
         handle,
         mut events,
@@ -1540,11 +1569,21 @@ pub async fn ensure_headless_runtime(
         Ok(binding) => binding,
         Err(error) => {
             if let Err(shutdown_error) = handle.shutdown().await {
+                // An unconfirmed shutdown may leave the runtime writing.
+                if let Some(copy) = pending_copy {
+                    copy.pending_lease = None;
+                }
                 tracing::warn!(%shutdown_error, "failed to stop an unbound live runtime");
             }
             return Err(error.into());
         }
     };
+    // Binding publishes the runtime. A later join can still fail (for
+    // example after a concurrent release), but the copy is no longer ours
+    // to delete, even if that runtime has already released its own lease.
+    if let Some(copy) = pending_copy {
+        copy.pending_lease = None;
+    }
     let event_binding = binding.clone();
     let event_handle = handle.clone();
     let event_hub = session_hub.clone();

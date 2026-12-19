@@ -198,19 +198,20 @@ pub(crate) async fn open_beside_terminal(
         return None;
     }
     let working_dir = { state.project.read().await.working_dir.clone() };
-    let open = |target: String| {
-        crate::native_live::ensure_headless_runtime(
+    let open = |target: String, pending_copy| {
+        crate::native_live::ensure_headless_with_lease(
             live_working_dir_for(Some(&target), &working_dir),
             state.telemetry.clone(),
             live_current_provider(),
             native_runtime_mode(live_current_approval_mode()),
             Some(target),
+            pending_copy,
         )
     };
     // The session itself first: one this daemon already runs beside the
     // terminal is joined under the same lock that started it, so a tab that
     // opens it at the same moment cannot make it look taken.
-    let refused = match open(session.to_string()).await {
+    let refused = match open(session.to_string(), None).await {
         Ok(join) => return Some(Ok((join.binding.session_id, None))),
         Err(refused) => refused,
     };
@@ -221,11 +222,12 @@ pub(crate) async fn open_beside_terminal(
     if !refused.session_in_use() {
         return Some(Err(refused));
     }
-    let copy = match crate::native_live::session_to_open_beside(session, &terminal.working_dir) {
+    let mut copy = match crate::native_live::session_to_open_beside(session, &terminal.working_dir)
+    {
         Ok(copy) if copy.forked_from.is_some() => copy,
         Ok(_) | Err(_) => return Some(Err(refused)),
     };
-    match open(copy.id.clone()).await {
+    match open(copy.id.clone(), Some(&mut copy)).await {
         Ok(join) => Some(Ok((join.binding.session_id, copy.forked_from))),
         Err(error) => {
             copy.discard_copy();
@@ -2981,6 +2983,24 @@ fn mode_scope(session_id: Option<String>) -> Option<String> {
     }
 }
 
+// An unbound session can become bound while startup waits for the runtime
+// lock. Joining a stream's runtime does not change its mode.
+async fn set_mode_or_start<F>(
+    set: impl Fn() -> F,
+    start: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<(), crate::live_hub::HubError>>,
+{
+    match set().await {
+        Err(crate::live_hub::HubError::Unbound) => {
+            start.await?;
+            set().await.map_err(|error| format!("{error:?}"))
+        }
+        result => result.map_err(|error| format!("{error:?}")),
+    }
+}
+
 /// Set the mode of one session and of no other.
 ///
 /// The session's runtime is started for it when it has none yet: a WebUI tab
@@ -2992,10 +3012,10 @@ async fn apply_session_mode(
     session: String,
     mode: ApprovalMode,
 ) -> Result<ApprovalMode, String> {
-    match crate::native_live::set_mode_in(&session, native_runtime_mode(mode)).await {
-        Ok(()) => {}
-        Err(crate::live_hub::HubError::Unbound) => {
-            let working_dir = { state.project.read().await.working_dir.clone() };
+    set_mode_or_start(
+        || crate::native_live::set_mode_in(&session, native_runtime_mode(mode)),
+        async {
+            let working_dir = state.project.read().await.working_dir.clone();
             crate::native_live::ensure_headless_runtime(
                 live_working_dir_for(Some(&session), &working_dir),
                 state.telemetry.clone(),
@@ -3004,20 +3024,11 @@ async fn apply_session_mode(
                 Some(session.clone()),
             )
             .await
-            .map_err(|error| error.to_string())?;
-            // Set it again on whatever runtime is there now. The one just asked
-            // for may not be the one serving the session: a request that got
-            // there first (the tab's own stream, opening the same session)
-            // started it under the mode it had, and the ensure above joined
-            // that one rather than starting another. Answered only once the
-            // runtime took it — "plan" must not be reported over a runtime
-            // still running in build.
-            crate::native_live::set_mode_in(&session, native_runtime_mode(mode))
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-        }
-        Err(error) => return Err(format!("{error:?}")),
-    }
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+        },
+    )
+    .await?;
     // With no terminal sharing, the daemon's mode is the default the next
     // conversation starts under, and the last one chosen is what the person
     // expects there. With one sharing it is the terminal's, and stays so.
@@ -4305,6 +4316,29 @@ mod tests {
         for (approval_mode, runtime_mode) in cases {
             assert_eq!(native_runtime_mode(approval_mode), runtime_mode);
         }
+    }
+
+    #[tokio::test]
+    async fn mode_request_applies_plan_after_joining_a_stream_started_in_build() {
+        use crate::live_hub::HubError;
+        use atomcode_coding::RuntimeMode;
+        let mode = std::cell::Cell::new(None);
+        set_mode_or_start(
+            || async {
+                mode.get().ok_or(HubError::Unbound)?;
+                mode.set(Some(RuntimeMode::Plan));
+                Ok(())
+            },
+            async {
+                // The stream won the startup lock before ensure could start Plan.
+                assert_eq!(mode.get(), None);
+                mode.set(Some(RuntimeMode::Build));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode.get(), Some(RuntimeMode::Plan));
     }
 
     #[tokio::test]
