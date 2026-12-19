@@ -1361,14 +1361,18 @@ impl Content for ToolImage {
         ])
     }
     fn lines(&self, ctx: &RenderCtx) -> Vec<Line> {
-        vec![Line::styled(
+        let mut line = Line::styled(
+            format!("{}{} ", " ".repeat(GUTTER), ctx.caps.g(Glyph::Gutter)),
+            muted(),
+        );
+        line.push(Span::styled(
             t(Msg::ToolImage {
                 ordinal: self.ordinal,
             })
             .into_owned(),
             tool(),
-        )
-        .truncate(ctx.width as usize)]
+        ));
+        vec![line.truncate(ctx.width as usize)]
     }
     fn always_open(&self) -> bool {
         true

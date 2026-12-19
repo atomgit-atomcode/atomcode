@@ -26,6 +26,8 @@ pub const ID: &str = "transcript";
 
 #[derive(Default)]
 struct Open {
+    /// Number tool pictures in log order across calls and turns, rebuilt on replay.
+    tool_images: usize,
     retry_block: Option<BlockId>,
     retry_details: String,
     /// The assistant text block currently accumulating chunks.
@@ -615,12 +617,13 @@ impl Producer for Transcript {
                         out.emit(at, Arc::new(orphan.with(outcome)));
                     }
                 }
-                for (index, image) in images.iter().enumerate() {
+                for image in images {
+                    open.tool_images += 1;
                     out.emit(
                         at,
                         Arc::new(ToolImage {
                             image: image.clone(),
-                            ordinal: index + 1,
+                            ordinal: open.tool_images,
                         }),
                     );
                 }
@@ -1369,6 +1372,42 @@ mod tests {
         let settled = tool_text(&facts);
         assert_eq!(settled.matches("✓ fast").count(), 1, "{settled}");
         assert!(settled.contains("result from the fast tool"), "{settled}");
+    }
+
+    #[test]
+    fn tool_pictures_keep_count_across_calls_and_turns() {
+        let result = |turn, id: &str| SessionEvent::ToolResultLogged {
+            turn,
+            round: 1,
+            call_id: id.into(),
+            content: String::new(),
+            is_error: false,
+            images: vec![atomcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: id.into(),
+            }],
+        };
+        let stream = fold(&[
+            result(1, "a"),
+            result(1, "b"),
+            SessionEvent::TurnStart { turn: 2 },
+            result(2, "c"),
+        ]);
+        let ctx = crate::block::RenderCtx::bare(80);
+        let labels: Vec<_> = stream
+            .slots()
+            .iter()
+            .filter(|s| s.block().kind() == "tool_image")
+            .map(|s| s.block().content.lines(&ctx)[0].plain())
+            .collect();
+        assert_eq!(labels.len(), 3);
+        for (i, label) in labels.iter().enumerate() {
+            assert!(label.starts_with("  "), "{label}");
+            assert!(
+                label.ends_with(t(Msg::ToolImage { ordinal: i + 1 }).as_ref()),
+                "{label}"
+            );
+        }
     }
 
     #[test]

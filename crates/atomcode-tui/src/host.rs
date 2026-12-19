@@ -721,7 +721,14 @@ fn blank_between(upper: &str, lower: &str, calls_apart: bool) -> bool {
     if upper == "shell" || lower == "shell" {
         return true;
     }
-    match (upper == "tool_call", lower == "tool_call") {
+    // Pictures hang under the call and share its spacing before the next block.
+    if lower == "tool_image" && matches!(upper, "tool_call" | "tool_image") {
+        return false;
+    }
+    match (
+        matches!(upper, "tool_call" | "tool_image"),
+        lower == "tool_call",
+    ) {
         (true, true) => calls_apart,
         (a, b) => a != b,
     }
@@ -9791,6 +9798,16 @@ mod tests {
         // Unrelated neighbours still butt together — the rule is the user bar,
         // not a blank between everything.
         assert!(!blank_between("assistant", "assistant", true));
+    }
+
+    #[test]
+    fn tool_pictures_share_the_calls_spacing() {
+        for apart in [false, true] {
+            assert!(!blank_between("tool_call", "tool_image", apart));
+            assert!(!blank_between("tool_image", "tool_image", apart));
+            assert_eq!(blank_between("tool_image", "tool_call", apart), apart);
+            assert!(blank_between("tool_image", "assistant", apart));
+        }
     }
 
     /// A `!` command and its output are one piece, like a call and its result:
