@@ -733,11 +733,10 @@ pub struct UsagePage {
     /// When this page's figures were fetched. Rides WITH the figures: a page
     /// that has figures but no moment is not a page this contract can judge
     /// fresh, so the two are one thing the type keeps together. The reopen
-    /// freshness contract ([`crate::plugin::reopen_usage_plan`]) reads this to
-    /// decide whether re-opening the page re-fires the full ask or rides the
-    /// figures already on it. Tokio's `Instant` because the ask bookkeeping it
-    /// sits beside (`usage_checked`) is tokio-based, and the two stamps are
-    /// read against the same `now`.
+    /// freshness contract in the plugin reads this to decide whether re-opening
+    /// the page re-fires the full ask or rides the figures already on it. Tokio's
+    /// `Instant` because the ask bookkeeping it sits beside (`usage_checked`) is
+    /// tokio-based, and the two stamps are read against the same `now`.
     pub fetched_at: Option<tokio::time::Instant>,
 }
 

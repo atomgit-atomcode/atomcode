@@ -1459,19 +1459,41 @@ fn reopen_usage_plan(
     page: Option<&crate::settings::UsagePage>,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
-    let Some(page) = page else {
-        return ReopenPlan::Full;
-    };
-    let fresh = page
-        .fetched_at
-        .is_some_and(|at| now.duration_since(at) < USAGE_FIGURES_TTL);
-    // "Not counted" and "could not fetch" are different statements (the draw
-    // keeps them apart for the same reason): `stats` present is a complete
-    // answer that rides; `stats_unavailable` set is a recorded failure that is
-    // owed a re-ask even while fresh, because the missing figures are exactly
-    // what the person is looking for; `stats` absent with no failure recorded
-    // is the host saying it does not meter — a statement, not a gap.
-    if fresh && (page.stats.is_some() || page.stats_unavailable.is_none()) {
+    match page {
+        Some(page) => reopen_decision(
+            page.fetched_at,
+            page.unavailable.is_none(),
+            page.stats.is_some(),
+            page.stats_unavailable.is_none(),
+            now,
+        ),
+        None => ReopenPlan::Full,
+    }
+}
+
+/// The decision the page-reader reduces to: the four scalars the contract
+/// actually judges. Split out so a caller that already holds the page under a
+/// lock can decide WITHOUT cloning the 60-day stats — the scalars are `Copy`
+/// or cheap `Option`s, so reading them under the lock costs nothing the full
+/// page copy costs on every tab move.
+fn reopen_decision(
+    fetched_at: Option<tokio::time::Instant>,
+    windows_answered: bool,
+    has_stats: bool,
+    stats_answered: bool,
+    now: tokio::time::Instant,
+) -> ReopenPlan {
+    let fresh = fetched_at.is_some_and(|at| now.duration_since(at) < USAGE_FIGURES_TTL);
+    // Both sides of the answer are judged, because the host contract fails them
+    // independently: a recorded failure on EITHER side is owed a re-ask even
+    // while fresh, because the missing figure is exactly what the person is
+    // looking for. `windows_answered` is the windows side (no `unavailable`
+    // recorded), `has_stats`/`stats_answered` the spend side. "Not counted" and
+    // "could not fetch" are different statements (the draw keeps them apart for
+    // the same reason): windows answered or `has_stats`, ride; a recorded
+    // failure on either side re-fires; windows absent with no failure recorded
+    // is the host saying it does not meter — a statement, not a gap, and rides.
+    if fresh && windows_answered && (has_stats || stats_answered) {
         ReopenPlan::Ride
     } else {
         ReopenPlan::Full
@@ -8182,14 +8204,23 @@ impl Tui {
         if was == Some(crate::settings::Tab::Usage) || !self.usage_page_visible() {
             return;
         }
-        let page = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .usage
-            .clone();
-        match reopen_usage_plan(page.as_ref(), tokio::time::Instant::now()) {
+        // Read the four scalars the contract judges under the moment lock
+        // instead of cloning the whole page: the page carries the 60-day stats
+        // (models/daily/series), and cloning it to decide on every tab move
+        // spends that copy for nothing — `reopen_decision` takes the scalars.
+        let (stamp, windows_answered, has_stats, stats_answered) = {
+            let m = self.host.moment.read().expect("moment poisoned");
+            match m.usage.as_ref() {
+                Some(page) => (
+                    page.fetched_at,
+                    page.unavailable.is_none(),
+                    page.stats.is_some(),
+                    page.stats_unavailable.is_none(),
+                ),
+                None => (None, false, false, false),
+            }
+        };
+        match reopen_decision(stamp, windows_answered, has_stats, stats_answered, tokio::time::Instant::now()) {
             ReopenPlan::Ride => {}
             ReopenPlan::Full => self.fetch_usage(),
         }
@@ -11330,13 +11361,25 @@ impl Tui {
             }
             Action::ToggleSettings => {
                 drop(m);
+                // Capture the tab the panel is on BEFORE it opens, so the
+                // Usage-page entry can judge freshness the same way a tab move
+                // does: opening onto a Usage page that already holds fresh
+                // figures rides them instead of re-spending the heavy ask.
+                let was_on = self
+                    .host
+                    .moment
+                    .read()
+                    .expect("moment poisoned")
+                    .settings_panel
+                    .as_ref()
+                    .map(|panel| panel.tab);
                 let _ = self.host.toggle_settings();
                 // The rows are read when the panel opens, not once at start-up:
                 // a file edited behind the screen's back is whatever the file
                 // says, and a list frozen at launch would quietly lie.
                 if self.host.settings_open() {
                     self.refresh_settings();
-                    self.fetch_usage();
+                    self.entered_usage_tab(was_on);
                     self.fetch_status();
                 }
                 return false;
@@ -11348,18 +11391,39 @@ impl Tui {
                 } else {
                     crate::settings::Tab::Usage
                 };
+                // The tab the panel is on BEFORE this opens, for the Usage-page
+                // entry's freshness judgment (see the ToggleSettings note).
+                let was_on = self
+                    .host
+                    .moment
+                    .read()
+                    .expect("moment poisoned")
+                    .settings_panel
+                    .as_ref()
+                    .map(|panel| panel.tab);
                 drop(m);
                 self.host.open_settings_on(tab);
                 self.refresh_settings();
-                self.fetch_usage();
+                self.entered_usage_tab(was_on);
                 self.fetch_status();
                 return false;
             }
             Action::OpenSetting(id) => {
+                // Same freshness-gated entry: `/config <id>` opens the panel on
+                // whatever tab it lands, and a Usage page there is owed the same
+                // freshness judgment as any other arrival.
+                let was_on = self
+                    .host
+                    .moment
+                    .read()
+                    .expect("moment poisoned")
+                    .settings_panel
+                    .as_ref()
+                    .map(|panel| panel.tab);
                 drop(m);
                 self.host.open_settings_for(id);
                 self.refresh_settings();
-                self.fetch_usage();
+                self.entered_usage_tab(was_on);
                 self.fetch_status();
                 return false;
             }
@@ -23118,6 +23182,55 @@ mod usage_page_tests {
             reopen_usage_plan(Some(&unstamped), now),
             ReopenPlan::Full,
             "an unstamped page cannot ride"
+        );
+        // A windows-side failure re-fires the ask even while the spend side is
+        // fresh and complete: the host contract fails `unavailable` and
+        // `stats_unavailable` independently, so a recorded windows failure is
+        // owed a re-ask just like a recorded stats failure. This is the P2 the
+        // reviewer caught — the criteria used to read only the stats side.
+        let windows_failed = crate::settings::UsagePage {
+            unavailable: Some("deadline has elapsed".into()),
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&windows_failed), now),
+            ReopenPlan::Full,
+            "a recorded windows failure re-fires the ask even with fresh complete stats"
+        );
+        // The inverse: windows absent with NO failure recorded is the host
+        // saying it does not meter — a statement, not a gap — so with fresh
+        // complete stats it still rides.
+        let windows_not_metered = crate::settings::UsagePage {
+            windows: vec![],
+            unavailable: None,
+            ..fresh(
+                Some(atomcode_host_api::UsageStats {
+                    from: String::new(),
+                    to: String::new(),
+                    models: vec![],
+                    daily: vec![],
+                    series: vec![],
+                    total_tokens: 0,
+                    total_requests: 0,
+                }),
+                None,
+            )
+        };
+        assert_eq!(
+            reopen_usage_plan(Some(&windows_not_metered), now),
+            ReopenPlan::Ride,
+            "windows absent with no failure is a statement, not a gap"
         );
     }
 
