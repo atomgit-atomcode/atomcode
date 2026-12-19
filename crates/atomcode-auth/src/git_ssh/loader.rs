@@ -53,9 +53,6 @@ struct Handshake {
     /// scanned for a rejection, so a marker in ssh-add's initial prompt/banner
     /// (before we ever wrote) is never read as a verdict on our secret.
     fed: bool,
-    /// The most recent line boundary in the accumulated tail, so a retry-prompt
-    /// match can require the line to START with the marker.
-    line_start: usize,
 }
 
 /// The handshake signal carried by ssh-add's output.
@@ -78,8 +75,11 @@ impl Handshake {
     /// is a rejection — ssh-add's retry prompt, not a marker inside the key path
     /// or comment.
     fn observe(&mut self, tail: &[u8]) -> Option<HandshakeSignal> {
-        // Track the start of the current (last, possibly incomplete) line.
-        self.line_start = match tail.iter().rposition(|&b| b == b'\n') {
+        // The start of the current (last, possibly incomplete) line — a local,
+        // not a field: it is recomputed from `tail` on every call and never
+        // carried across calls, so a field would be pseudo-state suggesting an
+        // invariant that does not hold.
+        let line_start = match tail.iter().rposition(|&b| b == b'\n') {
             Some(nl) => nl + 1,
             None => 0,
         };
@@ -97,7 +97,7 @@ impl Handshake {
         // After feeding: a retry prompt is ssh-add rejecting our passphrase.
         // Anchor to the line start so a `Bad passphrase` inside the key path or
         // comment (never at a line start ending in `: `) is not misread.
-        if tail[self.line_start..]
+        if tail[line_start..]
             .starts_with(b"Bad passphrase, try again")
             && tail.ends_with(b": ")
         {
@@ -389,6 +389,29 @@ mod handshake_tests {
         assert_eq!(
             h.observe(b"\nfoo Bad passphrase, try again bar\n"),
             None
+        );
+        // The discriminator the other two cases miss: a tail that DOES end with
+        // `: ` but whose `Bad passphrase, try again` is NOT at the line start.
+        // The old free-floating sniffing would reject this (the marker is present
+        // and the tail ends with `: `); the line-start anchor does not. This is
+        // the case that actually pins the anchor — without it the negative cases
+        // above never satisfy the `ends_with(": ")` premise and would pass even
+        // with no anchor at all.
+        assert_eq!(
+            h.observe(b"\nprompt for /keys/Bad passphrase notes: "),
+            None
+        );
+        // Conversely, a line that STARTS with the marker and ends with `: ` IS a
+        // rejection (the positive anchor case), so the anchor is what separates
+        // the two — not the `: ` suffix alone.
+        let mut h2 = Handshake::default();
+        assert_eq!(
+            h2.observe(b"Enter passphrase for key: "),
+            Some(HandshakeSignal::Prompt)
+        );
+        assert_eq!(
+            h2.observe(b"\nBad passphrase, try again: "),
+            Some(HandshakeSignal::Rejected)
         );
     }
 
