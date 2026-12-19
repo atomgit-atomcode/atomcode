@@ -348,8 +348,8 @@ pub fn offset_at_cell(
     }
     let shell = shell_draft(moment);
     let prompt = prompt_width(shell);
-    let body = draft_width(rect.w, shell);
-    let (rows, (caret_row, _), _) = lay(&moment.input, moment.caret, body);
+    let body = draft_width(layout_width(moment, rect.w), shell);
+    let (rows, (caret_row, caret_col), _) = lay(&moment.input, moment.caret, body);
     let room = typed_room(rect.h);
     let first = caret_row.saturating_sub(room.saturating_sub(1));
     let shown = room.min(rows.len().saturating_sub(first)).max(1);
@@ -357,7 +357,17 @@ pub fn offset_at_cell(
     let within = (y.saturating_sub(rect.y) as usize).saturating_sub(RULE);
     let row = first + within.min(shown - 1);
     let col = (x.saturating_sub(rect.x) as usize).saturating_sub(prompt);
-    Some(offset_at(&moment.input, row, col, rect.w))
+    let col = if plain_caret(moment) && row == caret_row && col > caret_col {
+        col - 1
+    } else {
+        col
+    };
+    Some(offset_at(
+        &moment.input,
+        row,
+        col,
+        layout_width(moment, rect.w),
+    ))
 }
 
 /// A selection starting on a composer text row stays inside the composer,
@@ -372,7 +382,11 @@ pub fn selection_without_prompt(
     if moment.secret.is_some() || rect.w <= prompt {
         return selection;
     }
-    let (rows, (caret_row, _), _) = lay(&moment.input, moment.caret, draft_width(rect.w, shell));
+    let (rows, (caret_row, _), _) = lay(
+        &moment.input,
+        moment.caret,
+        draft_width(layout_width(moment, rect.w), shell),
+    );
     let room = typed_room(rect.h);
     let first = caret_row.saturating_sub(room.saturating_sub(1));
     let shown = room.min(rows.len().saturating_sub(first)).max(1);
@@ -424,7 +438,7 @@ pub fn selection_range(
         return None;
     }
     let shell = shell_draft(moment);
-    let body = draft_width(rect.w, shell);
+    let body = draft_width(layout_width(moment, rect.w), shell);
     if moment
         .input
         .split('\n')
@@ -433,7 +447,7 @@ pub fn selection_range(
     {
         return None;
     }
-    let (rows, (caret_row, _), starts) = lay(&moment.input, moment.caret, body);
+    let (rows, (caret_row, caret_col), starts) = lay(&moment.input, moment.caret, body);
     let room = typed_room(rect.h);
     let first = caret_row.saturating_sub(room.saturating_sub(1));
     let shown = room.min(rows.len().saturating_sub(first)).max(1);
@@ -459,7 +473,16 @@ pub fn selection_range(
         if x < text_left {
             return starts[row];
         }
-        let col = usize::from(x - text_left);
+        let mut col = usize::from(x - text_left);
+        if plain_caret(moment) && row == caret_row {
+            // Both edges of the decoration map to the same byte boundary.
+            if col == caret_col {
+                return starts[row] + width::take_width(&rows[row], col).len();
+            }
+            if col > caret_col {
+                col -= 1;
+            }
+        }
         let line = &rows[row];
         let at = starts[row] + width::take_width(line, col).len();
         if !after || col >= width::str_width(line) {
@@ -486,6 +509,16 @@ pub fn selection_range(
 /// The width available for a conversation draft after its prompt.
 pub fn body_width(width: u16) -> usize {
     draft_width(width, false)
+}
+
+fn plain_caret(moment: &crate::moment::Moment) -> bool {
+    !moment.caps.native_cursor && moment.caps.colors == crate::caps::Colors::None
+}
+
+/// Reserve the same cell on every row so moving the plain caret never
+/// reflows the draft. The host uses this width for vertical movement too.
+pub(crate) fn layout_width(moment: &crate::moment::Moment, width: u16) -> u16 {
+    width.saturating_sub(u16::from(plain_caret(moment)))
 }
 
 /// Shared by rendering, caret positioning, and movement between rows.
@@ -562,7 +595,7 @@ impl View for Input {
         // caret in view — `caret` below windows it the same way, from the same
         // walk, so the cursor cannot land off the text.
         let prompt = format!("{} ", vp.moment.caps.g(crate::caps::Glyph::Prompt));
-        let body = draft_width(w, shell);
+        let body = draft_width(layout_width(vp.moment, w), shell);
         let (text, at) = shown(vp.moment);
         let (typed, (caret_row, caret_col), _) = lay(&text, at, body);
         let room = typed_room(vp.rect.h);
@@ -580,19 +613,31 @@ impl View for Input {
             // The typed text is the terminal's own foreground — what you are
             // composing is the one thing on this screen you are actively working
             // on, so it reads at full strength, not dimmed.
-            // In shell mode only the `!` takes the colour; the command after it
-            // stays the terminal's foreground, so it reads as what it is.
-            let piece: &str = match (shell && i + first == 0, piece.strip_prefix('!')) {
-                (true, Some(rest)) => {
-                    row.push(El::styled("!".to_string(), theme::fg(Role::Brand).bold()));
-                    rest
-                }
-                _ => piece,
-            };
-            // An attached image reads as one coloured chip, not ten plain
-            // characters — the codex effect, and the visual half of the "a marker
-            // is one atomic unit" behaviour the editing keys already enforce.
-            row.extend(image_chip_segments(piece));
+            if plain_caret(vp.moment) && i + first == caret_row {
+                // A reversed space is invisible without SGR. Split the displayed
+                // row (including any password mask), never the input buffer.
+                let prefix = width::take_width(piece, caret_col);
+                let (_, suffix) = piece.split_at(prefix.len());
+                row.push(El::text(Line::from_spans(vec![
+                    Span::raw(prefix),
+                    Span::raw("|").decoration(),
+                    Span::raw(suffix),
+                ])));
+            } else {
+                // In shell mode only the `!` takes the colour; the command after it
+                // stays the terminal's foreground, so it reads as what it is.
+                let piece: &str = match (shell && i + first == 0, piece.strip_prefix('!')) {
+                    (true, Some(rest)) => {
+                        row.push(El::styled("!".to_string(), theme::fg(Role::Brand).bold()));
+                        rest
+                    }
+                    _ => piece,
+                };
+                // An attached image reads as one coloured chip, not ten plain
+                // characters — the codex effect, and the visual half of the "a marker
+                // is one atomic unit" behaviour the editing keys already enforce.
+                row.extend(image_chip_segments(piece));
+            }
             // The rest of something already said, dim, on the last row of what
             // is typed — pressing right or Tab takes it. Only there, because that is
             // where the caret is when a completion means anything. Never while
@@ -661,7 +706,7 @@ impl View for Input {
     /// what pinned the composer at one row: a pasted stack trace went into the
     /// buffer whole and was sent whole, but only its first line was ever drawn.
     fn height(_state: &State, moment: &crate::moment::Moment, width: u16) -> Height {
-        let body = draft_width(width, shell_draft(moment));
+        let body = draft_width(layout_width(moment, width), shell_draft(moment));
         let (text, at) = shown(moment);
         let typed = lay(&text, at, body).0.len().min(MAX_ROWS);
         // The guess at what to say next adds no row: it is drawn inside the
@@ -670,18 +715,8 @@ impl View for Input {
     }
 }
 
-/// Whether the composer draws its own caret: only where the terminal does not
-/// show the one the host positions ([`crate::caps::Caps::native_cursor`]).
-///
-/// Everywhere else the native cursor is the caret — a painted cell on top of it
-/// would be a second cursor, and one that does not blink or follow focus. The
-/// host keeps positioning the native cursor either way, because an input
-/// method places its candidates there.
-///
-/// Without SGR a reversed cell is a plain space, so nothing is painted then.
-/// HarmonyOS with colours turned off is left with no visible caret: the
-/// composer cannot insert a `|` the way `chrome.rs` fields do without moving
-/// the text away from where `caret` says it is.
+/// Only reverse a cell if the terminal hides the native cursor and supports
+/// SGR. Keep positioning the native cursor for input method candidates.
 fn paints_caret(caps: &crate::caps::Caps) -> bool {
     !caps.native_cursor && caps.colors != crate::caps::Colors::None
 }
@@ -723,7 +758,7 @@ fn paint_caret(line: &mut Line, col: usize, max_width: usize) {
 /// `render` used, so it cannot drift off the character it belongs to.
 pub fn caret(moment: &crate::moment::Moment, rect: crate::frame::Rect) -> (u16, u16) {
     let shell = shell_draft(moment);
-    let body = draft_width(rect.w, shell);
+    let body = draft_width(layout_width(moment, rect.w), shell);
     let (text, at) = shown(moment);
     let (_, (row, col), _) = lay(&text, at, body);
     let room = typed_room(rect.h);
@@ -828,18 +863,82 @@ mod tests {
     }
 
     #[test]
-    fn without_colours_no_invisible_caret_is_painted() {
-        // A reversed space without SGR is a blank: it would widen the row and
-        // mark nothing.
-        let state = State::default();
-        let rect = Rect::sized(60, 6);
-        let mut moment = hidden_cursor(Moment::default().typing("abc"));
-        moment.caps.colors = crate::caps::Colors::None;
-        moment.caret = moment.input.len();
-        let lines = Input::render(&state, &Viewport::new(rect, &moment));
-        let (_, y) = super::caret(&moment, rect);
-        let plain = lines[y as usize].plain();
-        assert!(plain.ends_with("abc"), "nothing after the text: {plain:?}");
+    fn plain_caret_marks_the_insertion_point_without_changing_or_copying_the_draft() {
+        let rect = Rect::sized(40, 5);
+        for text in ["", "abc", "a宽🙂b", "!echo", "a|b"] {
+            let mut m = hidden_cursor(Moment::default().typing(text));
+            m.caps.colors = crate::caps::Colors::None;
+            let lead = prompt_width(shell_draft(&m));
+            for at in (0..=text.len()).filter(|at| text.is_char_boundary(*at)) {
+                m.caret = at;
+                let lines = Input::render(&State::default(), &Viewport::new(rect, &m));
+                let (x, y) = caret(&m, rect);
+                let line = &lines[y as usize];
+                let (left, right) = text.split_at(at);
+                assert_eq!(x as usize, lead + width::str_width(left));
+                let plain = line.plain();
+                let prompt = width::take_width(&plain, lead);
+                assert!(
+                    plain.starts_with(&format!("{prompt}{left}|{right}")),
+                    "{plain:?}"
+                );
+                assert_eq!(
+                    line.selected_text(lead, lead + width::str_width(text) + 1),
+                    text
+                );
+                assert_eq!(offset_at_cell(&m, rect, x, y), Some(at));
+                assert_eq!(offset_at_cell(&m, rect, x + 1, y), Some(at));
+                assert_eq!(m.input, text);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_caret_wraps_and_selection_ignores_its_cell() {
+        let rect = Rect::sized(7, 4);
+        let mut m = hidden_cursor(Moment::default().typing("abcd宽xy"));
+        m.caps.colors = crate::caps::Colors::None;
+        m.caret = 4;
+        let lines = draw(&State::default(), &m, rect.w, rect.h);
+        assert_eq!(caret(&m, rect), (2, 2));
+        assert_eq!(lines[2], "  |宽xy");
+        assert!(lines.iter().all(|line| width::str_width(line) <= 7));
+        assert_eq!(offset_at_cell(&m, rect, 5, 2), Some(7));
+        let selection = crate::moment::Selection {
+            anchor: (2, 2),
+            head: (5, 2),
+        };
+        assert_eq!(selection_range(&m, rect, selection), Some(4..8));
+        m.caret = m.input.len();
+        assert_eq!(caret(&m, rect), (2, 2));
+        assert_eq!(draw(&State::default(), &m, rect.w, rect.h)[2], "  |");
+    }
+
+    #[test]
+    fn plain_caret_follows_the_mask_and_never_exposes_the_waiting_draft() {
+        let mut m = hidden_cursor(
+            Moment::default()
+                .typing("draft")
+                .asking_password("Password:", 3),
+        );
+        m.caps.colors = crate::caps::Colors::None;
+        let rect = Rect::sized(40, 4);
+        let (x, y) = caret(&m, rect);
+        let lines = draw(&State::default(), &m, rect.w, rect.h);
+        let field = &lines[y as usize];
+        assert!(field.ends_with(&format!("{}|", m.caps.g(Glyph::Bullet).repeat(3))));
+        assert_eq!(width::str_width(field), x as usize + 1);
+        assert!(!field.contains("draft"));
+        assert_eq!(offset_at_cell(&m, rect, x, y), None);
+    }
+
+    #[test]
+    fn plain_terminal_with_native_cursor_keeps_the_full_width() {
+        let mut m = Moment::default().typing("abcd");
+        m.caps.colors = crate::caps::Colors::None;
+        m.caret = 4;
+        assert_eq!(caret(&m, Rect::sized(7, 4)), (6, 1));
+        assert!(draw(&State::default(), &m, 7, 4)[1].ends_with("abcd"));
     }
 
     #[test]

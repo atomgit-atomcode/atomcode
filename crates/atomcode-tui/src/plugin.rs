@@ -4811,7 +4811,7 @@ impl Tui {
     /// scrolls the conversation.
     fn caret_moves_within_draft(&self, up: bool) -> bool {
         let m = self.host.moment.read().expect("moment poisoned");
-        let w = self.surface.size().0;
+        let w = crate::modules::input::layout_width(&m, self.surface.size().0);
         let (row, _, rows) = crate::modules::input::caret_row(&m.input, m.caret, w);
         if up {
             row > 0
@@ -10264,7 +10264,7 @@ impl Tui {
             Action::CaretUp | Action::CaretDown => {
                 use crate::modules::input;
                 let up = matches!(action, Action::CaretUp);
-                let w = self.surface.size().0;
+                let w = input::layout_width(&m, self.surface.size().0);
                 let (row, col, rows) = input::caret_row(&m.input, m.caret, w);
                 let inside = if up { row > 0 } else { row + 1 < rows };
                 if inside {
