@@ -964,16 +964,15 @@ pub async fn summarize_span(
     if let Some(parent) = parent {
         let projected = cache_prefix.unwrap_or(span);
         let replay = match &parent.replay {
-            Some(sent) if sent.history.contains(&projected.len()) => sent
-                .messages
-                .get(..sent.system_messages + projected.len())
-                .map(|prefix| (prefix, sent.reasoning_effort)),
+            Some(sent) if sent.history.contains(&projected.len()) => {
+                sent.messages.get(..sent.system_messages + projected.len())
+            }
             Some(_) => None,
-            None => Some((projected, None)),
+            None => Some(projected),
         };
-        if let Some((prefix, effort)) = replay {
+        if let Some(prefix) = replay {
             let instruction = build_fork_instruction(find_prior_anchor(projected), focus);
-            match summarize_span_fork(provider, prefix, instruction, parent, effort).await {
+            match summarize_span_fork(provider, prefix, instruction, parent).await {
                 Ok(body) => {
                     return Ok(format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}"));
                 }
@@ -1028,7 +1027,7 @@ pub async fn summarize_span(
         }
         let prompt = summary_prompt(previous.as_deref(), &remaining[..end], focus);
         let escalate_to = escalated_summary_tokens(window, max_output);
-        match summarize_window(provider, &prompt, &[], max_output, escalate_to, None).await {
+        match summarize_window(provider, &prompt, &[], max_output, escalate_to).await {
             Ok(summary) => {
                 previous = Some(summary);
                 remaining = &remaining[end..];
@@ -1059,7 +1058,6 @@ async fn summarize_span_fork(
     prefix: &[Message],
     instruction: String,
     parent: &ParentPromptContext,
-    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
 ) -> Result<String, SummaryError> {
     let window = match provider.context_window() {
         0 => 128_000,
@@ -1101,15 +1099,7 @@ async fn summarize_span_fork(
     // No larger retry here: a failed fork already falls back to the windowed
     // transcript path, which has it, and replaying the whole prefix twice
     // would bill the largest request there is a second time.
-    summarize_window(
-        provider,
-        &prompt,
-        &parent.tools,
-        max_output,
-        None,
-        reasoning_effort,
-    )
-    .await
+    summarize_window(provider, &prompt, &parent.tools, max_output, None).await
 }
 
 fn summary_prompt(previous: Option<&str>, transcript: &str, focus: Option<&str>) -> Vec<Message> {
@@ -1147,9 +1137,8 @@ async fn summarize_window(
     tools: &[ToolDef],
     max_output: u32,
     escalate_to: Option<u32>,
-    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
 ) -> Result<String, SummaryError> {
-    let first = summarize_attempts(provider, prompt, tools, max_output, reasoning_effort).await;
+    let first = summarize_attempts(provider, prompt, tools, max_output).await;
     let (Err(SummaryError::Incomplete(IncompleteReason::ReasoningTruncated)), Some(larger)) =
         (&first, escalate_to)
     else {
@@ -1160,7 +1149,7 @@ async fn summarize_window(
         retry_max_output = larger,
         "summary thinking used the whole output limit; retrying once with more room"
     );
-    match summarize_attempts(provider, prompt, tools, larger, reasoning_effort).await {
+    match summarize_attempts(provider, prompt, tools, larger).await {
         Err(SummaryError::Provider(error)) if summary_request_rejected(&error) => {
             tracing::info!(
                 http_status = error.http_status,
@@ -1172,19 +1161,29 @@ async fn summarize_window(
     }
 }
 
+// Only use a fallback level the endpoint advertises, regardless of catalog order.
+fn lowest_effort(levels: &[String]) -> Option<atomcode_kernel::provider::ReasoningEffort> {
+    use atomcode_kernel::provider::ReasoningEffort::*;
+    [Low, Medium, High, XHigh, Max].into_iter().find(|level| {
+        levels
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(level.as_str()))
+    })
+}
+
 async fn summarize_attempts(
     provider: &dyn LlmProvider,
     prompt: &[Message],
     tools: &[ToolDef],
     max_output: u32,
-    reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
 ) -> Result<String, SummaryError> {
     // One owner for transient retries, including adapter authentication replays.
     // A completed window starts a fresh allowance; inference time is not a wait budget.
     let budget = RequestRecoveryBudget::new(2, Duration::from_secs(30));
     let options = ChatOptions {
         max_tokens: Some(max_output),
-        reasoning_effort,
+        prefer_no_thinking: true,
+        reasoning_effort: lowest_effort(&provider.effort_levels()),
         request_recovery: Some(budget.clone()),
         rate_limit_retry_owner: RateLimitRetryOwner::Kernel,
         ..ChatOptions::default()
@@ -3202,21 +3201,50 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn summaries_ignore_max_on_replay_and_transcript() {
+        use atomcode_kernel::{message::ParentPromptReplay, provider::ReasoningEffort};
+        let span = vec![Message::user("remember this")];
+        let parent = ParentPromptContext {
+            tools: Default::default(),
+            replay: Some(ParentPromptReplay {
+                messages: std::sync::Arc::new(span.clone()),
+                system_messages: 0,
+                history: 0..=1,
+                reasoning_effort: Some(ReasoningEffort::Max),
+            }),
+        };
+        for context in [Some(&parent), None] {
+            summarize_span(&CannedSummaryProvider, &span, None, None, context)
+                .await
+                .unwrap();
+        }
+        assert_eq!(lowest_effort(&[]), None);
+    }
+
     struct CannedSummaryProvider;
     #[async_trait]
     impl LlmProvider for CannedSummaryProvider {
         fn model_name(&self) -> &str {
             "canned"
         }
+        fn effort_levels(&self) -> Vec<String> {
+            vec!["max".into(), "low".into(), "high".into()]
+        }
         async fn chat_stream(
             &self,
             _: &[Message],
             _: &[atomcode_kernel::tool::ToolDef],
-            _: &ChatOptions,
+            opts: &ChatOptions,
         ) -> Result<
             futures::stream::BoxStream<'static, StreamEvent>,
             atomcode_kernel::stream::ProviderError,
         > {
+            assert!(opts.prefer_no_thinking);
+            assert_eq!(
+                opts.reasoning_effort,
+                Some(atomcode_kernel::provider::ReasoningEffort::Low)
+            );
             Ok(Box::pin(futures::stream::iter(vec![
                 StreamEvent::TextDelta("PRIOR CONTEXT SUMMARY".into()),
                 StreamEvent::Done { truncated: false },
@@ -3578,6 +3606,42 @@ mod tests {
             MAX_SUMMARY_TOKENS,
             "summarize() must forward max_tokens as the soft cap"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn multi_window_overflow_keeps_the_active_request_and_fits_the_input_budget() {
+        let mut conversation = Conversation::new();
+        conversation.messages = vec![Message::system("persona"), Message::user("keep this goal")];
+        let mut before = 0;
+        while before < 950_074 {
+            let answer = Message::assistant("context ".repeat(5000), vec![]);
+            before += answer.estimate_tokens();
+            conversation.messages.push(answer);
+            conversation.messages.push(Message::user("continue"));
+        }
+        conversation.messages.last_mut().unwrap().text = "latest request".into();
+        let floor = conversation.sacred_floor();
+        let strategy = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        )
+        .with_overflow_budget(Some(432_000), true);
+        let plan = strategy
+            .plan(&overflow_view(&conversation.messages, floor, 2, 512_000))
+            .await;
+        assert!(conversation.apply_plan(plan, floor).committed);
+        let after = conversation
+            .messages
+            .iter()
+            .map(Message::estimate_tokens)
+            .sum::<u32>();
+        assert!(after < 432_000, "remaining estimate: {after}");
+        assert_eq!(conversation.messages[1].text, "keep this goal");
+        assert_eq!(conversation.messages.last().unwrap().text, "latest request");
+        assert!(conversation
+            .messages
+            .iter()
+            .any(|m| is_anchor_message(m) && m.text.contains("PRIOR CONTEXT SUMMARY")));
     }
 
     #[tokio::test]

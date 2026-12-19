@@ -221,6 +221,7 @@ impl LlmProvider for AnthropicProvider {
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         if self.cfg.deepseek_messages
             && self.cfg.thinking
+            && !options.prefer_no_thinking
             && matches!(
                 options.reasoning_effort,
                 Some(ReasoningEffort::Medium | ReasoningEffort::XHigh)
@@ -700,9 +701,24 @@ fn build_request_body(
     } else {
         "anthropic".to_owned()
     };
+    // Mandatory-thinking models reject disabled. Omit the switch and
+    // retain the lowest advertised effort and signed history on these routes.
+    let mandatory = options.prefer_no_thinking && !cfg.deepseek_messages && {
+        let name = model.to_ascii_lowercase().replace('.', "-");
+        [
+            "claude-mythos",
+            "claude-fable",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        ]
+        .iter()
+        .any(|family| name.contains(family))
+    };
+    let disable = options.prefer_no_thinking && !mandatory;
+    let thinking = cfg.thinking && !disable;
     let (system, msgs) = format_messages_with_cache_boundaries(
         messages,
-        cfg.thinking,
+        thinking,
         cfg.supports_vision,
         &source,
         cfg.deepseek_messages,
@@ -742,18 +758,18 @@ fn build_request_body(
     // Anthropic rejects extended/adaptive thinking combined with forced tool use.
     // Suppress thinking for this one request; the session config remains unchanged,
     // so the following round resumes thinking automatically.
-    if cfg.deepseek_messages {
+    if cfg.deepseek_messages || disable {
         body.insert(
             "thinking".into(),
-            json!({"type": if cfg.thinking { "enabled" } else { "disabled" }}),
+            json!({"type": if thinking { "enabled" } else { "disabled" }}),
         );
     }
-    if !cfg.deepseek_messages && cfg.thinking && !forces_tool_use {
+    if !cfg.deepseek_messages && !mandatory && thinking && !forces_tool_use {
         body.insert("thinking".into(), json!({ "type": "adaptive" }));
     }
     if let Some(effort) = options
         .reasoning_effort
-        .filter(|_| !cfg.deepseek_messages || cfg.thinking)
+        .filter(|_| !disable && (!cfg.deepseek_messages || thinking))
     {
         body.insert(
             "output_config".into(),
@@ -781,7 +797,7 @@ fn build_request_body(
         if matches!(options.tool_choice, ToolChoice::None) {
             body.as_object_mut().unwrap().remove("tools");
         }
-        if cfg.thinking && options.reasoning_effort.is_none() {
+        if thinking && options.reasoning_effort.is_none() {
             body["output_config"] = json!({"effort": "high"});
         }
         if let Some(messages) = body["messages"].as_array_mut() {
@@ -1734,6 +1750,46 @@ fn usize_at(v: &Value, key: &str) -> usize {
 mod tests {
     use super::*;
     use atomcode_kernel::message::{ImageContent, ReasoningBlock};
+
+    #[test]
+    fn mandatory_thinking_uses_the_advertised_fallback() {
+        let mut c = cfg();
+        c.thinking = true;
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..Default::default()
+        };
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-fable-5",
+            "claude-mythos-preview",
+        ] {
+            let b = build_request_body(model, &[], &[], &opts, &c);
+            assert!(b.get("thinking").is_none());
+            assert_eq!(b["output_config"]["effort"], "low");
+        }
+    }
+
+    #[test]
+    fn no_thinking_suppresses_adaptive_and_deepseek_default_effort() {
+        for deepseek in [false, true] {
+            let mut c = cfg();
+            c.deepseek_messages = deepseek;
+            c.thinking = true;
+            for reasoning_effort in [None, Some(ReasoningEffort::Low)] {
+                let options = ChatOptions {
+                    prefer_no_thinking: true,
+                    reasoning_effort,
+                    ..Default::default()
+                };
+                let body = build_request_body("model", &[], &[], &options, &c);
+                assert_eq!(body["thinking"], json!({"type":"disabled"}));
+                assert!(body.get("output_config").is_none());
+            }
+        }
+    }
 
     #[test]
     fn deepseek_messages_is_an_isolated_wire_dialect() {
@@ -2694,6 +2750,7 @@ mod tests {
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
             request_recovery: None,
+            prefer_no_thinking: false,
             reasoning_loop_guard: None,
         };
         let tools = vec![ToolDef {

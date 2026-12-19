@@ -89,6 +89,69 @@ fn url_host(url: &str) -> &str {
     host_port.split(':').next().unwrap_or(host_port)
 }
 
+// Chat and Responses share these endpoint-specific controls. Keep the
+// allowlist narrow: the same name on a proxy need not accept vendor fields.
+pub(super) fn disable_reasoning(
+    body: &mut Map<String, Value>,
+    cfg: &OpenAiCompatConfig,
+    model: &str,
+    responses: bool,
+) -> bool {
+    let host = url_host(&cfg.base_url).to_ascii_lowercase();
+    let name = model.to_ascii_lowercase();
+    match host.as_str() {
+        // AtomGit accepts the DeepSeek switch but still generates reasoning.
+        // Prefer the advertised minimum there. Qwen4 exposes a separate off level.
+        "llm-api.atomgit.com"
+            if !responses && name == "qwen4-35b-a3b" && cfg.supports_reasoning_effort =>
+        {
+            body.insert("reasoning_effort".into(), json!("off"));
+        }
+        "llm-api.atomgit.com" if name == "deepseek-v4.1-flash-1214" => return false,
+        "openrouter.ai"
+            if !responses
+                && matches!(
+                    name.as_str(),
+                    "nvidia/nemotron-3-ultra-550b-a55b:free"
+                        | "nvidia/nemotron-3.5-super-vl:free"
+                        | "nvidia/nemotron-3.5-lightning:free"
+                ) =>
+        {
+            body.insert("reasoning".into(), json!({"enabled":false}));
+        }
+        "token-plan.cn-beijing.maas.aliyuncs.com"
+        | "coding.dashscope.aliyuncs.com"
+        | "dashscope.aliyuncs.com"
+        | "dashscope-intl.aliyuncs.com"
+        | "dashscope-us.aliyuncs.com"
+        | "cn-hongkong.dashscope.aliyuncs.com"
+            if matches!(name.as_str(), "qwen4-max" | "qwen4-35b-a3b") =>
+        {
+            body.insert("enable_thinking".into(), json!(false));
+        }
+        "api.openai.com" if matches!(name.as_str(), "gpt-5.1" | "gpt-5.2" | "gpt-5.4") => {
+            if responses {
+                body.insert("reasoning".into(), json!({"effort":"none"}));
+            } else {
+                body.insert("reasoning_effort".into(), json!("none"));
+            }
+        }
+        "api.deepseek.com" if responses && reason_effort_applicable(model) => {
+            body.insert("reasoning".into(), json!({"effort":"none"}));
+        }
+        _ if !responses
+            && (cfg.thinking_type.is_some()
+                || cfg.thinking_keep.is_some()
+                || (host == "llm-api.atomgit.com" && name == "glm5.3-flash")
+                || (host == "api.deepseek.com" && reason_effort_applicable(model))) =>
+        {
+            body.insert("thinking".into(), json!({"type":"disabled"}));
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub fn is_openrouter_url(url: &str) -> bool {
     atomcode_config::endpoints::host_matches_domain(url_host(url), "openrouter.ai")
 }
@@ -356,6 +419,30 @@ pub struct OpenAiCompatProvider {
 }
 
 impl OpenAiCompatProvider {
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+        effort_known_unsupported: bool,
+    ) -> Value {
+        let mut body = build_request_body(
+            &self.cfg.model,
+            messages,
+            tools,
+            options,
+            &self.cfg,
+            self.policy,
+            self.reasoning_field.get(),
+        );
+        // A summary can encode off/none even when options have no effort.
+        // Apply the session's rejection to the final wire field.
+        if effort_known_unsupported {
+            body.as_object_mut().unwrap().remove("reasoning_effort");
+        }
+        body
+    }
+
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self, ProviderError> {
         let policy = cfg
             .reasoning_policy
@@ -795,7 +882,7 @@ impl LlmProvider for OpenAiCompatProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         // If this provider's gateway already rejected `reasoning_effort` earlier
-        // this session, strip it up front so the same 400 isn't re-triggered on
+        // this session, strip it before serialization so the same 400 isn't re-triggered on
         // every turn (see `effort_unsupported`).
         let effort_known_unsupported = self
             .effort_unsupported
@@ -810,24 +897,7 @@ impl LlmProvider for OpenAiCompatProvider {
         } else {
             "sent"
         };
-        let stripped_opts;
-        let options = if effort_known_unsupported && options.reasoning_effort.is_some() {
-            let mut o = options.clone();
-            o.reasoning_effort = None;
-            stripped_opts = o;
-            &stripped_opts
-        } else {
-            options
-        };
-        let body = build_request_body(
-            &self.cfg.model,
-            messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-            self.reasoning_field.get(),
-        );
+        let body = self.request_body(messages, tools, options, effort_known_unsupported);
         super::record_request_diagnostics(
             self.cfg.wire_dump_dir.as_deref(),
             &self.cfg.model,
@@ -842,7 +912,7 @@ impl LlmProvider for OpenAiCompatProvider {
         timing.span().in_scope(|| tracing::info!(request_id = timing.id, model = %self.cfg.model,
             reasoning_effort = body.get("reasoning_effort").and_then(serde_json::Value::as_str).unwrap_or("omitted"),
             adapter_requested_effort = requested_effort.map(ReasoningEffort::as_str).unwrap_or("omitted"),
-            reasoning_effort_disposition = effort_disposition,
+            reasoning_effort_disposition = if options.prefer_no_thinking { "prefer_no_thinking" } else { effort_disposition },
             thinking_type = body.pointer("/thinking/type").and_then(serde_json::Value::as_str).unwrap_or("omitted"),
             enable_thinking = ?body.get("enable_thinking").and_then(serde_json::Value::as_bool),
             max_tokens = ?body.get("max_tokens").and_then(serde_json::Value::as_u64),
@@ -892,7 +962,12 @@ impl LlmProvider for OpenAiCompatProvider {
             // actionable error instead of the raw `field ReasoningEffort invalid`.
             // Guarded on `!effort_known_unsupported` so we never loop: once the
             // field is stripped, any further 400 is a different problem.
-            Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
+            // A request-local downgrade must never disable effort for subsequent turns.
+            Err(e)
+                if !options.prefer_no_thinking
+                    && !effort_known_unsupported
+                    && is_reasoning_effort_rejection(&e) =>
+            {
                 self.effort_unsupported
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 timing.open_failed(&e);
@@ -1778,17 +1853,20 @@ fn build_request_body(
             }
         }
     }
-    if let Some(effort) = options.reasoning_effort {
-        if cfg.supports_reasoning_effort {
+    if !options.prefer_no_thinking || !disable_reasoning(&mut body, cfg, model, false) {
+        if let Some(effort) = options
+            .reasoning_effort
+            .filter(|_| cfg.supports_reasoning_effort)
+        {
             body.insert("reasoning_effort".into(), json!(effort_str(effort)));
         }
-    }
-    // Kimi-family `thinking` object — only when configured (omitted otherwise so non-Kimi
-    // gateways don't 400 on an unknown top-level key). Port of v1's `thinking_body_value`.
-    if let Some(thinking) =
-        thinking_body_value(cfg.thinking_type.as_deref(), cfg.thinking_keep.as_deref())
-    {
-        body.insert("thinking".into(), thinking);
+        if !options.prefer_no_thinking {
+            if let Some(thinking) =
+                thinking_body_value(cfg.thinking_type.as_deref(), cfg.thinking_keep.as_deref())
+            {
+                body.insert("thinking".into(), thinking);
+            }
+        }
     }
     if !tools.is_empty() {
         let t: Vec<Value> = tools
@@ -4723,6 +4801,7 @@ mod tests {
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
             request_recovery: None,
+            prefer_no_thinking: false,
             reasoning_loop_guard: None,
         };
         let tools = vec![ToolDef {
@@ -4993,6 +5072,203 @@ mod tests {
             ReasoningField::ReasoningContent,
         );
         assert_eq!(body["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn rejected_effort_stays_absent_even_when_a_summary_would_send_off() {
+        let mut cfg =
+            OpenAiCompatConfig::new("k", "https://llm-api.atomgit.com/v1", "Qwen4-35B-A3B");
+        cfg.supports_reasoning_effort = true;
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            ..Default::default()
+        };
+        let request =
+            |rejected| provider.request_body(&[Message::user("summary")], &[], &opts, rejected);
+        assert!(request(false).get("reasoning_effort").is_some());
+        assert!(request(true).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn summary_controls_depend_on_both_gateway_and_model() {
+        let atom = "https://llm-api.atomgit.com/v1";
+        let router = "https://openrouter.ai/api/v1";
+        let aliyun = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+        let low = json!({"reasoning_effort":"low"});
+        let disabled = json!({"reasoning":{"enabled":false}});
+        for (base, model, fallback, expected) in [
+            (atom, "deepseek-v4.1-flash-1214", true, low.clone()),
+            (
+                "https://api.deepseek.com/v1",
+                "deepseek-v4-flash",
+                true,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                atom,
+                "Qwen4-35B-A3B",
+                true,
+                json!({"reasoning_effort":"off"}),
+            ),
+            (atom, "lumen-alpha", true, low.clone()),
+            (atom, "lumen-alpha-flash", true, low.clone()),
+            (
+                atom,
+                "glm5.3-flash",
+                true,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                atom,
+                "GLM5.3-Flash",
+                false,
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+            (
+                "https://proxy.example/v1",
+                "glm5.3-flash",
+                true,
+                low.clone(),
+            ),
+            (atom, "minimax-m3.1-flash", true, low.clone()),
+            (atom, "lumen-lite", false, json!({})),
+            (
+                "https://llm-auto-api.atomgit.com/v1",
+                "smart-speed",
+                false,
+                json!({}),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                false,
+                disabled.clone(),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3.5-super-vl:free",
+                false,
+                disabled.clone(),
+            ),
+            (
+                router,
+                "nvidia/nemotron-3.5-lightning:free",
+                false,
+                disabled,
+            ),
+            (router, "particle-ai/particle-1:free", false, json!({})),
+            (
+                router,
+                "baidu/ernie-5.5-flash-preview:free",
+                false,
+                json!({}),
+            ),
+            (
+                "http://localhost/v1",
+                "SparkLLM/Spark-X2.5-1.7B-GGUF-Q4_K_M",
+                false,
+                json!({}),
+            ),
+            (aliyun, "qwen4-max", false, json!({"enable_thinking":false})),
+            (
+                aliyun,
+                "Qwen4-35B-A3B",
+                true,
+                json!({"enable_thinking":false}),
+            ),
+            (aliyun, "qwen3.8-2.4t-a95b", false, json!({})),
+            (
+                "https://api.openai.com/v1",
+                "gpt-5.4",
+                true,
+                json!({"reasoning_effort":"none"}),
+            ),
+            (
+                "https://api.openai.com/v1",
+                "gpt-5.4-pro",
+                true,
+                low.clone(),
+            ),
+            (
+                "https://api.openai.com.example/v1",
+                "gpt-5.4",
+                true,
+                low.clone(),
+            ),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("k", base, model);
+            cfg.supports_reasoning_effort = fallback;
+            let request = |prefer_no_thinking| {
+                let opts = ChatOptions {
+                    prefer_no_thinking,
+                    reasoning_effort: fallback.then_some(ReasoningEffort::Low),
+                    ..Default::default()
+                };
+                let mut body = build_request_body(
+                    model,
+                    &[],
+                    &[],
+                    &opts,
+                    &cfg,
+                    ReasoningPolicy::Exclude,
+                    ReasoningField::ReasoningContent,
+                );
+                body.as_object_mut().unwrap().retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "thinking" | "enable_thinking" | "reasoning" | "reasoning_effort"
+                    )
+                });
+                body
+            };
+            assert_eq!(request(true), expected, "{base} {model}");
+            assert_eq!(
+                request(false),
+                if fallback { low.clone() } else { json!({}) },
+                "{base} {model}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_thinking_only_sends_a_switch_for_known_dialects() {
+        for (model, configured) in [
+            ("deepseek-v4.1-flash-1214", false),
+            ("kimi-k2", true),
+            ("other", false),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("k", "https://x", model);
+            cfg.supports_reasoning_effort = true;
+            if configured {
+                cfg.thinking_type = Some("enabled".into());
+                cfg.thinking_keep = Some("all".into());
+            }
+            let request = |prefer_no_thinking| {
+                build_request_body(
+                    model,
+                    &[],
+                    &[],
+                    &ChatOptions {
+                        prefer_no_thinking,
+                        reasoning_effort: Some(ReasoningEffort::Low),
+                        ..Default::default()
+                    },
+                    &cfg,
+                    ReasoningPolicy::Exclude,
+                    ReasoningField::ReasoningContent,
+                )
+            };
+            let body = request(true);
+            if !configured {
+                assert!(body.get("thinking").is_none());
+                assert_eq!(body["reasoning_effort"], "low");
+            } else {
+                assert_eq!(body["thinking"], json!({"type":"disabled"}));
+                assert!(body.get("reasoning_effort").is_none());
+            }
+            assert_eq!(request(false)["reasoning_effort"], "low");
+        }
     }
 
     #[test]

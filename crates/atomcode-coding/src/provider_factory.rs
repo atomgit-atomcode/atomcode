@@ -142,8 +142,11 @@ impl LlmProvider for ModelDefaultsProvider {
         atomcode_kernel::stream::ProviderError,
     > {
         let mut resolved = options.clone();
-        resolved.reasoning_effort = options.reasoning_effort.or(self.reasoning_effort);
+        if !options.prefer_no_thinking {
+            resolved.reasoning_effort = options.reasoning_effort.or(self.reasoning_effort);
+        }
         let source = match options.reasoning_effort {
+            _ if options.prefer_no_thinking => "prefer_no_thinking",
             Some(value) if Some(value) != self.reasoning_effort => "call_override",
             // Main middleware may already have filled the same model default;
             // do not label an equal value as a deliberate downgrade/override.
@@ -733,6 +736,26 @@ mod tests {
                 Some(ReasoningEffort::Low)
             ]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn no_thinking_bypasses_the_model_default_for_one_call() {
+        let inner = Arc::new(CapturedProvider::default());
+        let provider = ModelDefaultsProvider {
+            inner: inner.clone(),
+            reasoning_effort: Some(ReasoningEffort::Max),
+        };
+        for prefer_no_thinking in [true, false] {
+            let opts = ChatOptions {
+                prefer_no_thinking,
+                ..Default::default()
+            };
+            drop(provider.chat_stream(&[], &[], &opts).await.unwrap());
+        }
+        let calls = inner.calls.lock().unwrap();
+        assert!(calls[0].prefer_no_thinking);
+        assert_eq!(calls[0].reasoning_effort, None);
+        assert_eq!(calls[1].reasoning_effort, Some(ReasoningEffort::Max));
     }
 
     #[test]

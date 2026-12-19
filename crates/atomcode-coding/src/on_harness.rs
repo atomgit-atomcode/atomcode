@@ -1358,7 +1358,9 @@ impl LlmProvider for MountedProvider {
     > {
         let (provider, effort) = self.snapshot();
         let mut options = options.clone();
-        options.reasoning_effort = options.reasoning_effort.or(effort);
+        if !options.prefer_no_thinking {
+            options.reasoning_effort = options.reasoning_effort.or(effort);
+        }
         provider.chat_stream(messages, tools, &options).await
     }
 }
@@ -3624,7 +3626,7 @@ impl atomcode_plexus::Waterfall<atomcode_harness::events::AgentRequest> for Chat
     ) -> Result<atomcode_harness::events::ModelResponse, atomcode_harness::events::RequestError>
     {
         let options = &mut req.options;
-        if options.reasoning_effort.is_none() {
+        if !options.prefer_no_thinking && options.reasoning_effort.is_none() {
             options.reasoning_effort = self.reasoning_effort;
         }
         if options.max_tokens.is_none() {

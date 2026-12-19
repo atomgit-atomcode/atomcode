@@ -55,6 +55,22 @@ pub struct ResponsesProvider {
 }
 
 impl ResponsesProvider {
+    fn request_body(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+        effort_known_unsupported: bool,
+    ) -> Value {
+        let mut body = build_request_body(&self.cfg.model, messages, tools, options, &self.cfg);
+        // A summary can encode off/none even when options have no effort.
+        // Apply the session's rejection to the final wire field.
+        if effort_known_unsupported {
+            body.as_object_mut().unwrap().remove("reasoning");
+        }
+        body
+    }
+
     pub fn new(cfg: OpenAiCompatConfig) -> Result<Self, ProviderError> {
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
@@ -138,8 +154,10 @@ pub(crate) fn build_request_body(
             body.insert("tool_choice".into(), json!("none"));
         }
     }
+    let disabled = options.prefer_no_thinking
+        && super::openai_compat::disable_reasoning(&mut body, cfg, model, true);
     if let Some(effort) = options.reasoning_effort {
-        if cfg.supports_reasoning_effort {
+        if cfg.supports_reasoning_effort && !disabled {
             body.insert("reasoning".into(), json!({ "effort": effort_str(effort) }));
         }
     }
@@ -889,16 +907,7 @@ impl LlmProvider for ResponsesProvider {
         let effort_known_unsupported = self
             .effort_unsupported
             .load(std::sync::atomic::Ordering::Relaxed);
-        let stripped_opts;
-        let options = if effort_known_unsupported && options.reasoning_effort.is_some() {
-            let mut o = options.clone();
-            o.reasoning_effort = None;
-            stripped_opts = o;
-            &stripped_opts
-        } else {
-            options
-        };
-        let body = build_request_body(&self.cfg.model, messages, tools, options, &self.cfg);
+        let body = self.request_body(messages, tools, options, effort_known_unsupported);
         super::record_request_diagnostics(
             self.cfg.wire_dump_dir.as_deref(),
             &self.cfg.model,
@@ -935,7 +944,12 @@ impl LlmProvider for ResponsesProvider {
             Ok(r) => r,
             // Mirror the chat adapter: a 400 naming `reasoning` is memoized and
             // the field stripped for the rest of the session.
-            Err(e) if !effort_known_unsupported && is_reasoning_rejection(&e) => {
+            // A request-local downgrade must never disable effort for subsequent turns.
+            Err(e)
+                if !options.prefer_no_thinking
+                    && !effort_known_unsupported
+                    && is_reasoning_rejection(&e) =>
+            {
                 self.effort_unsupported
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(effort_unsupported_error());
@@ -1226,6 +1240,61 @@ mod tests {
         let body = build_request_body("m", &[Message::user("hi")], &[], &opts, &test_cfg());
         assert_eq!(body["max_output_tokens"], 1024);
         assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn rejected_reasoning_stays_absent_even_when_a_summary_would_send_none() {
+        let cfg = OpenAiCompatConfig::new("k", "https://api.openai.com/v1", "gpt-5.1");
+        let provider = ResponsesProvider::new(cfg).unwrap();
+        let opts = ChatOptions {
+            prefer_no_thinking: true,
+            ..Default::default()
+        };
+        let request =
+            |rejected| provider.request_body(&[Message::user("summary")], &[], &opts, rejected);
+        assert!(request(false).get("reasoning").is_some());
+        assert!(request(true).get("reasoning").is_none());
+    }
+
+    #[test]
+    fn summary_controls_use_responses_dialect() {
+        for (base, model, expected) in [
+            (
+                "https://api.openai.com/v1",
+                "gpt-5.1",
+                json!({"effort":"none"}),
+            ),
+            (
+                "https://api.deepseek.com/v1",
+                "deepseek-v4-pro",
+                json!({"effort":"none"}),
+            ),
+            (
+                "https://proxy.example/v1",
+                "gpt-5.1",
+                json!({"effort":"low"}),
+            ),
+            (
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                "qwen4-max",
+                Value::Null,
+            ),
+        ] {
+            let mut cfg = OpenAiCompatConfig::new("k", base, model);
+            cfg.supports_reasoning_effort = true;
+            let opts = ChatOptions {
+                prefer_no_thinking: true,
+                reasoning_effort: Some(ReasoningEffort::Low),
+                ..Default::default()
+            };
+            let body = build_request_body(model, &[], &[], &opts, &cfg);
+            assert_eq!(body["reasoning"], expected);
+            assert_eq!(
+                body.get("enable_thinking"),
+                expected.is_null().then_some(&Value::Bool(false))
+            );
+            assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+        }
     }
 
     #[test]
