@@ -870,6 +870,11 @@ struct CompactionTailPatch {
     /// Omitted when unset; the rows then keep their default (`"prompt"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_policy: Option<String>,
+    /// `[compaction].summary_model`, carried to the `compaction-coding` row so
+    /// the drain summary can be written by a cheaper model than the conversation.
+    /// Omitted when unset; the row then keeps its side-provider default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_model: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1087,6 +1092,7 @@ fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Laye
                 stub_recent_budget: cfg.compact_stub_recent_budget,
                 keep_turns: 2,
                 resume_policy: cfg.compact_resume_policy.clone(),
+                summary_model: cfg.compact_summary_model.clone(),
             },
         )
         .map_err(|e| e.to_string())?
@@ -1915,6 +1921,13 @@ pub struct HostState {
     pub(crate) reasoning_effort: Option<atomcode_kernel::provider::ReasoningEffort>,
     /// The provider a requested compaction's summary is written with.
     pub summary_provider: Option<SharedCompactionProviders>,
+    /// `[compaction].summary_model` — the model selection id the compaction
+    /// summary is written with, so the drain bill can land on a cheap account.
+    /// `None` keeps the side-provider / `llm-utility` default.
+    pub compaction_summary_model: Option<String>,
+    /// The parsed config file, so that selection id resolves through the same
+    /// `resolve_model` boundary as the subagent tiers.
+    pub compaction_config: Option<Arc<atomcode_config::config::Config>>,
     /// The native snapshot writer a committed compaction is stored through.
     pub compaction_checkpoint: Option<Arc<atomcode_capabilities::session::SnapshotHook>>,
     /// Where CodingPlan usage windows come from, when this host has an account.
@@ -2475,7 +2488,11 @@ fn compose_hosted(
         host.middleware.unwrap_or_default(),
     )));
     if let Some(slot) = host.summary_provider {
-        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin(slot)));
+        registry.register(Arc::new(crate::host_rows::CompactionCodingPlugin {
+            providers: slot,
+            summary_model: host.compaction_summary_model.clone(),
+            config: host.compaction_config.clone(),
+        }));
     }
     if let Some(front_end) = host.front_end {
         registry.register(Arc::new(crate::front_end::FrontEndFeedPlugin(front_end)));

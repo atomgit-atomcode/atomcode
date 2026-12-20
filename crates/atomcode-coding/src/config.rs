@@ -219,6 +219,12 @@ pub struct CodingAgentConfig {
     /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
     /// `"auto"`. None keeps the default.
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries
+    /// (`[compaction].summary_model`), so the drain bill lands on a cheap
+    /// account instead of the conversation's paid one. None keeps the
+    /// side-provider default (conversation model, or the `llm-utility` slot
+    /// when a tree fills it).
+    pub compact_summary_model: Option<String>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -335,6 +341,9 @@ pub struct CodingRuntimeConfig {
     /// `[compaction].resume_policy`: what the first request of a resumed session
     /// does about its stored history. None keeps the default (`"prompt"`).
     pub compact_resume_policy: Option<String>,
+    /// Model selection id that writes the compaction summaries, from
+    /// `[compaction].summary_model`. None keeps the side-provider default.
+    pub compact_summary_model: Option<String>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -771,7 +780,11 @@ impl CodingRuntimeConfig {
                 .compaction
                 .stub_recent_budget
                 .map(|limit| limit.get()),
+<<<<<<< HEAD
             compact_resume_policy: config.compaction.resume_policy.clone(),
+=======
+            compact_summary_model: config.compaction.summary_model.clone(),
+>>>>>>> 368e5636b (feat(compaction): 压缩摘要模型可配置，账单不再默认记在会话付费模型上)
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -886,6 +899,7 @@ impl CodingRuntimeConfig {
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
         config.compact_resume_policy = self.compact_resume_policy.clone();
+        config.compact_summary_model = self.compact_summary_model.clone();
         config.context_window = self.context_window;
         config.effective_window = self.effective_window;
         config.supports_vision = self.supports_vision;
@@ -1433,6 +1447,7 @@ impl CodingAgentConfig {
             compact_token_limit: None,
             compact_stub_recent_budget: None,
             compact_resume_policy: None,
+            compact_summary_model: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),
