@@ -1591,6 +1591,12 @@ pub enum HostEvent {
     QueueChanged {
         session: String,
         items: Vec<QueuedMessage>,
+        /// Receipts deleted from the list just now. A deleted message is never
+        /// answered under its receipt; every other one that leaves the list is
+        /// (`Accepted` / `Rejected` on the agent connection, which is not
+        /// ordered with this event), so this is how a front end lets go of it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
     },
 }
 
@@ -2719,6 +2725,7 @@ mod tests {
                     text: "顺便更新 README".into(),
                     images: 0,
                 }],
+                removed: vec!["tui-2".into()],
             },
         ];
         for e in &all {

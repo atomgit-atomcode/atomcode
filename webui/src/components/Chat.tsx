@@ -691,6 +691,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // tab queued, to hand back to the composer if the runtime withdraws them.
   const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
   const ownQueuedRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
+  // Withdrawals arrive one event per message, oldest first; restored one by
+  // one each would land ahead of the last and reverse them. Gathered and put
+  // back together, in queue order.
+  const withdrawnRef = useRef<{ text: string; images: ImageData[] }[]>([]);
+  const withdrawnFlushRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pendingSteers, setPendingSteersState] = useState<PendingLiveSteer[]>([]);
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
@@ -2205,7 +2210,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
       setLiveQueue([]);
+      // Switching sessions withdraws the runtime's queue, and the answers for
+      // the session left behind may never reach this view: what this tab
+      // queued comes back to the composer here.
+      withdrawnRef.current.push(...ownQueuedRef.current.values());
       ownQueuedRef.current.clear();
+      flushWithdrawn();
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
@@ -2368,6 +2378,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       case 'queue_changed': {
         setLiveQueue(e.items);
+        // The runtime lists the queue after answering every withdrawal.
+        flushWithdrawn();
         break;
       }
       case 'queue_withdrawn': {
@@ -2376,8 +2388,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         const own = ownQueuedRef.current.get(e.client_input_id);
         if (!own) break;
         ownQueuedRef.current.delete(e.client_input_id);
-        restoreDraft(own.text, own.images);
-        pushCommandNotice(t('chat.queueReturned'));
+        withdrawnRef.current.push(own);
+        withdrawnFlushRef.current ??= setTimeout(flushWithdrawn, 0);
         break;
       }
       case 'steered': {
@@ -2571,6 +2583,23 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     );
   }
 
+  /** Put the queued messages the runtime handed back into the composer at
+   *  once, in the order they were queued. */
+  function flushWithdrawn() {
+    if (withdrawnFlushRef.current !== null) {
+      clearTimeout(withdrawnFlushRef.current);
+      withdrawnFlushRef.current = null;
+    }
+    const back = withdrawnRef.current;
+    if (back.length === 0) return;
+    withdrawnRef.current = [];
+    restoreDraft(
+      back.map((item) => item.text).join('\n'),
+      back.flatMap((item) => item.images),
+    );
+    pushCommandNotice(t('chat.queueReturned'));
+  }
+
   /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
   async function queueLive(text: string, images: ImageData[]) {
     const id = 'web-' + randomId();
@@ -2587,9 +2616,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         activeIdRef.current,
         id,
       );
-      if (receipt.disposition === 'started') {
-        // The turn ended meanwhile: it went out as a turn of its own, echoed
-        // by the server like any message.
+      if (receipt.disposition !== 'queued') {
+        // Nothing to wait for any more: it went out now (a turn of its own, or
+        // a steer into a turn another send opened first), echoed by the server
+        // like any message.
         ownQueuedRef.current.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }

@@ -1294,7 +1294,7 @@ impl NativeLiveWireProjector {
                 client_input_id,
                 turn_id,
             },
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items }) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items, .. }) => {
                 LiveWireEvent::QueueChanged {
                     items: items
                         .into_iter()

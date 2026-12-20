@@ -546,10 +546,11 @@ fn attach_inner(
                         mode: host_mode(mode),
                     });
                 }
-                CodingRuntimeEvent::QueueChanged { items } => {
+                CodingRuntimeEvent::QueueChanged { items, removed } => {
                     let session = watched.session.lock().expect("session poisoned").clone();
                     watched.announce(HostEvent::QueueChanged {
                         session,
+                        removed,
                         items: items
                             .into_iter()
                             .map(|item| atomcode_host_api::QueuedMessage {

@@ -1427,7 +1427,9 @@ export async function postLiveMessage(
 
 /**
  * Queue a message to run as its own turn after the running one ends by itself
- * (issue #1909). With no turn running it starts one (`started`).
+ * (issue #1909). With no turn running it goes out now: `started`, or `steered`
+ * when another front end's send opened a turn first. Either way it was
+ * delivered, so neither is a failure to hand back.
  */
 export async function postLiveQueue(
   message: string,
@@ -1435,10 +1437,8 @@ export async function postLiveQueue(
   provider: string | undefined,
   sessionId: string | null | undefined,
   clientInputId: string,
-): Promise<LiveSubmitReceipt<'started' | 'queued'>> {
-  const receipt = await submitLive(message, images, provider, sessionId, clientInputId, true);
-  if (receipt.disposition === 'steered') throw new Error('live runtime steered a queued message');
-  return receipt as LiveSubmitReceipt<'started' | 'queued'>;
+): Promise<LiveSubmitReceipt<'started' | 'steered' | 'queued'>> {
+  return submitLive(message, images, provider, sessionId, clientInputId, true);
 }
 
 async function submitLive(

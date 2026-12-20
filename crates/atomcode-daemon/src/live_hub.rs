@@ -1083,7 +1083,12 @@ impl LiveViewHub {
             .unwrap_or_else(|error| error.into_inner())
             .queued_echo
             .insert(client_input_id.clone(), (echo_input.clone(), true));
-        let receipt = handle.enqueue(client_input_id.clone(), runtime_input).await;
+        // Pinned to the generation the binding was checked at, as an ordinary
+        // submit is: a session that replaced it meanwhile refuses the message
+        // rather than queueing it as its own.
+        let receipt = handle
+            .enqueue_at_generation(binding.generation, client_input_id.clone(), runtime_input)
+            .await;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let receipt = match receipt {
             Ok(receipt) => receipt,
@@ -1092,17 +1097,50 @@ impl LiveViewHub {
                 return Err(HubError::RuntimeRejected(error.to_string()));
             }
         };
-        if let SubmitReceipt::Started { turn_id, .. } = receipt {
-            // Went out now: echoed like any submit, not when the turn takes it.
+        let receipt_generation = match receipt {
+            SubmitReceipt::Started { generation, .. }
+            | SubmitReceipt::Steered { generation, .. }
+            | SubmitReceipt::Queued { generation, .. }
+            | SubmitReceipt::NotSent { generation, .. } => generation,
+        };
+        let (current_binding_id, current_generation) = state
+            .binding
+            .as_ref()
+            .map(|current| (current.identity.id, current.identity.generation))
+            .ok_or(HubError::Unbound)?;
+        if current_binding_id != binding.id {
             state.queued_echo.remove(&client_input_id);
-            retain_session_requests(&mut state);
-            state.turn_active = true;
+            return Err(HubError::StaleBinding);
+        }
+        if current_generation != receipt_generation {
+            state.queued_echo.remove(&client_input_id);
+            return Err(HubError::RuntimeGenerationChanged {
+                expected: receipt_generation,
+                actual: current_generation,
+            });
+        }
+        if matches!(receipt, SubmitReceipt::NotSent { .. }) {
+            state.queued_echo.remove(&client_input_id);
+            return Ok(receipt);
+        }
+        if matches!(receipt, SubmitReceipt::Queued { .. }) {
+            return Ok(receipt);
+        }
+        // Went out now (a turn of its own, or a steer when another send opened
+        // a turn first). Echoed once: by this answer, or already by the
+        // runtime's `Accepted` under the same receipt if that came first.
+        retain_session_requests(&mut state);
+        state.turn_active = true;
+        if state.queued_echo.remove(&client_input_id).is_some() {
             self.publish_view_locked(
                 &mut state,
                 LiveViewEvent::InputAccepted {
                     input: echo_input,
                     client_input_id: Some(client_input_id),
-                    turn_id: Some(turn_id),
+                    turn_id: match receipt {
+                        SubmitReceipt::Started { turn_id, .. } => Some(turn_id),
+                        _ => None,
+                    },
                 },
                 true,
             );
@@ -1960,7 +1998,11 @@ impl LiveViewHub {
         // answers under their receipts.
         let mut queue_views = Vec::new();
         match &event {
-            CodingRuntimeEvent::QueueChanged { items } => {
+            CodingRuntimeEvent::QueueChanged { items, removed } => {
+                // Deleted: never answered under its receipt.
+                for receipt in removed {
+                    state.queued_echo.remove(receipt);
+                }
                 for item in items {
                     state
                         .queued_echo
@@ -2700,6 +2742,7 @@ mod tests {
                     images: 0,
                 },
             ],
+            removed: Vec::new(),
         });
         send(CodingRuntimeEvent::Agent(AgentEvent::Accepted {
             command: "tui-7".into(),
@@ -2736,6 +2779,18 @@ mod tests {
             withdrawn,
             vec![("web-1".to_string(), "from the browser".to_string())]
         );
+        assert!(hub.state.lock().unwrap().queued_echo.is_empty());
+
+        // A deletion is never answered: the list's `removed` lets go of it.
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-2".into(), (UserInput::from("never mind"), true));
+        send(CodingRuntimeEvent::QueueChanged {
+            items: Vec::new(),
+            removed: vec!["web-2".into()],
+        });
         assert!(hub.state.lock().unwrap().queued_echo.is_empty());
     }
 

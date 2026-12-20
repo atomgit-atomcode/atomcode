@@ -157,6 +157,11 @@ pub enum CodingRuntimeEvent {
     /// whole list, oldest first (`runtime/queue.rs`).
     QueueChanged {
         items: Vec<QueuedPreview>,
+        /// Receipts deleted from the list just now. They are never answered
+        /// under their receipt, so this is the only word that they are gone;
+        /// every other message that leaves the list is answered (`Accepted`
+        /// when a turn takes it, `Rejected` when it is handed back).
+        removed: Vec<atomcode_kernel::event::CommandId>,
     },
     /// A potentially slow compaction strategy has started.
     CompactionStarted {
@@ -1383,8 +1388,12 @@ impl RuntimeEventEmitter {
     }
 
     fn publish_queue(&self) {
+        self.publish_queue_removing(Vec::new());
+    }
+
+    fn publish_queue_removing(&self, removed: Vec<atomcode_kernel::event::CommandId>) {
         let items = self.queue().previews();
-        let _ = self.send(CodingRuntimeEvent::QueueChanged { items });
+        let _ = self.send(CodingRuntimeEvent::QueueChanged { items, removed });
     }
 
     fn enqueue(&self, receipt: atomcode_kernel::event::CommandId, input: UserInput) {
@@ -1393,12 +1402,13 @@ impl RuntimeEventEmitter {
     }
 
     /// Take one queued message out, to steer it or drop it.
-    fn take_queued(&self, receipt: &str) -> Option<queue::QueuedInput> {
-        let taken = self.queue().take(receipt);
-        if taken.is_some() {
-            self.publish_queue();
+    fn take_queued(&self, receipt: &str, action: QueuedAction) -> Option<queue::QueuedInput> {
+        let taken = self.queue().take(receipt)?;
+        match action {
+            QueuedAction::Remove => self.publish_queue_removing(vec![taken.receipt.clone()]),
+            QueuedAction::Steer => self.publish_queue(),
         }
-        taken
+        Some(taken)
     }
 
     /// Hand every queued message back: each is answered the way a stop
@@ -2740,16 +2750,52 @@ impl CodingRuntimeHandle {
         input: UserInput,
     ) -> Result<SubmitReceipt, RuntimeError> {
         let state = self.state.load(Ordering::Acquire);
+        self.enqueue_with(
+            SubmitGeneration::Live(runtime_state_generation(state)),
+            receipt,
+            input,
+        )
+        .await
+    }
+
+    /// As [`Self::enqueue`], refused unless the runtime is still at
+    /// `generation`: a message queued for one session never lands in another
+    /// that replaced it meanwhile (as [`Self::submit_at_generation`]).
+    pub async fn enqueue_at_generation(
+        &self,
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        self.enqueue_with(SubmitGeneration::Pinned(generation), receipt, input)
+            .await
+    }
+
+    async fn enqueue_with(
+        &self,
+        generation: SubmitGeneration,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Enqueue {
-                generation: runtime_state_generation(state),
+                generation,
                 receipt,
                 input,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
+        let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
+        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
+            // As `deliver_at_generation`: a view attaching mid-turn is told
+            // which prompt started it.
+            if let Some(view) = self.live_view.lock().expect("live view poisoned").as_mut() {
+                view.record_turn_input(echo);
+            }
+        }
+        result
     }
 
     /// 引导 or remove one queued message. `Ok(false)` when it is not queued any
@@ -4735,7 +4781,7 @@ pub enum CodingRuntimeControl {
     /// Queue a message to run after the current turn (`runtime/queue.rs`).
     /// With no turn to wait for, it is an ordinary submit.
     Enqueue {
-        generation: u64,
+        generation: SubmitGeneration,
         receipt: atomcode_kernel::event::CommandId,
         input: UserInput,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
@@ -6706,20 +6752,25 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                     }
                     Some(CodingRuntimeControl::Enqueue { generation: requested, receipt, input, done }) => {
-                        if !native_protocol || requested != generation {
+                        if !native_protocol || !requested.accepts(generation, &model_generations) {
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
                         let turn = active_turn.or(held_turn.as_ref().map(|(turn, ..)| *turn));
                         if turn.is_none() && runtime_event_tx.queue().idle() {
                             // Nothing to wait for: an ordinary submit, answered
-                            // to the caller as one.
+                            // to the caller as one. Held as the one being
+                            // dispatched until it arrives, so a second message
+                            // queued before then waits behind it instead of
+                            // also finding the runtime idle and steering into
+                            // the turn this one opens.
                             let Some(tx) = controls.submit_tx.upgrade() else {
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             };
-                            let _ = tx.send(CodingRuntimeControl::Submit {
-                                generation: SubmitGeneration::Live(requested),
+                            runtime_event_tx.queue().dispatching(receipt.clone());
+                            if let Err(refused) = tx.send(CodingRuntimeControl::Submit {
+                                generation: requested,
                                 input,
                                 invocation: None,
                                 extra_context: None,
@@ -6728,7 +6779,14 @@ fn spawn_runtime_owner_with_optional_agent(
                                 expected_session: None,
                                 followup_terminal: None,
                                 done,
-                            });
+                            }) {
+                                if let CodingRuntimeControl::Submit { done, receipt, .. } = refused.0 {
+                                    if let Some(receipt) = receipt {
+                                        runtime_event_tx.queue().dispatch_failed(&receipt);
+                                    }
+                                    let _ = done.send(Err(RuntimeError::Unavailable));
+                                }
+                            }
                             continue;
                         }
                         if !agent_available {
@@ -6753,7 +6811,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
-                        let Some(item) = runtime_event_tx.take_queued(&receipt) else {
+                        let Some(item) = runtime_event_tx.take_queued(&receipt, action) else {
                             let _ = done.send(Ok(false));
                             continue;
                         };
@@ -27732,7 +27790,7 @@ type = "openai"
 
     fn last_queue(events: &[CodingRuntimeEvent]) -> Option<Vec<String>> {
         events.iter().rev().find_map(|event| match event {
-            CodingRuntimeEvent::QueueChanged { items } => {
+            CodingRuntimeEvent::QueueChanged { items, .. } => {
                 Some(items.iter().map(|item| item.text.clone()).collect())
             }
             _ => None,
@@ -27765,6 +27823,48 @@ type = "openai"
             "{receipt:?}"
         );
         assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Two messages queued at once on an idle runtime: the first opens the
+    /// turn, the second waits for it. Before the first was held as dispatching,
+    /// both found the runtime idle and the second steered into the first's turn.
+    #[tokio::test]
+    async fn two_messages_queued_at_once_on_an_idle_runtime_keep_their_order() {
+        let (handle, mut commands, events, _rx, adapter) = queue_runtime().await;
+        let (first, second) = tokio::join!(
+            handle.enqueue("q-1".into(), UserInput::from("first")),
+            handle.enqueue("q-2".into(), UserInput::from("second")),
+        );
+        assert!(
+            matches!(first, Ok(SubmitReceipt::Started { .. })),
+            "{first:?}"
+        );
+        assert!(
+            matches!(second, Ok(SubmitReceipt::Queued { .. })),
+            "the second must wait, not steer: {second:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        assert_eq!(next_tagged(&mut commands).await, None);
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-2"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// A message queued for a generation the runtime has left is refused, never
+    /// queued into the session that replaced it.
+    #[tokio::test]
+    async fn a_message_queued_for_another_generation_is_refused() {
+        let (handle, mut commands, _events, _rx, adapter) = queue_runtime().await;
+        let current = runtime_state_generation(handle.state.load(Ordering::Acquire));
+        let answer = handle
+            .enqueue_at_generation(current + 1, "q-1".into(), UserInput::from("stale"))
+            .await;
+        assert!(
+            matches!(answer, Err(RuntimeError::Unavailable)),
+            "{answer:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await, None);
         adapter.shutdown().await.unwrap();
     }
 
@@ -27900,6 +28000,13 @@ type = "openai"
             rejected(&said).is_empty(),
             "a removal is not a withdrawal: {said:?}"
         );
+        // Never answered under its receipt, so the list is the only word that
+        // it is gone: front ends holding it by receipt let it go here.
+        let removed = said.iter().rev().find_map(|event| match event {
+            CodingRuntimeEvent::QueueChanged { removed, .. } => Some(removed.clone()),
+            _ => None,
+        });
+        assert_eq!(removed, Some(vec!["q-1".to_string()]));
 
         end_turn(&mut commands, &events, StopReason::Stopped).await;
         assert_eq!(next_tagged(&mut commands).await, None);

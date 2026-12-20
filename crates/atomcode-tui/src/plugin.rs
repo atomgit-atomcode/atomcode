@@ -3182,13 +3182,17 @@ impl UserInterface for Tui {
                 }
                 // What waits to run after the turn (issue #1909). The lead's
                 // queue: members have none of their own.
-                Wake::Host(HostEvent::QueueChanged { session, items }) => {
+                Wake::Host(HostEvent::QueueChanged {
+                    session,
+                    items,
+                    removed,
+                }) => {
                     let lead = {
                         let m = self.host.moment.read().expect("moment poisoned");
                         m.lead == session || m.viewing == session
                     };
                     if lead {
-                        self.host.set_runtime_queue(items);
+                        self.host.set_runtime_queue(items, removed);
                         stale = true;
                     }
                 }
@@ -14339,6 +14343,38 @@ mod suggestion_tests {
             provider_failure: None,
         });
         assert!(host.moment.read().unwrap().suggestion.is_none());
+    }
+
+    /// Issue #1909, in the order a stop really arrives: the runtime ends the
+    /// turn, the (unordered) empty queue list may come first, and only then
+    /// does it hand the `/queue` line back under its receipt. The words come
+    /// back to the composer, not the last prompt sent.
+    #[test]
+    fn a_queued_line_comes_back_after_the_turn_it_waited_for_was_stopped() {
+        use atomcode_kernel::event::{AgentEvent, CommandError, StopReason};
+
+        let (host, tui) = super::assemble(crate::surface::Headless::new(100, 24));
+        tui.client.follow("lead");
+        {
+            let mut m = host.moment.write().unwrap();
+            m.viewing = "lead".into();
+            m.turn_open = true;
+            m.last_sent = Some(std::sync::Arc::new("the prompt that ran".into()));
+        }
+        host.add_queued_after_turn("tui-9", "after that, update the README");
+        host.set_runtime_queue(Vec::new(), Vec::new());
+        tui.on_event(AgentEvent::TurnComplete {
+            reason: StopReason::Cancelled,
+            turn: Some(1),
+            provider_failure: None,
+        });
+        tui.on_event(AgentEvent::Rejected {
+            command: "tui-9".into(),
+            error: CommandError::NotRunning,
+        });
+        let m = host.moment.read().unwrap();
+        assert_eq!(m.input, "after that, update the README");
+        assert!(m.queued.is_empty());
     }
 
     #[test]

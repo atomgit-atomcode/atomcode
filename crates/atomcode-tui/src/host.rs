@@ -1987,8 +1987,11 @@ impl Host {
         m.provider_retry_started = None;
         m.steering.clear();
         // What a stop withdrew was taken off before this (`Host::take_stopped`);
-        // the rest of the queue belongs to the view being left.
-        m.queued.clear();
+        // the rest of the steers belong to the view being left. Lines `/queue`
+        // put in the runtime's queue stay until their receipt is answered: a
+        // session switch withdraws them *after* this, and the refusal has to
+        // find the words to hand them back (issue #1909).
+        m.queued.retain(|line| line.after_turn);
         m.withdrawn.clear();
         m.resend_withdrawn = false;
         m.stopping = false;
@@ -2887,24 +2890,28 @@ impl Host {
     /// (started, steered or removed, here or in another front end) stop
     /// waiting here too. A line a stop withdrew has already been moved to
     /// `withdrawn` by its `Rejected`, which the runtime sends first.
-    pub fn set_runtime_queue(&self, items: Vec<atomcode_host_api::QueuedMessage>) {
-        let rest = {
+    ///
+    /// A `/queue` line is not dropped for being missing from the list: a
+    /// message leaving it is answered on the agent connection (`Accepted` /
+    /// `Rejected`), which is not ordered with this event, and the refusal must
+    /// still find the words to hand back. Only a deletion, which is never
+    /// answered, lets go of it here (`removed`).
+    pub fn set_runtime_queue(
+        &self,
+        items: Vec<atomcode_host_api::QueuedMessage>,
+        removed: Vec<String>,
+    ) {
+        {
             let m = self.moment.read().expect("moment poisoned");
-            if m.runtime_queue == items {
+            if m.runtime_queue == items && removed.is_empty() {
                 return;
             }
-            let listed: std::collections::HashSet<&str> =
-                items.iter().map(|item| item.receipt.as_str()).collect();
-            m.queued
-                .iter()
-                .filter(|line| !line.after_turn || listed.contains(line.id.as_str()))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
+        }
         self.pinned(true, || {
             let mut m = self.moment.write().expect("moment poisoned");
             m.runtime_queue = items;
-            m.queued = rest;
+            m.queued
+                .retain(|line| !(line.after_turn && removed.contains(&line.id)));
         });
     }
 
@@ -2963,8 +2970,15 @@ impl Host {
     /// boundary the inputs were folded at, which is when the transcript starts
     /// drawing them too. Clearing at the end of the turn instead would show every
     /// steering line twice.
+    ///
+    /// `/queue` lines stay: the runtime hands them out or back only after the
+    /// turn has ended, under their own receipts (issue #1909).
     pub fn clear_steering(&self) {
-        self.moment.write().expect("moment poisoned").queued.clear();
+        self.moment
+            .write()
+            .expect("moment poisoned")
+            .queued
+            .retain(|line| line.after_turn);
         self.set_steering(String::new());
     }
 
@@ -9467,17 +9481,24 @@ mod tests {
             text: text.into(),
             images: 0,
         };
-        h.set_runtime_queue(vec![item("tui-2", "later"), item("tui-3", "even later")]);
-        h.set_runtime_queue(vec![item("tui-3", "even later")]);
-        let ids: Vec<String> = h
-            .moment
-            .read()
-            .unwrap()
-            .queued
-            .iter()
-            .map(|q| q.id.clone())
-            .collect();
-        assert_eq!(ids, ["tui-1", "tui-3"]);
+        let ids = |h: &Host| -> Vec<String> {
+            let m = h.moment.read().unwrap();
+            m.queued.iter().map(|q| q.id.clone()).collect()
+        };
+        h.set_runtime_queue(
+            vec![item("tui-2", "later"), item("tui-3", "even later")],
+            Vec::new(),
+        );
+        // Off the list without a word of why: its answer (taken, or handed
+        // back) is still to come on the other connection, so the words stay.
+        h.set_runtime_queue(Vec::new(), Vec::new());
+        assert_eq!(ids(&h), ["tui-1", "tui-2", "tui-3"]);
+        // A turn's end clears the steers, not what waits for the turn's end.
+        h.clear_steering();
+        assert_eq!(ids(&h), ["tui-2", "tui-3"]);
+        // Deleted: never answered, so let go of here.
+        h.set_runtime_queue(Vec::new(), vec!["tui-2".into()]);
+        assert_eq!(ids(&h), ["tui-3"]);
 
         // A stop withdraws it like a steered line, to be handed back.
         assert!(h.withdraw_queued("tui-3"));
