@@ -26,6 +26,43 @@ pub struct SearchReplaceTool {
     /// Where the product keeps its data: our own per-project dir is skipped
     /// in walks (plugin clones, artifacts, team worktrees).
     dirs: crate::ProductDirs,
+    /// What the previews this tool recently issued were computed from, so a
+    /// refused apply can say *why* its token no longer matches (which argument,
+    /// which file) instead of a bare "stale". Explanation only: the token
+    /// comparison alone decides whether anything is written.
+    previews: std::sync::Mutex<std::collections::VecDeque<IssuedPreview>>,
+}
+
+/// How many issued previews are remembered for explaining a refusal.
+const REMEMBERED_PREVIEWS: usize = 32;
+
+/// A preview as issued: its token, the arguments it was planned from, and a
+/// digest of each target file's content at planning time.
+struct IssuedPreview {
+    token: String,
+    root: PathBuf,
+    search: String,
+    replace: String,
+    regex: bool,
+    glob: Option<String>,
+    files: Vec<(PathBuf, [u8; 32])>,
+}
+
+impl IssuedPreview {
+    fn new(token: &str, args: &Args, root: &Path, edits: &[PlannedEdit]) -> Self {
+        Self {
+            token: token.to_owned(),
+            root: root.to_path_buf(),
+            search: args.search.clone(),
+            replace: args.replace.clone(),
+            regex: args.regex,
+            glob: args.glob.clone(),
+            files: edits
+                .iter()
+                .map(|e| (e.path.clone(), Sha256::digest(e.before.as_bytes()).into()))
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -43,8 +80,114 @@ impl SearchReplaceTool {
 
     /// Rewrite files in `world` instead of on this machine's disk.
     pub fn with_world(world: Arc<dyn FileSystem>, dirs: crate::ProductDirs) -> Self {
-        Self { world, dirs }
+        Self {
+            world,
+            dirs,
+            previews: Default::default(),
+        }
     }
+
+    fn remember_preview(&self, preview: IssuedPreview) {
+        let mut previews = self.previews.lock().unwrap_or_else(|p| p.into_inner());
+        previews.retain(|p| p.token != preview.token);
+        if previews.len() == REMEMBERED_PREVIEWS {
+            previews.pop_front();
+        }
+        previews.push_back(preview);
+    }
+
+    /// Why `supplied` no longer matches the plan just computed from `args`.
+    fn stale_reason(
+        &self,
+        supplied: &str,
+        args: &Args,
+        root: &Path,
+        edits: &[PlannedEdit],
+    ) -> String {
+        let previews = self.previews.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(issued) = previews.iter().find(|p| p.token == supplied) else {
+            return "search_replace: preview_token does not match the current plan, and this \
+                    session did not issue it (mistyped, or from an earlier session), so the cause \
+                    cannot be named. No files written. Run dry_run:true again and apply the new token."
+                .to_owned();
+        };
+        stale_explanation(issued, args, root, edits)
+    }
+}
+
+fn stale_explanation(
+    issued: &IssuedPreview,
+    args: &Args,
+    root: &Path,
+    edits: &[PlannedEdit],
+) -> String {
+    let mut differ = Vec::new();
+    if issued.root != root {
+        differ.push("path");
+    }
+    if issued.search != args.search {
+        differ.push("search");
+    }
+    if issued.replace != args.replace {
+        differ.push("replace");
+    }
+    if issued.regex != args.regex {
+        differ.push("regex");
+    }
+    if issued.glob != args.glob {
+        differ.push("glob");
+    }
+    if !differ.is_empty() {
+        return format!(
+            "search_replace: arguments differ from the preview this token came from ({}). No files written. \
+             Apply with exactly the previewed search/replace/path/glob/regex, or run dry_run:true with the new arguments.",
+            differ.join(", ")
+        );
+    }
+    // Same arguments, different plan: the files moved under the preview.
+    let mut changes = Vec::new();
+    for edit in edits {
+        let shown = crate::pathnorm::to_display(&edit.path);
+        match issued.files.iter().find(|(p, _)| *p == edit.path) {
+            Some((_, digest))
+                if *digest != <[u8; 32]>::from(Sha256::digest(edit.before.as_bytes())) =>
+            {
+                changes.push(format!("{shown} (modified)"))
+            }
+            Some(_) => {}
+            None => changes.push(format!("{shown} (now matches)")),
+        }
+    }
+    for (path, _) in &issued.files {
+        if !edits.iter().any(|e| e.path == *path) {
+            changes.push(format!(
+                "{} (no longer matches)",
+                crate::pathnorm::to_display(path)
+            ));
+        }
+    }
+    if changes.is_empty() {
+        // Not expected (the plan is sorted and derived from these inputs),
+        // but never print an empty list as if it were a cause.
+        return "search_replace: the plan no longer matches the preview, though no argument or \
+                file difference could be identified. No files written. Run dry_run:true again \
+                and review the new plan."
+            .to_owned();
+    }
+    const SHOWN: usize = 10;
+    let more = changes.len().saturating_sub(SHOWN);
+    changes.truncate(SHOWN);
+    let mut list = changes.join(", ");
+    if more > 0 {
+        list.push_str(&format!(", and {more} more"));
+    }
+    format!(
+        "search_replace: target files changed since the preview: {list}. No files written. \
+         A preview pins each file's content, so applying one preview (or any other edit) makes every \
+         other pending preview of the same file stale. For several replacements in one file, run \
+         dry_run:true and apply one at a time, previewing the next only after the previous apply — \
+         or use edit_file. Run dry_run:true again and review the new plan."
+    )
 }
 
 #[derive(Deserialize)]
@@ -85,7 +228,8 @@ impl Tool for SearchReplaceTool {
          Inspect its counts and before/after samples; narrow an overbroad pattern rather than \
          blindly applying it. To apply the reviewed plan, repeat identical arguments with its \
          `preview_token`, `expected_files` and `expected_replacements` from the preview. \
-         Any changed target file or scope invalidates the token. `dry_run:true` \
+         Any changed target file or scope invalidates the token, including an earlier apply \
+         to the same file: preview and apply one at a time. `dry_run:true` \
          previews any replacement. A failed batch attempts to restore its writes and reports \
          uncertain files. Inspect them before retrying. This is text matching, NOT syntax-aware editing: a regex \
          deleting empty parentheses also deletes function calls and declarations."
@@ -204,10 +348,11 @@ impl Tool for SearchReplaceTool {
             let token = preview_token(&a, &root, &modified);
             if let Some(supplied) = a.preview_token.as_deref().filter(|_| !a.dry_run) {
                 if supplied != token {
-                    return err("search_replace: preview is stale or arguments changed. No files written. Run dry_run:true again and review the new plan.");
+                    return err(self.stale_reason(supplied, &a, &root, &modified));
                 }
             }
             if !modified.is_empty() && (a.dry_run || a.preview_token.is_none()) {
+                self.remember_preview(IssuedPreview::new(&token, &a, &root, &modified));
                 return ok(preview_report(&a, &root, &modified, total, &token));
             }
         }
@@ -1156,6 +1301,17 @@ mod tests {
                 "{}",
                 result.content
             );
+            let expected = match change {
+                "content" => "a.txt (modified)",
+                "new_file" => "b.txt (now matches)",
+                "all_matches_removed" => "a.txt (no longer matches)",
+                _ => "arguments differ from the preview this token came from (replace)",
+            };
+            assert!(
+                result.content.contains(expected),
+                "{change}: the refusal must name its cause, got: {}",
+                result.content
+            );
             assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
             // Refresh must work with stale apply parameters still attached.
             args["dry_run"] = json!(true);
@@ -1171,6 +1327,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Several previews of one file, then all applied: the first lands, the
+    /// rest are refused with the file named and the one-at-a-time remedy.
+    #[tokio::test]
+    async fn previews_of_one_file_made_stale_by_an_earlier_apply_name_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("a.txt");
+        std::fs::write(&file, "one two three").unwrap();
+        let tool = SearchReplaceTool::default();
+        let mut pending = Vec::new();
+        for (search, replace) in [("one", "1"), ("two", "2"), ("three", "3")] {
+            let mut args = json!({"search":search,"replace":replace,"dry_run":true});
+            let preview = tool.execute(&args.to_string(), &ctx(d.path())).await;
+            args["preview_token"] = json!(token_from(&preview));
+            args["dry_run"] = json!(false);
+            pending.push(args);
+        }
+        let first = tool.execute(&pending[0].to_string(), &ctx(d.path())).await;
+        assert!(!first.is_error, "{}", first.content);
+        for args in &pending[1..] {
+            let refused = tool.execute(&args.to_string(), &ctx(d.path())).await;
+            assert!(refused.is_error, "{}", refused.content);
+            for part in [
+                "target files changed since the preview",
+                "a.txt (modified)",
+                "one at a time",
+                "edit_file",
+            ] {
+                assert!(
+                    refused.content.contains(part),
+                    "missing {part:?}: {}",
+                    refused.content
+                );
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "1 two three");
+    }
+
+    /// A token this tool never issued is still refused, and says it cannot
+    /// name the cause rather than guessing one.
+    #[tokio::test]
+    async fn an_unknown_token_is_refused_without_a_guessed_cause() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.txt"), "foo").unwrap();
+        let refused = SearchReplaceTool::default()
+            .execute(
+                &json!({"search":"foo","replace":"bar","preview_token":"0".repeat(64)}).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(refused.is_error);
+        assert!(
+            refused.content.contains("did not issue it"),
+            "{}",
+            refused.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("a.txt")).unwrap(),
+            "foo"
+        );
     }
 
     fn ctx(dir: &Path) -> ToolContext {
