@@ -221,6 +221,8 @@ export interface ChatState {
   sessions: SessionMeta[];
   activeSessionId?: string;
   activeProjectHash?: string;
+  /** Session the current history messages came from; used to preserve UI state across reloads. */
+  historySessionId?: string;
   contextFiles: ContextFile[];
   tokenCount?: { prompt: number; completion: number; total: number };
   historyOpen: boolean;
@@ -266,7 +268,7 @@ export type ChatAction =
   | { type: 'ARTIFACT_END'; id: string }
   | { type: 'SET_TOKENS'; prompt: number; completion: number; total: number }
   | { type: 'GENERATION_DONE'; tokens?: number }
-  | { type: 'LOAD_SESSION_MESSAGES'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
+  | { type: 'LOAD_SESSION_MESSAGES'; sessionId?: string; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'GENERATION_STOPPED' }
   | { type: 'GENERATION_ERROR'; message: string }
   | { type: 'RECOVERY_REQUIRED' }
@@ -330,7 +332,7 @@ export type ExtensionMessage =
   | { type: 'artifactEnd'; id: string }
   | { type: 'tokens'; prompt: number; completion: number; total: number }
   | { type: 'done'; tokens?: number; toolCalls?: number; sessionId?: string; stopReason?: string; message?: string }
-  | { type: 'sessionMessages'; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
+  | { type: 'sessionMessages'; sessionId?: string; messages: Array<{ role: string; content: unknown; synthetic?: boolean; internal_origin?: string; internalOrigin?: string; images?: ImageData[]; tool_calls?: Array<{ id?: string; name?: string; arguments?: string; display?: string }>; tool_result?: { call_id?: string; success: boolean; summary: string; line_count: number }; artifacts?: Array<{ id: string; artifact_type?: string; artifactType?: string; title?: string; language?: string; content: string }> }>; terminal?: SessionTerminalState; todos?: Array<{ content: string; status: string }>; restoredReasoning?: Array<{ index: number; content: string }> }
   | { type: 'stopped' }
   | { type: 'error'; message: string }
   | { type: 'recoveryRequired' }

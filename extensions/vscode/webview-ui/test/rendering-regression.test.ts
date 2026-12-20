@@ -1382,3 +1382,39 @@ function testUnanswerablePermissionStaysClosed() {
   }
 }
 testUnanswerablePermissionStaysClosed();
+
+function testReloadReusesIdForMultiSegmentReasoning() {
+  const priorAssistant = {
+    id: 'assistant-keep',
+    role: 'assistant' as const,
+    text: '最终回答',
+    timestamp: 1,
+    blocks: [
+      { id: 'r1', type: 'reasoning' as const, content: '先查文件。' },
+      { id: 't1', type: 'text' as const, content: '中间说明' },
+      { id: 'r2', type: 'reasoning' as const, content: '再检查结果。' },
+    ],
+  };
+  const state = chatReducer({
+    ...initialState,
+    messages: [
+      { id: 'user-keep', role: 'user', text: '任务', timestamp: 1 },
+      priorAssistant,
+    ],
+    historySessionId: 'session-a',
+  }, {
+    type: 'LOAD_SESSION_MESSAGES',
+    sessionId: 'session-a',
+    messages: [
+      { role: 'user', content: '任务' },
+      { role: 'assistant', content: '最终回答' },
+    ],
+    restoredReasoning: [{ index: 1, content: '先查文件。再检查结果。' }],
+  });
+  assert.equal(state.messages[1].id, 'assistant-keep');
+  const reasoning = (state.messages[1].blocks ?? [])
+    .filter((block) => block.type === 'reasoning')
+    .map((block) => block.content);
+  assert.deepEqual(reasoning, ['先查文件。再检查结果。']);
+}
+testReloadReusesIdForMultiSegmentReasoning();

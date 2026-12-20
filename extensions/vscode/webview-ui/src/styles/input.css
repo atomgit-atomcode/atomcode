@@ -9,13 +9,35 @@
 }
 
 .todo-panel {
-  margin-bottom: 8px;
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  z-index: 15;
+  max-width: min(300px, calc(100% - 32px));
+  max-height: min(50vh, 420px);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   color: var(--app-primary-foreground);
-  background: var(--app-input-secondary-background);
+  background: var(--app-menu-background, var(--app-input-secondary-background));
   border: 1px solid var(--app-input-border);
   border-radius: var(--corner-radius-large);
-  box-shadow: 0 1px 2px #0000001a;
+  box-shadow: 0 4px 12px #00000033;
+}
+
+/* The search bar occupies the top strip of .session-body; keep the todo
+   overlay below it so its right-hand controls stay clickable. */
+.session-body.search-open .todo-panel {
+  top: 44px;
+}
+
+.todo-panel.expanded {
+  width: min(300px, calc(100% - 32px));
+}
+
+.todo-panel.collapsed {
+  width: auto;
+  border-radius: 999px;
 }
 
 .todo-panel-header {
@@ -33,6 +55,11 @@
   cursor: pointer;
 }
 
+.todo-panel.collapsed .todo-panel-header {
+  min-height: 30px;
+  padding: 4px 10px;
+}
+
 .todo-panel-header:hover {
   background: var(--app-input-hover-background, var(--vscode-list-hoverBackground));
 }
@@ -44,6 +71,16 @@
 
 .todo-panel-heading {
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.todo-panel-current {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--app-secondary-foreground);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .todo-panel-progress {
@@ -71,6 +108,10 @@
   overflow-y: auto;
   border-top: 1px solid var(--app-input-border);
   scrollbar-width: thin;
+}
+
+.todo-panel.expanded .todo-panel-progress {
+  margin-left: auto;
 }
 
 .todo-panel-item {

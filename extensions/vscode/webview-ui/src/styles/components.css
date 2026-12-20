@@ -694,6 +694,12 @@
   background: var(--app-list-hover-background);
 }
 
+.selection-bar-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
 .selection-bar-btn.danger {
   color: var(--app-diff-deletion-foreground);
 }
