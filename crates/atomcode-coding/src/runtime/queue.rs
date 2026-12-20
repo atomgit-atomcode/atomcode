@@ -64,6 +64,12 @@ pub(super) struct InputQueue {
     /// How the last foreground turn ended, when one has ended since the last
     /// dispatch.
     last_outcome: Option<StopReason>,
+    /// Sent on out of the queue and not yet answered (`Accepted` /
+    /// `Rejected`). A refusal of one of these is a hand-back that no list has
+    /// closed yet: a steer a stop withdrew from the inbox, say.
+    forwarded: std::collections::HashSet<atomcode_kernel::event::CommandId>,
+    /// One of `forwarded` was refused: the next list is owed.
+    owes_list: bool,
 }
 
 /// What the owner loop should do with the queue now that it is idle.
@@ -135,6 +141,23 @@ impl InputQueue {
     /// (引导 when the turn had already ended).
     pub fn dispatching(&mut self, receipt: atomcode_kernel::event::CommandId) {
         self.dispatching = Some(receipt);
+    }
+
+    /// `receipt` left the queue as an ordinary submit.
+    pub fn forwarded(&mut self, receipt: atomcode_kernel::event::CommandId) {
+        self.forwarded.insert(receipt);
+    }
+
+    /// `receipt` was answered: taken, or (`refused`) handed back.
+    pub fn answered(&mut self, receipt: &str, refused: bool) {
+        if self.forwarded.remove(receipt) && refused {
+            self.owes_list = true;
+        }
+    }
+
+    /// Whether a hand-back is still waiting for the list that closes it.
+    pub fn take_owed_list(&mut self) -> bool {
+        std::mem::take(&mut self.owes_list)
     }
 
     /// Called only when the runtime has no turn, held or running. The

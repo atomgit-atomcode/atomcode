@@ -1411,15 +1411,24 @@ impl RuntimeEventEmitter {
         Some(taken)
     }
 
-    /// Hand every queued message back: each is answered the way a stop
-    /// answers a steer it withdrew, so front ends return the words to the
-    /// composer. The answers go out before the new (empty) list, so a front end
-    /// still knows each one when its answer arrives.
-    fn withdraw_queued(&self) {
-        let items = self.queue().take_all();
-        self.answer_withdrawn(items);
+    /// One queued message whose submit was refused on the way out: answered
+    /// as a withdrawal, then the list, which closes every batch of them.
+    fn hand_back_queued(&self, receipt: atomcode_kernel::event::CommandId) {
+        {
+            let mut queue = self.queue();
+            queue.dispatch_failed(&receipt);
+            queue.answered(&receipt, false);
+        }
+        let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+            command: receipt,
+            error: atomcode_kernel::event::CommandError::NotRunning,
+        }));
+        self.publish_queue();
     }
 
+    /// Every hand-back of queued words is followed by a `QueueChanged`: front
+    /// ends that collect the withdrawals put them back together at it, so they
+    /// keep their order (`webui` `flushWithdrawn`).
     fn answer_withdrawn(&self, items: Vec<queue::QueuedInput>) {
         if items.is_empty() {
             return;
@@ -1479,8 +1488,21 @@ impl RuntimeEventEmitter {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         // A queued message was waiting for this agent's turn to end, and the
-        // agent is gone with the turn.
-        self.withdraw_queued();
+        // agent is gone with the turn. The list also closes the hand-back of a
+        // message sent on out of the queue that was among those withdrawn
+        // above.
+        let items = self.queue().take_all();
+        let owed = self.queue().take_owed_list();
+        if items.is_empty() && !owed {
+            return;
+        }
+        for item in items {
+            let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                command: item.receipt,
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            }));
+        }
+        self.publish_queue();
     }
 
     fn carry_live_view(&self, generation: u64) {
@@ -1546,6 +1568,7 @@ impl RuntimeEventEmitter {
     }
 
     fn send(&self, event: CodingRuntimeEvent) -> Result<(), ()> {
+        let turn_finished = matches!(event, CodingRuntimeEvent::TurnFinished(_));
         if let CodingRuntimeEvent::TurnFinished(completion) = &event {
             let (id, outcome) = match completion {
                 TurnCompletion::Completed {
@@ -1584,6 +1607,13 @@ impl RuntimeEventEmitter {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .retain(|owed| owed != command);
+            self.queue().answered(
+                command,
+                matches!(
+                    &event,
+                    CodingRuntimeEvent::Agent(AgentEvent::Rejected { .. })
+                ),
+            );
         }
         let raw_sent = self.raw.send(event.clone()).is_ok();
         let tagged_sent = self
@@ -1600,6 +1630,13 @@ impl RuntimeEventEmitter {
                     .is_ok()
             })
             .unwrap_or(false);
+        // A stop withdraws the steers still in the inbox (a message steered
+        // out of the queue among them) before the turn's end: the list after
+        // the end closes that batch, as it closes every other hand-back. Only
+        // when one was: no list is owed after an ordinary turn.
+        if turn_finished && self.queue().take_owed_list() {
+            self.publish_queue();
+        }
         if raw_sent || tagged_sent {
             Ok(())
         } else {
@@ -5688,14 +5725,9 @@ fn spawn_runtime_owner_with_optional_agent(
                 && persistence_failure.is_none()
             {
                 if let Some(item) = runtime_event_tx.next_queued() {
+                    runtime_event_tx.queue().forwarded(item.receipt.clone());
                     if !forward_queued(&controls, generation, item.receipt.clone(), item.input) {
-                        runtime_event_tx.queue().dispatch_failed(&item.receipt);
-                        let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
-                            AgentEvent::Rejected {
-                                command: item.receipt,
-                                error: atomcode_kernel::event::CommandError::NotRunning,
-                            },
-                        ));
+                        runtime_event_tx.hand_back_queued(item.receipt);
                     }
                 }
             }
@@ -6768,7 +6800,11 @@ fn spawn_runtime_owner_with_optional_agent(
                                 let _ = done.send(Err(RuntimeError::Unavailable));
                                 continue;
                             };
-                            runtime_event_tx.queue().dispatching(receipt.clone());
+                            {
+                                let mut queue = runtime_event_tx.queue();
+                                queue.dispatching(receipt.clone());
+                                queue.forwarded(receipt.clone());
+                            }
                             if let Err(refused) = tx.send(CodingRuntimeControl::Submit {
                                 generation: requested,
                                 input,
@@ -6826,19 +6862,17 @@ fn spawn_runtime_owner_with_optional_agent(
                         if active_turn.is_none() && held_turn.is_none() {
                             runtime_event_tx.queue().dispatching(receipt.clone());
                         }
+                        runtime_event_tx.queue().forwarded(receipt.clone());
                         if !forward_queued(&controls, generation, receipt.clone(), item.input) {
-                            runtime_event_tx.queue().dispatch_failed(&receipt);
+                            // Already off the list: handed back, not lost.
+                            runtime_event_tx.hand_back_queued(receipt);
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         }
                         let _ = done.send(Ok(true));
                     }
                     Some(CodingRuntimeControl::QueuedDispatchFailed { receipt }) => {
-                        runtime_event_tx.queue().dispatch_failed(&receipt);
-                        let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
-                            command: receipt,
-                            error: atomcode_kernel::event::CommandError::NotRunning,
-                        }));
+                        runtime_event_tx.hand_back_queued(receipt);
                     }
                     Some(CodingRuntimeControl::Submit {
                         invocation,
@@ -28010,6 +28044,68 @@ type = "openai"
 
         end_turn(&mut commands, &events, StopReason::Stopped).await;
         assert_eq!(next_tagged(&mut commands).await, None);
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Whether a hand-back is followed by the list that closes its batch:
+    /// front ends gather withdrawals and restore them at the next list.
+    fn closed_by_a_list(events: &[CodingRuntimeEvent], receipt: &str) -> bool {
+        let Some(at) = events.iter().position(|event| {
+            matches!(event, CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, .. }) if command == receipt)
+        }) else {
+            return false;
+        };
+        events[at..]
+            .iter()
+            .any(|event| matches!(event, CodingRuntimeEvent::QueueChanged { .. }))
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_refused_on_its_way_out_is_handed_back_with_a_list() {
+        let (handle, _commands, _events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .tx
+            .send(CodingRuntimeControl::QueuedDispatchFailed {
+                receipt: "q-1".into(),
+            })
+            .unwrap();
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1"]);
+        assert!(closed_by_a_list(&said, "q-1"), "{said:?}");
+        adapter.shutdown().await.unwrap();
+    }
+
+    /// Steered out of the queue, then withdrawn from the inbox by a stop before
+    /// the model took it: the turn's end brings the list that closes the batch.
+    #[tokio::test]
+    async fn a_steered_message_a_stop_withdraws_is_closed_by_the_turn_s_list() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("now please"))
+            .await
+            .unwrap();
+        assert!(handle
+            .queued_action("q-1".into(), QueuedAction::Steer)
+            .await
+            .unwrap());
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        let _ = drain_events(&mut rx).await;
+
+        events
+            .send(AgentEvent::Rejected {
+                command: "q-1".into(),
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            })
+            .unwrap();
+        end_turn(&mut commands, &events, StopReason::Cancelled).await;
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1"]);
+        assert!(closed_by_a_list(&said, "q-1"), "{said:?}");
         adapter.shutdown().await.unwrap();
     }
 

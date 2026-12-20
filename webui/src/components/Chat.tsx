@@ -2615,10 +2615,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         id,
       );
       if (receipt.disposition !== 'queued') {
-        // Nothing to wait for any more: it went out now (a turn of its own, or
-        // a steer into a turn another send opened first), echoed by the server
-        // like any message.
-        ownQueuedRef.current.delete(id);
+        // Nothing to wait for any more: it went out now, echoed by the server
+        // like any message. A turn of its own is past handing back; a steer
+        // into a turn another send opened first is not until the model takes
+        // it (its echo), so its words stay ours until then.
+        if (receipt.disposition === 'started') ownQueuedRef.current.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }
     } catch (error) {

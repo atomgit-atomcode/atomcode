@@ -375,10 +375,16 @@ fn retain_session_requests(state: &mut HubState) {
     state.pending_requests.retain(|_, request| {
         atomcode_coding::runtime::request_outlives_turn(&request.kind, &request.payload)
     });
-    state.replay.retain(|observation| {
-        matches!(&observation.event,
-        LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request))
-            if state.pending_requests.contains_key(&request.id))
+    state.replay.retain(|observation| match &observation.event {
+        LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)) => {
+            state.pending_requests.contains_key(&request.id)
+        }
+        // The queue outlives the turn it waited for (issue #1909): the message
+        // that opens the next turn leaves the rest waiting, and a tab that
+        // joins then must still see and act on them. Only the latest list is
+        // ever kept (`publish`).
+        LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { .. }) => true,
+        _ => false,
     });
 }
 
@@ -1143,6 +1149,14 @@ impl LiveViewHub {
             return Ok(receipt);
         }
         if matches!(receipt, SubmitReceipt::Queued { .. }) {
+            return Ok(receipt);
+        }
+        if matches!(receipt, SubmitReceipt::Steered { .. }) {
+            // Another send opened a turn first and this one became a steer. It
+            // is not the model's until it is folded in, and a stop can still
+            // withdraw it: left to its receipt's answer, `Accepted` at the fold
+            // (echoed then) or `Rejected` (handed back to the tab that queued it).
+            state.turn_active = true;
             return Ok(receipt);
         }
         // Went out now (a turn of its own, or a steer when another send opened
@@ -2799,6 +2813,121 @@ mod tests {
             }
         }
         assert_eq!(echoes, 1, "echoed once");
+    }
+
+    /// A queued message that became a steer (another send opened the turn
+    /// first) is not echoed by its answer: a stop can still withdraw it before
+    /// the fold, and then it goes back to the tab that queued it.
+    #[test]
+    fn a_queued_message_that_became_a_steer_can_still_be_handed_back() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-1".into(), (UserInput::from("also this"), true));
+        {
+            let mut state = hub.state.lock().unwrap();
+            hub.settle_enqueued_locked(
+                &mut state,
+                &binding,
+                atomcode_coding::SubmitReceipt::Steered {
+                    generation: binding.generation,
+                    turn_id: 4,
+                },
+                UserInput::from("also this"),
+                "web-1".into(),
+            )
+            .unwrap();
+            assert!(state.turn_active);
+        }
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: binding.generation,
+                sequence: 1,
+                event: CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                    command: "web-1".into(),
+                    error: atomcode_kernel::event::CommandError::NotRunning,
+                }),
+            },
+        )
+        .unwrap();
+        let mut echoed = 0;
+        let mut withdrawn = Vec::new();
+        while let Ok(observation) = peer.try_recv() {
+            match observation.event {
+                LiveViewEvent::InputAccepted { .. } => echoed += 1,
+                LiveViewEvent::QueueWithdrawn {
+                    client_input_id, ..
+                } => withdrawn.push(client_input_id),
+                _ => {}
+            }
+        }
+        assert_eq!(echoed, 0, "not the model's yet");
+        assert_eq!(withdrawn, ["web-1"]);
+    }
+
+    /// A queued message opening the next turn leaves the rest waiting: a tab
+    /// that joins then still gets the list from the replay.
+    #[test]
+    fn a_tab_joining_after_a_queued_turn_began_still_sees_the_rest_waiting() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-a".into(), (UserInput::from("a"), true));
+        let item = |receipt: &str| atomcode_coding::QueuedPreview {
+            receipt: receipt.into(),
+            text: receipt.into(),
+            images: 0,
+        };
+        for (sequence, event) in [
+            CodingRuntimeEvent::QueueChanged {
+                items: vec![item("web-b"), item("web-c")],
+                removed: Vec::new(),
+            },
+            CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+                command: "web-a".into(),
+                turn: Some(3),
+                steered: false,
+            }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hub.publish(
+                &binding,
+                SequencedRuntimeEvent {
+                    generation: binding.generation,
+                    sequence: sequence as u64 + 1,
+                    event,
+                },
+            )
+            .unwrap();
+        }
+        let waiting: Vec<Vec<String>> = hub
+            .join()
+            .unwrap()
+            .replay
+            .into_iter()
+            .filter_map(|observation| match observation.event {
+                LiveViewEvent::Runtime(CodingRuntimeEvent::QueueChanged { items, .. }) => {
+                    Some(items.into_iter().map(|item| item.receipt).collect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![vec!["web-b".to_string(), "web-c".to_string()]]
+        );
     }
 
     /// Issue #1909: a queued message reaches the runtime without the hub, so
