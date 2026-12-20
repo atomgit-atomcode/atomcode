@@ -436,7 +436,10 @@ mod handshake_tests {
             h.observe(b"Enter passphrase for key: "),
             Some(HandshakeSignal::Prompt)
         );
-        // A second prompt appearing later must not re-trigger the feed.
-        assert_eq!(h.observe(b"Enter passphrase: again"), None);
+        // The negative case must SATISFY the prompt shape ("Enter passphrase" +
+        // trailing ": ") — otherwise it returns None even with no `fed` guard at
+        // all and pins nothing. This one does: a second, prompt-shaped output
+        // must not re-trigger the feed, which only the `fed` guard prevents.
+        assert_eq!(h.observe(b"Enter passphrase for key: "), None);
     }
 }
