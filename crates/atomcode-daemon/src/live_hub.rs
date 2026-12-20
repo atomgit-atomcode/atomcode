@@ -1097,6 +1097,25 @@ impl LiveViewHub {
                 return Err(HubError::RuntimeRejected(error.to_string()));
             }
         };
+        self.settle_enqueued_locked(&mut state, binding, receipt, echo_input, client_input_id)
+    }
+
+    /// The runtime's answer to a browser's queued message, once it is back.
+    ///
+    /// When it went out at once, whichever of this answer and the runtime's
+    /// `Accepted` under the same receipt reaches the hub first opens the turn
+    /// and echoes the message; the other does nothing. Opening the turn retires
+    /// the requests and replay of the turn before, so it must not run again
+    /// after `Accepted` did: by then the new turn's own replay and approvals
+    /// may already be here.
+    fn settle_enqueued_locked(
+        &self,
+        state: &mut HubState,
+        binding: &LiveBinding,
+        receipt: SubmitReceipt,
+        echo_input: UserInput,
+        client_input_id: String,
+    ) -> Result<SubmitReceipt, HubError> {
         let receipt_generation = match receipt {
             SubmitReceipt::Started { generation, .. }
             | SubmitReceipt::Steered { generation, .. }
@@ -1129,11 +1148,13 @@ impl LiveViewHub {
         // Went out now (a turn of its own, or a steer when another send opened
         // a turn first). Echoed once: by this answer, or already by the
         // runtime's `Accepted` under the same receipt if that came first.
-        retain_session_requests(&mut state);
-        state.turn_active = true;
         if state.queued_echo.remove(&client_input_id).is_some() {
+            if matches!(receipt, SubmitReceipt::Started { .. }) {
+                retain_session_requests(state);
+            }
+            state.turn_active = true;
             self.publish_view_locked(
-                &mut state,
+                state,
                 LiveViewEvent::InputAccepted {
                     input: echo_input,
                     client_input_id: Some(client_input_id),
@@ -2016,6 +2037,14 @@ impl LiveViewHub {
                 steered,
             }) => {
                 if let Some((input, from_web)) = state.queued_echo.remove(command) {
+                    // A turn this message opens starts here for the views, as
+                    // an ordinary submit's does at its answer: this is the
+                    // first the hub hears of it, ahead of anything the turn
+                    // raises (`settle_enqueued_locked`).
+                    if !*steered && turn.is_some() {
+                        retain_session_requests(&mut state);
+                    }
+                    state.turn_active = true;
                     queue_views.push(LiveViewEvent::InputAccepted {
                         input,
                         client_input_id: from_web.then(|| command.clone()),
@@ -2699,6 +2728,78 @@ mod tests {
         session_change_is_noop, HubError, HubState, LiveBinding, LiveRuntimeControl, LiveViewEvent,
         LiveViewHub, PendingRequest, PendingWebSteer,
     };
+
+    /// A browser's queued message that went out at once, when the runtime's
+    /// `Accepted` reaches the hub before the enqueue call returns: the turn
+    /// was opened and echoed there, and the late answer must neither echo it
+    /// again nor retire what the new turn already raised.
+    #[test]
+    fn a_late_answer_to_a_queued_message_leaves_the_turn_it_opened_alone() {
+        let hub = LiveViewHub::new();
+        let (runtime, _) = control();
+        let binding = hub.bind("s", "/s".into(), snapshot("s"), runtime).unwrap();
+        let mut peer = hub.join().unwrap().receiver;
+        hub.state
+            .lock()
+            .unwrap()
+            .queued_echo
+            .insert("web-1".into(), (UserInput::from("go"), true));
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: binding.generation,
+                sequence: 1,
+                event: CodingRuntimeEvent::Agent(AgentEvent::Accepted {
+                    command: "web-1".into(),
+                    turn: Some(2),
+                    steered: false,
+                }),
+            },
+        )
+        .unwrap();
+        // The new turn asks for an approval before the answer is back.
+        hub.state.lock().unwrap().pending_requests.insert(
+            7,
+            PendingRequest {
+                approval_id: None,
+                kind: atomcode_capabilities::tools::APPROVAL_KIND.into(),
+                payload: serde_json::json!({}),
+            },
+        );
+
+        let mut state = hub.state.lock().unwrap();
+        hub.settle_enqueued_locked(
+            &mut state,
+            &binding,
+            atomcode_coding::SubmitReceipt::Started {
+                generation: binding.generation,
+                turn_id: 2,
+            },
+            UserInput::from("go"),
+            "web-1".into(),
+        )
+        .unwrap();
+        assert!(
+            state.pending_requests.contains_key(&7),
+            "the new turn's approval survives the late answer"
+        );
+        let replayed = state
+            .replay
+            .iter()
+            .filter(|observation| matches!(observation.event, LiveViewEvent::InputAccepted { .. }))
+            .count();
+        assert_eq!(replayed, 1, "a reconnecting tab still sees the message");
+        assert!(state.turn_active);
+        drop(state);
+
+        let mut echoes = 0;
+        while let Ok(observation) = peer.try_recv() {
+            if matches!(observation.event, LiveViewEvent::InputAccepted { .. }) {
+                echoes += 1;
+            }
+        }
+        assert_eq!(echoes, 1, "echoed once");
+    }
 
     /// Issue #1909: a queued message reaches the runtime without the hub, so
     /// the hub echoes it when a turn takes it (whoever queued it) and hands it

@@ -1164,8 +1164,16 @@ pub(crate) enum LiveWireEvent {
     /// What waits to run after the current turn (issue #1909), from every front
     /// end. The whole list, oldest first; each is acted on by its
     /// `client_input_id` (`/live/queue/action`).
+    /// `removed` names the ones just deleted (from any tab or front end): a
+    /// deletion is never answered, so this is how the tab that queued one lets
+    /// go of its words. The list is also the end of a batch of
+    /// `queue_withdrawn`: the runtime lists the queue after handing back.
     #[serde(rename = "queue_changed")]
-    QueueChanged { items: Vec<LiveQueuedItem> },
+    QueueChanged {
+        items: Vec<LiveQueuedItem>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
+    },
     /// A message this browser queued was handed back (the turn before it was
     /// stopped or failed): put it back in the composer.
     #[serde(rename = "queue_withdrawn")]
@@ -1294,8 +1302,9 @@ impl NativeLiveWireProjector {
                 client_input_id,
                 turn_id,
             },
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items, .. }) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items, removed }) => {
                 LiveWireEvent::QueueChanged {
+                    removed,
                     items: items
                         .into_iter()
                         .map(|item| LiveQueuedItem {
@@ -3937,6 +3946,45 @@ mod tests {
         assert_eq!(json["success"], false);
         assert_eq!(json["output"], "captured");
         assert_eq!(json["id"], "picture-call");
+    }
+
+    /// Issue #1909: the queue reaches the browser with the receipts deleted
+    /// from it, so the tab that queued one lets go of its words, and each
+    /// handed-back message with what to restore.
+    #[test]
+    fn the_queue_crosses_the_live_wire_with_what_was_deleted() {
+        let mut projector = NativeLiveWireProjector::default();
+        let wire = |projector: &mut NativeLiveWireProjector, event| {
+            serde_json::to_value(projector.project(event).unwrap()).unwrap()
+        };
+        let json = wire(
+            &mut projector,
+            crate::live_hub::LiveViewEvent::Runtime(
+                atomcode_coding::CodingRuntimeEvent::QueueChanged {
+                    items: vec![atomcode_coding::QueuedPreview {
+                        receipt: "web-2".into(),
+                        text: "then this".into(),
+                        images: 1,
+                    }],
+                    removed: vec!["web-1".into()],
+                },
+            ),
+        );
+        assert_eq!(json["type"], "queue_changed");
+        assert_eq!(json["items"][0]["client_input_id"], "web-2");
+        assert_eq!(json["items"][0]["images"], 1);
+        assert_eq!(json["removed"], serde_json::json!(["web-1"]));
+
+        let json = wire(
+            &mut projector,
+            crate::live_hub::LiveViewEvent::QueueWithdrawn {
+                client_input_id: "web-2".into(),
+                input: atomcode_coding::UserInput::from("then this"),
+            },
+        );
+        assert_eq!(json["type"], "queue_withdrawn");
+        assert_eq!(json["client_input_id"], "web-2");
+        assert_eq!(json["text"], "then this");
     }
 
     /// An `edit_file` result carries its `+N -M` on the wire; a failed edit and

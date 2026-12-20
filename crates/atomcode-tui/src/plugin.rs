@@ -6642,12 +6642,31 @@ impl Tui {
         }
         {
             let mut m = self.host.moment.write().expect("moment poisoned");
-            let mut restored = queued.join("\n");
-            if !m.input.is_empty() {
-                restored.push('\n');
-                restored.push_str(&m.input);
-            }
-            m.input = restored;
+            let restored = queued.join("\n");
+            // Still at the head of the composer, what was handed back before is
+            // older: these go after it (`Moment::handed_back_head`).
+            let head = std::mem::take(&mut m.handed_back_head);
+            // Whole lines only: a draft that merely begins with the same words
+            // is the person's own, not what was handed back.
+            let still_there = !head.is_empty()
+                && m.input
+                    .strip_prefix(head.as_str())
+                    .is_some_and(|after| after.is_empty() || after.starts_with('\n'));
+            let (head, rest) = if still_there {
+                let rest = m.input[head.len()..]
+                    .strip_prefix('\n')
+                    .unwrap_or_default()
+                    .to_string();
+                (format!("{head}\n{restored}"), rest)
+            } else {
+                (restored, m.input.clone())
+            };
+            m.input = if rest.is_empty() {
+                head.clone()
+            } else {
+                format!("{head}\n{rest}")
+            };
+            m.handed_back_head = head;
             m.caret = m.input.len();
             m.history_at = None;
             m.draft.clear();
@@ -14360,21 +14379,42 @@ mod suggestion_tests {
             m.viewing = "lead".into();
             m.turn_open = true;
             m.last_sent = Some(std::sync::Arc::new("the prompt that ran".into()));
+            m.input = "a draft".into();
         }
-        host.add_queued_after_turn("tui-9", "after that, update the README");
+        host.add_queued_after_turn("tui-7", "first");
+        host.add_queued_after_turn("tui-8", "second");
+        host.add_queued_after_turn("tui-9", "third");
         host.set_runtime_queue(Vec::new(), Vec::new());
         tui.on_event(AgentEvent::TurnComplete {
             reason: StopReason::Cancelled,
             turn: Some(1),
             provider_failure: None,
         });
-        tui.on_event(AgentEvent::Rejected {
-            command: "tui-9".into(),
-            error: CommandError::NotRunning,
-        });
+        // Refused one by one, oldest first, each settled as it comes.
+        for receipt in ["tui-7", "tui-8", "tui-9"] {
+            tui.on_event(AgentEvent::Rejected {
+                command: receipt.into(),
+                error: CommandError::NotRunning,
+            });
+        }
         let m = host.moment.read().unwrap();
-        assert_eq!(m.input, "after that, update the README");
+        assert_eq!(
+            m.input, "first\nsecond\nthird\na draft",
+            "in the order they were queued, ahead of the draft"
+        );
         assert!(m.queued.is_empty());
+    }
+
+    /// What was handed back before only counts as still in the composer as
+    /// whole lines: a draft that starts with the same words is left whole.
+    #[test]
+    fn a_hand_back_does_not_split_a_draft_that_starts_with_the_last_one() {
+        let (host, tui) = super::assemble(crate::surface::Headless::new(100, 24));
+        tui.hand_back(vec!["fix".into()]);
+        assert_eq!(host.moment.read().unwrap().input, "fix");
+        host.moment.write().unwrap().input = "fix the bug".into();
+        tui.hand_back(vec!["later".into()]);
+        assert_eq!(host.moment.read().unwrap().input, "later\nfix the bug");
     }
 
     #[test]

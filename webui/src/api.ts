@@ -1357,7 +1357,7 @@ export type LiveWireEvent =
   | { type: 'policy_intervention_resolved'; intervention_id: number; action: PolicyRecoveryAction }
   | { type: 'policy_intervention_cleared'; intervention_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
-  | { type: 'queue_changed'; items: LiveQueuedItem[] }
+  | { type: 'queue_changed'; items: LiveQueuedItem[]; removed?: string[] }
   | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
   | { type: 'session_switched'; session_id: string }
   | { type: 'session_renamed'; session_id: string; name: string }

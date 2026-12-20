@@ -789,6 +789,11 @@ pub struct Moment {
     /// runtime had already taken it out of the inbox) is refused after the ones
     /// still in the inbox, though it was typed before them.
     pub withdrawn: Vec<Queued>,
+    /// What was last handed back to the head of the composer. Lines withdrawn
+    /// after their turn ended (`/queue`, issue #1909) are each refused and
+    /// handed back on their own, oldest first; the next one goes after this
+    /// rather than ahead of it, so they keep the order they were queued in.
+    pub handed_back_head: String,
     /// The stop in progress was `Ctrl+X`: what it withdraws goes out again,
     /// each as its own message, rather than back to the composer. `esc` and
     /// `ctrl-c` set it false, and the stop's settling clears it whether or not

@@ -693,9 +693,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   const ownQueuedRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
   // Withdrawals arrive one event per message, oldest first; restored one by
   // one each would land ahead of the last and reverse them. Gathered and put
-  // back together, in queue order.
+  // back together, in queue order, at the `queue_changed` the runtime always
+  // sends after a batch of them (or at a session switch).
   const withdrawnRef = useRef<{ text: string; images: ImageData[] }[]>([]);
-  const withdrawnFlushRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pendingSteers, setPendingSteersState] = useState<PendingLiveSteer[]>([]);
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
@@ -2378,6 +2378,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       case 'queue_changed': {
         setLiveQueue(e.items);
+        // Deleted, here or in another tab: never answered, so not ours to
+        // hand back any more.
+        for (const id of e.removed ?? []) ownQueuedRef.current.delete(id);
         // The runtime lists the queue after answering every withdrawal.
         flushWithdrawn();
         break;
@@ -2389,7 +2392,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         if (!own) break;
         ownQueuedRef.current.delete(e.client_input_id);
         withdrawnRef.current.push(own);
-        withdrawnFlushRef.current ??= setTimeout(flushWithdrawn, 0);
         break;
       }
       case 'steered': {
@@ -2586,10 +2588,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   /** Put the queued messages the runtime handed back into the composer at
    *  once, in the order they were queued. */
   function flushWithdrawn() {
-    if (withdrawnFlushRef.current !== null) {
-      clearTimeout(withdrawnFlushRef.current);
-      withdrawnFlushRef.current = null;
-    }
     const back = withdrawnRef.current;
     if (back.length === 0) return;
     withdrawnRef.current = [];
