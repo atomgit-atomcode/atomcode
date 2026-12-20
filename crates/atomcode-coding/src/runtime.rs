@@ -12,6 +12,8 @@ mod loop_quota_tests;
 
 mod live_view;
 pub use live_view::RuntimeLiveView;
+mod queue;
+pub use queue::{QueuedAction, QueuedPreview};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
@@ -150,6 +152,11 @@ pub enum CodingRuntimeEvent {
     /// preprocessing rewrites them.
     SteerAcknowledged {
         inputs: Vec<UserInput>,
+    },
+    /// The messages queued to run after the current turn changed. Always the
+    /// whole list, oldest first (`runtime/queue.rs`).
+    QueueChanged {
+        items: Vec<QueuedPreview>,
     },
     /// A potentially slow compaction strategy has started.
     CompactionStarted {
@@ -1152,6 +1159,12 @@ pub enum SubmitReceipt {
         generation: u64,
         turn_id: u64,
     },
+    /// Queued to run after the turn `turn_id` (`runtime/queue.rs`). Answered
+    /// later under the driver's receipt, like any other send.
+    Queued {
+        generation: u64,
+        turn_id: u64,
+    },
     /// The submit was taken — it opened a turn, or was aimed at the running one —
     /// and then was stopped before anything reached the agent (a picture still
     /// being read when the person pressed stop). The stop that overtook it is
@@ -1324,6 +1337,10 @@ struct RuntimeEventEmitter {
     unclaimed: Mutex<Vec<atomcode_kernel::event::CommandId>>,
     internal_display_receipts: Mutex<BTreeSet<atomcode_kernel::event::CommandId>>,
     latest_goal: Mutex<Option<GoalProgress>>,
+    /// Messages queued to run after the current turn. Kept beside `unclaimed`
+    /// because both are receipts owed an answer, and every way an agent is
+    /// lost answers both (`withdraw_unclaimed`).
+    queue: Mutex<queue::InputQueue>,
 }
 
 fn project_team_event(
@@ -1357,6 +1374,68 @@ impl RuntimeEventEmitter {
             unclaimed: Mutex::new(Vec::new()),
             internal_display_receipts: Mutex::new(BTreeSet::new()),
             latest_goal: Mutex::new(None),
+            queue: Mutex::new(queue::InputQueue::default()),
+        }
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, queue::InputQueue> {
+        self.queue.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn publish_queue(&self) {
+        let items = self.queue().previews();
+        let _ = self.send(CodingRuntimeEvent::QueueChanged { items });
+    }
+
+    fn enqueue(&self, receipt: atomcode_kernel::event::CommandId, input: UserInput) {
+        self.queue().push(receipt, input);
+        self.publish_queue();
+    }
+
+    /// Take one queued message out, to steer it or drop it.
+    fn take_queued(&self, receipt: &str) -> Option<queue::QueuedInput> {
+        let taken = self.queue().take(receipt);
+        if taken.is_some() {
+            self.publish_queue();
+        }
+        taken
+    }
+
+    /// Hand every queued message back: each is answered the way a stop
+    /// answers a steer it withdrew, so front ends return the words to the
+    /// composer. The answers go out before the new (empty) list, so a front end
+    /// still knows each one when its answer arrives.
+    fn withdraw_queued(&self) {
+        let items = self.queue().take_all();
+        self.answer_withdrawn(items);
+    }
+
+    fn answer_withdrawn(&self, items: Vec<queue::QueuedInput>) {
+        if items.is_empty() {
+            return;
+        }
+        for item in items {
+            let _ = self.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                command: item.receipt,
+                error: atomcode_kernel::event::CommandError::NotRunning,
+            }));
+        }
+        self.publish_queue();
+    }
+
+    /// The runtime is idle: the next queued message to start, if one is due.
+    fn next_queued(&self) -> Option<queue::QueuedInput> {
+        let next = self.queue().next();
+        match next {
+            queue::NextQueued::Nothing => None,
+            queue::NextQueued::Dispatch(item) => {
+                self.publish_queue();
+                Some(item)
+            }
+            queue::NextQueued::Withdraw(items) => {
+                self.answer_withdrawn(items);
+                None
+            }
         }
     }
 
@@ -1389,6 +1468,9 @@ impl RuntimeEventEmitter {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // A queued message was waiting for this agent's turn to end, and the
+        // agent is gone with the turn.
+        self.withdraw_queued();
     }
 
     fn carry_live_view(&self, generation: u64) {
@@ -1463,6 +1545,7 @@ impl RuntimeEventEmitter {
                     (*turn_id, StopReason::InternalError)
                 }
             };
+            self.queue().turn_finished(outcome);
             if let Some((_, reply)) = self
                 .followup_terminal
                 .lock()
@@ -2646,6 +2729,47 @@ impl CodingRuntimeHandle {
         context: Option<String>,
     ) -> Result<SubmitReceipt, RuntimeError> {
         self.deliver(None, input, context).await
+    }
+
+    /// Queue a message to run as its own turn after the current one ends
+    /// normally (`runtime/queue.rs`). With no turn running, it starts one now,
+    /// exactly like [`Self::submit_tagged`].
+    pub async fn enqueue(
+        &self,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+    ) -> Result<SubmitReceipt, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::Enqueue {
+                generation: runtime_state_generation(state),
+                receipt,
+                input,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
+    }
+
+    /// 引导 or remove one queued message. `Ok(false)` when it is not queued any
+    /// more: it has already started, or someone else acted on it first.
+    pub async fn queued_action(
+        &self,
+        receipt: atomcode_kernel::event::CommandId,
+        action: QueuedAction,
+    ) -> Result<bool, RuntimeError> {
+        let state = self.state.load(Ordering::Acquire);
+        let (done, result) = oneshot::channel();
+        self.tx
+            .send(CodingRuntimeControl::QueuedAction {
+                generation: runtime_state_generation(state),
+                receipt,
+                action,
+                done,
+            })
+            .map_err(|_| RuntimeError::Unavailable)?;
+        result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
     async fn deliver(
@@ -4469,6 +4593,55 @@ pub struct CodingRuntimeControlReceiver {
     mcp_reconnecting: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Send a queued message on as an ordinary submit under its own receipt.
+///
+/// A refusal is reported back to the owner loop (`QueuedDispatchFailed`), which
+/// answers the receipt: nobody else awaits this submit. `false` when the
+/// runtime's control channel is gone.
+fn forward_queued(
+    controls: &CodingRuntimeControlReceiver,
+    generation: u64,
+    receipt: atomcode_kernel::event::CommandId,
+    input: UserInput,
+) -> bool {
+    let Some(tx) = controls.submit_tx.upgrade() else {
+        return false;
+    };
+    let (done, result) = oneshot::channel();
+    let sent = tx
+        .send(CodingRuntimeControl::Submit {
+            generation: SubmitGeneration::Pinned(generation),
+            input,
+            invocation: None,
+            extra_context: None,
+            receipt: Some(receipt.clone()),
+            from: None,
+            expected_session: None,
+            followup_terminal: None,
+            done,
+        })
+        .is_ok();
+    if !sent {
+        return false;
+    }
+    let weak = controls.submit_tx.clone();
+    drop(tx);
+    tokio::spawn(async move {
+        let delivered = matches!(
+            result.await,
+            Ok(Ok(
+                SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. }
+            ))
+        );
+        if !delivered {
+            if let Some(tx) = weak.upgrade() {
+                let _ = tx.send(CodingRuntimeControl::QueuedDispatchFailed { receipt });
+            }
+        }
+    });
+    true
+}
+
 impl CodingRuntimeControlReceiver {
     /// The stop as it stands: cloned before a long await, so firing it later
     /// reaches that await.
@@ -4558,6 +4731,25 @@ pub enum CodingRuntimeControl {
         expected_session: Option<String>,
         followup_terminal: Option<FollowupWaiter>,
         done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
+    },
+    /// Queue a message to run after the current turn (`runtime/queue.rs`).
+    /// With no turn to wait for, it is an ordinary submit.
+    Enqueue {
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        input: UserInput,
+        done: oneshot::Sender<Result<SubmitReceipt, RuntimeError>>,
+    },
+    /// Steer or remove one queued message. `false` when it is no longer queued.
+    QueuedAction {
+        generation: u64,
+        receipt: atomcode_kernel::event::CommandId,
+        action: QueuedAction,
+        done: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    /// The submit the queue sent for `receipt` was refused. Self-sent, no waiter.
+    QueuedDispatchFailed {
+        receipt: atomcode_kernel::event::CommandId,
     },
     Respond {
         generation: u64,
@@ -5437,6 +5629,29 @@ fn spawn_runtime_owner_with_optional_agent(
             if follow_up_epoch != generation {
                 follow_up_elapsed = std::time::Duration::ZERO;
                 follow_up_epoch = generation;
+            }
+            // Nothing running and nothing held: a message queued during the
+            // turn that just ended is due now, or handed back if that turn did
+            // not end by itself (`runtime/queue.rs`).
+            if native_protocol
+                && active_turn.is_none()
+                && held_turn.is_none()
+                && !cancel_pending
+                && pending_requests.is_empty()
+                && pending_policy_intervention.is_none()
+                && persistence_failure.is_none()
+            {
+                if let Some(item) = runtime_event_tx.next_queued() {
+                    if !forward_queued(&controls, generation, item.receipt.clone(), item.input) {
+                        runtime_event_tx.queue().dispatch_failed(&item.receipt);
+                        let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
+                            AgentEvent::Rejected {
+                                command: item.receipt,
+                                error: atomcode_kernel::event::CommandError::NotRunning,
+                            },
+                        ));
+                    }
+                }
             }
             if follow_up.as_ref().is_some_and(|pending| {
                 pending.generation != generation
@@ -6490,6 +6705,83 @@ fn spawn_runtime_owner_with_optional_agent(
                             );
                         }
                     }
+                    Some(CodingRuntimeControl::Enqueue { generation: requested, receipt, input, done }) => {
+                        if !native_protocol || requested != generation {
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let turn = active_turn.or(held_turn.as_ref().map(|(turn, ..)| *turn));
+                        if turn.is_none() && runtime_event_tx.queue().idle() {
+                            // Nothing to wait for: an ordinary submit, answered
+                            // to the caller as one.
+                            let Some(tx) = controls.submit_tx.upgrade() else {
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
+                            };
+                            let _ = tx.send(CodingRuntimeControl::Submit {
+                                generation: SubmitGeneration::Live(requested),
+                                input,
+                                invocation: None,
+                                extra_context: None,
+                                receipt: Some(receipt),
+                                from: None,
+                                expected_session: None,
+                                followup_terminal: None,
+                                done,
+                            });
+                            continue;
+                        }
+                        if !agent_available {
+                            let error = provider_unavailable_reason
+                                .map(RuntimeError::ProviderUnavailable)
+                                .unwrap_or(RuntimeError::Unavailable);
+                            let _ = done.send(Err(error));
+                            continue;
+                        }
+                        if cancel_pending {
+                            let _ = done.send(Err(RuntimeError::CancellationPending));
+                            continue;
+                        }
+                        runtime_event_tx.enqueue(receipt, input);
+                        let _ = done.send(Ok(SubmitReceipt::Queued {
+                            generation,
+                            turn_id: turn.unwrap_or(next_turn_id),
+                        }));
+                    }
+                    Some(CodingRuntimeControl::QueuedAction { generation: requested, receipt, action, done }) => {
+                        if !native_protocol || requested != generation {
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let Some(item) = runtime_event_tx.take_queued(&receipt) else {
+                            let _ = done.send(Ok(false));
+                            continue;
+                        };
+                        if action == QueuedAction::Remove {
+                            let _ = done.send(Ok(true));
+                            continue;
+                        }
+                        // 引导: an ordinary submit from here, so it is a steer
+                        // when a turn runs, and opens the next turn when the one
+                        // it was waiting for has just ended. In that case the
+                        // rest wait for the turn it opens.
+                        if active_turn.is_none() && held_turn.is_none() {
+                            runtime_event_tx.queue().dispatching(receipt.clone());
+                        }
+                        if !forward_queued(&controls, generation, receipt.clone(), item.input) {
+                            runtime_event_tx.queue().dispatch_failed(&receipt);
+                            let _ = done.send(Err(RuntimeError::Unavailable));
+                            continue;
+                        }
+                        let _ = done.send(Ok(true));
+                    }
+                    Some(CodingRuntimeControl::QueuedDispatchFailed { receipt }) => {
+                        runtime_event_tx.queue().dispatch_failed(&receipt);
+                        let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(AgentEvent::Rejected {
+                            command: receipt,
+                            error: atomcode_kernel::event::CommandError::NotRunning,
+                        }));
+                    }
                     Some(CodingRuntimeControl::Submit {
                         invocation,
                         generation: request_generation,
@@ -6501,6 +6793,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         followup_terminal,
                         done,
                     }) => {
+                        runtime_event_tx.queue().arrived(driver_receipt.as_deref());
                         tracing::debug!(phase = "runtime_submit_received", generation = request_generation.requested(), current_generation = generation, process_id = std::process::id(), "request preparation timing");
                         if !native_protocol || !request_generation.accepts(generation, &model_generations) {
                             tracing::warn!(requested = ?request_generation, current_generation = generation, native_protocol, "runtime submit refused");
@@ -12028,9 +12321,14 @@ fn reject_runtime_control_with_error(
         CodingRuntimeControl::ApprovedMemberTurn { done, .. } => {
             let _ = done.send(Err(error));
         }
-        CodingRuntimeControl::Submit { done, .. } => {
+        CodingRuntimeControl::Submit { done, .. } | CodingRuntimeControl::Enqueue { done, .. } => {
             let _ = done.send(Err(error));
         }
+        CodingRuntimeControl::QueuedAction { done, .. } => {
+            let _ = done.send(Err(error));
+        }
+        // Self-sent: the queue that sent it goes with the runtime.
+        CodingRuntimeControl::QueuedDispatchFailed { .. } => {}
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
         CodingRuntimeControl::PluginCommands { done, .. } => {
@@ -27360,5 +27658,273 @@ type = "openai"
             std::fs::read(source.events_path(&reference.id).unwrap()).unwrap()
         );
         handle.shutdown().await.unwrap();
+    }
+
+    // --- Queued messages (issue #1909, `runtime/queue.rs`) -----------------
+
+    async fn queue_runtime() -> (
+        CodingRuntimeHandle,
+        mpsc::UnboundedReceiver<AgentCommand>,
+        mpsc::UnboundedSender<AgentEvent>,
+        mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+        KernelRuntimeAdapter,
+    ) {
+        let (agent, commands, events) = fake_agent();
+        let (handle, controls) = coding_runtime_control_channel();
+        let (runtime_tx, runtime_rx) = mpsc::unbounded_channel();
+        let adapter = spawn_runtime_owner_with_protocol(
+            agent, controls, runtime_tx, true, true, None, None, None,
+        );
+        (handle, commands, events, runtime_rx, adapter)
+    }
+
+    /// The kernel answers a turn's end and the snapshot the runtime asks for.
+    async fn end_turn(
+        commands: &mut mpsc::UnboundedReceiver<AgentCommand>,
+        events: &mpsc::UnboundedSender<AgentEvent>,
+        reason: StopReason,
+    ) {
+        events
+            .send(AgentEvent::TurnComplete {
+                provider_failure: None,
+                turn: None,
+                reason,
+            })
+            .unwrap();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), commands.recv()).await {
+                Ok(Some(AgentCommand::Snapshot)) => break,
+                Ok(Some(_)) => {}
+                other => panic!("the runtime did not ask for the turn's snapshot: {other:?}"),
+            }
+        }
+        events
+            .send(AgentEvent::Snapshot {
+                snapshot: SessionSnapshot::new(vec![Message::assistant("done", vec![])]),
+            })
+            .unwrap();
+    }
+
+    /// The next message the agent is handed, by its driver receipt.
+    async fn next_tagged(commands: &mut mpsc::UnboundedReceiver<AgentCommand>) -> Option<String> {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(300), commands.recv()).await
+            {
+                Ok(Some(AgentCommand::Tagged { id, .. })) => return Some(id),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// Everything the runtime says within a short quiet window.
+    async fn drain_events(
+        rx: &mut mpsc::UnboundedReceiver<CodingRuntimeEvent>,
+    ) -> Vec<CodingRuntimeEvent> {
+        let mut out = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+        {
+            out.push(event);
+        }
+        out
+    }
+
+    fn last_queue(events: &[CodingRuntimeEvent]) -> Option<Vec<String>> {
+        events.iter().rev().find_map(|event| match event {
+            CodingRuntimeEvent::QueueChanged { items } => {
+                Some(items.iter().map(|item| item.text.clone()).collect())
+            }
+            _ => None,
+        })
+    }
+
+    fn rejected(events: &[CodingRuntimeEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                CodingRuntimeEvent::Agent(AgentEvent::Rejected { command, error })
+                    if *error == atomcode_kernel::event::CommandError::NotRunning =>
+                {
+                    Some(command.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn with_no_turn_running_a_queued_message_simply_starts_one() {
+        let (handle, mut commands, _events, _rx, adapter) = queue_runtime().await;
+        let receipt = handle
+            .enqueue("q-1".into(), UserInput::from("now"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(receipt, SubmitReceipt::Started { .. }),
+            "{receipt:?}"
+        );
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_messages_wait_for_the_turn_and_then_run_one_turn_each() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+
+        for (receipt, text) in [("q-1", "then this"), ("q-2", "and this")] {
+            let answer = handle
+                .enqueue(receipt.into(), UserInput::from(text))
+                .await
+                .unwrap();
+            assert!(matches!(answer, SubmitReceipt::Queued { .. }), "{answer:?}");
+        }
+        assert_eq!(
+            next_tagged(&mut commands).await,
+            None,
+            "a queued message must not reach the running turn"
+        );
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["then this".to_string(), "and this".to_string()])
+        );
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        assert_eq!(next_tagged(&mut commands).await, None, "one per turn");
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["and this".to_string()])
+        );
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-2"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_hands_its_queue_back_instead_of_running_it() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        handle
+            .enqueue("q-2".into(), UserInput::from("b"))
+            .await
+            .unwrap();
+        let _ = drain_events(&mut rx).await;
+
+        end_turn(&mut commands, &events, StopReason::Cancelled).await;
+        let said = drain_events(&mut rx).await;
+        assert_eq!(rejected(&said), ["q-1", "q-2"], "answered in queue order");
+        assert_eq!(last_queue(&said), Some(Vec::new()));
+        assert_eq!(next_tagged(&mut commands).await, None, "nothing runs");
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn steering_a_queued_message_hands_it_to_the_running_turn() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        handle
+            .enqueue("q-2".into(), UserInput::from("b"))
+            .await
+            .unwrap();
+
+        assert!(handle
+            .queued_action("q-2".into(), QueuedAction::Steer)
+            .await
+            .unwrap());
+        assert_eq!(
+            next_tagged(&mut commands).await.as_deref(),
+            Some("q-2"),
+            "to the agent now, without a stop"
+        );
+        assert!(
+            !handle
+                .queued_action("q-2".into(), QueuedAction::Steer)
+                .await
+                .unwrap(),
+            "not queued any more"
+        );
+        assert_eq!(
+            last_queue(&drain_events(&mut rx).await),
+            Some(vec!["a".to_string()])
+        );
+
+        // The rest still waits for the turn.
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("q-1"));
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_removed_message_leaves_the_list_without_being_handed_back() {
+        let (handle, mut commands, events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+
+        assert!(handle
+            .queued_action("q-1".into(), QueuedAction::Remove)
+            .await
+            .unwrap());
+        let said = drain_events(&mut rx).await;
+        assert_eq!(last_queue(&said), Some(Vec::new()));
+        assert!(
+            rejected(&said).is_empty(),
+            "a removal is not a withdrawal: {said:?}"
+        );
+
+        end_turn(&mut commands, &events, StopReason::Stopped).await;
+        assert_eq!(next_tagged(&mut commands).await, None);
+        adapter.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_agent_hands_the_queue_back() {
+        let (handle, mut commands, _events, mut rx, adapter) = queue_runtime().await;
+        handle
+            .submit_tagged("t-0".into(), UserInput::from("work"))
+            .await
+            .unwrap();
+        assert_eq!(next_tagged(&mut commands).await.as_deref(), Some("t-0"));
+        handle
+            .enqueue("q-1".into(), UserInput::from("a"))
+            .await
+            .unwrap();
+        let _ = drain_events(&mut rx).await;
+
+        let (second, mut second_commands, _second_events) = fake_agent();
+        adapter.replace_agent(second).await.unwrap();
+        let said = drain_events(&mut rx).await;
+        assert!(rejected(&said).contains(&"q-1".to_string()), "{said:?}");
+        assert_eq!(next_tagged(&mut second_commands).await, None);
+        adapter.shutdown().await.unwrap();
     }
 }

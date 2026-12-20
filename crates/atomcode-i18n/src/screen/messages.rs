@@ -2595,6 +2595,17 @@ pub enum Msg<'a> {
     /// Header above the type-ahead queue: lines typed while a turn runs, folded
     /// in at the next tool-call boundary (or flushed immediately with Esc).
     SteeringQueued,
+    /// Header above the messages queued with `/queue` (or a WebUI card) to run
+    /// as turns of their own after the current one (issue #1909).
+    QueueWaiting,
+    /// `/queue` in the command menu.
+    CmdAboutQueue,
+    /// `/queue` with nothing after it.
+    QueueWhat,
+    /// The runtime refused a `/queue`.
+    QueueRefused {
+        reason: &'a str,
+    },
 
     // ── a command the phone or the browser asked this screen to run (`remote.rs`) ──
     /// Said on the terminal too, so the person at the keyboard knows the far

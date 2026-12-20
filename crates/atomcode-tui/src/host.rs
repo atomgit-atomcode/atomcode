@@ -2873,6 +2873,57 @@ impl Host {
     /// the reader's scroll like any other tail row — it takes a line off the
     /// conversation, and a reader studying history must not watch it slide.
     pub fn add_steering(&self, id: &str, text: &str) {
+        self.add_line(id, text, false);
+    }
+
+    /// Note a line queued with `/queue` to run after the turn. Drawn from the
+    /// runtime's list ([`Host::set_runtime_queue`]); kept with the steered
+    /// lines so a stop hands it back the same way.
+    pub fn add_queued_after_turn(&self, id: &str, text: &str) {
+        self.add_line(id, text, true);
+    }
+
+    /// The runtime's queue changed. Lines this screen queued that left it
+    /// (started, steered or removed, here or in another front end) stop
+    /// waiting here too. A line a stop withdrew has already been moved to
+    /// `withdrawn` by its `Rejected`, which the runtime sends first.
+    pub fn set_runtime_queue(&self, items: Vec<atomcode_host_api::QueuedMessage>) {
+        let rest = {
+            let m = self.moment.read().expect("moment poisoned");
+            if m.runtime_queue == items {
+                return;
+            }
+            let listed: std::collections::HashSet<&str> =
+                items.iter().map(|item| item.receipt.as_str()).collect();
+            m.queued
+                .iter()
+                .filter(|line| !line.after_turn || listed.contains(line.id.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        self.pinned(true, || {
+            let mut m = self.moment.write().expect("moment poisoned");
+            m.runtime_queue = items;
+            m.queued = rest;
+        });
+    }
+
+    /// Put words that did not go anywhere back in the composer, ahead of what
+    /// is being typed — what a stop does with what it withdrew.
+    pub fn restore_input(&self, text: &str) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        let mut restored = text.to_string();
+        if !m.input.is_empty() {
+            restored.push('\n');
+            restored.push_str(&m.input);
+        }
+        m.input = restored;
+        m.caret = m.input.len();
+        m.history_at = None;
+        m.draft.clear();
+    }
+
+    fn add_line(&self, id: &str, text: &str, after_turn: bool) {
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -2895,7 +2946,11 @@ impl Host {
                 id: id.to_string(),
                 text: text.to_string(),
                 seq,
+                after_turn,
             });
+        }
+        if after_turn {
+            return;
         }
         self.set_steering(next);
     }
@@ -8980,6 +9035,7 @@ pub fn default_layout() -> Region {
 fn waiting(queued: &[crate::moment::Queued]) -> String {
     queued
         .iter()
+        .filter(|queued| !queued.after_turn)
         .map(|queued| queued.text.as_str())
         .collect::<Vec<_>>()
         .join("\n")
@@ -9390,6 +9446,42 @@ mod tests {
             echoed,
             vec![bar("/connect ******"), bar("/rename my session")]
         );
+    }
+
+    /// Issue #1909: a line queued with `/queue` stops waiting here when it
+    /// leaves the runtime's queue (started, steered, or removed in another
+    /// front end). Steered lines are not the runtime queue's to take.
+    #[test]
+    fn a_queued_line_leaves_with_the_runtime_queue_and_steers_stay() {
+        let h = host();
+        h.add_steering("tui-1", "steer");
+        h.add_queued_after_turn("tui-2", "later");
+        h.add_queued_after_turn("tui-3", "even later");
+        assert_eq!(
+            h.moment.read().unwrap().steering,
+            "steer",
+            "a queued line is not drawn with the steered ones"
+        );
+        let item = |receipt: &str, text: &str| atomcode_host_api::QueuedMessage {
+            receipt: receipt.into(),
+            text: text.into(),
+            images: 0,
+        };
+        h.set_runtime_queue(vec![item("tui-2", "later"), item("tui-3", "even later")]);
+        h.set_runtime_queue(vec![item("tui-3", "even later")]);
+        let ids: Vec<String> = h
+            .moment
+            .read()
+            .unwrap()
+            .queued
+            .iter()
+            .map(|q| q.id.clone())
+            .collect();
+        assert_eq!(ids, ["tui-1", "tui-3"]);
+
+        // A stop withdraws it like a steered line, to be handed back.
+        assert!(h.withdraw_queued("tui-3"));
+        assert_eq!(h.moment.read().unwrap().withdrawn[0].text, "even later");
     }
 
     /// One fold takes only the line it folded off the queue, so the lines still

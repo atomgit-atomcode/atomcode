@@ -1184,6 +1184,7 @@ fn session_catalogue() -> Vec<Command> {
             "[set <prompt>|show|clear]".into(),
             t(Msg::FollowUpAbout),
         ),
+        Command::said_taking("queue", "<message>".into(), t(Msg::CmdAboutQueue)),
         Command::said_taking("spec", "[list|pin|unpin]".into(), t(Msg::SpecTitle)),
         Command::said_taking("patch", t(Msg::CmdTakesPath), t(Msg::CmdAboutPatch)),
         Command::said("compact", t(Msg::CmdAboutCompact)),
@@ -1589,6 +1590,7 @@ impl CommandSet for SessionCommands {
                     ]),
                 )))
             }
+            "queue" => Outcome::Do(Action::QueueAfterTurn(args.to_string())),
             "followup" => {
                 if client.session() != root {
                     return Outcome::Refused(t(Msg::FollowUpLeadOnly).into_owned());

@@ -57,6 +57,17 @@ pub enum HostCommand {
     Hooks { session: String, args: String },
     /// Explicit user registration of a one-shot same-session follow-up.
     FollowUp { session: String, args: String },
+    /// Queue a message to run as its own turn after the current one ends by
+    /// itself; with no turn running it starts one now. Answered later under
+    /// `receipt` (`Accepted` / `Rejected`), like any message sent with
+    /// one. A stop or a failure hands the queue back with `Rejected { NotRunning }`.
+    Queue {
+        session: String,
+        receipt: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<atomcode_kernel::message::ImageContent>,
+    },
     /// Explicit user operations over original task specifications.
     TaskSpecs { session: String, args: String },
     /// Import explicit user file bytes without model or argv transport.
@@ -432,6 +443,7 @@ impl HostCommand {
             | Self::ResumeAcrossProjects { session, .. }
             | Self::TaskSpecs { session, .. }
             | Self::FollowUp { session, .. }
+            | Self::Queue { session, .. }
             | Self::Hooks { session, .. }
             | Self::ImportPatch { session, .. }
             | Self::SetReasoningEffort { session, .. }
@@ -1573,6 +1585,24 @@ pub enum HostEvent {
     /// order — the same one [`HostReply::BackgroundSessions`] answers with, so
     /// a panel that follows this and one that asks cannot disagree.
     BackgroundChanged { sessions: Vec<BackgroundSession> },
+    /// The messages queued to run after the current turn changed
+    /// ([`HostCommand::Queue`], or a front end's own queue). The whole list,
+    /// oldest first; empty when nothing waits.
+    QueueChanged {
+        session: String,
+        items: Vec<QueuedMessage>,
+    },
+}
+
+/// One message waiting to run after the current turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    /// The receipt it was queued under.
+    pub receipt: String,
+    pub text: String,
+    /// How many pictures ride with it.
+    #[serde(default)]
+    pub images: usize,
 }
 
 /// A session kept running out of view.
@@ -2089,10 +2119,18 @@ mod tests {
             HostCommand::DropBackgroundJob {
                 job_id: "bg-7".into(),
             },
+            // Issue #1909: a message to run after the turn, not into it.
+            HostCommand::Queue {
+                session: "a".into(),
+                receipt: "tui-3".into(),
+                text: "顺便更新 README".into(),
+                images: Vec::new(),
+            },
         ];
         for c in &all {
             match c {
-                HostCommand::Browser { .. }
+                HostCommand::Queue { .. }
+                | HostCommand::Browser { .. }
                 | HostCommand::DisplayHistory { .. }
                 | HostCommand::ListTaskSessions { .. }
                 | HostCommand::NewSession { .. }
@@ -2674,6 +2712,14 @@ mod tests {
                 condition: "测试全绿".into(),
                 met: true,
             },
+            HostEvent::QueueChanged {
+                session: "b".into(),
+                items: vec![QueuedMessage {
+                    receipt: "tui-3".into(),
+                    text: "顺便更新 README".into(),
+                    images: 0,
+                }],
+            },
         ];
         for e in &all {
             match e {
@@ -2685,6 +2731,7 @@ mod tests {
                 | HostEvent::Suggested { .. }
                 | HostEvent::BackgroundChanged { .. }
                 | HostEvent::GoalEnded { .. }
+                | HostEvent::QueueChanged { .. }
                 | HostEvent::PersistenceFailed { .. } => {}
             }
         }

@@ -559,6 +559,27 @@ pub async fn submit_confirmed_with_echo(
         .await
 }
 
+/// Queue a browser's message to run after the current turn (issue #1909), in
+/// the hub that owns `binding`.
+pub async fn enqueue_confirmed_with_echo(
+    binding: &crate::live_hub::LiveBinding,
+    runtime_input: UserInput,
+    echo_input: UserInput,
+    client_input_id: String,
+) -> Result<atomcode_coding::SubmitReceipt, HubError> {
+    hub_of(binding)?
+        .enqueue_confirmed_with_echo_for(binding, runtime_input, echo_input, client_input_id)
+        .await
+}
+
+/// 引导 or remove one queued message in the current session's hub.
+pub async fn queued_action(
+    client_input_id: String,
+    action: atomcode_coding::QueuedAction,
+) -> Result<bool, HubError> {
+    hub().queued_action(client_input_id, action).await
+}
+
 pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
     hub().accept_local_input(input)
 }

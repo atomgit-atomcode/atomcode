@@ -1357,6 +1357,8 @@ export type LiveWireEvent =
   | { type: 'policy_intervention_resolved'; intervention_id: number; action: PolicyRecoveryAction }
   | { type: 'policy_intervention_cleared'; intervention_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images: ImageData[] }[]; client_input_ids: Array<string | null> }
+  | { type: 'queue_changed'; items: LiveQueuedItem[] }
+  | { type: 'queue_withdrawn'; client_input_id: string; text: string; images: ImageData[] }
   | { type: 'session_switched'; session_id: string }
   | { type: 'session_renamed'; session_id: string; name: string }
   | { type: 'working_dir'; working_dir: string }
@@ -1375,20 +1377,78 @@ export async function streamLive(
   await readEventStream(resp, onEvent, { onActivity, signal });
 }
 
+/** One message waiting to run after the current live turn (issue #1909). */
+export interface LiveQueuedItem {
+  client_input_id: string;
+  text: string;
+  /** How many pictures ride with it; the bytes stay on the server. */
+  images: number;
+}
+
+/**
+ * 引导 (`steer`: hand it to the running turn now, without stopping it) or
+ * remove one queued message. `false` when it was not queued any more.
+ */
+export async function postLiveQueueAction(
+  clientInputId: string,
+  action: 'steer' | 'remove',
+): Promise<boolean> {
+  const resp = await apiFetch('/live/queue/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ client_input_id: clientInputId, action }),
+  });
+  const body = await readJson(resp) as { applied?: boolean; error?: string };
+  if (body.error) throw new Error(body.error);
+  return body.applied === true;
+}
+
+export interface LiveSubmitReceipt<D> {
+  disposition: D;
+  binding_id?: string;
+  generation: number;
+  turn_id: number;
+  provider?: string;
+  providerChangeApplied?: boolean;
+}
+
+/** Send a message to the live runtime: a new turn, or a steer into the running one. */
 export async function postLiveMessage(
   message: string,
   images?: ImageData[],
   provider?: string,
   sessionId?: string | null,
   clientInputId?: string,
-): Promise<{
-  disposition: 'started' | 'steered';
-  binding_id?: string;
-  generation: number;
-  turn_id: number;
-  provider?: string;
-  providerChangeApplied?: boolean;
-}> {
+): Promise<LiveSubmitReceipt<'started' | 'steered'>> {
+  const receipt = await submitLive(message, images, provider, sessionId, clientInputId, false);
+  if (receipt.disposition === 'queued') throw new Error('live runtime queued a message that was sent');
+  return receipt as LiveSubmitReceipt<'started' | 'steered'>;
+}
+
+/**
+ * Queue a message to run as its own turn after the running one ends by itself
+ * (issue #1909). With no turn running it starts one (`started`).
+ */
+export async function postLiveQueue(
+  message: string,
+  images: ImageData[] | undefined,
+  provider: string | undefined,
+  sessionId: string | null | undefined,
+  clientInputId: string,
+): Promise<LiveSubmitReceipt<'started' | 'queued'>> {
+  const receipt = await submitLive(message, images, provider, sessionId, clientInputId, true);
+  if (receipt.disposition === 'steered') throw new Error('live runtime steered a queued message');
+  return receipt as LiveSubmitReceipt<'started' | 'queued'>;
+}
+
+async function submitLive(
+  message: string,
+  images: ImageData[] | undefined,
+  provider: string | undefined,
+  sessionId: string | null | undefined,
+  clientInputId: string | undefined,
+  queue: boolean,
+): Promise<LiveSubmitReceipt<'started' | 'steered' | 'queued'>> {
   const resp = await apiFetch('/live/message', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -1398,11 +1458,12 @@ export async function postLiveMessage(
       ...(provider ? { provider } : {}),
       ...(sessionId ? { session_id: sessionId } : {}),
       ...(clientInputId ? { client_input_id: clientInputId } : {}),
+      ...(queue ? { queue: true } : {}),
     }),
   });
   const body = await readJson(resp) as {
     accepted?: boolean;
-    disposition?: 'started' | 'steered';
+    disposition?: 'started' | 'steered' | 'queued';
     binding_id?: string;
     generation?: number;
     turn_id?: number;
@@ -1418,7 +1479,7 @@ export async function postLiveMessage(
     return { disposition: 'started', generation: 0, turn_id: 0 };
   }
   if (
-    (body.disposition !== 'started' && body.disposition !== 'steered') ||
+    (body.disposition !== 'started' && body.disposition !== 'steered' && body.disposition !== 'queued') ||
     typeof body.generation !== 'number' ||
     typeof body.turn_id !== 'number'
   ) {

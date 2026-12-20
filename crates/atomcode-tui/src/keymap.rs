@@ -417,6 +417,9 @@ pub enum Action {
     /// member the strip no longer has a row for (`docs/adr/0023` §5), and both
     /// land in the same place.
     LookAt(String),
+    /// `/queue <text>`: hand this to the runtime to run as its own turn after
+    /// the current one, instead of steering it in (issue #1909).
+    QueueAfterTurn(String),
     /// Step the execution mode on to the next one — the gesture behind
     /// Shift+Tab, and plain Tab where the configuration says so.
     ///

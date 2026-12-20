@@ -9559,6 +9559,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         .route("/live/provider", post(live_api::live_provider))
         .route("/live/mode", post(live_api::live_mode))
         .route("/live/cancel", post(live_api::live_cancel))
+        .route("/live/queue/action", post(live_api::live_queue_action))
         .route("/live/goal/start", post(live_api::live_goal_start))
         .route("/live/goal/arm", post(live_api::live_goal_arm))
         .route("/live/goal/stop", post(live_api::live_goal_stop))

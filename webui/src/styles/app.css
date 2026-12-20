@@ -516,35 +516,57 @@ body {
   margin-right: 2px;
 }
 
-/* 排队中的用户消息：弱化显示，附「排队中」标签与撤回按钮。 */
-.user-message-wrapper.queued .user-message-bubble {
-  opacity: 0.7;
-  border-style: dashed;
+/* 回合中排队的消息（issue #1909）：输入框顶部一张卡片一条，可「引导」进当前回合或删除。 */
+.queued-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: -2px -4px 0;
 }
-.queued-head {
+.queued-card {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-medium, 8px);
+  background: rgba(128, 128, 128, 0.06);
+  font-size: 0.875rem;
 }
-.queued-tag {
-  font-size: 0.75rem;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(128, 128, 128, 0.11); background: color-mix(in srgb, var(--app-brand), transparent 82%);
-  color: var(--app-brand);
+.queued-card-icon {
+  flex-shrink: 0;
+  color: var(--app-tertiary-foreground);
 }
-.queued-remove {
-  margin-left: auto;
+.queued-card-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.queued-card-images {
+  color: var(--app-tertiary-foreground);
+}
+.queued-card-steer,
+.queued-card-remove {
+  flex-shrink: 0;
   border: none;
   background: transparent;
   color: var(--app-tertiary-foreground);
   cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font: inherit;
+  line-height: 1.2;
+}
+.queued-card-steer:hover,
+.queued-card-remove:hover {
+  color: var(--app-input-foreground);
+  background: rgba(128, 128, 128, 0.12);
+}
+.queued-card-remove {
   font-size: 1rem;
-  line-height: 1;
-  padding: 0 2px;
 }
 .steer-pending-status {
   align-self: flex-end;

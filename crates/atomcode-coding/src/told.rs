@@ -319,6 +319,10 @@ mod tests {
             // prompt, a restored conversation.
             C::Compact { .. }
             | C::Submit { .. }
+            // A queued message is the person's words too, logged as a fact when
+            // it runs; one removed from the queue never reaches the model.
+            | C::Enqueue { .. }
+            | C::QueuedAction { .. }
             | C::Respond { .. }
             // "Always allow" one MCP tool: part of the answer to an approval, which
             // the `Respond` that follows carries; the model's tools do not change.
@@ -371,7 +375,10 @@ mod tests {
             | C::TaskSpecs { .. } | C::FollowUp { .. } | C::ImportPatch { .. }
             | C::InjectContext { .. }
             | C::ApprovedMemberTurn { .. }
-            | C::QuestionReplyFinished { .. } => Heard::Nothing,
+            | C::QuestionReplyFinished { .. }
+            // Bookkeeping: a refused submit the queue sent is answered to the
+            // driver, not to the model.
+            | C::QueuedDispatchFailed { .. } => Heard::Nothing,
         }
     }
 

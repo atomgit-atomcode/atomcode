@@ -455,6 +455,12 @@ async fn pump_events<W: TurnWire + Send + 'static>(
                     Ok(SubmitReceipt::NotSent { .. }) | Err(RuntimeError::Cancelled) => {
                         Some(Outcome::stopped(StopReason::Cancelled))
                     }
+                    // ACP only submits; it never asks the runtime to queue
+                    // (issue #1909), so a prompt that did not start or steer a
+                    // turn has nothing to claim.
+                    Ok(SubmitReceipt::Queued { .. }) => {
+                        Some(Outcome::failed("the runtime queued a prompt that was submitted"))
+                    }
                     Err(error) => Some(Outcome::failed(error)),
                 }
             }

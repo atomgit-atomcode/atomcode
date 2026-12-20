@@ -634,6 +634,12 @@ impl AgentClient {
             .and_then(|view| view.status)
     }
 
+    /// A fresh receipt, for a message this screen sends some other way than
+    /// [`Self::send`] (`/queue`).
+    pub fn receipt(&self) -> CommandId {
+        format!("tui-{}", self.receipts.fetch_add(1, Ordering::SeqCst))
+    }
+
     /// Say something to the agent on screen.
     pub fn send(
         &self,
@@ -3173,6 +3179,18 @@ impl UserInterface for Tui {
                 }
                 Wake::Host(HostEvent::ModeChanged { session, mode }) => {
                     stale |= took_mode(&self.host.moment, &session, Some(mode));
+                }
+                // What waits to run after the turn (issue #1909). The lead's
+                // queue: members have none of their own.
+                Wake::Host(HostEvent::QueueChanged { session, items }) => {
+                    let lead = {
+                        let m = self.host.moment.read().expect("moment poisoned");
+                        m.lead == session || m.viewing == session
+                    };
+                    if lead {
+                        self.host.set_runtime_queue(items);
+                        stale = true;
+                    }
                 }
                 // A guess at what might be said next. Kept, not said: nobody
                 // said it, so it is not a line of the conversation — it sits
@@ -6489,6 +6507,58 @@ impl Tui {
     ///
     /// 给 `Ctrl+X` 用:收走的那几句本来就是提交过一次的文本 —— 粘贴已经还原
     /// 过、图已经跟着那一次走了,所以这里不再碰附件队列。
+    /// `/queue <text>`: the runtime keeps it and runs it as a turn of its own
+    /// after the current one ends by itself (issue #1909). It is listed from the
+    /// runtime's queue; kept with the steered lines too, so a stop hands it
+    /// back to the composer like one of them.
+    fn queue_after_turn(&self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            self.say(&t(Msg::QueueWhat));
+            return;
+        }
+        let Some(control) = self.client.control() else {
+            self.say(&t(Msg::NoHost));
+            return;
+        };
+        let images = self.images_in(&text);
+        let receipt = self.client.receipt();
+        self.host.add_queued_after_turn(&receipt, &text);
+        let host = self.host.clone();
+        let session = self.client.root();
+        tokio::spawn(async move {
+            let answer = control
+                .call(atomcode_host_api::HostCommand::Queue {
+                    session,
+                    receipt: receipt.clone(),
+                    text,
+                    images,
+                })
+                .await;
+            if let Err(error) = answer {
+                // Never reached the runtime: not waiting, and the words go
+                // back where they came from.
+                if let Some(text) = host.remove_queued(&receipt) {
+                    host.restore_input(&text);
+                }
+                let reason = format!("{error:?}");
+                host.say(t(Msg::QueueRefused { reason: &reason }).into_owned(), true);
+            }
+        });
+    }
+
+    /// The pictures `text`'s `[Image #N]` markers name, from this session's
+    /// gallery rather than the composer's attachments.
+    fn images_in(&self, text: &str) -> Vec<atomcode_kernel::message::ImageContent> {
+        let m = self.host.moment.read().expect("moment poisoned");
+        let mut seen = std::collections::HashSet::new();
+        crate::attach::markers_in(text)
+            .into_iter()
+            .filter(|n| seen.insert(*n))
+            .filter_map(|n| m.attachments.image_at(n).cloned())
+            .collect()
+    }
+
     fn submit_text(&self, text: String) -> Option<CommandId> {
         if text.trim().is_empty() {
             return None;
@@ -10944,6 +11014,11 @@ impl Tui {
             Action::LookAt(session) => {
                 drop(m);
                 self.switch_to(&session);
+                return false;
+            }
+            Action::QueueAfterTurn(text) => {
+                drop(m);
+                self.queue_after_turn(text);
                 return false;
             }
             // `/agents`, `/cd`, `/diff`, `/view`: a list to pick from or text to

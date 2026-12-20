@@ -427,6 +427,11 @@ pub struct Queued {
     pub text: String,
     /// Its place in the order lines were typed ([`Moment::queued_seq`]).
     pub seq: u64,
+    /// Queued with `/queue` to run after the turn, rather than steered into it.
+    /// Drawn from [`Moment::runtime_queue`] (the runtime's own list, which also
+    /// has what other front ends queued), and kept here only so a stop that
+    /// hands it back finds it like any steered line.
+    pub after_turn: bool,
 }
 
 /// A stop that handed the prompt back, and whether that prompt is still owed
@@ -767,6 +772,9 @@ pub struct Moment {
     /// same id, and that is what takes it off the panel. Kept and cleared with
     /// `steering`.
     pub queued: Vec<Queued>,
+    /// What the runtime holds to run after the current turn, oldest first —
+    /// from every front end, not only this one (`HostEvent::QueueChanged`).
+    pub runtime_queue: Vec<atomcode_host_api::QueuedMessage>,
     /// The ticket the next queued line takes: its place in the order lines
     /// were typed, which is the order they are handed back or sent again in.
     pub queued_seq: u64,

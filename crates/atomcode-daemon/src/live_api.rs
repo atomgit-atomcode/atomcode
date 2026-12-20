@@ -1161,6 +1161,19 @@ pub(crate) enum LiveWireEvent {
         inputs: Vec<atomcode_kernel::event::SteeredInput>,
         client_input_ids: Vec<Option<String>>,
     },
+    /// What waits to run after the current turn (issue #1909), from every front
+    /// end. The whole list, oldest first; each is acted on by its
+    /// `client_input_id` (`/live/queue/action`).
+    #[serde(rename = "queue_changed")]
+    QueueChanged { items: Vec<LiveQueuedItem> },
+    /// A message this browser queued was handed back (the turn before it was
+    /// stopped or failed): put it back in the composer.
+    #[serde(rename = "queue_withdrawn")]
+    QueueWithdrawn {
+        client_input_id: String,
+        text: String,
+        images: Vec<crate::ImageData>,
+    },
     #[serde(rename = "session_switched")]
     SessionSwitched { session_id: String },
     /// AI auto-renamed a session (daemon AI namer). Carries `session_id` so a
@@ -1188,6 +1201,13 @@ pub(crate) enum LiveWireEvent {
         #[serde(default)]
         server_message: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct LiveQueuedItem {
+    pub client_input_id: String,
+    pub text: String,
+    pub images: usize,
 }
 
 #[derive(Default)]
@@ -1273,6 +1293,34 @@ impl NativeLiveWireProjector {
                     .collect(),
                 client_input_id,
                 turn_id,
+            },
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::QueueChanged { items }) => {
+                LiveWireEvent::QueueChanged {
+                    items: items
+                        .into_iter()
+                        .map(|item| LiveQueuedItem {
+                            client_input_id: item.receipt,
+                            text: item.text,
+                            images: item.images,
+                        })
+                        .collect(),
+                }
+            }
+            crate::live_hub::LiveViewEvent::QueueWithdrawn {
+                client_input_id,
+                input,
+            } => LiveWireEvent::QueueWithdrawn {
+                client_input_id,
+                text: input.text,
+                images: input
+                    .images
+                    .into_iter()
+                    .map(|image| crate::ImageData {
+                        media_type: image.media_type,
+                        data: image.data,
+                        missing: false,
+                    })
+                    .collect(),
             },
             crate::live_hub::LiveViewEvent::Steered {
                 count,
@@ -2109,9 +2157,46 @@ pub(crate) struct LiveMessageReq {
     /// 调用方的当前 session_id。
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Queue it to run after the current turn instead of steering it in
+    /// (issue #1909). With no turn running it starts one, like any message.
+    #[serde(default)]
+    pub queue: bool,
 }
 
 /// Apply the shared daemon image-preprocessing policy to one user caption.
+
+#[derive(serde::Deserialize)]
+pub(crate) struct LiveQueueActionReq {
+    pub client_input_id: String,
+    /// `steer` (引导: hand it to the running turn now) or `remove`.
+    pub action: String,
+}
+
+/// POST /live/queue/action — 引导 or remove one queued message (issue #1909).
+/// `applied: false` when it was not queued any more: it already started, or
+/// another tab acted on it first.
+pub(crate) async fn live_queue_action(
+    State(_state): State<AppState>,
+    Json(req): Json<LiveQueueActionReq>,
+) -> impl IntoResponse {
+    let action = match req.action.as_str() {
+        "steer" => atomcode_coding::QueuedAction::Steer,
+        "remove" => atomcode_coding::QueuedAction::Remove,
+        other => {
+            return Json(serde_json::json!({
+                "applied": false,
+                "error": format!("unknown queue action: {other}"),
+            }))
+        }
+    };
+    match crate::native_live::queued_action(req.client_input_id, action).await {
+        Ok(applied) => Json(serde_json::json!({ "applied": applied })),
+        Err(error) => Json(serde_json::json!({
+            "applied": false,
+            "error": format!("{error:?}"),
+        })),
+    }
+}
 ///
 /// Build the runtime input for a pasted image and report the matching UI notice.
 /// Native vision and unconfigured VL paths preserve the original image bytes; successful
@@ -2495,14 +2580,28 @@ pub(crate) async fn live_message(
         &original_images,
     );
     let (runtime_input, echo_input) = split_live_inputs(req.message, original_images, runtime_text);
-    match crate::native_live::submit_confirmed_with_echo(
-        &submission_binding,
-        runtime_input,
-        echo_input,
-        req.client_input_id,
-    )
-    .await
-    {
+    let submitted = if req.queue {
+        // A queued message is answered later under its receipt, so it needs one.
+        let client_input_id = req
+            .client_input_id
+            .unwrap_or_else(|| format!("web-queue-{}", uuid::Uuid::new_v4()));
+        crate::native_live::enqueue_confirmed_with_echo(
+            &submission_binding,
+            runtime_input,
+            echo_input,
+            client_input_id,
+        )
+        .await
+    } else {
+        crate::native_live::submit_confirmed_with_echo(
+            &submission_binding,
+            runtime_input,
+            echo_input,
+            req.client_input_id,
+        )
+        .await
+    };
+    match submitted {
         Ok(atomcode_coding::SubmitReceipt::Started {
             generation,
             turn_id,
@@ -2521,6 +2620,18 @@ pub(crate) async fn live_message(
         }) => Json(serde_json::json!({
             "accepted": true,
             "disposition": "steered",
+            "binding_id": submission_binding.receipt_id(),
+            "generation": generation,
+            "turn_id": turn_id,
+            "provider": provider_name,
+            "provider_change_applied": provider_change_applied,
+        })),
+        Ok(atomcode_coding::SubmitReceipt::Queued {
+            generation,
+            turn_id,
+        }) => Json(serde_json::json!({
+            "accepted": true,
+            "disposition": "queued",
             "binding_id": submission_binding.receipt_id(),
             "generation": generation,
             "turn_id": turn_id,

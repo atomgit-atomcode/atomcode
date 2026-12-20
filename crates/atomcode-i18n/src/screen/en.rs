@@ -1739,9 +1739,15 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("The proxy setting was not written to the config file: {error}").into()
         }
         Msg::SteeringQueued => {
-            "Queued — sent after the next tool call (press Ctrl+X to interrupt and send now)"
+            "Steering — folded in after the next tool call (press Ctrl+X to interrupt and send now)"
                 .into()
         }
+        Msg::QueueWaiting => "Queued — each runs as its own turn after this one ends".into(),
+        Msg::CmdAboutQueue => {
+            "Queue a message to run after the current turn, instead of steering it in".into()
+        }
+        Msg::QueueWhat => "Usage: /queue <message>".into(),
+        Msg::QueueRefused { reason } => format!("Could not queue: {reason}").into(),
         Msg::RemoteRan { command } => format!("(the other end ran {command})").into(),
         Msg::RemoteDesktopOnly => {
             "That one has to be typed on this machine. From there you can use:".into()

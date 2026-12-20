@@ -546,6 +546,20 @@ fn attach_inner(
                         mode: host_mode(mode),
                     });
                 }
+                CodingRuntimeEvent::QueueChanged { items } => {
+                    let session = watched.session.lock().expect("session poisoned").clone();
+                    watched.announce(HostEvent::QueueChanged {
+                        session,
+                        items: items
+                            .into_iter()
+                            .map(|item| atomcode_host_api::QueuedMessage {
+                                receipt: item.receipt,
+                                text: item.text,
+                                images: item.images,
+                            })
+                            .collect(),
+                    });
+                }
                 other => {
                     // 在等人拿主意。这是另一种“活停在这儿了”,而人很可能已经去
                     // 干别的了 —— 正是通知存在的理由。
@@ -3357,6 +3371,25 @@ impl HostControl for RuntimeControl {
                 .await
                 .map_err(|message| HostError::Failed { message })?;
                 Ok(HostReply::Hooks { value })
+            }
+            HostCommand::Queue {
+                session,
+                receipt,
+                text,
+                images,
+            } => {
+                self.addressed(&session)?;
+                let input = UserInput { text, images };
+                let answer = self
+                    .handle
+                    .enqueue(receipt, input.clone())
+                    .await
+                    .map_err(refused)?;
+                // With no turn to wait for it went out now, like any message.
+                if matches!(answer, atomcode_coding::SubmitReceipt::Started { .. }) {
+                    self.services.echo_local_input(&input);
+                }
+                Ok(HostReply::Done)
             }
             HostCommand::FollowUp { session, args } => {
                 self.addressed(&session)?;

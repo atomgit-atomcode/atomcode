@@ -19,17 +19,17 @@ import {
   syncAttachDisposition,
 } from './chatTerminal.ts';
 
-test('active turn submissions steer live runtimes and queue legacy chat turns', () => {
+test('active turn submissions queue in both live runtimes and legacy chat turns', () => {
   assert.equal(activeTurnSubmissionDisposition(false, false), 'send');
   assert.equal(activeTurnSubmissionDisposition(false, true), 'send');
   assert.equal(activeTurnSubmissionDisposition(true, false), 'queue');
-  assert.equal(activeTurnSubmissionDisposition(true, true), 'steer');
+  assert.equal(activeTurnSubmissionDisposition(true, true), 'live-queue');
 });
 
 test('active turns accept input before transient mode and compaction gates', () => {
   assert.equal(activeTurnSubmissionDisposition(true, false, true, false), 'queue');
   assert.equal(activeTurnSubmissionDisposition(true, false, false, true), 'queue');
-  assert.equal(activeTurnSubmissionDisposition(true, true, true, true), 'steer');
+  assert.equal(activeTurnSubmissionDisposition(true, true, true, true), 'live-queue');
   assert.equal(activeTurnSubmissionDisposition(false, false, true, false), 'blocked');
   assert.equal(activeTurnSubmissionDisposition(false, false, false, true), 'blocked');
 });

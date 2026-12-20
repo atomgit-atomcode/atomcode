@@ -61,7 +61,7 @@ import { rankSessionReferences, sessionReferenceToken } from '../lib/sessionRefe
 import { sessionReferenceCandidates } from '../api';
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
+import { SseEventTooLargeError, streamChat, stopChat, cancelDetachedChat, getActiveChatSessions, SSEEvent, getSessionPage, type DisplayHistoryCursor, SessionMetaWithProject, getModels, ImageData, streamLive, getStoppableTurn, postLiveMessage, postLiveQueue, postLiveQueueAction, type LiveQueuedItem, postLiveStop, postLivePermission, postLiveProvider, postLiveMode, postModeSelection, getModeModels, getApprovalMode, ApprovalMode, postLiveSwitchSession, LiveWireEvent, SessionMessage, listDir, searchFiles, changeDir, postConfigReload, postCommand, getLivePersona, followUp, postLiveCompact, postUserInputAnswer, postLivePolicyInterventionResolution, type CommandResult, type RoutedUserInputRequest, type PolicyInterventionEvent, type TurnStats } from '../api';
 import {
   parseSlashCommand,
   buildCommandMap,
@@ -158,6 +158,7 @@ import {
 import { createScrollRestoration } from '../lib/scrollRestoration';
 import { hasCoarsePointer, shouldSendComposerOnEnter } from '../lib/composerKeyboard';
 import { randomId } from '../lib/randomId';
+import { QueuedCards } from './QueuedCards';
 import { completedTurnStats, formatTurnDuration, formatTurnTokens, turnCacheHit } from '../lib/turnStats';
 import { disposeNotifications, maybeNotifyTurnFinished } from '../lib/notifications';
 import { filesByAssistantIndex, recordedArtifacts, type TurnFiles, artifactsByAssistantIndex, resolveArtifactPath, type TurnArtifact } from '../lib/turnArtifacts';
@@ -685,6 +686,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // Inputs accepted by the live runtime as in-turn steers but not yet folded at
   // a kernel round boundary. Unlike `queued`, these already belong to the active
   // turn and must be recovered if that turn is cancelled before acknowledgement.
+  // Issue #1909: what the shared live runtime holds to run after this turn
+  // (every front end's, from `queue_changed`), and the words of the ones this
+  // tab queued, to hand back to the composer if the runtime withdraws them.
+  const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
+  const ownQueuedRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
   const [pendingSteers, setPendingSteersState] = useState<PendingLiveSteer[]>([]);
   const pendingSteersRef = useRef(pendingSteers);
   pendingSteersRef.current = pendingSteers;
@@ -2198,6 +2204,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     // 重启 SSE 连接以取得新会话的 authoritative snapshot 和 replay window。
     if (e.type === 'session_switched') {
       liveSessionObservationRef.current++;
+      setLiveQueue([]);
+      ownQueuedRef.current.clear();
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
         noticeAfterSwitchRef.current = null;
@@ -2269,6 +2277,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         });
         liveLifecycleRef.current = lifecycle.state;
         setBusy(lifecycle.state.running);
+        // A message this tab queued was taken by a turn: no longer ours to hand back.
+        if (e.client_input_id) ownQueuedRef.current.delete(e.client_input_id);
         // Dedup THIS tab's own echo: we already optimistically appended it on send
         // (leaving the landing page instantly). Consume the marker and skip the
         // re-append; a peer's message still falls through and renders.
@@ -2354,6 +2364,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           // turn 完成后 session 已落盘，通知 App 刷新侧栏列表。
           onLiveTurnDone?.();
         }
+        break;
+      }
+      case 'queue_changed': {
+        setLiveQueue(e.items);
+        break;
+      }
+      case 'queue_withdrawn': {
+        // The turn before it did not finish by itself: back to the composer,
+        // never run. Only this tab's own; the tab that queued it restores it.
+        const own = ownQueuedRef.current.get(e.client_input_id);
+        if (!own) break;
+        ownQueuedRef.current.delete(e.client_input_id);
+        restoreDraft(own.text, own.images);
+        pushCommandNotice(t('chat.queueReturned'));
         break;
       }
       case 'steered': {
@@ -2533,6 +2557,65 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   function reportFailure(text: string) {
     setHistoryHint(text);
     pushCommandNotice(text);
+  }
+
+  /** `/chat` queue after a turn that did not finish by itself: the words go
+   *  back to the composer (issue #1909), never run and never dropped. */
+  function returnQueued() {
+    const pending = queuedRef.current;
+    if (pending.length === 0) return;
+    setQueued([]);
+    restoreDraft(
+      pending.map((item) => item.text).join('\n'),
+      pending.flatMap((item) => item.images ?? []),
+    );
+  }
+
+  /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
+  async function queueLive(text: string, images: ImageData[]) {
+    const id = 'web-' + randomId();
+    ownQueuedRef.current.set(id, { text, images });
+    setLiveQueue((items) => items.some((item) => item.client_input_id === id)
+      ? items
+      : [...items, { client_input_id: id, text, images: images.length }]);
+    const requestGeneration = sessionGenerationRef.current;
+    try {
+      const receipt = await postLiveQueue(
+        text,
+        images.length ? images : undefined,
+        provider ?? undefined,
+        activeIdRef.current,
+        id,
+      );
+      if (receipt.disposition === 'started') {
+        // The turn ended meanwhile: it went out as a turn of its own, echoed
+        // by the server like any message.
+        ownQueuedRef.current.delete(id);
+        setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      }
+    } catch (error) {
+      ownQueuedRef.current.delete(id);
+      if (requestGeneration !== sessionGenerationRef.current) return;
+      setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      if (error instanceof ApiCallError && error.status === 413) {
+        showOversizedDraft(text, images);
+        return;
+      }
+      restoreDraft(text, images);
+      reportFailure(t('chat.connError', { msg: String(error) }));
+    }
+  }
+
+  async function actOnLiveQueued(id: string, action: 'steer' | 'remove') {
+    try {
+      const applied = await postLiveQueueAction(id, action);
+      if (applied && action === 'remove') {
+        ownQueuedRef.current.delete(id);
+        setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
+      }
+    } catch (error) {
+      pushCommandNotice(t('chat.queueActionFailed', { msg: String(error) }));
+    }
   }
 
   function restoreDraft(text: string, images: ImageData[]) {
@@ -3194,7 +3277,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
           // An abnormal terminal preserves the partial transcript, but queued
           // input was composed under the assumption that this turn succeeded.
           // Never execute it automatically after an incomplete turn.
-          setQueued([]);
+          returnQueued();
           pushNoticeToLastAssistant(t('chat.incomplete', { msg: terminal.detail }));
         }
         transitionChatRecovery({ type: 'authoritative_terminal' });
@@ -3224,7 +3307,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         finishTodoTurn();
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
-        setQueued([]); // 用户中止：丢弃排队消息（对齐 VSCode 插件）
+        returnQueued(); // 用户中止：排队消息退回输入框，不自动发送
         onPermissionResolved?.(null);
         setUserInputReq(null);
         finishTurnNotification({
@@ -3247,7 +3330,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         );
         transitionChatRecovery({ type: 'authoritative_terminal' });
         setBusy(false);
-        setQueued([]); // 出错：丢弃排队消息
+        returnQueued(); // 出错：排队消息退回输入框
         onPermissionResolved?.(null);
         setUserInputReq(null);
         finishTurnNotification({
@@ -3594,7 +3677,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       }
       if (stillCurrent) {
         setBusy(false);
-        setQueued([]); // 连接错误：与 stopped/error 一致，丢弃排队消息
+        returnQueued(); // 连接错误：与 stopped/error 一致，排队消息退回输入框
         // 中止/连接错误时流被掐断，不会再有 done/stopped 事件 → 兜底清掉审批卡片，
         // 否则点「停止」时若正挂着审批卡片，它会一直残留。
         onPermissionResolved?.(null);
@@ -3750,6 +3833,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
 
     // Read the synchronous projection, not the render closure: an SSE state
     // transition and a click/Enter can land before Preact commits a frame.
+    if (disposition === 'live-queue') {
+      void queueLive(text, images);
+      return;
+    }
     if (disposition === 'queue') {
       setQueued((q) => [
         ...q,
@@ -4771,6 +4858,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
     <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+      {sync ? (
+        <QueuedCards
+          items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
+          onSteer={(id) => void actOnLiveQueued(id, 'steer')}
+          onRemove={(id) => void actOnLiveQueued(id, 'remove')}
+        />
+      ) : (
+        <QueuedCards
+          items={queued.map((item) => ({ id: String(item.id), text: item.text, images: item.images?.length ?? 0 }))}
+          onRemove={(id) => setQueued((arr) => arr.filter((x) => String(x.id) !== id))}
+        />
+      )}
       {specPicker!==null&&sessionId&&createPortal(<TaskSpecifications key={sessionId} sessionId={sessionId} running={busy} initial={specPicker} onChanged={updateSpecState} onClose={()=>setSpecPicker(null)}/>,document.body)}
       {/* 宿主没有识别器才走到这里：录音交给本地插件或模型 API，而不是假装在听。 */}
       {voiceChoices && createPortal(
@@ -5000,8 +5099,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
                   <button
                     class="btn-send"
                     onClick={sendMessage}
-                    title={sync ? t('chat.steer') : t('chat.queue')}
-                    aria-label={sync ? t('chat.steer') : t('chat.queue')}
+                    title={t('chat.queue')}
+                    aria-label={t('chat.queue')}
                   >
                     ↑
                   </button>
@@ -5468,32 +5567,6 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         })()}
 
         {historyDisplay.showLive && compacting && <div class="msg-notice context-summary-note" role="status">{t('context.summarizing')}</div>}
-
-        {/* 排队中的消息：执行中输入、待当前回合结束后自动发送，可点 × 撤回。 */}
-        {historyDisplay.showLive && queued.map((q) => (
-          <div
-            key={`q-${q.id}`}
-            class="user-message-wrapper queued"
-            role="status"
-            aria-label={t('chat.queued')}
-          >
-            <div class="user-message-bubble">
-              <MessageImages images={q.images} />
-              <div class="queued-head">
-                <span class="queued-tag">{t('chat.queued')}</span>
-                <button
-                  class="queued-remove"
-                  onClick={() => setQueued((arr) => arr.filter((x) => x.id !== q.id))}
-                  title={t('chat.removeQueued')}
-                  aria-label={t('chat.removeQueued')}
-                >
-                  ×
-                </button>
-              </div>
-              {displayImageMarkers(q.text, q.images)}
-            </div>
-          </div>
-        ))}
 
         {historyDisplay.showLive && pendingSteers.some((item) => item.confirmed) && (
           <div class="steer-pending-status" role="status">
