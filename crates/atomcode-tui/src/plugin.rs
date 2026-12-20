@@ -1454,7 +1454,12 @@ enum ReopenPlan {
 /// The reopen freshness contract, extracted so it has a unit-testable surface.
 /// The fetch moment rides inside the page's `fetched_at` stamp — only a
 /// successful answer stamps it, so a stamp older than [`USAGE_FIGURES_TTL`] (or
-/// a page with no stamp at all) cannot ride.
+/// a page with no stamp at all) cannot ride. Test-only: the production path
+/// reads the four scalars under the moment lock and calls [`reopen_decision`]
+/// directly (avoiding a 60-day-stats clone); this page-reader is the unit-test
+/// surface over the same contract, so it is gated to test builds to keep the
+/// non-test build free of a dead-code warning.
+#[cfg(test)]
 fn reopen_usage_plan(
     page: Option<&crate::settings::UsagePage>,
     now: tokio::time::Instant,
@@ -1483,6 +1488,15 @@ fn reopen_decision(
     stats_answered: bool,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
+    // Freshness compares elapsed time against the TTL. `Instant::duration_since`
+    // panics only when its argument is AFTER self, and `fetched_at` is in the
+    // past by construction (it was stamped when the answer landed) — so the
+    // production path can never panic here. The test seam builds its stale
+    // case by passing a FUTURE `now` instead of subtracting a TTL from the
+    // stamp: `Instant` has no checked subtraction, and a subtraction near the
+    // clock's epoch would panic on a low-uptime machine, so no subtraction is
+    // done anywhere. A stamp that is somehow NOT in the past (a clock anomaly)
+    // reads as fresh, which is the same safe direction as the old comparison.
     let fresh = fetched_at.is_some_and(|at| now.duration_since(at) < USAGE_FIGURES_TTL);
     // Both sides of the answer are judged, because the host contract fails them
     // independently: a recorded failure on EITHER side is owed a re-ask even
@@ -3821,21 +3835,13 @@ impl UserInterface for Tui {
                             // labels.
                             if self.host.settings_open() {
                                 if let Some(tab) = self.host.settings_tab_at(x, y) {
-                                    let was_on = self
-                                        .host
-                                        .moment
-                                        .read()
-                                        .expect("moment poisoned")
-                                        .settings_panel
-                                        .as_ref()
-                                        .map(|panel| panel.tab);
                                     let _ = self.host.show_settings_tab(tab);
                                     // A click on the Usage tab is a person
                                     // asking for the page, the same as the
                                     // key: the figures on it come from a host
                                     // this screen has not asked since the page
                                     // was last left.
-                                    self.entered_usage_tab(was_on);
+                                    self.refresh_usage_page_if_stale();
                                     stale = true;
                                     continue;
                                 }
@@ -8200,14 +8206,27 @@ impl Tui {
     /// contract lives in [`reopen_usage_plan`] so it has a unit-testable
     /// surface; unthrottled either way, because the person asked for the page
     /// rather than it merely being up.
-    fn entered_usage_tab(&self, was: Option<crate::settings::Tab>) {
-        if was == Some(crate::settings::Tab::Usage) || !self.usage_page_visible() {
+    fn refresh_usage_page_if_stale(&self) {
+        if !self.usage_page_visible() {
             return;
         }
-        // Read the four scalars the contract judges under the moment lock
-        // instead of cloning the whole page: the page carries the 60-day stats
-        // (models/daily/series), and cloning it to decide on every tab move
-        // spends that copy for nothing — `reopen_decision` takes the scalars.
+        // Already on the Usage tab is NOT a no-op: the freshness contract still
+        // judges it. An explicit `/usage` (or a toggle that lands here) is the
+        // person asking for the page, so a stale or incomplete page is re-asked
+        // even though they never left it — riding only when the figures are
+        // genuinely fresh and complete. The early-return used to skip the
+        // contract entirely, which turned `/usage` on the Usage tab into a no-op.
+        self.ask_usage_if_stale();
+    }
+
+    /// Re-fire the full Usage ask when the held figures are stale, missing, or
+    /// only partially answered; ride when they are fresh and complete.
+    ///
+    /// Reads the four scalars the contract judges under the moment lock instead
+    /// of cloning the whole page: the page carries the 60-day stats
+    /// (models/daily/series), and cloning it to decide spends that copy for
+    /// nothing — [`reopen_decision`] takes the scalars.
+    fn ask_usage_if_stale(&self) {
         let (stamp, windows_answered, has_stats, stats_answered) = {
             let m = self.host.moment.read().expect("moment poisoned");
             match m.usage.as_ref() {
@@ -8220,7 +8239,13 @@ impl Tui {
                 None => (None, false, false, false),
             }
         };
-        match reopen_decision(stamp, windows_answered, has_stats, stats_answered, tokio::time::Instant::now()) {
+        match reopen_decision(
+            stamp,
+            windows_answered,
+            has_stats,
+            stats_answered,
+            tokio::time::Instant::now(),
+        ) {
             ReopenPlan::Ride => {}
             ReopenPlan::Full => self.fetch_usage(),
         }
@@ -8236,19 +8261,8 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
-        // Which page the panel was on, before the key had its way: a person
-        // moving onto the Usage tab asked for the figures on it, and the page
-        // was left alone while it was off screen.
-        let was_on = self
-            .host
-            .moment
-            .read()
-            .expect("moment poisoned")
-            .settings_panel
-            .as_ref()
-            .map(|panel| panel.tab);
         let (changed, asked) = self.host.settings_key(press);
-        self.entered_usage_tab(was_on);
+        self.refresh_usage_page_if_stale();
         if let Some(step) = asked {
             let done = match &step {
                 crate::settings::Step::Set { id, value } => self.apply_setting(id, value),
@@ -11361,25 +11375,13 @@ impl Tui {
             }
             Action::ToggleSettings => {
                 drop(m);
-                // Capture the tab the panel is on BEFORE it opens, so the
-                // Usage-page entry can judge freshness the same way a tab move
-                // does: opening onto a Usage page that already holds fresh
-                // figures rides them instead of re-spending the heavy ask.
-                let was_on = self
-                    .host
-                    .moment
-                    .read()
-                    .expect("moment poisoned")
-                    .settings_panel
-                    .as_ref()
-                    .map(|panel| panel.tab);
                 let _ = self.host.toggle_settings();
                 // The rows are read when the panel opens, not once at start-up:
                 // a file edited behind the screen's back is whatever the file
                 // says, and a list frozen at launch would quietly lie.
                 if self.host.settings_open() {
                     self.refresh_settings();
-                    self.entered_usage_tab(was_on);
+                    self.refresh_usage_page_if_stale();
                     self.fetch_status();
                 }
                 return false;
@@ -11391,20 +11393,10 @@ impl Tui {
                 } else {
                     crate::settings::Tab::Usage
                 };
-                // The tab the panel is on BEFORE this opens, for the Usage-page
-                // entry's freshness judgment (see the ToggleSettings note).
-                let was_on = self
-                    .host
-                    .moment
-                    .read()
-                    .expect("moment poisoned")
-                    .settings_panel
-                    .as_ref()
-                    .map(|panel| panel.tab);
                 drop(m);
                 self.host.open_settings_on(tab);
                 self.refresh_settings();
-                self.entered_usage_tab(was_on);
+                self.refresh_usage_page_if_stale();
                 self.fetch_status();
                 return false;
             }
@@ -11412,18 +11404,10 @@ impl Tui {
                 // Same freshness-gated entry: `/config <id>` opens the panel on
                 // whatever tab it lands, and a Usage page there is owed the same
                 // freshness judgment as any other arrival.
-                let was_on = self
-                    .host
-                    .moment
-                    .read()
-                    .expect("moment poisoned")
-                    .settings_panel
-                    .as_ref()
-                    .map(|panel| panel.tab);
                 drop(m);
                 self.host.open_settings_for(id);
                 self.refresh_settings();
-                self.entered_usage_tab(was_on);
+                self.refresh_usage_page_if_stale();
                 self.fetch_status();
                 return false;
             }
@@ -23141,9 +23125,19 @@ mod usage_page_tests {
             ReopenPlan::Full,
             "a recorded stats failure re-fires the ask"
         );
-        // Stale figures re-fire the full ask.
+        // Stale figures re-fire the full ask. The stale stamp is built with NO
+        // `Instant` subtraction: `now - (TTL + 1s)` panics on a machine whose
+        // uptime is shorter than that (the monotonic clock epoch is
+        // process/boot-relative), and `Instant` has no checked subtraction.
+        // Instead the comparison's `now` is passed FORWARD past the TTL —
+        // `now + TTL` is a future instant, `checked_add` builds it without
+        // panicking, and `now.duration_since(stamp)` then exceeds the TTL, so
+        // the page reads stale. No subtraction happens anywhere.
+        let future_now = now
+            .checked_add(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1))
+            .expect("the clock's max is beyond the TTL");
         let stale_page = crate::settings::UsagePage {
-            fetched_at: Some(now - (USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1))),
+            fetched_at: Some(now),
             ..fresh(
                 Some(atomcode_host_api::UsageStats {
                     from: String::new(),
@@ -23158,7 +23152,7 @@ mod usage_page_tests {
             )
         };
         assert_eq!(
-            reopen_usage_plan(Some(&stale_page), now),
+            reopen_usage_plan(Some(&stale_page), future_now),
             ReopenPlan::Full,
             "figures past the TTL re-fire the ask"
         );
@@ -23236,8 +23230,8 @@ mod usage_page_tests {
 
     /// Re-opening the Usage tab honours the freshness contract on the path the
     /// screen actually drives it through (a tab move, which routes via
-    /// `entered_usage_tab` — not `show_settings_tab`, which only moves the
-    /// panel). Three things are pinned here:
+    /// `refresh_usage_page_if_stale` — not `show_settings_tab`, which only moves
+    /// the panel). Three things are pinned here:
     ///
     /// - A fresh page RIDES: no re-ask on reopen. The answering fixture returns
     ///   no spend figures and no failure — "the host does not meter" is a
@@ -23262,14 +23256,6 @@ mod usage_page_tests {
         tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
         settled().await;
         assert!(page_asks(&asked) >= 1, "the first arrival asked");
-        let stamp = host
-            .moment
-            .read()
-            .unwrap()
-            .usage
-            .as_ref()
-            .and_then(|page| page.fetched_at)
-            .expect("the landed page is stamped");
         // The tab row cycles Config->Status->Usage->Stats, so returning to
         // Usage from Usage takes FOUR presses.
         let press_tab =
@@ -23290,13 +23276,14 @@ mod usage_page_tests {
             "a fresh page rides the reopen without re-asking: {}",
             page_asks(&asked)
         );
-        // 2. Stale page re-fires: age the stamp past the TTL, same cycle.
-        {
-            let mut moment = host.moment.write().unwrap();
-            let page = moment.usage.as_mut().expect("the page landed");
-            page.fetched_at =
-                Some(stamp - (USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)));
-        }
+        // 2. Stale page re-fires: age the stamp past the TTL, same cycle. The
+        // test runs under tokio virtual time (`start_paused`), so advancing the
+        // clock past the TTL makes the landed stamp genuinely stale with NO
+        // `Instant` subtraction — `stamp - (TTL+1s)` would panic on a low-uptime
+        // machine, and `Instant` has no checked subtraction. Advancing forward
+        // is the same direction production reads elapsed time, so no subtraction
+        // happens anywhere.
+        tokio::time::advance(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)).await;
         let before_stale = page_asks(&asked);
         press_tab();
         settled().await;
