@@ -298,6 +298,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
         case 'sessionMessages':
           dispatch({
             type: 'LOAD_SESSION_MESSAGES',
+            sessionId: msg.sessionId,
             messages: msg.messages,
             terminal: msg.terminal,
             todos: msg.todos,
@@ -314,7 +315,7 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
               selection: msg.selection,
               startLine: msg.startLine,
               endLine: msg.endLine,
-              type: msg.selection ? 'selection' : 'file',
+              type: msg.selection && msg.startLine ? 'selection' : 'file',
             },
           });
           break;

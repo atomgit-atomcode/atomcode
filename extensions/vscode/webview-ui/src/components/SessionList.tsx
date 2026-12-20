@@ -144,8 +144,18 @@ export function SessionList({ variant = 'overlay' }: SessionListProps) {
     };
   }, [menu, selectMode]);
 
-  const hasSelection = selectMode && selectedIds.size > 0;
   const selectedCount = selectedIds.size;
+  const selectableKeys = useMemo(() => filteredSessions.map(sessionIdentity), [filteredSessions]);
+  const allSelected = selectableKeys.length > 0 && selectableKeys.every((k) => selectedIds.has(k));
+
+  function toggleSelectAll() {
+    setSelectedIds((prev) => {
+      if (selectableKeys.length > 0 && selectableKeys.every((k) => prev.has(k))) {
+        return new Set();
+      }
+      return new Set(selectableKeys);
+    });
+  }
 
   const content = (
     <div
@@ -182,14 +192,22 @@ export function SessionList({ variant = 'overlay' }: SessionListProps) {
           autoFocus={isOverlay}
         />
       </div>
-      {hasSelection && (
+      {selectMode && (
         <div className="session-list-selection-bar">
           <span className="selection-count">{t('session.selectedCount', { count: selectedCount })}</span>
-          <button className="selection-bar-btn danger" onClick={handleDeleteSelected}>
-            {t('session.deleteSelected')}
+          <button
+            className="selection-bar-btn"
+            onClick={toggleSelectAll}
+            disabled={selectableKeys.length === 0}
+          >
+            {allSelected ? t('session.deselectAll') : t('session.selectAll')}
           </button>
-          <button className="selection-bar-btn" onClick={exitSelectMode}>
-            {t('session.cancelSelection')}
+          <button
+            className="selection-bar-btn danger"
+            onClick={handleDeleteSelected}
+            disabled={selectedCount === 0}
+          >
+            {t('session.deleteSelected')}
           </button>
         </div>
       )}

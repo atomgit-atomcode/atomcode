@@ -1,7 +1,7 @@
 import React, { useRef, useEffect, useCallback, useState, useMemo } from 'react';
 import { useChatContext } from '../state/ChatProvider';
 import { UserMessage } from './UserMessage';
-import { AssistantMessage } from './AssistantMessage';
+import { AssistantMessage, TurnAssistantGroup } from './AssistantMessage';
 import { SearchBar } from './SearchBar';
 import { useT } from '../i18n';
 import { highlightPlainText } from '../utils/search';
@@ -69,36 +69,39 @@ export function MessageList() {
         className={`messages-container${hasSearch ? ' dimmed' : ''}`}
         onScroll={handleScroll}
       >
-        {state.messages.map((msg) => {
-          const isMatch = hasSearch && matchedIds.has(msg.id);
-          const isCurrentMatch = msg.id === currentMatchMessageId;
-          const highlightClass = `${isMatch ? ' highlighted' : ''}${msg.id === lastMessageId ? ' is-last' : ''}`;
+        {(() => {
+          type DisplayTurn = { key: string; user?: typeof state.messages[number]; assistants: typeof state.messages; errors: typeof state.messages };
+          type DisplayItem = { kind: 'turn'; turn: DisplayTurn } | { kind: 'message'; message: typeof state.messages[number] };
+          const items: DisplayItem[] = [];
+          let currentTurn: DisplayTurn | null = null;
+          for (const msg of state.messages) {
+            if (msg.role === 'user') {
+              currentTurn = { key: `turn-${msg.id}`, user: msg, assistants: [], errors: [] };
+              items.push({ kind: 'turn', turn: currentTurn });
+            } else if (msg.role === 'assistant') {
+              if (!currentTurn) {
+                currentTurn = { key: `turn-${msg.id}`, assistants: [], errors: [] };
+                items.push({ kind: 'turn', turn: currentTurn });
+              }
+              currentTurn.assistants.push(msg);
+            } else if (currentTurn) {
+              currentTurn.errors.push(msg);
+            } else {
+              items.push({ kind: 'message', message: msg });
+            }
+          }
 
-          if (msg.role === 'user') {
+          const decorate = (msg: typeof state.messages[number]) => {
+            const isMatch = hasSearch && matchedIds.has(msg.id);
+            const isCurrentMatch = msg.id === currentMatchMessageId;
+            const highlightClass = `${isMatch ? ' highlighted' : ''}${msg.id === lastMessageId ? ' is-last' : ''}`;
+            return { isMatch, isCurrentMatch, highlightClass };
+          };
+
+          const renderError = (msg: typeof state.messages[number]) => {
+            const { isCurrentMatch, highlightClass } = decorate(msg);
             return (
-              <UserMessage
-                key={msg.id}
-                message={msg}
-                className={highlightClass}
-                searchQuery={hasSearch ? query : undefined}
-                isCurrentMatch={isCurrentMatch}
-              />
-            );
-          }
-          if (msg.role === 'assistant') {
-            return (
-              <AssistantMessage
-                key={msg.id}
-                message={msg}
-                className={highlightClass}
-                searchQuery={hasSearch ? query : undefined}
-                isCurrentMatch={isCurrentMatch}
-              />
-            );
-          }
-          if (msg.role === 'error') {
-            return (
-              <div key={msg.id} className={`timeline-message dot-error${highlightClass}`}>
+              <div key={msg.id} className={`timeline-message dot-error${highlightClass}${isCurrentMatch ? ' search-current' : ''}`}>
                 <div className="error-message-content">
                   {hasSearch
                     ? <span dangerouslySetInnerHTML={{ __html: highlightPlainText(msg.text ?? '', query) }} />
@@ -106,9 +109,55 @@ export function MessageList() {
                 </div>
               </div>
             );
-          }
-          return null;
-        })}
+          };
+
+          return items.map((item) => {
+            if (item.kind === 'message') return renderError(item.message);
+            const { turn } = item;
+            const streamingTurn = turn.assistants.some((msg) => msg.streaming);
+            const isLastTurn = turn.assistants[turn.assistants.length - 1]?.id === lastMessageId
+              || turn.user?.id === lastMessageId;
+            return (
+              <React.Fragment key={turn.key}>
+                {turn.user && (() => {
+                  const msg = turn.user;
+                  const { isCurrentMatch, highlightClass } = decorate(msg);
+                  return (
+                    <UserMessage
+                      message={msg}
+                      className={highlightClass}
+                      searchQuery={hasSearch ? query : undefined}
+                      isCurrentMatch={isCurrentMatch}
+                    />
+                  );
+                })()}
+                {turn.assistants.length > 0 && (streamingTurn ? (
+                  turn.assistants.map((msg) => {
+                    const { isCurrentMatch, highlightClass } = decorate(msg);
+                    return (
+                      <AssistantMessage
+                        key={msg.id}
+                        message={msg}
+                        className={highlightClass}
+                        searchQuery={hasSearch ? query : undefined}
+                        isCurrentMatch={isCurrentMatch}
+                      />
+                    );
+                  })
+                ) : (
+                  <TurnAssistantGroup
+                    messages={turn.assistants}
+                    className={`${turn.assistants.some((msg) => decorate(msg).isMatch) ? ' highlighted' : ''}${isLastTurn ? ' is-last' : ''}`}
+                    searchQuery={hasSearch ? query : undefined}
+                    currentMatchMessageId={currentMatchMessageId}
+                    matchedMessageIds={hasSearch ? matchedIds : undefined}
+                  />
+                ))}
+                {turn.errors.map(renderError)}
+              </React.Fragment>
+            );
+          });
+        })()}
         {state.queuedMessages.map((msg) => {
           const isMatch = hasSearch && matchedIds.has(msg.id);
           const highlightClass = isMatch ? ' highlighted' : '';
