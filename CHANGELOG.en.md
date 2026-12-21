@@ -24,6 +24,28 @@ For whoever edits this file; this block is never shown.
 - Compiled into the binary; rebuild to see a change.
 -->
 
+## v5.3.1
+
+### Overview
+
+The theme of this release is a smoother conversation and multi-window experience. Messages sent during a turn can now be queued, with the TUI and WebUI sharing one runtime queue; each turn's file changes are persisted and shown in both front ends; the daemon can run several sessions in parallel, and approval mode is per session. Tools and configuration keep growing: `read_file` reads Office documents directly, the CLI queries models and usage, `mcp add` configures HTTP servers, and the TUI status bar is customizable. Stability fixes cover compaction, tool argument coercion, SSH passphrase handshakes, and proxy recovery.
+
+### Changes
+
+- **Queue messages during a turn**: a new runtime queue lets the TUI manage pending messages with `/queue` and the WebUI with cards above the input. Messages run one by one after the current turn ends normally; on cancel, error, or replacement they all return to the input box and never run automatically. "Steer" submits a queued message into the current turn. Both front ends share the same queue.
+- **Per-turn file changes**: workspace checkpoints are reused to write the actual added/deleted statistics into the session event log, so the WebUI and TUI both show which files each turn changed and by how many lines.
+- **Parallel sessions and per-session approvals**: the embedded TUI shares only its own session while other WebUI conversations run independently in parallel; approval mode applies per session, a busy session is copied when switching, and `/health` counts every session.
+- **Read Office documents directly**: `read_file` extracts text from `.docx`/`.xlsx`/`.pptx` and pages it as usual, so documents are readable even in plan mode; decompression and extraction are bounded, and encrypted, legacy, or corrupt files report the reason.
+- **CLI model and usage queries**: new CLI commands query and set the default model and query plans and session usage.
+- **MCP HTTP server configuration**: `mcp add` supports configuring HTTP servers, request headers, and scopes.
+- **Compaction fixes**: compaction degrades according to the actual input budget and keeps the conversation when the service fails; incomplete overflow summaries deterministically degrade; summaries turn off or lower reasoning effort according to gateway capability, retry once when reasoning exhausts the output limit, and report finer-grained reasons for incompleteness.
+- **Tool calls and search/replace**: scalar arguments wrapped in quotes and array types are coerced according to the tool schema, with dispatch, approval, execution, and recovery sharing the fixed call; `search_replace` checks an invalidated token before the expected count and names the reason and file.
+- **TUI enhancements**: status bar fields and colors can be customized in `/config`, with new fields such as quota and whole-segment hiding on narrow screens; attached images preview the last image on the right above the input; a new `/retitle` regenerates the title from the session's latest content and avoids late titles overwriting manual renames; the `/usage` page refreshes quota and usage as turns complete. Display fixes cover the HarmonyOS cursor without color, the pixel mascot on image-less terminals, and tool image indentation and continuous numbering.
+- **WebUI and chat interaction**: the sidebar shows remaining CodingPlan quota and folds the account menu, the Git entry moves to the workspace header, and the runtime environment moves into the account menu; chat interaction improves with pasting files into the input, restoring reasoning content across turns, and folding a turn's process and final answer.
+- **Authentication and proxy**: the SSH passphrase handshake becomes an explicit state machine with the exit code as the final verdict, eliminating false rejections from echo races; login and CodingPlan recover with the system proxy so network failures no longer trigger re-login.
+- **ACP usage statistics**: v1 and v2 usage updates carry per-call cache hit statistics.
+- **Other fixes**: CodingPlan startup sync is unified and preserves the user's reasoning effort; models are restored at daemon startup without `/login`, and `config.toml` is untouched when nothing changes; suggestions prioritize predicting the user's answer to the last question; the install script parses multi-line `latest.json` sha256; skills can read AtomGit issue bodies and auto-load debugging workflows from failure evidence; the `distro-pm` build reserved for HarmonyBrew is removed; the Android ARM64 Termux install and download entry is added.
+
 ## v5.3.0 (2026-12-16)
 
 ### Overview

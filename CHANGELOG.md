@@ -22,6 +22,41 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
+## v5.3.1
+
+### 概览
+
+这一版的主题是更顺手的对话与多开体验。回合中的消息现在可以排队，TUI 与 WebUI 共用同一套 runtime 队列；每回合的文件变更会持久化并在两端展示；daemon 能并行承载多个会话，审批模式按会话生效。工具与配置继续增强：`read_file` 直接读取 Office 文档，CLI 可查询模型与用量，`mcp add` 支持 HTTP 服务，TUI 状态栏可自定义。压缩路径、工具参数矫正、SSH 口令握手和代理恢复等一批稳定性问题也同步修复。
+
+### 更新内容
+
+- **回合中消息排队**：新增 runtime 队列，TUI 通过 `/queue`、WebUI 通过输入框上方卡片管理待发消息；当前回合正常结束后逐条执行，取消、出错或替换时全部退回输入框，绝不自动执行；「引导」可把排队消息作为插话送进当前回合。TUI 与 WebUI 共用同一队列。
+- **每回合文件变更可查**：复用工作区检查点，把实际增删统计写入会话事件日志，WebUI 与 TUI 都能看到每个回合改了哪些文件、改了多少行。
+- **多会话并行与按会话审批**：内嵌 TUI 只共享自己的会话，WebUI 其余对话独立并行运行；审批模式按会话生效，被其他进程占用的会话切换时自动复制，`/health` 统计全部会话。
+- **Office 文档直接读取**：`read_file` 直接提取 `.docx`/`.xlsx`/`.pptx` 文本并照常分页，计划模式下也能读文档；解压与提取有大小上限，加密、旧格式、损坏文件会给出原因。
+- **CLI 模型与用量查询**：新增查询与设置默认模型、查询套餐及会话用量的 CLI 命令。
+- **MCP HTTP 服务配置**：`mcp add` 支持配置 HTTP 服务、请求头和作用域。
+- **上下文压缩修复**：按实际输入预算降级压缩并在服务失败时保留对话；溢出摘要不完整时确定性降级；摘要按网关能力关闭或降低思考强度，思考耗尽输出上限时放宽一次重试，并细分不完整原因。
+- **工具调用与搜索替换**：按工具 schema 矫正被引号包裹的标量参数与数组类型，调度、审批、执行和恢复共用修复后的调用；`search_replace` 失效令牌先于预期数量判定，并点名原因与文件。
+- **TUI 增强**：状态栏字段与颜色可在 `/config` 自定义，新增额度等字段并对窄屏按规则整段隐藏；输入框附图时在右侧预览最后一张；新增 `/retitle` 按会话最新内容重新生成标题，并防止迟到标题覆盖手动改名；`/usage` 页随回合刷新额度与用量。另修复 HarmonyOS 无色模式光标、无图片终端像素吉祥物、工具图片缩进与连续编号等展示问题。
+- **WebUI 与聊天交互**：侧栏显示 CodingPlan 剩余额度并整合账号菜单，Git 入口移至工作区标题栏，运行环境收进账号菜单；改进聊天体验，支持粘贴文件到输入框、跨回合恢复推理内容、按回合折叠处理过程与最终答案。
+- **认证与代理**：SSH passphrase 握手改为显式状态机，以退出码为最终裁决，消除回显竞态导致的误报拒绝；登录与 CodingPlan 跟随系统代理恢复，网络故障不再误触发重新登录。
+- **ACP 用量统计**：v1 和 v2 用量更新中附带单次调用的缓存命中统计。
+- **其他修复**：CodingPlan 启动同步统一并保留用户推理强度，未 `/login` 时启动仍能恢复模型，配置无变化时不改写 `config.toml`；会话建议优先预测用户对最后一条提问的回答；安装脚本兼容多行 `latest.json` 的 sha256 解析；技能可读取 AtomGit Issue 正文并按故障证据自动加载排障工作流；移除为 HarmonyBrew 预留的 `distro-pm` 构建；补齐 Android ARM64 的 Termux 安装与下载入口。
+
+### Issues
+
+待发布版本，收录 [v5.3.1 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/55)下的全部 issue，不区分状态与标签，包含标记但未关闭的条目。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
+
+- [#1902 /webui 启动后默认不能选择模型，仅默认Qwen4, 在控制台下/login一次后再刷新web才可以出来glm5.3](https://atomgit.com/atomgit_atomcode/atomcode/issues/1902)
+- [#1903 webui中增加额度剩余功能，防止请求超限后中断任务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1903)
+- [#1904 TUI中/usage中显示的额度不能及时显示用量，只有每次重新/usage才显示实际用量](https://atomgit.com/atomgit_atomcode/atomcode/issues/1904)
+- [#1905 webui中无法同时开多个对话，只能启动2个cli端后才能分别新建各自对话](https://atomgit.com/atomgit_atomcode/atomcode/issues/1905)
+- [#1906 atomcode cli客户端补充 TUI内部的/model, /usage等命令以方便在其它应用中通过cli集成](https://atomgit.com/atomgit_atomcode/atomcode/issues/1906)
+- [#1907 上下文压缩摘要不完整导致长会话无法继续，请求超出 context window 且压缩前后 token 数不变](https://atomgit.com/atomgit_atomcode/atomcode/issues/1907)
+- [#1908 [共创大赛][Bug] HarmonyOS 7中的两个展示问题](https://atomgit.com/atomgit_atomcode/atomcode/issues/1908)
+- [#1909 多条提示词要支持排队模式，当前仅支持插话模式](https://atomgit.com/atomgit_atomcode/atomcode/issues/1909)
+
 ## v5.3.0 (2026-12-16)
 
 ### 概览
