@@ -1661,6 +1661,460 @@ config = { script = [
     );
 }
 
+// ---- the resumed session's first request ---------------------------------
+
+/// A compaction strategy that records whether the trigger consulted it on a
+/// resumed session's first request, and what the ask carried.
+/// A compaction strategy that counts how often the trigger consulted it and
+/// commits nothing — the shape a fold that could not find anything takes, so
+/// `auto`'s "could not fold, but tells" path is observable.
+struct ResumeProbe;
+
+#[async_trait]
+impl atomcode_harness::seams::Compaction for ResumeProbe {
+    fn describe(&self) -> String {
+        "probes the resumed-session check".into()
+    }
+    fn calls_model(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> bool {
+        true
+    }
+    async fn compact(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> Option<atomcode_harness::seams::CompactionDecision> {
+        None
+    }
+}
+
+struct ResumeProbeRow {
+    policy: &'static str,
+}
+
+#[async_trait]
+impl atomcode_plexus::Plugin for ResumeProbeRow {
+    fn name(&self) -> &'static str {
+        "compaction-resume-probe"
+    }
+    fn provides(&self) -> &'static [&'static str] {
+        &["compaction"]
+    }
+    fn description(&self) -> &'static str {
+        "a compaction that probes the resumed-session check"
+    }
+    async fn apply(
+        &self,
+        ctx: &atomcode_plexus::Context,
+        _: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = ctx
+            .provide::<CompactionSvc>(Arc::new(ResumeProbe))
+            .map_err(|e| e.to_string())?;
+        plugins::loop_policy::mount_compaction_trigger_with_policy(
+            ctx,
+            0.5,
+            None,
+            plugins::loop_policy::ResumePolicy::parse(self.policy),
+        );
+        Ok(())
+    }
+}
+
+/// A resume probe that COUNTS every model-touching seam call, so a test can pin
+/// that `auto` never invokes a model. `calls_model` reports the configured
+/// verdict (model-free=false / model-writing=true) WITHOUT counting itself — the
+/// count of interest is whether `compact_attempt` (the real fold) ever runs,
+/// because that is the call that would produce a summary bill.
+struct ResumeCountProbe {
+    calls_model_verdict: bool,
+    attempts: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl atomcode_harness::seams::Compaction for ResumeCountProbe {
+    fn describe(&self) -> String {
+        "counts the resumed-session fold attempts".into()
+    }
+    fn calls_model(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> bool {
+        self.calls_model_verdict
+    }
+    async fn compact(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> Option<atomcode_harness::seams::CompactionDecision> {
+        // The real fold runs here — count it: under `auto` this must never happen
+        // when `calls_model` says yes (no summary bill).
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+struct ResumeCountProbeRow {
+    policy: &'static str,
+    calls_model_verdict: bool,
+    attempts: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl atomcode_plexus::Plugin for ResumeCountProbeRow {
+    // Same plugin name as ResumeProbeRow so the shared `resume_rows` fixture
+    // (which inserts/patches by this id) mounts this counting probe unchanged.
+    fn name(&self) -> &'static str {
+        "compaction-resume-probe"
+    }
+    fn provides(&self) -> &'static [&'static str] {
+        &["compaction"]
+    }
+    fn description(&self) -> &'static str {
+        "a counted resume-probe compaction"
+    }
+    async fn apply(
+        &self,
+        ctx: &atomcode_plexus::Context,
+        _: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = ctx
+            .provide::<CompactionSvc>(Arc::new(ResumeCountProbe {
+                calls_model_verdict: self.calls_model_verdict,
+                attempts: self.attempts.clone(),
+            }))
+            .map_err(|e| e.to_string())?;
+        plugins::loop_policy::mount_compaction_trigger_with_policy(
+            ctx,
+            0.5,
+            None,
+            plugins::loop_policy::ResumePolicy::parse(self.policy),
+        );
+        Ok(())
+    }
+}
+
+fn resume_count_registry(
+    policy: &'static str,
+    calls_model_verdict: bool,
+    attempts: &Arc<AtomicU32>,
+) -> atomcode_plexus::PluginRegistry {
+    let mut registry = atomcode_coding::on_harness::catalog();
+    registry.register(Arc::new(ResumeCountProbeRow {
+        policy,
+        calls_model_verdict,
+        attempts: attempts.clone(),
+    }));
+    registry
+}
+
+/// A user message big enough that the session's stored projection clears the
+/// probe's 0.5 threshold: the resume check is deliberately silent under it, so
+/// a test that writes a few dozen tokens of history proves nothing about a
+/// heavy resume. ~40k tokens of text, well past the line.
+fn heavy_prompt(tag: &str) -> String {
+    let mut text = format!("question {tag}: ");
+    while text.len() < 160_000 {
+        text.push_str("the earlier conversation carried a great deal of work. ");
+    }
+    text
+}
+
+fn resumed_notice(log: &atomcode_harness::session::SessionLog) -> Option<String> {
+    log.events().into_iter().find_map(|e| match e.event {
+        SessionEvent::Notice {
+            notice: atomcode_kernel::session::NoticeKind::ResumedContextHeavy,
+            detail,
+            ..
+        } => Some(detail),
+        _ => None,
+    })
+}
+
+/// A resumed session's first request is the one that rides the whole stored
+/// history at the cold rate, and the pressure threshold is measured against a
+/// window the session may not have lived up to yet. These tests build the real
+/// shape: one app writes a session to the durable store, a SECOND app resumes
+/// that id — the only path that gives the resumed session's first request a
+/// stored history to be heavy about.
+fn resume_rows(id: &str, store: &str) -> Vec<String> {
+    vec![
+        "[[remove]]\nid = \"compaction-tail\"".to_string(),
+        "[[insert]]\nid = \"compaction-resume-probe\"\nname = \"compaction-resume-probe\""
+            .to_string(),
+        format!("[[patch]]\nid = \"session-persistence-jsonl\"\nconfig = {{ root = {store:?} }}"),
+        format!("[[patch]]\nid = \"session\"\nconfig = {{ id = {id:?}, resume = true }}"),
+    ]
+}
+
+fn probe_registry(policy: &'static str) -> atomcode_plexus::PluginRegistry {
+    let mut registry = atomcode_coding::on_harness::catalog();
+    registry.register(Arc::new(ResumeProbeRow { policy }));
+    registry
+}
+
+/// With `prompt` (the default) the resumed session's first request says once
+/// that the context came back heavy — and says nothing at all on a session that
+/// did not resume, or on a second turn of the same resumed session.
+#[tokio::test]
+async fn a_resumed_session_is_told_once_its_context_came_back_heavy() {
+    let dir = scratch("resume-prompt");
+    let store = dir.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    let id = format!("resume-prompt-{}", std::process::id());
+
+    // App one: a fresh session with real history, written to the durable store.
+    // The history must be big enough to clear the probe's 0.5 threshold — the
+    // check is deliberately silent under it, and a test that writes 43 tokens
+    // of history proves nothing about a heavy resume.
+    let writer_rows = resume_rows(&id, store.to_str().unwrap());
+    let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        probe_registry("prompt"),
+        tree(&dir, NEVER_STOPS, &writer_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, &heavy_prompt("first")).await.unwrap();
+    run_turn(&app, &heavy_prompt("second")).await.unwrap();
+    let wrote = app.context().only_session().unwrap();
+    assert!(
+        wrote.events().iter().any(|e| matches!(
+            e.event,
+            SessionEvent::Usage { usage, .. } if usage.prompt > 0
+        )),
+        "the writing session must have reported usage for the store to carry"
+    );
+    drop(app);
+
+    // App two: the SAME session id, resumed. Its first request is the moment
+    // under test.
+    let resumed_rows = resume_rows(&id, store.to_str().unwrap());
+    let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        probe_registry("prompt"),
+        tree(&dir, NEVER_STOPS, &resumed_rows),
+    );
+    app.start().await.expect("must mount");
+    // Diagnostic: what the resumed tree actually says about resuming, and what
+    // the log carried into the first request.
+    let resume_flag = app
+        .context()
+        .service::<atomcode_harness::seams::SessionDefaultsSvc>()
+        .map(|d| d.resume);
+    run_turn(&app, "back after a long gap").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    let events_before = log.events().len();
+    let est = log
+        .derive_messages()
+        .iter()
+        .map(atomcode_kernel::message::Message::estimate_tokens)
+        .sum::<u32>();
+    let notice = resumed_notice(&log).unwrap_or_else(|| {
+        panic!(
+            "the resumed session's first request is told the history came back heavy; \
+             resume_flag={resume_flag:?}, events_after={events_before}, \
+             est_tokens={est}, notices={:?}",
+            log.events()
+                .iter()
+                .filter_map(|e| match &e.event {
+                    SessionEvent::Notice { notice, detail, .. } => {
+                        Some((
+                            format!("{notice:?}"),
+                            detail.chars().take(40).collect::<String>(),
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        )
+    });
+    assert!(
+        notice.contains("resumed with"),
+        "the notice names what came back: {notice}"
+    );
+
+    // The latch is per session: a second turn does not say it again.
+    run_turn(&app, "and again").await.unwrap();
+    let said = app
+        .context()
+        .only_session()
+        .unwrap()
+        .events()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e.event,
+                SessionEvent::Notice {
+                    notice: atomcode_kernel::session::NoticeKind::ResumedContextHeavy,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        said, 1,
+        "the resume check latches per session: said once, not per turn"
+    );
+    drop(app);
+
+    // A session that did NOT resume takes the untouched path: no notice at all.
+    let dir = scratch("resume-fresh");
+    let mut app = App::new(probe_registry("prompt"), tree(&dir, NEVER_STOPS, &[]));
+    app.start().await.expect("must mount");
+    run_turn(&app, "a fresh start").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    assert!(
+        resumed_notice(&log).is_none(),
+        "a fresh session is not told about a resume that did not happen"
+    );
+}
+
+/// `off` is the whole opt-out: a resumed heavy session is neither told nor
+/// asked, and the first request rides exactly as it did before this check
+/// existed.
+#[tokio::test]
+async fn resume_policy_off_says_nothing_about_a_heavy_resumed_session() {
+    let dir = scratch("resume-off");
+    let store = dir.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    let id = format!("resume-off-{}", std::process::id());
+
+    let writer_rows = resume_rows(&id, store.to_str().unwrap());
+    let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(probe_registry("off"), tree(&dir, NEVER_STOPS, &writer_rows));
+    app.start().await.expect("must mount");
+    run_turn(&app, &heavy_prompt("first")).await.unwrap();
+    run_turn(&app, &heavy_prompt("second")).await.unwrap();
+    drop(app);
+
+    let resumed_rows = resume_rows(&id, store.to_str().unwrap());
+    let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        probe_registry("off"),
+        tree(&dir, NEVER_STOPS, &resumed_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, "back after a long gap").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    assert!(
+        resumed_notice(&log).is_none(),
+        "`off` says nothing, even to a resumed session"
+    );
+}
+
+/// `auto` is bound to be MODEL-FREE: when the strategy would call a model for
+/// the resumed session's fold, `auto` does NOT incur that call — it falls back to
+/// the prompt's word instead, so `auto` never produces a summary bill. The
+/// counting probe's `calls_model` says yes; the contract pinned here is that the
+/// real fold (`compact_attempt`) never runs and the person is still told.
+#[tokio::test]
+async fn resume_policy_auto_never_calls_a_model_and_falls_back_to_the_prompt() {
+    let dir = scratch("resume-auto-nomodel");
+    let store = dir.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    let id = format!("resume-auto-nomodel-{}", std::process::id());
+
+    let writer_rows = resume_rows(&id, store.to_str().unwrap());
+    let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let mut app = App::new(
+        resume_count_registry("auto", true, &attempts),
+        tree(&dir, NEVER_STOPS, &writer_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, &heavy_prompt("first")).await.unwrap();
+    run_turn(&app, &heavy_prompt("second")).await.unwrap();
+    drop(app);
+
+    let resumed_rows = resume_rows(&id, store.to_str().unwrap());
+    let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        resume_count_registry("auto", true, &attempts),
+        tree(&dir, NEVER_STOPS, &resumed_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, "back after a long gap").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    // The strategy would call a model, so `auto` must NOT run the fold: zero
+    // model-touching attempts, and the person is still told the history is heavy.
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        0,
+        "`auto` must not invoke the model fold even when the strategy would call one (no summary bill)"
+    );
+    assert!(
+        resumed_notice(&log).is_some(),
+        "a model-free `auto` that cannot fold model-free still tells the person the history is heavy"
+    );
+    // No "Compacting" start notice either: that notice announces a model call,
+    // which `auto` just refused to make.
+    let compacting = log
+        .events()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.event,
+                SessionEvent::Notice {
+                    notice: atomcode_kernel::session::NoticeKind::Compacting,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        compacting, 0,
+        "`auto` refused the model call, so no Compacting start notice is emitted"
+    );
+}
+
+/// `auto` folds model-free when the strategy CAN answer without a model: the
+/// fold runs (the probe commits nothing, so the word still stands) — proving the
+/// model-free path is actually exercised, not just short-circuited.
+#[tokio::test]
+async fn resume_policy_auto_folds_model_free_when_the_strategy_can() {
+    let dir = scratch("resume-auto-modelfree");
+    let store = dir.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    let id = format!("resume-auto-modelfree-{}", std::process::id());
+
+    let writer_rows = resume_rows(&id, store.to_str().unwrap());
+    let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let mut app = App::new(
+        resume_count_registry("auto", false, &attempts),
+        tree(&dir, NEVER_STOPS, &writer_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, &heavy_prompt("first")).await.unwrap();
+    run_turn(&app, &heavy_prompt("second")).await.unwrap();
+    drop(app);
+
+    let resumed_rows = resume_rows(&id, store.to_str().unwrap());
+    let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        resume_count_registry("auto", false, &attempts),
+        tree(&dir, NEVER_STOPS, &resumed_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, "back after a long gap").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    // The strategy answers model-free, so the fold runs exactly once (and commits
+    // nothing, so the word stands). The model-free path is genuinely exercised.
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "`auto` runs the model-free fold once when the strategy can answer without a model"
+    );
+    assert!(
+        resumed_notice(&log).is_some(),
+        "a model-free fold that commits nothing still tells the person the history is heavy"
+    );
+}
+
 /// A refused write is not a read: retrying it unchanged is refused again,
 /// rather than getting through on the strength of its own first attempt.
 #[tokio::test]

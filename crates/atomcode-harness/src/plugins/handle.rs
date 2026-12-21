@@ -473,7 +473,8 @@ impl Projector {
                     crate::session::NoticeKind::CompactionDegraded
                     | crate::session::NoticeKind::ConfigSkipped
                     | crate::session::NoticeKind::MemberNotRestored
-                    | crate::session::NoticeKind::SessionInterrupted => {
+                    | crate::session::NoticeKind::SessionInterrupted
+                    | crate::session::NoticeKind::ResumedContextHeavy => {
                         AgentEvent::Warning(detail.clone())
                     }
                 }]
