@@ -1275,7 +1275,9 @@ impl CompactBeforeRequest {
         // `Auto`: fold so the NEXT request rides less than the whole history. No
         // gate is consulted — this is the one-shot resume moment, latched above —
         // and the ask carries the resumed utilization so a strategy that can
-        // answer model-free does.
+        // answer model-free does. The fold is bound to be MODEL-FREE: a strategy
+        // that would call a model for this ask is skipped and the prompt's word
+        // stands instead, so `auto` never produces a summary bill.
         let ask = CompactionAsk {
             history_limit: None,
             trigger: atomcode_kernel::message::CompactTrigger::Auto { utilization },
@@ -1283,20 +1285,22 @@ impl CompactBeforeRequest {
             used_tokens: used,
         };
         if compaction.calls_model(session, &ask) {
+            // Would call a model — `auto` promises no summary bill, so fall back
+            // to the prompt rather than incur the call.
             super::recovery::notice(
                 &self.ctx,
-                crate::session::NoticeKind::Compacting,
-                "summarizing the earlier conversation".into(),
+                crate::session::NoticeKind::ResumedContextHeavy,
+                detail,
             );
+            return;
         }
         let result = compaction.compact_attempt(session, &ask).await;
         if let Some(decision) = result.decision {
             crate::session::apply_compaction(&self.ctx, session, decision);
             return;
         }
-        // Nothing foldable (or the summary failed and degraded to nothing): the
-        // person still deserves to know the history came back heavy, so the
-        // prompt's word stands instead of silence.
+        // Nothing foldable model-free: the person still deserves to know the
+        // history came back heavy, so the prompt's word stands instead of silence.
         super::recovery::notice(
             &self.ctx,
             crate::session::NoticeKind::ResumedContextHeavy,

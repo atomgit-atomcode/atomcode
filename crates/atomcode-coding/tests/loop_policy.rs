@@ -1724,6 +1724,94 @@ impl atomcode_plexus::Plugin for ResumeProbeRow {
     }
 }
 
+/// A resume probe that COUNTS every model-touching seam call, so a test can pin
+/// that `auto` never invokes a model. `calls_model` reports the configured
+/// verdict (model-free=false / model-writing=true) WITHOUT counting itself — the
+/// count of interest is whether `compact_attempt` (the real fold) ever runs,
+/// because that is the call that would produce a summary bill.
+struct ResumeCountProbe {
+    calls_model_verdict: bool,
+    attempts: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl atomcode_harness::seams::Compaction for ResumeCountProbe {
+    fn describe(&self) -> String {
+        "counts the resumed-session fold attempts".into()
+    }
+    fn calls_model(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> bool {
+        self.calls_model_verdict
+    }
+    async fn compact(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        _: &atomcode_harness::seams::CompactionAsk,
+    ) -> Option<atomcode_harness::seams::CompactionDecision> {
+        // The real fold runs here — count it: under `auto` this must never happen
+        // when `calls_model` says yes (no summary bill).
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+}
+
+struct ResumeCountProbeRow {
+    policy: &'static str,
+    calls_model_verdict: bool,
+    attempts: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl atomcode_plexus::Plugin for ResumeCountProbeRow {
+    // Same plugin name as ResumeProbeRow so the shared `resume_rows` fixture
+    // (which inserts/patches by this id) mounts this counting probe unchanged.
+    fn name(&self) -> &'static str {
+        "compaction-resume-probe"
+    }
+    fn provides(&self) -> &'static [&'static str] {
+        &["compaction"]
+    }
+    fn description(&self) -> &'static str {
+        "a counted resume-probe compaction"
+    }
+    async fn apply(
+        &self,
+        ctx: &atomcode_plexus::Context,
+        _: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = ctx
+            .provide::<CompactionSvc>(Arc::new(ResumeCountProbe {
+                calls_model_verdict: self.calls_model_verdict,
+                attempts: self.attempts.clone(),
+            }))
+            .map_err(|e| e.to_string())?;
+        plugins::loop_policy::mount_compaction_trigger_with_policy(
+            ctx,
+            0.5,
+            None,
+            plugins::loop_policy::ResumePolicy::parse(self.policy),
+        );
+        Ok(())
+    }
+}
+
+fn resume_count_registry(
+    policy: &'static str,
+    calls_model_verdict: bool,
+    attempts: &Arc<AtomicU32>,
+) -> atomcode_plexus::PluginRegistry {
+    let mut registry = atomcode_coding::on_harness::catalog();
+    registry.register(Arc::new(ResumeCountProbeRow {
+        policy,
+        calls_model_verdict,
+        attempts: attempts.clone(),
+    }));
+    registry
+}
+
 /// A user message big enough that the session's stored projection clears the
 /// probe's 0.5 threshold: the resume check is deliberately silent under it, so
 /// a test that writes a few dozen tokens of history proves nothing about a
@@ -1918,23 +2006,23 @@ async fn resume_policy_off_says_nothing_about_a_heavy_resumed_session() {
     );
 }
 
-/// `auto` acts on the resumed session once its first request has landed: it
-/// consults the strategy right after, so the fold happens while the history is
-/// still the one that came back heavy — not after the pressure threshold has
-/// been crossed on a window the session never measured. The probe commits
-/// nothing, so the word stands instead of silence: `auto` that cannot fold
-/// still tells.
+/// `auto` is bound to be MODEL-FREE: when the strategy would call a model for
+/// the resumed session's fold, `auto` does NOT incur that call — it falls back to
+/// the prompt's word instead, so `auto` never produces a summary bill. The
+/// counting probe's `calls_model` says yes; the contract pinned here is that the
+/// real fold (`compact_attempt`) never runs and the person is still told.
 #[tokio::test]
-async fn resume_policy_auto_consults_the_strategy_and_says_what_it_could_not_fold() {
-    let dir = scratch("resume-auto");
+async fn resume_policy_auto_never_calls_a_model_and_falls_back_to_the_prompt() {
+    let dir = scratch("resume-auto-nomodel");
     let store = dir.join("sessions");
     std::fs::create_dir_all(&store).unwrap();
-    let id = format!("resume-auto-{}", std::process::id());
+    let id = format!("resume-auto-nomodel-{}", std::process::id());
 
     let writer_rows = resume_rows(&id, store.to_str().unwrap());
     let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let attempts = Arc::new(AtomicU32::new(0));
     let mut app = App::new(
-        probe_registry("auto"),
+        resume_count_registry("auto", true, &attempts),
         tree(&dir, NEVER_STOPS, &writer_rows),
     );
     app.start().await.expect("must mount");
@@ -1945,14 +2033,25 @@ async fn resume_policy_auto_consults_the_strategy_and_says_what_it_could_not_fol
     let resumed_rows = resume_rows(&id, store.to_str().unwrap());
     let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
     let mut app = App::new(
-        probe_registry("auto"),
+        resume_count_registry("auto", true, &attempts),
         tree(&dir, NEVER_STOPS, &resumed_rows),
     );
     app.start().await.expect("must mount");
     run_turn(&app, "back after a long gap").await.unwrap();
     let log = app.context().only_session().unwrap();
-    // The probe's `calls_model` says yes, so the trigger shows its start; the
-    // fold commits nothing, so the person is still told the history is heavy.
+    // The strategy would call a model, so `auto` must NOT run the fold: zero
+    // model-touching attempts, and the person is still told the history is heavy.
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        0,
+        "`auto` must not invoke the model fold even when the strategy would call one (no summary bill)"
+    );
+    assert!(
+        resumed_notice(&log).is_some(),
+        "a model-free `auto` that cannot fold model-free still tells the person the history is heavy"
+    );
+    // No "Compacting" start notice either: that notice announces a model call,
+    // which `auto` just refused to make.
     let compacting = log
         .events()
         .iter()
@@ -1966,14 +2065,53 @@ async fn resume_policy_auto_consults_the_strategy_and_says_what_it_could_not_fol
             )
         })
         .count();
-    assert!(
-        compacting >= 1,
-        "`auto` consulted the strategy after the resumed session's first request \
-         (the Compacting notice is its start)"
+    assert_eq!(
+        compacting, 0,
+        "`auto` refused the model call, so no Compacting start notice is emitted"
+    );
+}
+
+/// `auto` folds model-free when the strategy CAN answer without a model: the
+/// fold runs (the probe commits nothing, so the word still stands) — proving the
+/// model-free path is actually exercised, not just short-circuited.
+#[tokio::test]
+async fn resume_policy_auto_folds_model_free_when_the_strategy_can() {
+    let dir = scratch("resume-auto-modelfree");
+    let store = dir.join("sessions");
+    std::fs::create_dir_all(&store).unwrap();
+    let id = format!("resume-auto-modelfree-{}", std::process::id());
+
+    let writer_rows = resume_rows(&id, store.to_str().unwrap());
+    let writer_rows: Vec<&str> = writer_rows.iter().map(String::as_str).collect();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let mut app = App::new(
+        resume_count_registry("auto", false, &attempts),
+        tree(&dir, NEVER_STOPS, &writer_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, &heavy_prompt("first")).await.unwrap();
+    run_turn(&app, &heavy_prompt("second")).await.unwrap();
+    drop(app);
+
+    let resumed_rows = resume_rows(&id, store.to_str().unwrap());
+    let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let mut app = App::new(
+        resume_count_registry("auto", false, &attempts),
+        tree(&dir, NEVER_STOPS, &resumed_rows),
+    );
+    app.start().await.expect("must mount");
+    run_turn(&app, "back after a long gap").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    // The strategy answers model-free, so the fold runs exactly once (and commits
+    // nothing, so the word stands). The model-free path is genuinely exercised.
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "`auto` runs the model-free fold once when the strategy can answer without a model"
     );
     assert!(
         resumed_notice(&log).is_some(),
-        "a fold that committed nothing still tells the person the history is heavy"
+        "a model-free fold that commits nothing still tells the person the history is heavy"
     );
 }
 
