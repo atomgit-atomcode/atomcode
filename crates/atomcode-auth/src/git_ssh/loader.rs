@@ -97,10 +97,7 @@ impl Handshake {
         // After feeding: a retry prompt is ssh-add rejecting our passphrase.
         // Anchor to the line start so a `Bad passphrase` inside the key path or
         // comment (never at a line start ending in `: `) is not misread.
-        if tail[line_start..]
-            .starts_with(b"Bad passphrase, try again")
-            && tail.ends_with(b": ")
-        {
+        if tail[line_start..].starts_with(b"Bad passphrase, try again") && tail.ends_with(b": ") {
             return Some(HandshakeSignal::Rejected);
         }
         None
@@ -386,10 +383,7 @@ mod handshake_tests {
         );
         // A line that merely CONTAINS the marker but does not start with it and
         // end with `: ` is not a rejection either.
-        assert_eq!(
-            h.observe(b"\nfoo Bad passphrase, try again bar\n"),
-            None
-        );
+        assert_eq!(h.observe(b"\nfoo Bad passphrase, try again bar\n"), None);
         // The discriminator the other two cases miss: a tail that DOES end with
         // `: ` but whose `Bad passphrase, try again` is NOT at the line start.
         // The old free-floating sniffing would reject this (the marker is present
