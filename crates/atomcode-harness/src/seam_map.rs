@@ -57,11 +57,12 @@ macro_rules! seam_catalog {
 }
 
 use crate::seams::{
-    AgentHandleSvc, AgentLoopSvc, AgentsSvc, ApprovalSvc, CodeIndexSvc, CommandsSvc, CompactionSvc,
-    ControlSvc, FindingsSvc, FsSvc, GrantsSvc, LlmSvc, LlmUtilitySvc, McpSvc, ModelsSvc, ModesSvc,
-    OpenerSvc, OperationsSvc, OutputArtifactsSvc, ProductDirsSvc, SessionDefaultsSvc,
-    SessionPersistenceSvc, SessionProjectionsSvc, SessionSvc, SessionTitleSvc, ShellSvc, SkillsSvc,
-    SubagentsSvc, SystemPromptSvc, ToolDriverSvc, ToolsSvc, UiSvc, UserQuestionsSvc,
+    AgentHandleSvc, AgentLoopSvc, AgentNoticeSinkSvc, AgentsSvc, ApprovalSvc, CodeIndexSvc,
+    CommandsSvc, CompactionSvc, ControlSvc, FindingsSvc, FsSvc, GrantsSvc, LlmSvc, LlmUtilitySvc,
+    McpSvc, ModelsSvc, ModesSvc, OpenerSvc, OperationsSvc, OutputArtifactsSvc, ProductDirsSvc,
+    SessionDefaultsSvc, SessionPersistenceSvc, SessionProjectionsSvc, SessionSvc, SessionTitleSvc,
+    ShellSvc, SkillsSvc, SubagentsSvc, SystemPromptSvc, ToolDriverSvc, ToolsSvc, UiSvc,
+    UserQuestionsSvc,
 };
 
 seam_catalog!(
@@ -93,6 +94,7 @@ seam_catalog!(
     AgentLoopSvc,
     ApprovalSvc,
     UiSvc,
+    AgentNoticeSinkSvc,
     ControlSvc,
     AgentHandleSvc,
     ModesSvc,

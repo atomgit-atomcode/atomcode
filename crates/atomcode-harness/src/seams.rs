@@ -131,6 +131,7 @@ plexus_service!(UserQuestionsSvc => dyn UserQuestions, "user-questions", Seam, "
 plexus_service!(McpSvc => McpRegistry, "mcp", Core, "Connected MCP servers");
 plexus_service!(AgentsSvc => Agents, "agents", Core, "Live agent registry");
 plexus_service!(UiSvc => dyn UserInterface, "ui", Seam, "The interaction front end");
+plexus_service!(AgentNoticeSinkSvc => dyn AgentNoticeSink, "agent-notice-sink", Seam, "A non-persisted display notice for the running driver");
 plexus_service!(WallClockSvc => dyn atomcode_kernel::clock::WallClock, "wall-clock", Seam, "When a session record was committed");
 plexus_service!(ControlSvc => dyn Control, "control", Core, "Reconfiguring the running tree");
 plexus_service!(FindingsSvc => dyn Findings, "findings", Seam, "Where structured findings are collected");
@@ -1352,6 +1353,33 @@ pub enum QuestionReply {
     Undelivered(String),
     Failed(String),
     Pending(atomcode_capabilities::tools::request_user_input::PendingUserQuestion),
+}
+
+/// A non-persisted display notice for the running driver.
+///
+/// A notice is a fact the screen needs and the model must not see. Most notices
+/// are committed to the session log ([`crate::session::NoticeKind`] via
+/// `SessionEvent::Notice`) so a driver that was not attached when it happened
+/// can still replay it. But a notice that only needs to be shown ONCE at the
+/// moment it happens — a resumed session's "your history came back heavy" hint,
+/// for instance — does not belong in the log: persisting it adds a `NoticeKind`
+/// variant that older readers cannot deserialize, coupling a display hint to the
+/// session format version. This seam is the non-persisted path: the provider
+/// (the driver handle) emits the event straight to the connected driver, the
+/// session log stays untouched, and a driver that was not attached simply does
+/// not see it — which is correct for a once-only hint.
+///
+/// The provider is the `ui-handle` row, which holds the driver-facing event
+/// channel; a tree with no driver has no sink to emit to, and a consumer that
+/// finds the seam unfilled must fall back to whatever it had before (a committed
+/// notice, or silence).
+pub trait AgentNoticeSink: Send + Sync {
+    fn describe(&self) -> String;
+    /// Show `detail` to the connected driver as a [`AgentEvent::Warning`], WITHOUT
+    /// committing it to the session log. Returns `false` when no driver is
+    /// attached (the notice is dropped, not queued — a once-only hint has no
+    /// replay contract).
+    fn emit_warning(&self, detail: String) -> bool;
 }
 
 /// What a delegated task produced.

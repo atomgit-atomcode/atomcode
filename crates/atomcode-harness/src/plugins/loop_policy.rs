@@ -1344,8 +1344,11 @@ impl Plugin for CompactionPlugin {
     fn uses(&self) -> &'static [&'static str] {
         // It reads its own slot back through the context (so a later patch can
         // replace the strategy under it) and asks the model adapter for the
-        // context window it is compacting against.
-        &["compaction", "llm"]
+        // context window it is compacting against. `agent-notice-sink` is the
+        // non-persisted display path the resumed-session hint reaches the driver
+        // through (a once-only fact that must not couple to the session format
+        // version); an unfilled sink falls back to the committed-notice path.
+        &["compaction", "llm", "agent-notice-sink"]
     }
     fn provides(&self) -> &'static [&'static str] {
         &["compaction"]
