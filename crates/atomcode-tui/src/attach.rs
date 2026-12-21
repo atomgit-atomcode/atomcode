@@ -59,7 +59,7 @@ pub(crate) fn marker(n: usize) -> String {
 /// digits. The text is what a person typed, so it is routinely Chinese —
 /// arithmetic on it is exactly what killed the TUI four times (see
 /// `gates/tui-string-slice.sh`).
-fn marker_hits(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
+pub(crate) fn marker_hits(text: &str) -> Vec<(std::ops::Range<usize>, usize)> {
     const OPEN: &str = "[Image #";
     let mut hits = Vec::new();
     let mut from = 0;
