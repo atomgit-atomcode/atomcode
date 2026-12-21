@@ -1934,6 +1934,12 @@ impl Host {
         m.title = None;
         // The replacement session's mode is read from its host after switching.
         m.mode = None;
+        // The Usage page's figures belong to the session that left: a stale
+        // `fetched_at` inside the TTL would let the next session's reopen RIDE
+        // them (the freshness contract re-asks only a stale/absent/failed page),
+        // drawing the previous conversation's allowance over the new one's.
+        // Cleared here so a reopen after switching always re-asks.
+        m.usage = None;
     }
 
     /// Where the session on screen works, as its host answered: what the status
@@ -15523,6 +15529,29 @@ mod tests {
         assert_eq!(
             h.moment.read().unwrap().history.last().map(String::as_str),
             Some("看看")
+        );
+    }
+
+    /// The Usage page's figures belong to the session that collected them: a
+    /// `/cd` or resume takes a new session in, and the previous conversation's
+    /// allowance must not ride into it. A stale `fetched_at` inside the TTL would
+    /// let the next session's reopen RIDE the old figures (the freshness contract
+    /// re-asks only a stale/absent/failed page), drawing one conversation's
+    /// usage over another's — so `switch_session` clears the page outright.
+    #[test]
+    fn switching_session_clears_the_usage_page_so_another_session_does_not_ride_it() {
+        let h = host();
+        // A collected page with a fresh stamp — the exact shape the reopen
+        // contract would otherwise ride.
+        h.moment.write().unwrap().usage = Some(crate::settings::UsagePage {
+            fetched_at: Some(tokio::time::Instant::now()),
+            ..Default::default()
+        });
+        assert!(h.moment.read().unwrap().usage.is_some());
+        h.switch_session();
+        assert!(
+            h.moment.read().unwrap().usage.is_none(),
+            "a session switch must clear the Usage page, not carry it over"
         );
     }
 

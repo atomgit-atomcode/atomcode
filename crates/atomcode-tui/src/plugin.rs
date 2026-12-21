@@ -1439,24 +1439,29 @@ const USAGE_FIGURES_TTL: std::time::Duration = std::time::Duration::from_secs(30
 /// What re-opening the Usage page owes, decided by the freshness of the figures
 /// it already holds. [`ReopenPlan::Ride`] keeps them (the heavy 60-day
 /// aggregation is not spent again on a figure nobody's question changed);
-/// [`ReopenPlan::Full`] re-fires the full ask. A page with nothing to show, or
-/// a partial answer (windows without spend figures, or spend figures with a
-/// recorded failure), is never left to ride — a person who asked for the page
-/// is owed the part that is missing.
+/// [`ReopenPlan::Full`] re-fires the full ask. A page with no stamp, a stamp past
+/// [`USAGE_FIGURES_TTL`], or a RECORDED FAILURE on either side is never left to
+/// ride — a person who asked for the page is owed the part that is missing. A
+/// page that carries figures, or the host's "does not meter" statement (no
+/// figures and no failure), is complete and rides when fresh: "not counted" is a
+/// statement about the host, not a gap to re-fill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReopenPlan {
     /// The held figures are fresh and complete; re-opening re-asks nothing.
     Ride,
-    /// The held figures are stale, absent, or incomplete; re-fire the full ask.
+    /// The held figures are stale, absent, or carry a recorded failure; re-fire
+    /// the full ask.
     Full,
 }
 
-/// The four scalars [`reopen_decision`] judges, read off a Usage page. ONE
-/// mapping for both callers: the production path (under the moment lock, in
-/// [`Self::ask_usage_if_stale`] via `Tui`) and the unit-test surface below. A
-/// single function means the mapping cannot drift between them — the test pins
-/// the same code production runs, so a field rename or a changed `.is_none()`
-/// in one path fails the test instead of silently splitting the two.
+/// The four scalars read off a Usage page — the mapping BOTH callers share (the
+/// production path under the moment lock, and the unit-test surface below). ONE
+/// function means the mapping cannot drift between them: the test pins the same
+/// code production runs, so a field rename or a changed `.is_none()` in one path
+/// fails the test instead of silently splitting the two. The third scalar
+/// (`has_stats`, "spend figures are on the page") is part of this pinned mapping
+/// and the test surface, though [`reopen_decision`] no longer branches on it —
+/// the failure gates plus freshness decide every reachable page shape.
 fn usage_page_reopen_scalars(
     page: Option<&crate::settings::UsagePage>,
 ) -> (Option<tokio::time::Instant>, bool, bool, bool) {
@@ -8286,13 +8291,26 @@ impl Tui {
     ///
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
+        // The tab BEFORE the key had its way: a key that moves onto the Usage
+        // tab owes it the freshness judgment (the same arrival a click or
+        // `/usage` is). A key pressed WHILE already on the Usage tab does not
+        // re-ask — a scroll (`panel.scroll` moves, so `changed` is true) is
+        // reading what is on screen, not a request for new figures; while the
+        // page is stale or its first answer has not landed, every scroll key
+        // would otherwise fire a full ask that supersedes the one in flight.
+        let was_on_usage = self
+            .host
+            .moment
+            .read()
+            .expect("moment poisoned")
+            .settings_panel
+            .as_ref()
+            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage);
         let (changed, asked) = self.host.settings_key(press);
-        // Only a key that actually moved the panel owes the Usage page the
-        // freshness judgment: a scroll on the Usage tab changes nothing, and
-        // re-judging on every press would re-fire the full ask while the page
-        // is stale (the stamp only lands with the answer), so held keys would
-        // stack re-asks that supersede each other.
-        if changed {
+        // Usage owed the judgment exactly when the key arrived it: not on the
+        // tab before (a scroll there changes nothing it needs) and not on it
+        // after (that is reading, not asking).
+        if changed && !was_on_usage && self.usage_page_visible() {
             self.refresh_usage_page_if_stale();
         }
         if let Some(step) = asked {
@@ -11410,10 +11428,15 @@ impl Tui {
                 let _ = self.host.toggle_settings();
                 // The rows are read when the panel opens, not once at start-up:
                 // a file edited behind the screen's back is whatever the file
-                // says, and a list frozen at launch would quietly lie.
+                // says, and a list frozen at launch would quietly lie. `toggle`
+                // closes an open panel and opens a closed one, so right after
+                // this the panel is either gone (nothing to refresh) or freshly
+                // opened on its remembered tab — the Usage-page freshness
+                // judgment for a fresh open is made by `OpenStatus | OpenUsage`,
+                // not here (a `refresh_usage_page_if_stale` under `settings_open`
+                // would be dead: the panel is never open on this branch's exit).
                 if self.host.settings_open() {
                     self.refresh_settings();
-                    self.refresh_usage_page_if_stale();
                     self.fetch_status();
                 }
                 return false;
@@ -23351,6 +23374,78 @@ mod usage_page_tests {
             "a recorded stats failure re-fires the ask even while fresh: {}",
             page_asks(&asked)
         );
+    }
+
+    /// A scroll key pressed WHILE the Usage page is on screen does not re-ask:
+    /// scrolling reads what is on it, it is not a request for new figures. A
+    /// stale page scrolled must NOT fire a full ask that supersedes the one in
+    /// flight — the freshness judgment is owed only when a key ARRIVES the page
+    /// (a tab move onto it), never while it is already the page on screen. This
+    /// pins the `was_on_usage` gate in `run_settings_key`: the reviewer's P2 is
+    /// that `changed` is true on a scroll (the panel's `scroll` moved), so an
+    /// unguarded `if changed` re-asked on every scroll key.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_scroll_on_the_usage_page_does_not_reask_even_when_stale() {
+        let (host, tui, _app, asked, _answered) = wired(vec![window(12)]);
+        // Land on the Usage page. `open_settings_on(Usage)` puts the panel there
+        // but does not ask; one Tab press OFF and back ONTO Usage is the arrival
+        // that fires the first full answer (which stamps `fetched_at`). Tab cycle:
+        // Usage->Stats->Config->Status->Usage, so two presses off and two back.
+        tui.host.open_settings_on(crate::settings::Tab::Usage);
+        asked.lock().unwrap().clear();
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        press_tab();
+        settled().await;
+        assert!(tui.usage_page_visible(), "the Usage page is on screen");
+        assert!(page_asks(&asked) >= 1, "the first arrival asked");
+        // Age the stamp past the TTL so a re-ask WOULD fire if a scroll triggered
+        // one — virtual time, no `Instant` subtraction.
+        tokio::time::advance(USAGE_FIGURES_TTL + tokio::time::Duration::from_secs(1)).await;
+        // The page is stale now. A tab move AWAY and back would re-ask (that is
+        // an arrival); but a scroll WHILE on it must not. Press PageDown (a
+        // scroll that moves `panel.scroll`, so `changed` is true) several times.
+        let before_scroll = page_asks(&asked);
+        for _ in 0..3 {
+            tui.run_settings_key(crate::surface::KeyPress::plain(
+                crate::surface::Key::PageDown,
+            ));
+            settled().await;
+        }
+        assert_eq!(
+            page_asks(&asked),
+            before_scroll,
+            "a scroll on the stale Usage page must not re-ask: {}",
+            page_asks(&asked)
+        );
+        // The contrast that makes the pin meaningful: a tab move away and back
+        // (an arrival) DOES re-ask the stale page. Tab cycle: Usage->Stats->Config
+        // ->Status->Usage is four presses back onto Usage.
+        let press_tab =
+            || tui.run_settings_key(crate::surface::KeyPress::plain(crate::surface::Key::Tab));
+        let before_arrive = page_asks(&asked);
+        for _ in 0..4 {
+            press_tab();
+            settled().await;
+        }
+        assert!(
+            page_asks(&asked) > before_arrive,
+            "a tab arrival onto the stale Usage page re-asks: {}",
+            page_asks(&asked)
+        );
+        let _ = host
+            .moment
+            .read()
+            .unwrap()
+            .usage
+            .as_ref()
+            .map(|p| p.fetched_at);
     }
 }
 
