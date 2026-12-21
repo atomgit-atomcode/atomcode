@@ -1343,7 +1343,8 @@ impl Plugin for CompactionPlugin {
         // context window it is compacting against. `agent-notice-sink` is the
         // non-persisted display path the resumed-session hint reaches the driver
         // through (a once-only fact that must not couple to the session format
-        // version); an unfilled sink falls back to the committed-notice path.
+        // version); a tree with no sink row simply does not show the hint and
+        // writes nothing to the session log.
         &["compaction", "llm", "agent-notice-sink"]
     }
     fn provides(&self) -> &'static [&'static str] {
