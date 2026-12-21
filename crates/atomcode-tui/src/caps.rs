@@ -1243,6 +1243,35 @@ mod tests {
     }
 
     #[test]
+    fn browser_shell_without_ssh_uses_basic_controls_and_keeps_cjk() {
+        let env = env_of(&[("TERM", "xterm-256color"), ("LANG", "zh_CN.UTF-8")]);
+        assert!(!browser_basic_glyphs_for(&env, false));
+        let basic = browser_basic_glyphs_for(&env, true);
+        assert!(basic);
+        let unicode = unicode_for(&env) && !basic;
+        assert_eq!(glyph_for(unicode, basic, Glyph::Prompt), ">");
+        assert_eq!(glyph_for(unicode, basic, Glyph::Play), ">");
+        assert_eq!(
+            downgrade_keeping("─ 确认提交状态", unicode, basic),
+            "─ 确认提交状态"
+        );
+    }
+
+    #[test]
+    fn browser_glyphs_respect_explicit_modes_and_plain_locales() {
+        for var in [
+            ("ATOMCODE_UNICODE", "1"),
+            ("ATOMCODE_ASCII", "1"),
+            ("LANG", "C"),
+        ] {
+            assert!(
+                !browser_basic_glyphs_for(&env_of(&[("TERM", "xterm-256color"), var]), true),
+                "{var:?}"
+            );
+        }
+    }
+
+    #[test]
     fn anonymous_ssh_and_putty_automatically_use_existing_basic_glyphs() {
         for vars in [
             vec![("TERM", "putty-256color")],
@@ -1294,18 +1323,6 @@ mod tests {
     #[test]
     fn only_a_classic_windows_console_is_basic() {
         assert!(basic_glyphs_for(&env_of(&[]), true));
-        // A browser terminal's font is the browser's: basic, unless told.
-        let browser = &[("TERM", "xterm-256color"), ("LANG", "zh_CN.UTF-8")];
-        assert!(browser_basic_glyphs_for(&env_of(browser), true));
-        assert!(!browser_basic_glyphs_for(&env_of(browser), false));
-        assert!(!browser_basic_glyphs_for(
-            &env_of(&[("TERM", "xterm-256color"), ("ATOMCODE_UNICODE", "1")]),
-            true
-        ));
-        assert!(!browser_basic_glyphs_for(
-            &env_of(&[("TERM", "xterm-256color"), ("ATOMCODE_ASCII", "1")]),
-            true
-        ));
         assert!(!basic_glyphs_for(&env_of(&[]), false), "not Windows");
         assert!(!basic_glyphs_for(&env_of(&[("WT_SESSION", "x")]), true));
         assert!(!basic_glyphs_for(
