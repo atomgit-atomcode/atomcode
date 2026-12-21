@@ -186,6 +186,15 @@ pub struct ModelProfileConfig {
     pub supports_vision: Option<bool>,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+    /// The budget window compaction pressure is measured against, when it should
+    /// be smaller than the physical `context_window`. A model with a 1M physical
+    /// window on a paid account can be configured to compact as if its window
+    /// were 256k: the trigger, the drain gate and the recent-keep budget all
+    /// scale from this number, while overflow recovery and usage reporting stay
+    /// on the physical window. Unset measures against `context_window` exactly
+    /// as before. See `docs/context-window-budget.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_window: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
     /// Per-model capability rank for the `task` subagent's strong/weak routing
@@ -299,6 +308,10 @@ pub struct ResolvedModelConfig {
     /// Final capability after applying the profile override and Auto fallback.
     pub supports_vision: bool,
     pub context_window: usize,
+    /// The compaction budget window: the profile's `effective_window` when set,
+    /// otherwise `context_window`. Compaction pressure scales from this; the
+    /// physical window still governs overflow recovery and usage reporting.
+    pub effective_window: usize,
     pub max_tokens: Option<usize>,
     pub system_prompt: Option<String>,
     pub user_agent: Option<String>,

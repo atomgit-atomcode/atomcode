@@ -555,6 +555,9 @@ pub fn provision_with_listed(
                         system_prompt: None,
                         supports_vision: None,
                         context_window: window(model),
+                        // Free-tier models carry no compaction budget of their
+                        // own; pressure is measured against the physical window.
+                        effective_window: None,
                         max_tokens: None,
                         capable_model: None,
                         note: None,

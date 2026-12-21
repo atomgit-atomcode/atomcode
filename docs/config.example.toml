@@ -530,6 +530,10 @@ theme = "auto"
 # account = "mixed"
 # model = "your-capable-model"
 # context_window = 128000
+# # Optional compaction budget: pressure (trigger/drain/recent-keep) is measured
+# # against this instead of context_window; overflow recovery stays on the physical
+# # window. Useful for a big-window model on a paid account. See docs/context-window-budget.md.
+# effective_window = 64000
 # capable_model = 5
 # [models.small]
 # account = "mixed"

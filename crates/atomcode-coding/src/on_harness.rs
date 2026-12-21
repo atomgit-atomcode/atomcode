@@ -870,6 +870,12 @@ struct CompactionTailPatch {
     /// Omitted when unset; the rows then keep their default (`"prompt"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_policy: Option<String>,
+    /// The current model's `[models.<id>].effective_window`, carried to both
+    /// compaction rows so pressure is measured against the budget whichever
+    /// strategy stands. Omitted when unset; the rows then measure against the
+    /// physical window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_window: Option<u32>,
 }
 
 #[derive(serde::Serialize)]
@@ -1083,6 +1089,7 @@ fn config_rows_with_effort(
                 stub_recent_budget: cfg.compact_stub_recent_budget,
                 keep_turns: 2,
                 resume_policy: cfg.compact_resume_policy.clone(),
+                effective_window: cfg.compact_effective_window,
             },
         )
         .map_err(|e| e.to_string())?

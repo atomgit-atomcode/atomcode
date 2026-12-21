@@ -417,6 +417,40 @@ async fn the_window_decides_whether_compaction_fires() {
     );
 }
 
+/// A model that pins a compaction budget smaller than its physical window is
+/// measured against the budget: the same 100-token history that a 1M-window run
+/// leaves whole is compacted by a run whose `effective_window` is 128k. The
+/// physical window still governs overflow recovery; only pressure moves.
+#[tokio::test]
+async fn the_effective_window_compacts_a_big_physical_window_earlier() {
+    const THRESHOLD: &str = "0.0005";
+    // A 1M physical window, but the compaction budget is pinned to 128k: 100
+    // prompt tokens clears 64 (128k * 0.0005), so compaction fires even though
+    // the same history under the full 1M window would not.
+    let script = "[[patch]]\nid = \"llm\"\nname = \"llm-replay\"\n\
+                  config = { context_window = 1000000, script = [ { text = \"ok\" } ] }";
+    let budget = format!(
+        "[[patch]]\nid = \"compaction-tail\"\nconfig = {{ threshold = {THRESHOLD}, keep_turns = 1, effective_window = 128000 }}"
+    );
+
+    let count_compactions = |log: &atomcode_harness::session::SessionLog| {
+        log.events()
+            .into_iter()
+            .filter(|e| matches!(e.event, SessionEvent::Compacted { .. }))
+            .count()
+    };
+
+    let dir = scratch("effective-window");
+    let app = start(tree(&dir, script, &[&budget])).await;
+    run_turn(&app, "first question").await.unwrap();
+    run_turn(&app, "second question").await.unwrap();
+    let log = app.context().only_session().unwrap();
+    assert!(
+        count_compactions(&log) >= 1,
+        "a 128k compaction budget must compact where the 1M physical window would not"
+    );
+}
+
 fn compaction_cuts(log: &atomcode_harness::session::SessionLog) -> Vec<u64> {
     log.events()
         .into_iter()

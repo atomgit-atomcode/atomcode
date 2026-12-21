@@ -212,6 +212,11 @@ pub struct CodingAgentConfig {
     /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
     /// `"auto"`. None keeps the default.
     pub compact_resume_policy: Option<String>,
+    /// The compaction budget window for the current model, from the model's
+    /// `[models.<id>].effective_window`. None measures compaction pressure
+    /// against the physical `context_window` exactly as before. The physical
+    /// window still governs overflow recovery and usage reporting.
+    pub compact_effective_window: Option<u32>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -328,6 +333,9 @@ pub struct CodingRuntimeConfig {
     /// `[compaction].resume_policy`: what the first request of a resumed session
     /// does about its stored history. None keeps the default (`"prompt"`).
     pub compact_resume_policy: Option<String>,
+    /// The compaction budget window from the current model's
+    /// `[models.<id>].effective_window`. None keeps the physical-window default.
+    pub compact_effective_window: Option<u32>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -563,7 +571,7 @@ pub fn describe_config_file_for(
          model is `/model`, not an edit.\n\
          What this runtime takes from it:\n\
          - Model: `default_model` names a `[models.<id>]` entry (`account`, `model`, and \
-         optional `context_window`, `max_tokens`, `supports_vision`, `reasoning_effort`, \
+         optional `context_window`, `effective_window`, `max_tokens`, `supports_vision`, `reasoning_effort`, \
          `capable_model`, `note`) whose `account` is a `[provider_accounts.<id>]` entry \
          (`provider`, `api_key`, `base_url`, optional `headers` map). Headers can authenticate \
          with an empty API key; custom names override defaults. Header values are secrets. The legacy form is `default_provider` naming \
@@ -748,6 +756,8 @@ impl CodingRuntimeConfig {
                 .stub_recent_budget
                 .map(|limit| limit.get()),
             compact_resume_policy: config.compaction.resume_policy.clone(),
+            compact_effective_window: r
+                .and_then(|r| (r.effective_window > 0).then_some(r.effective_window as u32)),
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -860,6 +870,7 @@ impl CodingRuntimeConfig {
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
         config.compact_resume_policy = self.compact_resume_policy.clone();
+        config.compact_effective_window = self.compact_effective_window;
         config.context_window = self.context_window;
         config.supports_vision = self.supports_vision;
         config.supports_reasoning_effort =
@@ -1391,6 +1402,7 @@ impl CodingAgentConfig {
             compact_token_limit: None,
             compact_stub_recent_budget: None,
             compact_resume_policy: None,
+            compact_effective_window: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),

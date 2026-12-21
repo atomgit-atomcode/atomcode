@@ -1749,6 +1749,7 @@ impl Config {
                 .supports_vision
                 .unwrap_or_else(|| crate::util::model_name_suggests_vision(&model.model)),
             context_window: model.context_window,
+            effective_window: model.effective_window.unwrap_or(model.context_window),
             max_tokens: model.max_tokens,
             system_prompt: model.system_prompt.clone(),
             user_agent: account.user_agent.clone(),
@@ -2325,6 +2326,9 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
         system_prompt: p.system_prompt.clone(),
         supports_vision: p.supports_vision,
         context_window: p.context_window,
+        // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
+        // `[models.*]` form does. The budget window falls back to the physical one.
+        effective_window: None,
         max_tokens: p.max_tokens,
         capable_model: p.capable_model,
         // A legacy `[providers.*]` entry has nowhere to write one; the new-schema
@@ -5191,6 +5195,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 128_000,
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,
@@ -5251,6 +5256,7 @@ model = "demo"
                 system_prompt: None,
                 supports_vision: None,
                 context_window: 0, // zero window → error
+                effective_window: None,
                 max_tokens: None,
                 capable_model: None,
                 note: None,
