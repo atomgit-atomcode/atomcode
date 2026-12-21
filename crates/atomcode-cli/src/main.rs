@@ -1329,6 +1329,13 @@ fn warn_console_encoding() {
 
 fn main() {
     let process_start = std::time::Instant::now();
+    // `read_file`'s PDF worker: this binary started again to parse one PDF in
+    // a process of its own, so a file that crashes or hangs the parser costs
+    // that process, not the session. It reads stdin, writes stdout and exits,
+    // touching no config, log, terminal or runtime.
+    if atomcode_capabilities::tools::pdf::run_worker_if_requested() {
+        return;
+    }
     // `NSPasteboard` is not safe on the Tokio/blocking workers where the TUI
     // asks for clipboard images. A re-exec'd helper stops here, on the actual
     // OS main thread, and writes only its clipboard result to stdout.
@@ -1352,6 +1359,13 @@ fn main() {
     // agree by construction. Deliberately AFTER the completion fast path: that
     // branch touches no config, and the comment above asks for it to stay bare.
     atomcode_config::distribution::bootstrap_home();
+
+    // Offer ourselves as that worker. Without a path (an exotic platform
+    // where the executable cannot be found) `read_file` reads PDFs as before:
+    // binary, with the shell converters as the hint.
+    if let Ok(exe) = std::env::current_exe() {
+        atomcode_capabilities::tools::pdf::register_worker(exe);
+    }
 
     // Run the entire program on a thread with a large, explicit stack.
     // Rust gives the *main* OS thread the platform-default stack — on

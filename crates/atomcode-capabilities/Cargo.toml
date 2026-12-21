@@ -92,6 +92,9 @@ encoding_rs = { version = "0.8", optional = true }
 # `read_file` inflates .docx/.xlsx/.pptx parts itself (see tools/office.rs). Already in
 # the tree via telemetry/daemon; default rust backend (miniz_oxide), no new crates.
 flate2 = { version = "1", optional = true }
+# The PDF worker's parser (tools/pdf.rs, feature `pdf`). Only the executable that
+# answers as the worker links it: the parent side of `read_file` needs none of it.
+pdf-inspector = { version = "1.27.2", optional = true, default-features = false }
 # Best-effort encoding detection for non-UTF-8 subprocess output on Unix and for
 # Windows codepages that are not covered by the explicit OEM mapping above.
 chardetng = { version = "0.1", optional = true }
@@ -170,6 +173,10 @@ provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-s
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
 tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+# The PDF parser, for the executable that serves as `read_file`'s PDF worker
+# (`tools::pdf::run_worker_if_requested`). Not in default: an embedder that registers
+# no worker reads PDFs as before, and should not carry the parser.
+pdf = ["tools", "dep:pdf-inspector"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.

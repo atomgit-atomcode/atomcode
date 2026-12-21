@@ -21,7 +21,7 @@ use crate::world::FileSystem;
 /// controls model-visible output, but decoding still needs the complete file for
 /// UTF-8/GB18030 detection and codeintel. Refuse pathological inputs uniformly,
 /// including callers that supplied an offset/limit.
-const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 /// Default page size when the caller omits `limit`. Sized SO THE 50 KiB byte budget
 /// (`MAX_READ_OUTPUT_BYTES`) — not the line count — is what usually bounds a page: a
 /// default read returns a substantial window in ONE call instead of truncating early at a
@@ -592,7 +592,7 @@ where
 }
 
 macro_rules! read_file_description {
-    ($image_guidance:literal) => {
+    ($documents:literal, $image_guidance:literal) => {
         concat!(
             "Read a file — or any slice of one — from the filesystem. This is the way to read \
              or slice files: prefer it over `bash cat`/`head`/`tail` or a `python`/`awk` script, \
@@ -604,10 +604,9 @@ macro_rules! read_file_description {
              window is needed; avoid many tiny overlapping reads. To grab several disjoint \
              windows at once (e.g. multiple symbols listed in a skeleton), pass `ranges` instead \
              of paginating or splitting the file yourself. If the path is a directory its entries \
-             are listed instead. Relative paths resolve against the working directory. Word, \
-             Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their extracted \
-             text, so no shell converter is needed for them. \
-             ",
+             are listed instead. Relative paths resolve against the working directory. ",
+            $documents,
+            " ",
             $image_guidance
         )
     };
@@ -619,16 +618,36 @@ impl Tool for ReadFileTool {
         "read_file"
     }
     fn description(&self) -> &str {
-        if self.vision {
-            read_file_description!(
-                "You can see images: whenever a relevant JPG, JPEG, PNG, GIF, or WebP path is \
-                 present, proactively call this tool to inspect it. The image is returned as \
-                 visual content."
+        // Whether PDFs are promised is a fact about the process (see
+        // `tools::pdf`), settled before any tool is built, so the description
+        // is as stable as the vision flag.
+        macro_rules! by_vision {
+            ($documents:literal) => {
+                if self.vision {
+                    read_file_description!(
+                        $documents,
+                        "You can see images: whenever a relevant JPG, JPEG, PNG, GIF, or WebP \
+                         path is present, proactively call this tool to inspect it. The image \
+                         is returned as visual content."
+                    )
+                } else {
+                    read_file_description!(
+                        $documents,
+                        "This tool cannot display image contents in the current text-only \
+                         mode; do not treat JPG, JPEG, PNG, GIF, or WebP files as readable text."
+                    )
+                }
+            };
+        }
+        if super::pdf::available() {
+            by_vision!(
+                "Word, Excel, PowerPoint and PDF files (.docx/.xlsx/.pptx/.pdf) are returned as \
+                 their extracted text, so no shell converter is needed for them."
             )
         } else {
-            read_file_description!(
-                "This tool cannot display image contents in the current text-only mode; do not \
-                 treat JPG, JPEG, PNG, GIF, or WebP files as readable text."
+            by_vision!(
+                "Word, Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their \
+                 extracted text, so no shell converter is needed for them."
             )
         }
     }
@@ -753,11 +772,16 @@ impl Tool for ReadFileTool {
         // path below stays the only correct option. `ranges` keeps that path in
         // this first version.
         let window_requested = !has_ranges && (a.offset.is_some() || a.limit.is_some());
-        // An Office document is a zip: its lines exist only after extraction,
-        // so it always takes the in-memory path.
+        // An Office document is a zip and a PDF a tree of compressed objects:
+        // their lines exist only after extraction, so they take the in-memory path.
         let office = super::office::OfficeKind::of(&path);
+        let pdf = super::pdf::available()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         if window_requested
             && office.is_none()
+            && !pdf
             && meta.len > WINDOW_STREAM_THRESHOLD_BYTES
             && self.world.supports_random_read()
         {
@@ -801,7 +825,7 @@ impl Tool for ReadFileTool {
             }
         }
 
-        let bytes = match self
+        let mut bytes = match self
             .world
             .read_bytes_bounded(&path, MAX_IN_MEMORY_BYTES)
             .await
@@ -817,17 +841,27 @@ impl Tool for ReadFileTool {
                 ))
             }
         };
-        let extracted = match office {
-            Some(kind) => match super::office::extract_text(kind, &bytes) {
-                Ok(text) => Some((kind, text)),
-                Err(why) => {
-                    return ok(format!(
-                        "Could not extract text from {}: {why}.{}",
-                        a.file_path,
-                        binary_recovery_hint(&path, &a.file_path),
-                    ))
-                }
-            },
+        let extraction = match office {
+            Some(kind) => Some(
+                super::office::extract_text(kind, &bytes)
+                    .map(|text| (kind.note().to_string(), text)),
+            ),
+            // The worker has the bytes now; they are not read as text here.
+            None if pdf => super::pdf::extract(std::mem::take(&mut bytes), &ctx.cancel)
+                .await
+                .map(|done| done.map(|e| (e.note, e.text))),
+            None => None,
+        };
+        let extracted = match extraction {
+            Some(Ok(extracted)) => Some(extracted),
+            Some(Err(_)) if ctx.cancel.is_cancelled() => return err("read_file: cancelled"),
+            Some(Err(why)) => {
+                return ok(format!(
+                    "Could not extract text from {}: {why}.{}",
+                    a.file_path,
+                    binary_recovery_hint(&path, &a.file_path),
+                ))
+            }
             None => None,
         };
         if extracted.is_none() && looks_binary(&bytes) {
@@ -877,12 +911,12 @@ impl Tool for ReadFileTool {
         // extensions. Chinese Windows editors write .txt/.md/.csv as GBK, which a lossy
         // UTF-8 decode would mangle into replacement chars (mojibake). If neither decodes,
         // treat it as binary and hand back a recovery hint.
-        let (note, text): (Option<&str>, std::borrow::Cow<str>) = match extracted {
-            Some((kind, text)) => {
+        let (note, text): (Option<String>, std::borrow::Cow<str>) = match extracted {
+            Some((note, text)) => {
                 if text.trim().is_empty() {
-                    return ok(format!("{}\n[The document contains no text.]", kind.note()));
+                    return ok(format!("{note}\n[The document contains no text.]"));
                 }
-                (Some(kind.note()), std::borrow::Cow::Owned(text))
+                (Some(note), std::borrow::Cow::Owned(text))
             }
             None => match std::str::from_utf8(&bytes) {
                 Ok(s) => (None, std::borrow::Cow::Borrowed(s)),
@@ -899,7 +933,7 @@ impl Tool for ReadFileTool {
             },
         };
         // Extracted text says what it is above its first line.
-        let noted = |out: String| match note {
+        let noted = |out: String| match &note {
             Some(note) => format!("{note}\n{out}"),
             None => out,
         };

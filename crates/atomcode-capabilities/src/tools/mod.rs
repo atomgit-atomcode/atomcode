@@ -61,6 +61,7 @@ pub(crate) mod office;
 pub mod open_file;
 pub mod output_artifact;
 pub mod parallel_edit;
+pub mod pdf;
 pub mod permission_rules;
 pub mod read;
 pub mod repair;
