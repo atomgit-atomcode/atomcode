@@ -378,7 +378,8 @@ mod tests {
             | C::QuestionReplyFinished { .. }
             // Bookkeeping: a refused submit the queue sent is answered to the
             // driver, not to the model.
-            | C::QueuedDispatchFailed { .. } => Heard::Nothing,
+            | C::QueuedDispatchFailed { .. }
+            | C::QueuedSubmitRefused { .. } => Heard::Nothing,
         }
     }
 

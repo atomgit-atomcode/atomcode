@@ -71,6 +71,7 @@ import {
   type SlashHandlers,
 } from '../lib/slashCommands';
 import { resolvePendingAfterDecision } from '../lib/pendingPermission';
+import { handBackDraft, OwnQueued, tabStorage } from '../lib/liveQueueHandBack';
 import { fileToImageData, MAX_RAW_BYTES } from '../lib/imageAttach';
 import { isDuplicateTrailingNotice } from '../lib/notices';
 import { beginModeSwitch, completeModeSwitch, failModeSwitch, initModeState, modeForQueuedPrompt } from '../lib/modeSwitch';
@@ -688,9 +689,15 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   // turn and must be recovered if that turn is cancelled before acknowledgement.
   // Issue #1909: what the shared live runtime holds to run after this turn
   // (every front end's, from `queue_changed`), and the words of the ones this
-  // tab queued, to hand back to the composer if the runtime withdraws them.
+  // tab queued, to hand back to the composer if the runtime withdraws them
+  // (kept across a reload of this tab).
   const [liveQueue, setLiveQueue] = useState<LiveQueuedItem[]>([]);
-  const ownQueuedRef = useRef(new Map<string, { text: string; images: ImageData[] }>());
+  const liveQueueRef = useRef(liveQueue);
+  liveQueueRef.current = liveQueue;
+  const [ownQueued] = useState(() => new OwnQueued(tabStorage()));
+  // What the last hand-back put at the head of the composer: the next one goes
+  // after it while it is still there (`handBackDraft`).
+  const handedBackHeadRef = useRef('');
   // Withdrawals arrive one event per message, oldest first; restored one by
   // one each would land ahead of the last and reverse them. Gathered and put
   // back together, in queue order, at the `queue_changed` the runtime always
@@ -2213,8 +2220,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       // Switching sessions withdraws the runtime's queue, and the answers for
       // the session left behind may never reach this view: what this tab
       // queued comes back to the composer here.
-      withdrawnRef.current.push(...ownQueuedRef.current.values());
-      ownQueuedRef.current.clear();
+      withdrawnRef.current.push(...ownQueued.takeAll(
+        new Set(liveQueueRef.current.map((item) => item.client_input_id)),
+      ));
       flushWithdrawn();
       if (liveSessionIdRef.current !== e.session_id) setGoalProgress(null);
       if (noticeAfterSwitchRef.current?.text === t('browse.switchBusy')) {
@@ -2288,7 +2296,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         liveLifecycleRef.current = lifecycle.state;
         setBusy(lifecycle.state.running);
         // A message this tab queued was taken by a turn: no longer ours to hand back.
-        if (e.client_input_id) ownQueuedRef.current.delete(e.client_input_id);
+        if (e.client_input_id) ownQueued.delete(e.client_input_id);
         // Dedup THIS tab's own echo: we already optimistically appended it on send
         // (leaving the landing page instantly). Consume the marker and skip the
         // re-append; a peer's message still falls through and renders.
@@ -2380,18 +2388,18 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         setLiveQueue(e.items);
         // Deleted, here or in another tab: never answered, so not ours to
         // hand back any more.
-        for (const id of e.removed ?? []) ownQueuedRef.current.delete(id);
+        for (const id of e.removed ?? []) ownQueued.delete(id);
         // The runtime lists the queue after answering every withdrawal.
         flushWithdrawn();
         break;
       }
       case 'queue_withdrawn': {
         // The turn before it did not finish by itself: back to the composer,
-        // never run. Only this tab's own; the tab that queued it restores it.
-        const own = ownQueuedRef.current.get(e.client_input_id);
-        if (!own) break;
-        ownQueuedRef.current.delete(e.client_input_id);
-        withdrawnRef.current.push(own);
+        // never run. Only this tab's own; the tab that queued it restores it,
+        // with the words and pictures the runtime held.
+        if (!ownQueued.has(e.client_input_id)) break;
+        ownQueued.delete(e.client_input_id);
+        withdrawnRef.current.push({ text: e.text, images: e.images });
         break;
       }
       case 'steered': {
@@ -2591,17 +2599,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     const back = withdrawnRef.current;
     if (back.length === 0) return;
     withdrawnRef.current = [];
-    restoreDraft(
-      back.map((item) => item.text).join('\n'),
-      back.flatMap((item) => item.images),
-    );
+    const restored = back.map((item) => item.text).join('\n');
+    setInput((current) => {
+      const next = handBackDraft(current, handedBackHeadRef.current, restored);
+      handedBackHeadRef.current = next.head;
+      return next.input;
+    });
+    restoreImages(back.flatMap((item) => item.images));
     pushCommandNotice(t('chat.queueReturned'));
   }
 
   /** `/live`: hand the message to the shared runtime's queue (issue #1909). */
   async function queueLive(text: string, images: ImageData[]) {
     const id = 'web-' + randomId();
-    ownQueuedRef.current.set(id, { text, images });
+    ownQueued.set(id, text, images);
     setLiveQueue((items) => items.some((item) => item.client_input_id === id)
       ? items
       : [...items, { client_input_id: id, text, images: images.length }]);
@@ -2619,11 +2630,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
         // like any message. A turn of its own is past handing back; a steer
         // into a turn another send opened first is not until the model takes
         // it (its echo), so its words stay ours until then.
-        if (receipt.disposition === 'started') ownQueuedRef.current.delete(id);
+        if (receipt.disposition === 'started') ownQueued.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }
     } catch (error) {
-      ownQueuedRef.current.delete(id);
+      ownQueued.delete(id);
       if (requestGeneration !== sessionGenerationRef.current) return;
       setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       if (error instanceof ApiCallError && error.status === 413) {
@@ -2639,7 +2650,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
     try {
       const applied = await postLiveQueueAction(id, action);
       if (applied && action === 'remove') {
-        ownQueuedRef.current.delete(id);
+        ownQueued.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));
       }
     } catch (error) {

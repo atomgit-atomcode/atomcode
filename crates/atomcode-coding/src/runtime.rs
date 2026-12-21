@@ -4834,6 +4834,12 @@ pub enum CodingRuntimeControl {
     QueuedDispatchFailed {
         receipt: atomcode_kernel::event::CommandId,
     },
+    /// The submit an idle enqueue turned into was refused, and its caller was
+    /// told so directly: nothing to answer, only the queue's note of it to drop.
+    /// Self-sent, no waiter.
+    QueuedSubmitRefused {
+        receipt: atomcode_kernel::event::CommandId,
+    },
     Respond {
         generation: u64,
         id: RequestId,
@@ -6805,24 +6811,46 @@ fn spawn_runtime_owner_with_optional_agent(
                                 queue.dispatching(receipt.clone());
                                 queue.forwarded(receipt.clone());
                             }
+                            // A refusal reaches the caller as this answer and
+                            // never as a `Rejected`, so nothing else would cross
+                            // the receipt off `forwarded`.
+                            let (submit_done, submit_result) = oneshot::channel();
                             if let Err(refused) = tx.send(CodingRuntimeControl::Submit {
                                 generation: requested,
                                 input,
                                 invocation: None,
                                 extra_context: None,
-                                receipt: Some(receipt),
+                                receipt: Some(receipt.clone()),
                                 from: None,
                                 expected_session: None,
                                 followup_terminal: None,
-                                done,
+                                done: submit_done,
                             }) {
-                                if let CodingRuntimeControl::Submit { done, receipt, .. } = refused.0 {
-                                    if let Some(receipt) = receipt {
-                                        runtime_event_tx.queue().dispatch_failed(&receipt);
-                                    }
-                                    let _ = done.send(Err(RuntimeError::Unavailable));
+                                drop(refused);
+                                {
+                                    let mut queue = runtime_event_tx.queue();
+                                    queue.dispatch_failed(&receipt);
+                                    queue.answered(&receipt, false);
                                 }
+                                let _ = done.send(Err(RuntimeError::Unavailable));
+                                continue;
                             }
+                            let weak = controls.submit_tx.clone();
+                            drop(tx);
+                            tokio::spawn(async move {
+                                let result = submit_result
+                                    .await
+                                    .unwrap_or(Err(RuntimeError::Unavailable));
+                                if !matches!(
+                                    result,
+                                    Ok(SubmitReceipt::Started { .. } | SubmitReceipt::Steered { .. })
+                                ) {
+                                    if let Some(tx) = weak.upgrade() {
+                                        let _ = tx.send(CodingRuntimeControl::QueuedSubmitRefused { receipt });
+                                    }
+                                }
+                                let _ = done.send(result);
+                            });
                             continue;
                         }
                         if !agent_available {
@@ -6873,6 +6901,11 @@ fn spawn_runtime_owner_with_optional_agent(
                     }
                     Some(CodingRuntimeControl::QueuedDispatchFailed { receipt }) => {
                         runtime_event_tx.hand_back_queued(receipt);
+                    }
+                    Some(CodingRuntimeControl::QueuedSubmitRefused { receipt }) => {
+                        let mut queue = runtime_event_tx.queue();
+                        queue.dispatch_failed(&receipt);
+                        queue.answered(&receipt, false);
                     }
                     Some(CodingRuntimeControl::Submit {
                         invocation,
@@ -12420,7 +12453,8 @@ fn reject_runtime_control_with_error(
             let _ = done.send(Err(error));
         }
         // Self-sent: the queue that sent it goes with the runtime.
-        CodingRuntimeControl::QueuedDispatchFailed { .. } => {}
+        CodingRuntimeControl::QueuedDispatchFailed { .. }
+        | CodingRuntimeControl::QueuedSubmitRefused { .. } => {}
         // A stopping runtime has no catalog to describe or switch. Fail-closed
         // like every other awaited control.
         CodingRuntimeControl::PluginCommands { done, .. } => {
