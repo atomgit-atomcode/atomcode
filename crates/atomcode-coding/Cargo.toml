@@ -52,6 +52,11 @@ futures = "0.3"
 # Telemetry re-enters the neutral kernel via a LifecycleHooks adapter (the kernel's
 # designated `on_request`/`on_model_response` seam), wired here at assembly.
 atomcode-telemetry = { path = "../atomcode-telemetry" }
+# The canonical user agent for provider builds that the coding assembly constructs
+# itself (e.g. the compaction summary model's side provider) — the same constant the
+# daemon's runtime host passes to `atomgit_provider_factory`, so the side call
+# identifies itself identically to the main loop's providers.
+atomcode-auth = { path = "../atomcode-auth" }
 # Fresh session-id allocation (the assembly is the session_id's single owner).
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"

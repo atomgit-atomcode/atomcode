@@ -780,11 +780,8 @@ impl CodingRuntimeConfig {
                 .compaction
                 .stub_recent_budget
                 .map(|limit| limit.get()),
-<<<<<<< HEAD
             compact_resume_policy: config.compaction.resume_policy.clone(),
-=======
             compact_summary_model: config.compaction.summary_model.clone(),
->>>>>>> 368e5636b (feat(compaction): 压缩摘要模型可配置，账单不再默认记在会话付费模型上)
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),

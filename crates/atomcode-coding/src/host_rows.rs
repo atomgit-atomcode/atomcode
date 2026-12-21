@@ -2769,8 +2769,13 @@ impl CodingCompaction {
             crate::config::product_dirs_from_env(),
         );
         let tier = crate::provider_factory::derive_tier_config_from_resolved(&base, &resolved);
-        let factory = crate::provider_factory::DefaultCodingProviderFactory::new(String::new());
-        use crate::provider_factory::CodingProviderFactory as _;
+        // The summary is a real provider call, so it builds through the SAME
+        // authenticating factory the runtime host uses (`atomgit_provider_factory`
+        // with the canonical user agent) — a bare `DefaultCodingProviderFactory`
+        // would omit the AtomGit request signer, making a CodingPlan-hosted
+        // `summary_model` silently fail (and NOT fall back, since `build` still
+        // succeeds) on every managed-gateway account.
+        let factory = crate::provider_factory::atomgit_provider_factory(atomcode_auth::ATOMCODE_USER_AGENT);
         factory.build(&tier, None).ok()
     }
 }
