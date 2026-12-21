@@ -625,10 +625,20 @@ pub struct CompactionConfig {
     /// the window-relative default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stub_recent_budget: Option<std::num::NonZeroU32>,
+    /// What the first request of a resumed session does about its stored
+    /// history: `"off"` says nothing, `"prompt"` (the default) says once that
+    /// the context came back heavy, `"auto"` also folds old tool output first —
+    /// model-free, so no summary bill. A resumed session's first request rides
+    /// the whole stored history at the cold rate; this is the one moment to say
+    /// so, or act on it, before that request goes out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_policy: Option<String>,
 }
 impl CompactionConfig {
     fn is_default(&self) -> bool {
-        self.token_limit.is_none() && self.stub_recent_budget.is_none()
+        self.token_limit.is_none()
+            && self.stub_recent_budget.is_none()
+            && self.resume_policy.is_none()
     }
 }
 

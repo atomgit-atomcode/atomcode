@@ -576,6 +576,12 @@ pub(crate) struct CompactionRow {
     /// Turns to keep verbatim below the summary.
     #[serde(default = "default_keep")]
     pub(crate) keep_turns: u64,
+    /// What the first request of a RESUMED session does about its stored
+    /// history: `"off"` says nothing, `"prompt"` (the default) says once that
+    /// the context came back heavy, `"auto"` also folds old tool output first —
+    /// model-free, so no summary bill. Read from `[compaction].resume_policy`.
+    #[serde(default = "default_resume_policy")]
+    pub(crate) resume_policy: String,
 }
 
 impl Default for CompactionRow {
@@ -583,6 +589,7 @@ impl Default for CompactionRow {
         Self {
             threshold: default_threshold(),
             keep_turns: default_keep(),
+            resume_policy: default_resume_policy(),
         }
     }
 }
@@ -593,6 +600,35 @@ fn default_threshold() -> f32 {
 
 fn default_keep() -> u64 {
     2
+}
+
+fn default_resume_policy() -> String {
+    "prompt".to_string()
+}
+
+/// `[compaction].resume_policy`, parsed once per row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResumePolicy {
+    /// Never look at a resumed session's size.
+    Off,
+    /// Say once that the context came back heavy. The default.
+    #[default]
+    Prompt,
+    /// Also fold old tool output before the first request — model-free, so the
+    /// fold costs no model call.
+    Auto,
+}
+
+impl ResumePolicy {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "off" => Self::Off,
+            "auto" => Self::Auto,
+            // Anything unrecognised, empty included, is the default: a typo in
+            // a policy string must not silence the hint silently.
+            _ => Self::Prompt,
+        }
+    }
 }
 
 /// The span a compaction folds away, and what it is made of.
@@ -897,6 +933,12 @@ struct CompactBeforeRequest {
     token_limit: Option<u32>,
     /// Stage attempts and their per-session hints.
     gate: CompactionGate,
+    /// `[compaction].resume_policy`, applied once per resumed session.
+    resume_policy: ResumePolicy,
+    /// Sessions whose resume check already ran. A resume is a fact of the
+    /// session's start, not of every request after it: the check latches per
+    /// session id so a long conversation is not re-advised every turn.
+    resume_checked: Mutex<HashMap<String, ()>>,
 }
 
 /// Hint key for a session: hash in the high bits, low bit reserved for the
@@ -1046,23 +1088,36 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
             .map(|p| p.context_window())
             .unwrap_or(0);
         let used = session.last_prompt_tokens();
+
         let trigger_tokens = self
             .token_limit
             .map_or(window as f32 * self.threshold, |limit| {
                 (window as f32 * self.threshold).min(limit as f32)
             });
         if window == 0 || used == 0 {
-            return next.run(req).await;
+            // The resumed-session check has its own path below: a resumed
+            // session's first request reports no usage yet, and the pressure
+            // threshold must not silence the one moment worth acting on.
+            let response = next.run(req).await?;
+            self.after_first_request(&session, &compaction, window)
+                .await;
+            return Ok(response);
         }
         if (used as f32) < trigger_tokens {
             // This must stay ahead of both_tried: a low request is the one that
             // rearms, and the gate would otherwise skip it with the table still
             // spent, silencing the trigger until the next turn.
             self.gate.rearm(session.id());
-            return next.run(req).await;
+            let response = next.run(req).await?;
+            self.after_first_request(&session, &compaction, window)
+                .await;
+            return Ok(response);
         }
         if self.gate.both_tried(session.id(), session.current_turn()) {
-            return next.run(req).await;
+            let response = next.run(req).await?;
+            self.after_first_request(&session, &compaction, window)
+                .await;
+            return Ok(response);
         }
 
         let ask = CompactionAsk {
@@ -1078,7 +1133,10 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
             .gate
             .first_try(session.id(), session.current_turn(), slow)
         {
-            return next.run(req).await;
+            let response = next.run(req).await?;
+            self.after_first_request(&session, &compaction, window)
+                .await;
+            return Ok(response);
         }
         if slow {
             super::recovery::notice(
@@ -1126,7 +1184,124 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
             // must still be exactly what the log says.
             reproject(req, &session);
         }
-        next.run(req).await
+        let response = next.run(req).await?;
+        self.after_first_request(&session, &compaction, window)
+            .await;
+        Ok(response)
+    }
+}
+
+impl CompactBeforeRequest {
+    /// The resumed-session check, run after a request has landed.
+    ///
+    /// Why after, and not ahead of the first request: that request is already
+    /// on the wire with the whole stored history — no check placed before it
+    /// could un-send anything — and the report it carries is the first
+    /// authoritative size the resumed session has. Acting after it lands still
+    /// beats waiting for the pressure threshold: the NEXT request rides whatever
+    /// the fold left, instead of the whole history again.
+    ///
+    /// Latched per session: a resume is a fact of the session's start, not of
+    /// every request after it. The latch is only set once the resume is
+    /// confirmed, so a flag that never resolves to a resume does not spend the
+    /// session's one chance at being told.
+    async fn after_first_request(
+        &self,
+        session: &crate::session::SessionLog,
+        compaction: &Arc<dyn Compaction>,
+        window: u32,
+    ) {
+        if self.resume_policy == ResumePolicy::Off
+            || self
+                .resume_checked
+                .lock()
+                .expect("resume checks poisoned")
+                .contains_key(session.id())
+        {
+            return;
+        }
+        // Only a session that actually resumed. A fresh session takes the
+        // untouched path and keeps its latch unspent.
+        if !crate::agent::scoped(&self.ctx)
+            .service::<crate::seams::SessionDefaultsSvc>()
+            .is_some_and(|d| d.resume)
+        {
+            return;
+        }
+        // Confirmed resume: this session's one check is spent, whatever comes
+        // of it below.
+        self.resume_checked
+            .lock()
+            .expect("resume checks poisoned")
+            .insert(session.id().to_string(), ());
+        if window == 0 {
+            return;
+        }
+        // The size of the STORED projection, not the last report: a resumed
+        // session's log still carries the previous runtime's final `Usage`, and
+        // reading that would measure the old session's last request, not the
+        // history that just came back. The estimate of the projection is the one
+        // number that answers "how heavy is what I resumed into", and an
+        // estimate is the right trade: the word it buys ("your history came back
+        // heavy") only has to be roughly right, and `auto`'s fold is decided by
+        // the strategy against the log itself, not by this number.
+        let used: u32 = session
+            .derive_messages()
+            .iter()
+            .map(Message::estimate_tokens)
+            .sum();
+        if used == 0 {
+            return;
+        }
+        let utilization = used as f32 / window as f32;
+        // "Heavy" is the same pressure the threshold above measures against: a
+        // resumed session that comes back under it is not worth interrupting.
+        if utilization < self.threshold {
+            return;
+        }
+        let detail = format!(
+            "resumed with {used} of {window} prompt tokens in context ({:.0}%); \
+             /compact to fold the earlier history, or start a new session",
+            utilization * 100.0
+        );
+        if self.resume_policy == ResumePolicy::Prompt {
+            super::recovery::notice(
+                &self.ctx,
+                crate::session::NoticeKind::ResumedContextHeavy,
+                detail,
+            );
+            return;
+        }
+        // `Auto`: fold so the NEXT request rides less than the whole history. No
+        // gate is consulted — this is the one-shot resume moment, latched above —
+        // and the ask carries the resumed utilization so a strategy that can
+        // answer model-free does.
+        let ask = CompactionAsk {
+            history_limit: None,
+            trigger: atomcode_kernel::message::CompactTrigger::Auto { utilization },
+            window,
+            used_tokens: used,
+        };
+        if compaction.calls_model(session, &ask) {
+            super::recovery::notice(
+                &self.ctx,
+                crate::session::NoticeKind::Compacting,
+                "summarizing the earlier conversation".into(),
+            );
+        }
+        let result = compaction.compact_attempt(session, &ask).await;
+        if let Some(decision) = result.decision {
+            crate::session::apply_compaction(&self.ctx, session, decision);
+            return;
+        }
+        // Nothing foldable (or the summary failed and degraded to nothing): the
+        // person still deserves to know the history came back heavy, so the
+        // prompt's word stands instead of silence.
+        super::recovery::notice(
+            &self.ctx,
+            crate::session::NoticeKind::ResumedContextHeavy,
+            detail,
+        );
     }
 }
 
@@ -1181,7 +1356,12 @@ impl Plugin for CompactionPlugin {
                 keep_turns: row.keep_turns,
             }))
             .map_err(|e| e.to_string())?;
-        mount_compaction_trigger(ctx, row.threshold);
+        mount_compaction_trigger_with_policy(
+            ctx,
+            row.threshold,
+            None,
+            ResumePolicy::parse(&row.resume_policy),
+        );
         Ok(())
     }
 }
@@ -1203,12 +1383,26 @@ pub fn mount_compaction_trigger_with_limit(
     threshold: f32,
     token_limit: Option<u32>,
 ) {
+    mount_compaction_trigger_with_policy(ctx, threshold, token_limit, ResumePolicy::default());
+}
+
+/// [`mount_compaction_trigger_with_limit`], with the resumed-session policy.
+/// The policy only ever acts on the FIRST request of a resumed session; every
+/// other request takes the same path as before.
+pub fn mount_compaction_trigger_with_policy(
+    ctx: &Context,
+    threshold: f32,
+    token_limit: Option<u32>,
+    resume_policy: ResumePolicy,
+) {
     let _ = ctx.on_waterfall::<AgentRequest>(
         Arc::new(CompactBeforeRequest {
             ctx: ctx.clone(),
             threshold,
             token_limit,
             gate: CompactionGate::new(),
+            resume_policy,
+            resume_checked: Mutex::new(HashMap::new()),
         }),
         false,
     );

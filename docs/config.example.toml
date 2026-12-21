@@ -543,6 +543,11 @@ theme = "auto"
 # [compaction]
 # token_limit = 200000       # Optional positive prompt-token threshold for earlier summarization.
 # stub_recent_budget = 100000 # Optional positive recent-history keep budget for tool-output stubs.
+# resume_policy = "prompt"   # What the first request of a resumed session does about its stored history:
+#                             # "off" (say nothing), "prompt" (default; say once that the context came
+#                             # back heavy), or "auto" (also fold old tool output first — model-free,
+#                             # so no summary bill). A resumed session's first request rides the whole
+#                             # stored history at the cold rate; this is the one moment to act on it.
 # Both are omitted by default and apply after the agent is rebuilt.
 # stub_recent_budget only adjusts the retained span when compaction is triggered;
 # it does not trigger compaction earlier or cap total prompt tokens. The gentle

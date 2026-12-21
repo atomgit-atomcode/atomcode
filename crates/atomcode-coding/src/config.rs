@@ -208,6 +208,10 @@ pub struct CodingAgentConfig {
     /// stub older output sooner, and values above the window-relative budget
     /// are clamped to it. None keeps the window-relative budget.
     pub compact_stub_recent_budget: Option<u32>,
+    /// What the first request of a resumed session does about its stored
+    /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
+    /// `"auto"`. None keeps the default.
+    pub compact_resume_policy: Option<String>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -321,6 +325,9 @@ pub struct CodingRuntimeConfig {
     pub compact_token_limit: Option<u32>,
     /// Optional fixed stub keep budget from `[compaction].stub_recent_budget`.
     pub compact_stub_recent_budget: Option<u32>,
+    /// `[compaction].resume_policy`: what the first request of a resumed session
+    /// does about its stored history. None keeps the default (`"prompt"`).
+    pub compact_resume_policy: Option<String>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -589,7 +596,12 @@ pub fn describe_config_file_for(
          gentle stub policy. This does not lower the compaction trigger or cap total context. \
          Values above the window-relative budget are clamped (at most 256000 tokens when the \
          window is unknown). Omit to keep the window-relative default. Both settings apply \
-         when the agent is rebuilt; the model's physical context window is unchanged.\n\
+         when the agent is rebuilt; the model's physical context window is unchanged. \
+         `resume_policy`: what the first request of a resumed session does about its stored \
+         history - \"off\", \"prompt\" (default, says once that the context came back heavy), \
+         or \"auto\" (also folds old tool output first, model-free so no summary bill). \
+         A resumed session's first request rides the whole stored history at the cold rate; \
+         this is the one moment to say so, or act on it, before that request goes out.\n\
          - `[webui]` `host` (default `127.0.0.1`) and `port` (omit to scan from 13457, `0` for an OS-assigned port, or a nonzero fixed port). Configure via `/config`; changes apply on the next WebUI start. Explicit WebUI command options override the file.\n\
          - `[modes.plan]` and `[modes.build]` optionally bind a `model` selection id and `reasoning_effort` (unset inherits the model profile; `default` uses the API default). Cross-mode transitions apply them for this session without writing `default_model`; `/model` temporarily overrides until the next mode transition. Configure via `/config` or WebUI mode settings.\n\
          - `[permissions]` `automation_approval`: `always` (default, consent for each schedule change) or `inherit` (preauthorize schedule changes only in current Auto mode; does not elevate scheduled task execution). Apply via capability reprepare. `default_mode`: startup mode (`build`, `plan`, `accept-edits`, `auto`); explicit -y overrides it; temporary mode switches do not save it. `allow` / `deny`: rules such as `Bash(git *)`, `Read(<path>)` or \
@@ -735,6 +747,7 @@ impl CodingRuntimeConfig {
                 .compaction
                 .stub_recent_budget
                 .map(|limit| limit.get()),
+            compact_resume_policy: config.compaction.resume_policy.clone(),
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -846,6 +859,7 @@ impl CodingRuntimeConfig {
         config.extra_skill_dirs = self.extra_skill_dirs.clone();
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
+        config.compact_resume_policy = self.compact_resume_policy.clone();
         config.context_window = self.context_window;
         config.supports_vision = self.supports_vision;
         config.supports_reasoning_effort =
@@ -1376,6 +1390,7 @@ impl CodingAgentConfig {
             compact_threshold: 0.7,
             compact_token_limit: None,
             compact_stub_recent_budget: None,
+            compact_resume_policy: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),

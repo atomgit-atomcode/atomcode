@@ -2432,6 +2432,14 @@ struct CompactionCodingRow {
     stub_recent_budget: Option<u32>,
     #[serde(default = "default_compaction_threshold")]
     threshold: f32,
+    /// `[compaction].resume_policy`: what the first request of a resumed session
+    /// does about its stored history. Unset keeps the default (`"prompt"`).
+    #[serde(default = "default_resume_policy")]
+    resume_policy: String,
+}
+
+fn default_resume_policy() -> String {
+    "prompt".to_string()
 }
 
 fn default_compaction_threshold() -> f32 {
@@ -2557,10 +2565,11 @@ impl Plugin for CompactionCodingPlugin {
                 provider: self.0.clone(),
             }))
             .map_err(|e| e.to_string())?;
-        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_limit(
+        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
             ctx,
             row.threshold,
             row.token_limit,
+            atomcode_harness::plugins::loop_policy::ResumePolicy::parse(&row.resume_policy),
         );
         Ok(())
     }
