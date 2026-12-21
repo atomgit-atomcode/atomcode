@@ -1369,17 +1369,18 @@ pub enum QuestionReply {
 /// session log stays untouched, and a driver that was not attached simply does
 /// not see it — which is correct for a once-only hint.
 ///
-/// The provider is the `ui-handle` row, which holds the driver-facing event
-/// channel; a tree with no driver has no sink to emit to, and a consumer that
-/// finds the seam unfilled must fall back to whatever it had before (a committed
-/// notice, or silence).
+/// The providers are the handle rows that hold the driver-facing event channel
+/// (`ui-handle` / `ui-handle-questions`); a tree with no driver has no sink to
+/// emit to, and a consumer that finds the seam unfilled simply drops the notice
+/// — a once-only hint has no replay contract, so there is no committed-notice
+/// fallback to return to.
 pub trait AgentNoticeSink: Send + Sync {
     fn describe(&self) -> String;
     /// Show `detail` to the connected driver as a
     /// [`atomcode_kernel::event::AgentEvent::Warning`], WITHOUT
     /// committing it to the session log. Returns `false` when no driver is
-    /// attached (the notice is dropped, not queued — a once-only hint has no
-    /// replay contract).
+    /// attached OR the driver channel is already closed (the notice is dropped,
+    /// not queued — a once-only hint has no replay contract).
     fn emit_warning(&self, detail: String) -> bool;
 }
 
