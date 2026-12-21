@@ -1451,29 +1451,42 @@ enum ReopenPlan {
     Full,
 }
 
+/// The four scalars [`reopen_decision`] judges, read off a Usage page. ONE
+/// mapping for both callers: the production path (under the moment lock, in
+/// [`Self::ask_usage_if_stale`] via `Tui`) and the unit-test surface below. A
+/// single function means the mapping cannot drift between them — the test pins
+/// the same code production runs, so a field rename or a changed `.is_none()`
+/// in one path fails the test instead of silently splitting the two.
+fn usage_page_reopen_scalars(
+    page: Option<&crate::settings::UsagePage>,
+) -> (Option<tokio::time::Instant>, bool, bool, bool) {
+    match page {
+        Some(page) => (
+            page.fetched_at,
+            page.unavailable.is_none(),
+            page.stats.is_some(),
+            page.stats_unavailable.is_none(),
+        ),
+        None => (None, false, false, false),
+    }
+}
+
 /// The reopen freshness contract, extracted so it has a unit-testable surface.
 /// The fetch moment rides inside the page's `fetched_at` stamp — only a
 /// successful answer stamps it, so a stamp older than [`USAGE_FIGURES_TTL`] (or
 /// a page with no stamp at all) cannot ride. Test-only: the production path
 /// reads the four scalars under the moment lock and calls [`reopen_decision`]
 /// directly (avoiding a 60-day-stats clone); this page-reader is the unit-test
-/// surface over the same contract, so it is gated to test builds to keep the
-/// non-test build free of a dead-code warning.
+/// surface over the same contract, and it shares [`usage_page_reopen_scalars`]
+/// with production so the mapping is one code path, not two that can drift. Gated
+/// to test builds to keep the non-test build free of a dead-code warning.
 #[cfg(test)]
 fn reopen_usage_plan(
     page: Option<&crate::settings::UsagePage>,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
-    match page {
-        Some(page) => reopen_decision(
-            page.fetched_at,
-            page.unavailable.is_none(),
-            page.stats.is_some(),
-            page.stats_unavailable.is_none(),
-            now,
-        ),
-        None => ReopenPlan::Full,
-    }
+    let (stamp, windows_answered, has_stats, stats_answered) = usage_page_reopen_scalars(page);
+    reopen_decision(stamp, windows_answered, has_stats, stats_answered, now)
 }
 
 /// The decision the page-reader reduces to: the four scalars the contract
@@ -1484,7 +1497,13 @@ fn reopen_usage_plan(
 fn reopen_decision(
     fetched_at: Option<tokio::time::Instant>,
     windows_answered: bool,
-    has_stats: bool,
+    // The spend side's completeness is part of the pinned scalar contract and the
+    // shared mapping feeds it, but the ride decision no longer branches on it:
+    // the failure gates (`windows_answered`/`stats_answered`) plus freshness
+    // decide every reachable page shape (the host's spend side is always complete
+    // when no failure is recorded). Kept so the mapping and the test surface stay
+    // one contract; `_` marks it intentionally unread here.
+    _has_stats: bool,
     stats_answered: bool,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
@@ -1501,13 +1520,24 @@ fn reopen_decision(
     // Both sides of the answer are judged, because the host contract fails them
     // independently: a recorded failure on EITHER side is owed a re-ask even
     // while fresh, because the missing figure is exactly what the person is
-    // looking for. `windows_answered` is the windows side (no `unavailable`
-    // recorded), `has_stats`/`stats_answered` the spend side. "Not counted" and
-    // "could not fetch" are different statements (the draw keeps them apart for
-    // the same reason): windows answered or `has_stats`, ride; a recorded
-    // failure on either side re-fires; windows absent with no failure recorded
-    // is the host saying it does not meter — a statement, not a gap, and rides.
-    if fresh && windows_answered && (has_stats || stats_answered) {
+    // looking for. The failure records are read first and stand on their own:
+    //   `windows_answered` = no `unavailable` recorded on the windows side
+    //   `stats_answered`   = no `stats_unavailable` recorded on the spend side
+    //   `has_stats`        = spend figures ARE on the page
+    //
+    // A recorded failure on either side re-fires even while old figures sit on
+    // the page — the old `has_stats || stats_answered` let stale figures mask a
+    // spend-side failure, which is exactly the figure the person is owed. Ride
+    // then requires fresh AND the spend side complete: figures present
+    // (`has_stats`) or the host's "does not meter" statement (spend answered
+    // with no figures and no failure). "Not counted" is a statement, not a gap,
+    // and rides; "could not fetch" re-fires.
+    if !windows_answered || !stats_answered {
+        return ReopenPlan::Full;
+    }
+    // Past the failure gates the spend side is complete — it carries figures or
+    // is the host's not-metered statement — so only freshness decides.
+    if fresh {
         ReopenPlan::Ride
     } else {
         ReopenPlan::Full
@@ -8229,15 +8259,10 @@ impl Tui {
     fn ask_usage_if_stale(&self) {
         let (stamp, windows_answered, has_stats, stats_answered) = {
             let m = self.host.moment.read().expect("moment poisoned");
-            match m.usage.as_ref() {
-                Some(page) => (
-                    page.fetched_at,
-                    page.unavailable.is_none(),
-                    page.stats.is_some(),
-                    page.stats_unavailable.is_none(),
-                ),
-                None => (None, false, false, false),
-            }
+            // The SAME mapping the unit-test surface uses, so the two cannot
+            // drift: a field rename or a changed `.is_none()` here fails the
+            // pure-function test instead of silently splitting the paths.
+            usage_page_reopen_scalars(m.usage.as_ref())
         };
         match reopen_decision(
             stamp,
@@ -8262,7 +8287,14 @@ impl Tui {
     /// **True when a frame is owed.**
     fn run_settings_key(&self, press: crate::surface::KeyPress) -> bool {
         let (changed, asked) = self.host.settings_key(press);
-        self.refresh_usage_page_if_stale();
+        // Only a key that actually moved the panel owes the Usage page the
+        // freshness judgment: a scroll on the Usage tab changes nothing, and
+        // re-judging on every press would re-fire the full ask while the page
+        // is stale (the stamp only lands with the answer), so held keys would
+        // stack re-asks that supersede each other.
+        if changed {
+            self.refresh_usage_page_if_stale();
+        }
         if let Some(step) = asked {
             let done = match &step {
                 crate::settings::Step::Set { id, value } => self.apply_setting(id, value),
