@@ -1265,11 +1265,13 @@ impl CompactBeforeRequest {
             utilization * 100.0
         );
         if self.resume_policy == ResumePolicy::Prompt {
-            super::recovery::notice(
-                &self.ctx,
-                crate::session::NoticeKind::ResumedContextHeavy,
-                detail,
-            );
+            // Non-persisted display: this hint is needed ONCE at the resume
+            // moment, not replayed from the log. Emitting it through the
+            // `agent-notice-sink` seam keeps the display fact out of the session
+            // log, so it does not couple a `NoticeKind` variant to the session
+            // format version. A tree with no driver row has no sink; the hint is
+            // then simply not shown (it has no replay contract).
+            super::recovery::notice_non_persisted(&self.ctx, detail);
             return;
         }
         // `Auto`: fold so the NEXT request rides less than the whole history. No
@@ -1286,12 +1288,9 @@ impl CompactBeforeRequest {
         };
         if compaction.calls_model(session, &ask) {
             // Would call a model — `auto` promises no summary bill, so fall back
-            // to the prompt rather than incur the call.
-            super::recovery::notice(
-                &self.ctx,
-                crate::session::NoticeKind::ResumedContextHeavy,
-                detail,
-            );
+            // to the prompt rather than incur the call. Non-persisted, same as
+            // the `Prompt` branch above.
+            super::recovery::notice_non_persisted(&self.ctx, detail);
             return;
         }
         let result = compaction.compact_attempt(session, &ask).await;
@@ -1301,11 +1300,8 @@ impl CompactBeforeRequest {
         }
         // Nothing foldable model-free: the person still deserves to know the
         // history came back heavy, so the prompt's word stands instead of silence.
-        super::recovery::notice(
-            &self.ctx,
-            crate::session::NoticeKind::ResumedContextHeavy,
-            detail,
-        );
+        // Non-persisted, same as the `Prompt` branch above.
+        super::recovery::notice_non_persisted(&self.ctx, detail);
     }
 }
 
