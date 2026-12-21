@@ -685,11 +685,11 @@ impl Asker {
         }
     }
 
-    /// Show `detail` to the connected driver as a non-persisted [`AgentEvent::
-    /// Warning`], WITHOUT committing it to the session log. This is the non-
-    /// persisted display path behind [`crate::seams::AgentNoticeSink`]: a once-
-    /// only hint that must not couple a display fact to the session format
-    /// version. Returns whether a driver was attached to receive it — `false`
+    /// Show `detail` to the connected driver as a non-persisted [`AgentEvent::Warning`],
+    /// WITHOUT committing it to the session log. This is the non-persisted
+    /// display path behind [`crate::seams::AgentNoticeSink`]: a once-only hint
+    /// that must not couple a display fact to the session format version.
+    /// Returns whether a driver was attached to receive it — `false`
     /// means the notice is dropped, not queued (a once-only hint has no replay
     /// contract).
     fn emit_warning_non_persisted(&self, detail: String) -> bool {
@@ -2453,7 +2453,17 @@ impl Plugin for QuestionsHandlePlugin {
         &["tools", "llm", "compaction", "session-defaults", "commands"]
     }
     fn provides(&self) -> &'static [&'static str] {
-        &["ui", "agent-handle", "user-questions", "tool-driver"]
+        // `agent-notice-sink` because this row shares `mount_handle` with
+        // `ui-handle`, which fills that seam unconditionally — declaring it
+        // here keeps the audit honest (ProvidedButNotDeclared) and the capability
+        // map complete for a tree mounted on this row.
+        &[
+            "ui",
+            "agent-handle",
+            "user-questions",
+            "tool-driver",
+            "agent-notice-sink",
+        ]
     }
     fn description(&self) -> &'static str {
         "the AgentHandle protocol, asking the driver questions; approvals are the tree's own rows"

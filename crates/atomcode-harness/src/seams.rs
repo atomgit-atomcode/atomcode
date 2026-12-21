@@ -1375,7 +1375,8 @@ pub enum QuestionReply {
 /// notice, or silence).
 pub trait AgentNoticeSink: Send + Sync {
     fn describe(&self) -> String;
-    /// Show `detail` to the connected driver as a [`AgentEvent::Warning`], WITHOUT
+    /// Show `detail` to the connected driver as a
+    /// [`atomcode_kernel::event::AgentEvent::Warning`], WITHOUT
     /// committing it to the session log. Returns `false` when no driver is
     /// attached (the notice is dropped, not queued — a once-only hint has no
     /// replay contract).
