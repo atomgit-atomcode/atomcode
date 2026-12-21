@@ -314,7 +314,12 @@ mod tests {
         // attempt well under the deadline so a regression to that hang fails the
         // test instead of passing slowly.
         let wrong_start = Instant::now();
-        assert!(load_at(&program, &key, Some(60), "wrong-secret", Some(&socket)).is_err());
+        let error = load_at(&program, &key, Some(60), "wrong-secret", Some(&socket))
+            .expect_err("ssh-add must reject the wrong passphrase");
+        assert!(
+            error.to_string().contains("SSH passphrase was rejected"),
+            "unexpected ssh-add failure: {error}"
+        );
         assert!(
             wrong_start.elapsed() < Duration::from_secs(5),
             "a wrong passphrase must be rejected promptly, not hang to the deadline (took {:?})",
@@ -392,7 +397,7 @@ mod handshake_tests {
         // above never satisfy the `ends_with(": ")` premise and would pass even
         // with no anchor at all.
         assert_eq!(
-            h.observe(b"\nprompt for /keys/Bad passphrase notes: "),
+            h.observe(b"\nprompt for /keys/Bad passphrase, try again for key: "),
             None
         );
         // Conversely, a line that STARTS with the marker and ends with `: ` IS a
