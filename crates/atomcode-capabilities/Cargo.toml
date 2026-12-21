@@ -89,6 +89,9 @@ similar = { workspace = true, optional = true }
 # Decode subprocess (bash) output that isn't UTF-8: CJK Windows consoles emit OEM
 # codepage bytes (GBK/CP936, Big5, …), which otherwise render as `◇◇◇` mojibake.
 encoding_rs = { version = "0.8", optional = true }
+# `read_file` inflates .docx/.xlsx/.pptx parts itself (see tools/office.rs). Already in
+# the tree via telemetry/daemon; default rust backend (miniz_oxide), no new crates.
+flate2 = { version = "1", optional = true }
 # Best-effort encoding detection for non-UTF-8 subprocess output on Unix and for
 # Windows codepages that are not covered by the explicit OEM mapping above.
 chardetng = { version = "0.1", optional = true }
@@ -166,7 +169,7 @@ default = ["provider", "tools"]
 provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:async-stream", "dep:dirs", "dep:httpdate", "dep:atomcode-auth", "dep:atomcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
-tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
+tools = ["serde_json/raw_value", "dep:tempfile", "dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:flate2", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:dirs", "dep:image", "dep:chrono", "dep:chrono-tz", "tokio/fs", "tokio/process", "tokio/signal", "tokio/io-util"]
 # Network tools (web_fetch / web_search). Opt-in on top of `tools` — pulls the HTTP stack
 # (reqwest + url + tokio/net for SSRF DNS checks). NOT in default: a tools-only embedder
 # that wants no network egress skips it.

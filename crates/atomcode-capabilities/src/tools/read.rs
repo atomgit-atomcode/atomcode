@@ -604,7 +604,9 @@ macro_rules! read_file_description {
              window is needed; avoid many tiny overlapping reads. To grab several disjoint \
              windows at once (e.g. multiple symbols listed in a skeleton), pass `ranges` instead \
              of paginating or splitting the file yourself. If the path is a directory its entries \
-             are listed instead. Relative paths resolve against the working directory. \
+             are listed instead. Relative paths resolve against the working directory. Word, \
+             Excel and PowerPoint files (.docx/.xlsx/.pptx) are returned as their extracted \
+             text, so no shell converter is needed for them. \
              ",
             $image_guidance
         )
@@ -751,7 +753,11 @@ impl Tool for ReadFileTool {
         // path below stays the only correct option. `ranges` keeps that path in
         // this first version.
         let window_requested = !has_ranges && (a.offset.is_some() || a.limit.is_some());
+        // An Office document is a zip: its lines exist only after extraction,
+        // so it always takes the in-memory path.
+        let office = super::office::OfficeKind::of(&path);
         if window_requested
+            && office.is_none()
             && meta.len > WINDOW_STREAM_THRESHOLD_BYTES
             && self.world.supports_random_read()
         {
@@ -811,7 +817,20 @@ impl Tool for ReadFileTool {
                 ))
             }
         };
-        if looks_binary(&bytes) {
+        let extracted = match office {
+            Some(kind) => match super::office::extract_text(kind, &bytes) {
+                Ok(text) => Some((kind, text)),
+                Err(why) => {
+                    return ok(format!(
+                        "Could not extract text from {}: {why}.{}",
+                        a.file_path,
+                        binary_recovery_hint(&path, &a.file_path),
+                    ))
+                }
+            },
+            None => None,
+        };
+        if extracted.is_none() && looks_binary(&bytes) {
             // VISION path: an image file read by a model that can SEE → hand back the
             // picture itself (base64) so it reaches the model on a follow-up user
             // message, instead of the "cannot display" text dead-end. Gated on
@@ -858,18 +877,31 @@ impl Tool for ReadFileTool {
         // extensions. Chinese Windows editors write .txt/.md/.csv as GBK, which a lossy
         // UTF-8 decode would mangle into replacement chars (mojibake). If neither decodes,
         // treat it as binary and hand back a recovery hint.
-        let text: std::borrow::Cow<str> = match std::str::from_utf8(&bytes) {
-            Ok(s) => std::borrow::Cow::Borrowed(s),
-            Err(_) => match crate::tools::encoding::decode_non_utf8_text(&path, &bytes) {
-                Some(s) => std::borrow::Cow::Owned(s),
-                None => {
-                    return ok(format!(
-                        "Binary file ({} bytes), cannot display as text.{}",
-                        bytes.len(),
-                        binary_recovery_hint(&path, &a.file_path),
-                    ))
+        let (note, text): (Option<&str>, std::borrow::Cow<str>) = match extracted {
+            Some((kind, text)) => {
+                if text.trim().is_empty() {
+                    return ok(format!("{}\n[The document contains no text.]", kind.note()));
                 }
+                (Some(kind.note()), std::borrow::Cow::Owned(text))
+            }
+            None => match std::str::from_utf8(&bytes) {
+                Ok(s) => (None, std::borrow::Cow::Borrowed(s)),
+                Err(_) => match crate::tools::encoding::decode_non_utf8_text(&path, &bytes) {
+                    Some(s) => (None, std::borrow::Cow::Owned(s)),
+                    None => {
+                        return ok(format!(
+                            "Binary file ({} bytes), cannot display as text.{}",
+                            bytes.len(),
+                            binary_recovery_hint(&path, &a.file_path),
+                        ))
+                    }
+                },
             },
+        };
+        // Extracted text says what it is above its first line.
+        let noted = |out: String| match note {
+            Some(note) => format!("{note}\n{out}"),
+            None => out,
         };
         // Count and page with iterators instead of collecting `Vec<&str>`: a file
         // containing millions of tiny lines would otherwise spend far more memory
@@ -880,7 +912,12 @@ impl Tool for ReadFileTool {
         // Checked BEFORE the skeleton branch so an explicit ranges request always reads
         // content, and before the single-range slice so it takes precedence.
         if let Some(ranges) = a.ranges.as_deref().filter(|r| !r.is_empty()) {
-            return ok(render_multi_range(&a.file_path, &text, total, ranges));
+            return ok(noted(render_multi_range(
+                &a.file_path,
+                &text,
+                total,
+                ranges,
+            )));
         }
 
         // codeintel enrichment: outline a large CODE file as a symbol skeleton instead of
@@ -896,9 +933,9 @@ impl Tool for ReadFileTool {
         let start = a.offset.unwrap_or(1).max(1); // 1-based
         let start_idx = start - 1;
         if start_idx >= total {
-            return ok(format!(
+            return ok(noted(format!(
                 "[no lines in requested range (start={start}, total={total})]"
-            ));
+            )));
         }
         let page_limit = a.limit.unwrap_or(DEFAULT_READ_LIMIT);
         let requested_end_idx = start_idx.saturating_add(page_limit).min(total);
@@ -927,13 +964,22 @@ impl Tool for ReadFileTool {
                 "[Showing lines {start}-{end_idx} of {total} (end)]"
             ));
         }
-        ok(out)
+        ok(noted(out))
     }
 }
 
+/// What to do when a hint's converter cannot run: plan mode, or a host with no
+/// shell, refuses every command, and retrying through another tool only burns turns.
+const NO_SHELL_FALLBACK: &str = "\n\
+     These commands need shell access. If the shell is unavailable (for example in plan \
+     mode), do not retry through another tool: tell the user this file cannot be read \
+     right now, and ask for a text export or for shell access.";
+
 /// Build a recovery hint for a file that couldn't be decoded as text. Lets the model
-/// pivot to an external converter (pandoc / pdftotext / unzip for .docx) on the first
-/// failure instead of cycling through offset/limit values for 30 turns.
+/// pivot to an external converter (pandoc / pdftotext) on the first failure instead
+/// of cycling through offset/limit values for 30 turns. Modern Office files
+/// (.docx/.xlsx/.pptx) are extracted by `read_file` itself; their hint only shows
+/// when extraction failed.
 fn binary_recovery_hint(path: &std::path::Path, full_path_str: &str) -> String {
     let ext = path
         .extension()
@@ -941,7 +987,7 @@ fn binary_recovery_hint(path: &std::path::Path, full_path_str: &str) -> String {
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     let q = shell_quote(full_path_str);
-    match ext.as_str() {
+    let hint = match ext.as_str() {
         "doc" => format!(
             "\n\n[Recovery] This is a legacy Word (.doc) binary. Run one of:\n\
              - bash: `antiword {q}`\n\
@@ -976,11 +1022,14 @@ fn binary_recovery_hint(path: &std::path::Path, full_path_str: &str) -> String {
              - bash: `pandoc {q} -t plain`\n\
              - or: `unrtf --text {q}`"
         ),
-        _ => "\n\n[Hint] The file is not UTF-8 and not a recognised text extension. \
+        _ => {
+            return "\n\n[Hint] The file is not UTF-8 and not a recognised text extension. \
              If it's text in another encoding, ask the user; if it's a packaged format \
              (archive, installer, media), there is no point reading it as text."
-            .to_string(),
-    }
+                .to_string()
+        }
+    };
+    hint + NO_SHELL_FALLBACK
 }
 
 /// Minimal shell-quoter for embedding a path in a bash command suggestion.
@@ -1952,6 +2001,73 @@ mod tests {
         assert!(
             r.content.contains("pdftotext"),
             "pdf recovery hint, got: {}",
+            r.content
+        );
+        assert!(
+            r.content.contains("do not retry through another tool"),
+            "a shell hint must say what to do without a shell (plan mode), got: {}",
+            r.content
+        );
+    }
+
+    /// A .docx needs no shell: its text comes back paged like any text file,
+    /// under a note saying what was extracted. Plan mode blocks the shell, so
+    /// this is the only way a requirements document can be read there.
+    #[tokio::test]
+    async fn a_word_document_reads_as_text_without_a_shell() {
+        let d = tempfile::tempdir().unwrap();
+        let body = concat!(
+            r#"<w:p><w:r><w:t>需求变更</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>规则 2：二次人脸</w:t></w:r></w:p>"#,
+        );
+        std::fs::write(
+            d.path().join("需求.docx"),
+            crate::tools::office::tests::docx(body),
+        )
+        .unwrap();
+        let r = ReadFileTool::default()
+            .execute(r#"{"file_path":"需求.docx"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content
+                .starts_with("[Text extracted from a Word document"),
+            "{}",
+            r.content
+        );
+        assert!(r.content.contains("需求变更"), "{}", r.content);
+        assert!(!r.content.contains("Binary file"), "{}", r.content);
+        let second = ReadFileTool::default()
+            .execute(
+                r#"{"file_path":"需求.docx","offset":2,"limit":1}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            second.content.contains("规则 2：二次人脸"),
+            "{}",
+            second.content
+        );
+        assert!(!second.content.contains("需求变更"), "{}", second.content);
+    }
+
+    #[tokio::test]
+    async fn a_document_that_cannot_be_extracted_says_why() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("broken.docx"), b"PK\x03\x04\0\0 truncated").unwrap();
+        let r = ReadFileTool::default()
+            .execute(r#"{"file_path":"broken.docx"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            r.content.starts_with(
+                "Could not extract text from broken.docx: the file is not a valid zip"
+            ),
+            "{}",
+            r.content
+        );
+        assert!(
+            r.content.contains("do not retry through another tool"),
+            "{}",
             r.content
         );
     }

@@ -465,6 +465,7 @@ dependencies = [
  "dirs",
  "encoding_rs",
  "filetime",
+ "flate2",
  "fs2",
  "futures",
  "getrandom 0.2.17",
