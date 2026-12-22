@@ -162,6 +162,9 @@ pub struct WelcomeBlock {
     /// (`OpeningNotices::welcome_note`).
     pub note: Option<String>,
     pub model_setup: Option<crate::model_setup::SetupView>,
+    /// The holiday decoration under the header (`crate::festive`), finished: a
+    /// settled block does not move.
+    pub season: Option<crate::festive::Season>,
 }
 
 /// What the welcome block says, in the language in force.
@@ -409,6 +412,10 @@ impl Content for WelcomeBlock {
             parts.push(command);
             parts.push(about);
         }
+        let greeting = self.season.map(crate::festive::greeting);
+        if let Some(greeting) = greeting.as_deref() {
+            parts.push(greeting);
+        }
         use crate::model_setup::SetupView;
         match &self.model_setup {
             Some(SetupView::Choose { second, expired }) => {
@@ -597,6 +604,17 @@ impl Content for WelcomeBlock {
             ));
         }
         rows.push(Line::empty());
+
+        if let Some(season) = self.season {
+            let art = crate::festive::rows(season, content_w, (&ctx.caps).into(), None);
+            if !art.is_empty() {
+                for mut line in art {
+                    line.spans.insert(0, Span::raw(pad.clone()));
+                    rows.push(line);
+                }
+                rows.push(Line::empty());
+            }
+        }
 
         // ---- Two columns only when the widest tip actually fits ----
         //
@@ -4847,6 +4865,32 @@ mod tests {
             brand: std::sync::Arc::new(Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
+        }
+    }
+
+    #[test]
+    fn a_holiday_adds_a_small_decoration_and_takes_nothing_away() {
+        let _locale = crate::i18n::test_lock();
+        let plain = welcome();
+        let festive = WelcomeBlock {
+            season: Some(crate::festive::Season::NewYear),
+            ..welcome()
+        };
+        assert_ne!(plain.content_hash(), festive.content_hash());
+        for width in [12, 32, 60, 100, 200] {
+            let before = plain.lines(&wctx(width, true));
+            let after = festive.lines(&wctx(width, true));
+            assert!(after.len() <= before.len() + 4);
+            assert!(after.iter().all(|row| row.width() <= usize::from(width)));
+            let kept: Vec<_> = after.iter().map(Line::plain).collect();
+            for row in &before {
+                assert!(
+                    kept.contains(&row.plain()),
+                    "lost at {width}: {}",
+                    row.plain()
+                );
+            }
         }
     }
 

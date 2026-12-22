@@ -971,6 +971,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  没有匹配的设置".into(),
+        Msg::FestiveNewYear => "元旦快乐 · 你好，2027".into(),
+        Msg::FestiveSpring => "新春快乐 · 羊年大吉".into(),
+        Msg::FestiveLantern => "福".into(),
         Msg::SettingsAbove { above } => format!("上面还有 {above} 行").into(),
         Msg::SettingsBelow { below, arrow } => format!("下面还有 {below} 行 {arrow}").into(),
         Msg::SettingsTitle => "设置".into(),

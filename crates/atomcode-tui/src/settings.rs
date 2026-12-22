@@ -231,6 +231,10 @@ impl KeybindingEditor {
 /// [`STATUS_DOT`] is; no row at all is this build's default, on.
 pub const RECAP: &str = "ui.recap";
 
+/// The id of the setting that decides whether the holiday decoration
+/// (`crate::festive`) is drawn on its dates. No row at all is on.
+pub const FESTIVE: &str = "ui.festive";
+
 /// What a value is, as far as editing it goes.
 ///
 /// Not a type system for settings — a description of the *gesture*. Three

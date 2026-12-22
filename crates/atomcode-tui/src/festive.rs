@@ -1,0 +1,387 @@
+//! The holiday decoration: fireworks at New Year, lanterns at Spring Festival.
+//!
+//! Three rows, on the welcome block and at the head of `/usage`, on the dates in
+//! [`WINDOWS`] and nowhere else. It is ornament, so it always gives way: no room
+//! means only the greeting, or nothing, and `[ui] festive = false` turns it off.
+//!
+//! What the terminal cannot draw is drawn plainer, never left as boxes:
+//!
+//! * no decorative Unicode, or no colour: the fireworks are `\|/` instead of
+//!   braille. The lanterns need neither: a painted cell is a space, the tassel
+//!   is two quotes, and the string comes from [`crate::caps::Glyph`];
+//! * no cell background: a lantern is its character in brackets;
+//! * a language whose machine may have no Chinese font: the lantern is blank
+//!   (`Msg::FestiveLantern`).
+//!
+//! Pure in its arguments, like everything that draws: the date and the time
+//! since it came up are handed in.
+
+use crate::frame::{Color, Line, Span, Style};
+use crate::i18n::{t, Msg};
+use crate::theme::{self, Role};
+use crate::width;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Season {
+    /// 元旦: fireworks.
+    NewYear,
+    /// 春节: lanterns.
+    Spring,
+}
+
+/// `(year, month, day)`, first and last day both included.
+type Day = (i32, u32, u32);
+
+/// When each decoration is up, by the calendar on the person's own machine. The
+/// greetings name the year, so a row for another year needs new words too. The
+/// browser keeps the same dates in `webui/src/lib/festive.ts`.
+const WINDOWS: [(Season, Day, Day); 2] = [
+    (Season::NewYear, (2027, 1, 1), (2027, 1, 10)),
+    (Season::Spring, (2027, 2, 1), (2027, 2, 21)),
+];
+
+fn season_on(day: Day) -> Option<Season> {
+    WINDOWS
+        .iter()
+        .find(|(_, from, to)| (*from..=*to).contains(&day))
+        .map(|(season, ..)| *season)
+}
+
+/// The decoration in force at `unix_ms`, in local time.
+pub fn season_at(unix_ms: u64) -> Option<Season> {
+    use chrono::{Datelike as _, TimeZone as _};
+    let at = chrono::Local
+        .timestamp_millis_opt(i64::try_from(unix_ms).ok()?)
+        .single()?;
+    season_on((at.year(), at.month(), at.day()))
+}
+
+/// How long the opening animation runs. It plays once and then stands still.
+const PLAY_MS: u64 = 2_400;
+const FRAME_MS: u64 = 100;
+
+/// Until the next frame of an animation `elapsed` ms old; `None` once it is
+/// over, so a page left open asks for no timer.
+pub fn next_frame(elapsed: u64) -> Option<std::time::Duration> {
+    (elapsed < PLAY_MS).then(|| std::time::Duration::from_millis(FRAME_MS))
+}
+
+/// What the terminal can draw, as far as the decoration cares.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub unicode: bool,
+    pub colors: crate::caps::Colors,
+    pub cell_background: bool,
+    /// What the lanterns hang from, as this terminal writes a rule.
+    pub string: &'static str,
+}
+
+impl From<&crate::caps::Caps> for Look {
+    fn from(caps: &crate::caps::Caps) -> Self {
+        Self {
+            unicode: caps.unicode,
+            colors: caps.colors,
+            cell_background: caps.cell_background,
+            string: caps.g(crate::caps::Glyph::Horizontal),
+        }
+    }
+}
+
+impl From<&crate::block::ShapeCaps> for Look {
+    fn from(caps: &crate::block::ShapeCaps) -> Self {
+        Self {
+            unicode: caps.unicode,
+            colors: caps.colors,
+            cell_background: caps.cell_background,
+            string: caps.g(crate::caps::Glyph::Horizontal),
+        }
+    }
+}
+
+/// How tall the picture is.
+const ROWS: usize = 3;
+/// At most this many ornaments on each side of the greeting: the decoration
+/// stays the same small thing on a wide screen.
+const PER_SIDE: usize = 3;
+/// Clear cells on each side of the greeting.
+const AIR: usize = 3;
+
+pub fn greeting(season: Season) -> String {
+    match season {
+        Season::NewYear => t(Msg::FestiveNewYear),
+        Season::Spring => t(Msg::FestiveSpring),
+    }
+    .into_owned()
+}
+
+/// The decoration at `width` cells, `elapsed` ms after it came up (`None`: the
+/// finished picture). Three rows; the greeting alone where the picture does not
+/// fit; nothing where the greeting does not fit either.
+pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> Vec<Line> {
+    let words = greeting(season);
+    let words_w = width::str_width(&words);
+    if words_w > width {
+        return Vec::new();
+    }
+    // How wide one ornament is, and the gap to the next.
+    let (cells, gap) = match season {
+        Season::NewYear => (BURST_CELLS, 1),
+        Season::Spring => (LANTERN_CELLS, 3),
+    };
+    let side = |n: usize| n * (cells + gap) - gap;
+    let fits = (1..=PER_SIDE)
+        .rev()
+        .find(|&n| 2 * (side(n) + AIR) + words_w <= width);
+    let Some(n) = fits else {
+        return vec![Line::styled(words, greeting_ink())];
+    };
+
+    let elapsed = elapsed.unwrap_or(PLAY_MS);
+    let mut out = vec![Line::empty(); ROWS];
+    for i in 0..2 * n {
+        if i == n {
+            let gap_w = words_w + 2 * AIR;
+            out[0].push(filler(season, gap_w, look));
+            out[1].push(Span::raw(" ".repeat(AIR)));
+            out[1].push(Span::styled(words.clone(), greeting_ink()));
+            out[1].push(Span::raw(" ".repeat(AIR)));
+            out[2].push(Span::raw(" ".repeat(gap_w)));
+        } else if i > 0 {
+            out[0].push(filler(season, gap, look));
+            out[1].push(Span::raw(" ".repeat(gap)));
+            out[2].push(Span::raw(" ".repeat(gap)));
+        }
+        // Left to right, the last one with time to finish.
+        let since = elapsed.checked_sub(i as u64 * (PLAY_MS - 900) / (2 * n) as u64);
+        let part = match season {
+            Season::NewYear if look.unicode && look.colors != crate::caps::Colors::None => {
+                burst(i, since)
+            }
+            Season::NewYear => plain_burst(i, since),
+            Season::Spring => lantern(since.is_some_and(|ms| ms >= 200), look),
+        };
+        for (row, spans) in out.iter_mut().zip(part) {
+            for span in spans {
+                row.push(span);
+            }
+        }
+    }
+    out
+}
+
+/// What the top row holds between ornaments: the string the lanterns hang from,
+/// or sky.
+fn filler(season: Season, cells: usize, look: Look) -> Span {
+    match season {
+        Season::NewYear => Span::raw(" ".repeat(cells)),
+        Season::Spring => Span::styled(look.string.repeat(cells), ink(GOLD)),
+    }
+}
+
+/// Gold, from the scheme: the one part that has to be readable on any ground.
+fn greeting_ink() -> Style {
+    theme::fg(Role::Warning).bold()
+}
+
+fn ink(index: u8) -> Style {
+    Style::new().fg(Color::picture(index))
+}
+
+// The pictures' own colours, as 256-indices (`Color::Picture`). Middling ones,
+// so they show on a dark ground and on a light one.
+const GOLD: u8 = 178;
+const RED: u8 = 160;
+const RED_OUT: u8 = 52;
+const GLOW: u8 = 220;
+const GOLD_OUT: u8 = 94;
+const SPARKS: [u8; 5] = [178, 39, 141, 203, 36];
+
+const LANTERN_CELLS: usize = 4;
+
+/// A lantern on its string, four cells wide: the string, the body, the tassel.
+fn lantern(lit: bool, look: Look) -> [Vec<Span>; ROWS] {
+    let (red, word) = if lit {
+        (RED, GLOW)
+    } else {
+        (RED_OUT, GOLD_OUT)
+    };
+    let body = if look.cell_background && look.colors != crate::caps::Colors::None {
+        vec![Span::styled(
+            format!(" {} ", t(Msg::FestiveLantern)),
+            ink(word).bg(Color::picture(red)).bold(),
+        )]
+    } else {
+        vec![Span::styled(
+            format!("({})", t(Msg::FestiveLantern)),
+            ink(red).bold(),
+        )]
+    };
+    let tassel = ink(if lit { GOLD } else { GOLD_OUT });
+    [
+        vec![filler(Season::Spring, LANTERN_CELLS, look)],
+        body,
+        vec![Span::raw(" "), Span::styled("''", tassel), Span::raw(" ")],
+    ]
+}
+
+const BURST_CELLS: usize = 7;
+/// Braille: two dots across and four down in each cell.
+const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+/// One firework, `since` ms after it was let off (`None`: not yet).
+fn burst(which: usize, since: Option<u64>) -> [Vec<Span>; ROWS] {
+    const RISE_MS: f32 = 300.0;
+    const OPEN_MS: f32 = 500.0;
+    const REACH: f32 = 5.6;
+    let (cx, cy) = (BURST_CELLS as f32 - 0.5, (ROWS * 4) as f32 / 2.0 - 0.5);
+    let mut mask = [[0u8; BURST_CELLS]; ROWS];
+    let mut dot = |x: f32, y: f32| {
+        let (x, y) = (x.round(), y.round());
+        if x >= 0.0 && y >= 0.0 {
+            let (x, y) = (x as usize, y as usize);
+            if x < BURST_CELLS * 2 && y < ROWS * 4 {
+                mask[y / 4][x / 2] |= DOTS[y % 4][x % 2];
+            }
+        }
+    };
+    if let Some(ms) = since.map(|ms| ms as f32) {
+        if ms < RISE_MS {
+            let bottom = (ROWS * 4 - 1) as f32;
+            let y = bottom - (bottom - cy) * ms / RISE_MS;
+            dot(cx, y);
+            dot(cx, y + 1.0);
+        } else {
+            let left = 1.0 - ((ms - RISE_MS) / OPEN_MS).min(1.0);
+            let reach = REACH * (1.0 - left * left * left);
+            dot(cx, cy);
+            for ray in 0..12 {
+                let (sin, cos) = (ray as f32 * std::f32::consts::TAU / 12.0).sin_cos();
+                let mut at = 1.6;
+                while at <= reach {
+                    dot(cx + cos * at, cy + sin * at);
+                    at += 1.3;
+                }
+            }
+        }
+    }
+    let core = SPARKS[which % SPARKS.len()];
+    let tip = SPARKS[(which + 2) % SPARKS.len()];
+    std::array::from_fn(|row| {
+        (0..BURST_CELLS)
+            .map(|cell| match mask[row][cell] {
+                0 => Span::raw(" "),
+                dots => {
+                    let outer = cell == 0 || cell + 1 == BURST_CELLS;
+                    let glyph = char::from_u32(0x2800 + u32::from(dots)).unwrap_or(' ');
+                    Span::styled(glyph.to_string(), ink(if outer { tip } else { core }))
+                }
+            })
+            .collect()
+    })
+}
+
+/// The same firework in characters every terminal has.
+fn plain_burst(which: usize, since: Option<u64>) -> [Vec<Span>; ROWS] {
+    let rows = match since {
+        None => ["       ", "       ", "       "],
+        Some(0..=299) => ["       ", "       ", "   .   "],
+        Some(300..=549) => ["       ", "   *   ", "       "],
+        Some(_) => ["  \\|/  ", " --*-- ", "  /|\\  "],
+    };
+    rows.map(|row| vec![Span::styled(row, ink(SPARKS[which % SPARKS.len()]))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: Look = Look {
+        unicode: true,
+        colors: crate::caps::Colors::True,
+        cell_background: true,
+        string: "-",
+    };
+
+    #[test]
+    fn it_is_up_on_its_own_dates_and_no_others() {
+        for (day, want) in [
+            ((2026, 12, 31), None),
+            ((2027, 1, 1), Some(Season::NewYear)),
+            ((2027, 1, 10), Some(Season::NewYear)),
+            ((2027, 1, 11), None),
+            ((2027, 1, 31), None),
+            ((2027, 2, 1), Some(Season::Spring)),
+            ((2027, 2, 21), Some(Season::Spring)),
+            ((2027, 2, 22), None),
+            ((2028, 1, 1), None),
+        ] {
+            assert_eq!(season_on(day), want, "{day:?}");
+        }
+    }
+
+    #[test]
+    fn it_never_outgrows_its_width_or_three_rows() {
+        let _locale = crate::i18n::test_lock();
+        for season in [Season::NewYear, Season::Spring] {
+            for width in 0..=200 {
+                for elapsed in [None, Some(0), Some(700), Some(1_500)] {
+                    let drawn = rows(season, width, FULL, elapsed);
+                    assert!(drawn.len() <= ROWS);
+                    assert!(drawn.iter().all(|row| row.width() <= width));
+                    // Every row of the picture is one width, so nothing shears.
+                    assert!(drawn.windows(2).all(|two| two[0].width() == two[1].width()));
+                    // The animation moves inside its place, never the page.
+                    assert_eq!(drawn.len(), rows(season, width, FULL, None).len());
+                }
+            }
+            assert_eq!(rows(season, 80, FULL, None).len(), ROWS);
+            assert!(
+                rows(season, 200, FULL, None)[0].width() <= 80,
+                "stays small"
+            );
+        }
+    }
+
+    /// Every weaker terminal gets the picture, in what it has: nothing on the
+    /// screen but ASCII and the words of the language in force.
+    #[test]
+    fn a_weaker_terminal_gets_a_plainer_picture_and_no_boxes() {
+        let _locale = crate::i18n::test_lock();
+        for season in [Season::NewYear, Season::Spring] {
+            let words = format!("{}{}", greeting(season), t(Msg::FestiveLantern));
+            for colors in [crate::caps::Colors::None, crate::caps::Colors::Ansi16] {
+                for cell_background in [true, false] {
+                    let look = Look {
+                        unicode: false,
+                        colors,
+                        cell_background,
+                        string: "-",
+                    };
+                    for elapsed in [None, Some(0), Some(400), Some(1_200)] {
+                        let drawn = rows(season, 100, look, elapsed);
+                        assert_eq!(drawn.len(), ROWS);
+                        assert!(drawn.windows(2).all(|w| w[0].width() == w[1].width()));
+                        for ch in drawn
+                            .iter()
+                            .flat_map(|row| row.plain().chars().collect::<Vec<_>>())
+                        {
+                            assert!(ch.is_ascii() || words.contains(ch), "{ch:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn it_plays_once_and_then_asks_for_no_timer() {
+        let _locale = crate::i18n::test_lock();
+        for season in [Season::NewYear, Season::Spring] {
+            let done = rows(season, 100, FULL, None);
+            assert_ne!(rows(season, 100, FULL, Some(0)), done);
+            assert_eq!(rows(season, 100, FULL, Some(PLAY_MS)), done);
+        }
+        assert!(next_frame(0).is_some());
+        assert!(next_frame(PLAY_MS).is_none());
+    }
+}

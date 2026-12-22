@@ -586,6 +586,9 @@ pub struct Moment {
     pub tick: u64,
     /// Click-triggered mascot playback; UI-only, never persisted as a fact.
     pub mascot_started: Option<Timestamp>,
+    /// When the Usage page came up with the holiday decoration on it, for the
+    /// decoration's one-time animation ([`Moment::settle_festive`]).
+    pub festive_since: Option<Timestamp>,
     /// Injected wall time, for anything that needs a real interval (a
     /// countdown). Still injected: tests set it, `render` never reads a clock.
     pub now: Timestamp,
@@ -1255,6 +1258,30 @@ impl Moment {
             .iter()
             .find(|row| row.id == crate::settings::RECAP)
             .is_none_or(|row| row.value == "true")
+    }
+
+    /// The holiday decoration in force now (`crate::festive`): its dates, unless
+    /// `ui.festive` is off. A host with no wall clock has none.
+    pub fn season(&self) -> Option<crate::festive::Season> {
+        let on = self
+            .settings
+            .rows()
+            .iter()
+            .find(|row| row.id == crate::settings::FESTIVE)
+            .is_none_or(|row| row.value == "true");
+        crate::festive::season_at(self.unix_ms.filter(|_| on)?)
+    }
+
+    /// Start the Usage page's decoration when the page comes up, and forget it
+    /// when the page goes. Read off what is on screen, once a frame, so every
+    /// way onto the page is covered without being named.
+    pub fn settle_festive(&mut self) {
+        let up = self
+            .settings_panel
+            .as_ref()
+            .is_some_and(|panel| panel.tab == crate::settings::Tab::Usage)
+            && self.season().is_some();
+        self.festive_since = up.then(|| self.festive_since.unwrap_or(self.now));
     }
 
     /// Whether plain Tab cycles the execution mode, rather than reserving itself

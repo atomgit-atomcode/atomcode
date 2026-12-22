@@ -1055,6 +1055,11 @@ pub struct UiConfig {
     /// off keeps the launch quiet, and `/changelog` still answers.
     #[serde(default = "default_true")]
     pub whats_new: bool,
+    /// The holiday decoration on the welcome block and `/usage`: fireworks at
+    /// New Year, lanterns at Spring Festival. Up on its own dates only; off
+    /// keeps the screen plain on those too. Default on.
+    #[serde(default = "default_true")]
+    pub festive: bool,
     /// After a turn a person was away from, or that ran long, one dim line
     /// under it saying where things stand and what is next (`※ recap:`).
     /// Default on; off saves the side call it costs.
@@ -1176,6 +1181,7 @@ impl Default for UiConfig {
             ai_session_naming: default_ai_session_naming(),
             terminal_status_glyph: default_terminal_status_glyph(),
             whats_new: true,
+            festive: true,
             recap: true,
             history_replay_max_rows: None,
             truncate_resumed_history: true,

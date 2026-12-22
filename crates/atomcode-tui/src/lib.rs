@@ -50,6 +50,7 @@ pub mod conformance;
 pub mod content;
 pub mod diff;
 pub mod el;
+pub mod festive;
 pub mod footer;
 pub mod footer_editor;
 pub mod frame;

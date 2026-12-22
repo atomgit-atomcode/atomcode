@@ -1028,6 +1028,9 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
 
         // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
         Msg::SettingsNoMatch => "  no setting matches".into(),
+        Msg::FestiveNewYear => "Happy New Year 2027".into(),
+        Msg::FestiveSpring => "Happy Lunar New Year".into(),
+        Msg::FestiveLantern => "  ".into(),
         Msg::SettingsAbove { above } => format!("{above} more above").into(),
         Msg::SettingsBelow { below, arrow } => format!("{below} more below {arrow}").into(),
         Msg::SettingsTitle => "Settings".into(),

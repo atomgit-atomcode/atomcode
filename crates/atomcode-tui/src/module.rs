@@ -204,6 +204,9 @@ pub struct Opening {
     /// `OpeningNotices::welcome_note`, on the first welcome only.
     pub note: Option<String>,
     pub model_setup: Option<crate::model_setup::SetupView>,
+    /// The holiday decoration to open with, if this is a day for one and the
+    /// screen has the rows to spare.
+    pub season: Option<crate::festive::Season>,
 }
 
 /// Hand-written because `words` is a trait object and the trait is deliberately

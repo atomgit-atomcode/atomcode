@@ -17,6 +17,7 @@ import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
 import { SessionBrowse } from './SessionBrowse';
+import { FestiveBanner } from './FestiveBanner';
 import { LandingRuntimes } from './LandingRuntimes';
 import { BrowseActivityStatus } from './BrowseActivityStatus';
 import { browseActiveTurn } from '../lib/browseTurn';
@@ -5428,6 +5429,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       <>
         <div class="chat-landing">
           <div class="landing-inner">
+            <FestiveBanner />
             <div class="landing-brand">
               {/* <span class="landing-brand-logo" aria-hidden="true">
                 <svg width="34" height="34" viewBox="0 0 24 24" fill="none">

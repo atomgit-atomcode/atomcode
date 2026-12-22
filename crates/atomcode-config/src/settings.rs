@@ -536,6 +536,14 @@ pub static SETTINGS: &[SettingSpec] = &[
         ApplyPolicy::NextStartup,
     ),
     bool_setting(
+        "ui.festive",
+        &["ui", "festive"],
+        "Holiday decoration",
+        "节日装饰",
+        &["holiday", "festival", "元旦", "春节", "灯笼", "烟花"],
+        ApplyPolicy::ImmediateUi,
+    ),
+    bool_setting(
         "ui.truncate_resumed_history",
         &["ui", "truncate_resumed_history"],
         "Truncate resumed history",
@@ -754,6 +762,7 @@ impl SettingSpec {
             "ui.ai_session_naming" => config.ui.ai_session_naming.to_string(),
             "ui.terminal_status_glyph" => config.ui.terminal_status_glyph.to_string(),
             "ui.whats_new" => config.ui.whats_new.to_string(),
+            "ui.festive" => config.ui.festive.to_string(),
             "ui.recap" => config.ui.recap.to_string(),
             "ui.truncate_resumed_history" => (config.ui.truncate_resumed_history
                 && config.ui.history_replay_max_rows != Some(0))

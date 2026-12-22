@@ -9360,6 +9360,7 @@ mod tests {
             brand: Arc::new(crate::content::Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
         };
         h.stream
             .write()
@@ -9417,6 +9418,7 @@ mod tests {
             brand: Arc::new(crate::content::Brand::default()),
             note: None,
             model_setup: None,
+            season: None,
         };
         h.stream
             .write()

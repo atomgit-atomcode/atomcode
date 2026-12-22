@@ -1949,6 +1949,9 @@ impl TeamRoster for Roster {
     }
 }
 
+/// The shortest screen the welcome block is decorated on.
+const FESTIVE_MIN_ROWS: u16 = 30;
+
 /// Cached metadata for asynchronous session reference discovery.
 #[derive(Default)]
 struct SessionSuggestions {
@@ -2714,9 +2717,16 @@ impl UserInterface for Tui {
                         || unready
                         || model_setup.as_ref().is_some_and(|setup| setup.required())
                     {
-                        let (cwd, providers) = {
-                            let m = self.host.moment.read().expect("moment poisoned");
-                            (m.cwd.clone(), m.providers.clone())
+                        let (cwd, providers, season) = {
+                            // Stamped here: this can run before the first paint.
+                            let mut m = self.host.moment.write().expect("moment poisoned");
+                            clock.stamp(&mut m);
+                            // Not on a short screen, where the welcome's own
+                            // words need the rows.
+                            let season = m
+                                .season()
+                                .filter(|_| self.surface.size().1 >= FESTIVE_MIN_ROWS);
+                            (m.cwd.clone(), m.providers.clone(), season)
                         };
                         // The welcome names the model the way the picker and the
                         // status row do: by the gateway's display alias when the
@@ -2754,6 +2764,7 @@ impl UserInterface for Tui {
                                 ),
                                 note: welcome_note.clone(),
                                 model_setup: setup_view.clone(),
+                                season,
                             };
                         // Spent only by a welcome that was drawn: a session whose
                         // history stood the welcome down leaves it for the next.
@@ -2801,7 +2812,11 @@ impl UserInterface for Tui {
                 // The reading the frame about to be painted is drawn from. Facts
                 // absorb against whatever the last one was — a frame at most out
                 // of date, and the only reading available between commits.
-                clock.stamp(&mut self.host.moment.write().expect("moment poisoned"));
+                {
+                    let mut m = self.host.moment.write().expect("moment poisoned");
+                    clock.stamp(&mut m);
+                    m.settle_festive();
+                }
                 self.refresh_mcp_request(false);
                 self.refresh_members();
                 // A question that arrived while the loop was asleep is brought
@@ -2864,6 +2879,12 @@ impl UserInterface for Tui {
             {
                 let m = self.host.moment.read().expect("moment poisoned");
                 if let Some(left) = crate::terminal_image::next_change(m.mascot_started, m.now) {
+                    timer = Some(timer.map_or(left, |every| every.min(left)));
+                }
+                if let Some(left) = m
+                    .festive_since
+                    .and_then(|since| crate::festive::next_frame(m.now.0.saturating_sub(since.0)))
+                {
                     timer = Some(timer.map_or(left, |every| every.min(left)));
                 }
             }
@@ -19064,6 +19085,7 @@ mod paste_habit_tests {
                 brand: Arc::new(crate::content::Brand::default()),
                 note: None,
                 model_setup: None,
+                season: None,
             }),
         );
         {

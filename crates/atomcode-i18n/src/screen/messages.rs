@@ -1497,6 +1497,12 @@ pub enum Msg<'a> {
 
     // ── the settings panel and what it shows about usage (`modules/settings.rs`) ──
     SettingsNoMatch,
+    /// The holiday decoration's greetings (`festive.rs`), for 2027.
+    FestiveNewYear,
+    FestiveSpring,
+    /// What a lantern has on it, two cells wide in every language. Blank where
+    /// the language does not imply a Chinese font on the machine.
+    FestiveLantern,
     SettingsAbove {
         above: usize,
     },
