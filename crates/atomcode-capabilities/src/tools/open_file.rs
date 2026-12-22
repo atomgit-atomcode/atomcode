@@ -132,10 +132,11 @@ enum OpenStrategy {
 
 // The HarmonyOS `aa` implementation has one home shared with `atomcode-auth`'s
 // OAuth opener and MCP OAuth, so none of them can drift on argv or fallback rules.
-use atomcode_ohos_browser::{ohos_aa_argv, ohos_aa_program, run_aa};
+// Tests below keep exercising the shared pieces imported from that single owner.
 #[cfg(test)]
 use atomcode_ohos_browser::{
-    script_path, OHOS_BROWSER_ABILITY, OHOS_BROWSER_ACTION, OHOS_BROWSER_BUNDLE,
+    ohos_aa_argv, ohos_aa_program, run_aa, script_path, OHOS_BROWSER_ABILITY, OHOS_BROWSER_ACTION,
+    OHOS_BROWSER_BUNDLE,
 };
 
 /// Pick a strategy from OS + env. Pure (reads env / `/proc/version`, no GUI side effects).
@@ -549,15 +550,11 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
             c
         }
         OpenStrategy::OhosAa => {
-            // HarmonyOS PC: hand the URL to the device's own browser through the
-            // device-side ability manager — the argv shape is pinned by
-            // [`ohos_aa_argv`]'s test, because a dropped `-a`/`-A` still "succeeds".
-            // The program skips the `/usr/bin/aa` wrapper (see [`ohos_aa_program`]).
-            let mut c = Command::new(ohos_aa_program(Path::new("/bin/aa").is_file()));
-            for arg in ohos_aa_argv(url) {
-                c.arg(arg);
-            }
-            c
+            // Delegate to the crate's browser entry so this path gets the same
+            // scheme guard, `/bin/aa` choice, argv and 5s `run_aa` timeout.
+            return atomcode_ohos_browser::open_url(url)
+                .map(|()| format!("Submitted browser-open request for `{url}` via `aa`; the page may appear after a few seconds."))
+                .map_err(|error| format!("open_file: {error}.\n\nURL for manual access:\n  {url}"));
         }
         OpenStrategy::Headless(reason) => {
             return Err(format!(
@@ -565,11 +562,6 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
             ));
         }
     };
-    if matches!(strategy, OpenStrategy::OhosAa) {
-        return run_aa(cmd, std::time::Duration::from_secs(5))
-            .map(|()| format!("Submitted browser-open request for `{url}` via `aa`; the page may appear after a few seconds."))
-            .map_err(|error| format!("open_file: {error}.\n\nURL for manual access:\n  {url}"));
-    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -217,11 +217,11 @@ pub fn run_aa(mut cmd: Command, timeout: std::time::Duration) -> Result<(), Stri
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                let mut text = String::new();
+                let mut raw = Vec::new();
                 let _ = output
                     .reopen()
-                    .and_then(|file| file.take(4096).read_to_string(&mut text));
-                return Err(format!("aa exited with {status}: {}", text.trim()));
+                    .and_then(|file| file.take(4096).read_to_end(&mut raw));
+                return Err(exit_status_error(&status, &raw));
             }
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20))
@@ -235,6 +235,19 @@ pub fn run_aa(mut cmd: Command, timeout: std::time::Duration) -> Result<(), Stri
                 });
             }
         }
+    }
+}
+
+/// Build the non-zero-exit diagnostic from raw bytes: non-UTF-8 stderr from `aa`
+/// or an `sh` script must degrade to replacement characters rather than losing
+/// the whole message via `read_to_string` + `let _`.
+fn exit_status_error(status: &std::process::ExitStatus, raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let detail = text.trim();
+    if detail.is_empty() {
+        format!("aa exited with {status}")
+    } else {
+        format!("aa exited with {status}: {detail}")
     }
 }
 
@@ -274,5 +287,50 @@ mod tests {
                 ("-U", "http://127.0.0.1:20001/?token=a&b=c"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_status_error_keeps_non_utf8_and_trims_empty_tail() {
+        let status = Command::new("sh").arg("-c").arg("exit 7").status().unwrap();
+        assert!(!status.success());
+        let non_utf8 = exit_status_error(&status, b"\xff\xfenot-utf8\n");
+        assert!(non_utf8.contains("not-utf8"), "{non_utf8}");
+        assert!(non_utf8.contains('\u{FFFD}'), "{non_utf8}");
+        let empty = exit_status_error(&status, b"\n");
+        assert_eq!(empty, format!("aa exited with {status}"));
+        assert!(!empty.ends_with(": "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_aa_checks_exit_status_missing_command_and_script_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(run_aa(
+            Command::new(dir.path().join("missing-aa")),
+            std::time::Duration::from_secs(1)
+        )
+        .is_err());
+
+        let script = dir.path().join("fake-aa");
+        std::fs::write(&script, "#!/bin/sh\necho rejected >&2\nexit 42\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = run_aa(Command::new(&script), std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(
+            error.contains("42") && error.contains("rejected"),
+            "{error}"
+        );
+
+        // Plain text without a shebang runs through `sh` on ENOEXEC.
+        std::fs::write(&script, "exit 0\n").unwrap();
+        assert!(run_aa(Command::new(&script), std::time::Duration::from_secs(1)).is_ok());
+
+        // EACCES falls back to PATH `aa`; when PATH has no `aa` it reports both.
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut blocked = Command::new(&script);
+        blocked.env("PATH", dir.path());
+        let error = run_aa(blocked, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(error.contains("PATH fallback"), "{error}");
     }
 }
