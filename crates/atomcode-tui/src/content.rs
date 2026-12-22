@@ -4881,7 +4881,7 @@ mod tests {
         for width in [12, 32, 60, 100, 200] {
             let before = plain.lines(&wctx(width, true));
             let after = festive.lines(&wctx(width, true));
-            assert!(after.len() <= before.len() + 4);
+            assert!(after.len() <= before.len() + 5);
             assert!(after.iter().all(|row| row.width() <= usize::from(width)));
             let kept: Vec<_> = after.iter().map(Line::plain).collect();
             for row in &before {

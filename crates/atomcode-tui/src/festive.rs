@@ -1,15 +1,16 @@
 //! The holiday decoration: fireworks at New Year, lanterns at Spring Festival.
 //!
-//! Three rows, on the welcome block and at the head of `/usage`, on the dates in
+//! Four rows, on the welcome block and at the head of `/usage`, on the dates in
 //! [`WINDOWS`] and nowhere else. It is ornament, so it always gives way: no room
 //! means only the greeting, or nothing, and `[ui] festive = false` turns it off.
 //!
 //! What the terminal cannot draw is drawn plainer, never left as boxes:
 //!
 //! * no decorative Unicode, or no colour: the fireworks are `\|/` instead of
-//!   braille. The lanterns need neither: a painted cell is a space, the tassel
-//!   is two quotes, and the string comes from [`crate::caps::Glyph`];
-//! * no cell background: a lantern is its character in brackets;
+//!   braille, in three rows;
+//! * those, or no cell background: a lantern is its character on a red patch, or
+//!   in brackets, hanging from a rule. A patch is a painted space, the tassel two
+//!   quotes, and the rule comes from [`crate::caps::Glyph`];
 //! * a language whose machine may have no Chinese font: the lantern is blank
 //!   (`Msg::FestiveLantern`).
 //!
@@ -76,6 +77,16 @@ pub struct Look {
     pub string: &'static str,
 }
 
+impl Look {
+    /// Whether the picture can be drawn as meant: block and braille characters,
+    /// in colour, and for a lantern two colours to a cell.
+    fn full(&self, season: Season) -> bool {
+        self.unicode
+            && self.colors != crate::caps::Colors::None
+            && (season == Season::NewYear || self.cell_background)
+    }
+}
+
 impl From<&crate::caps::Caps> for Look {
     fn from(caps: &crate::caps::Caps) -> Self {
         Self {
@@ -98,8 +109,9 @@ impl From<&crate::block::ShapeCaps> for Look {
     }
 }
 
-/// How tall the picture is.
-const ROWS: usize = 3;
+/// How tall the picture is, and the plainer one ([`Look::full`]).
+const ROWS: usize = 4;
+const PLAIN_ROWS: usize = 3;
 /// At most this many ornaments on each side of the greeting: the decoration
 /// stays the same small thing on a wide screen.
 const PER_SIDE: usize = 3;
@@ -115,7 +127,7 @@ pub fn greeting(season: Season) -> String {
 }
 
 /// The decoration at `width` cells, `elapsed` ms after it came up (`None`: the
-/// finished picture). Three rows; the greeting alone where the picture does not
+/// finished picture). The greeting alone where the picture does not
 /// fit; nothing where the greeting does not fit either.
 pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> Vec<Line> {
     let words = greeting(season);
@@ -123,10 +135,13 @@ pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> V
     if words_w > width {
         return Vec::new();
     }
+    let full = look.full(season);
     // How wide one ornament is, and the gap to the next.
-    let (cells, gap) = match season {
-        Season::NewYear => (BURST_CELLS, 1),
-        Season::Spring => (LANTERN_CELLS, 3),
+    let (cells, gap) = match (season, full) {
+        (Season::NewYear, true) => (BURST_CELLS, 1),
+        (Season::NewYear, false) => (PLAIN_BURST_CELLS, 1),
+        (Season::Spring, true) => (LANTERN_CELLS, 3),
+        (Season::Spring, false) => (PLAIN_LANTERN_CELLS, 3),
     };
     let side = |n: usize| n * (cells + gap) - gap;
     let fits = (1..=PER_SIDE)
@@ -137,28 +152,32 @@ pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> V
     };
 
     let elapsed = elapsed.unwrap_or(PLAY_MS);
-    let mut out = vec![Line::empty(); ROWS];
+    let mut out = vec![Line::empty(); if full { ROWS } else { PLAIN_ROWS }];
+    // Between ornaments there is sky, or the rule plain lanterns hang from.
+    let between = |row: usize, cells: usize| match (row, season, full) {
+        (0, Season::Spring, false) => rule(cells, look),
+        _ => Span::raw(" ".repeat(cells)),
+    };
     for i in 0..2 * n {
-        if i == n {
-            let gap_w = words_w + 2 * AIR;
-            out[0].push(filler(season, gap_w, look));
-            out[1].push(Span::raw(" ".repeat(AIR)));
-            out[1].push(Span::styled(words.clone(), greeting_ink()));
-            out[1].push(Span::raw(" ".repeat(AIR)));
-            out[2].push(Span::raw(" ".repeat(gap_w)));
-        } else if i > 0 {
-            out[0].push(filler(season, gap, look));
-            out[1].push(Span::raw(" ".repeat(gap)));
-            out[2].push(Span::raw(" ".repeat(gap)));
+        for (at, row) in out.iter_mut().enumerate() {
+            if i == n && at == 1 {
+                row.push(Span::raw(" ".repeat(AIR)));
+                row.push(Span::styled(words.clone(), greeting_ink()));
+                row.push(Span::raw(" ".repeat(AIR)));
+            } else if i == n {
+                row.push(between(at, words_w + 2 * AIR));
+            } else if i > 0 {
+                row.push(between(at, gap));
+            }
         }
         // Left to right, the last one with time to finish.
         let since = elapsed.checked_sub(i as u64 * (PLAY_MS - 900) / (2 * n) as u64);
-        let part = match season {
-            Season::NewYear if look.unicode && look.colors != crate::caps::Colors::None => {
-                burst(i, since)
-            }
-            Season::NewYear => plain_burst(i, since),
-            Season::Spring => lantern(since.is_some_and(|ms| ms >= 200), look),
+        let lit = since.is_some_and(|ms| ms >= 200);
+        let part = match (season, full) {
+            (Season::NewYear, true) => burst(i, since),
+            (Season::NewYear, false) => plain_burst(i, since),
+            (Season::Spring, true) => lantern(lit),
+            (Season::Spring, false) => plain_lantern(lit, look),
         };
         for (row, spans) in out.iter_mut().zip(part) {
             for span in spans {
@@ -169,13 +188,9 @@ pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> V
     out
 }
 
-/// What the top row holds between ornaments: the string the lanterns hang from,
-/// or sky.
-fn filler(season: Season, cells: usize, look: Look) -> Span {
-    match season {
-        Season::NewYear => Span::raw(" ".repeat(cells)),
-        Season::Spring => Span::styled(look.string.repeat(cells), ink(GOLD)),
-    }
+/// The rule plain lanterns hang from.
+fn rule(cells: usize, look: Look) -> Span {
+    Span::styled(look.string.repeat(cells), ink(GOLD))
 }
 
 /// Gold, from the scheme: the one part that has to be readable on any ground.
@@ -196,43 +211,73 @@ const GLOW: u8 = 220;
 const GOLD_OUT: u8 = 94;
 const SPARKS: [u8; 5] = [178, 39, 141, 203, 36];
 
-const LANTERN_CELLS: usize = 4;
+const LANTERN_CELLS: usize = 6;
 
-/// A lantern on its string, four cells wide: the string, the body, the tassel.
-fn lantern(lit: bool, look: Look) -> [Vec<Span>; ROWS] {
-    let (red, word) = if lit {
-        (RED, GLOW)
+/// A lantern: a round red body between two gold rims, and the tassel. Two
+/// pixels to a cell, one above the other, like the mascot.
+fn lantern(lit: bool) -> Vec<Vec<Span>> {
+    let (red, word, gold) = if lit {
+        (RED, GLOW, GOLD)
     } else {
-        (RED_OUT, GOLD_OUT)
+        (RED_OUT, GOLD_OUT, GOLD_OUT)
     };
-    let body = if look.cell_background && look.colors != crate::caps::Colors::None {
+    let on_red = |fg: u8| ink(fg).bg(Color::picture(red));
+    let rim = |half: &str| Span::styled(half.repeat(LANTERN_CELLS - 2), on_red(gold));
+    let shoulder = |half: &'static str| Span::styled(half, ink(red));
+    vec![
+        vec![shoulder("▄"), rim("▀"), shoulder("▄")],
         vec![Span::styled(
-            format!(" {} ", t(Msg::FestiveLantern)),
-            ink(word).bg(Color::picture(red)).bold(),
-        )]
-    } else {
-        vec![Span::styled(
-            format!("({})", t(Msg::FestiveLantern)),
-            ink(red).bold(),
-        )]
-    };
-    let tassel = ink(if lit { GOLD } else { GOLD_OUT });
-    [
-        vec![filler(Season::Spring, LANTERN_CELLS, look)],
-        body,
-        vec![Span::raw(" "), Span::styled("''", tassel), Span::raw(" ")],
+            format!("  {}  ", t(Msg::FestiveLantern)),
+            on_red(word).bold(),
+        )],
+        vec![shoulder("▀"), rim("▄"), shoulder("▀")],
+        vec![
+            Span::raw("  "),
+            Span::styled("''", ink(gold)),
+            Span::raw("  "),
+        ],
     ]
 }
 
-const BURST_CELLS: usize = 7;
+const PLAIN_LANTERN_CELLS: usize = 4;
+
+/// The same lantern where a cell cannot hold two pixels: the rule, the body, the
+/// tassel.
+fn plain_lantern(lit: bool, look: Look) -> Vec<Vec<Span>> {
+    let (red, word, gold) = if lit {
+        (RED, GLOW, GOLD)
+    } else {
+        (RED_OUT, GOLD_OUT, GOLD_OUT)
+    };
+    let on_it = t(Msg::FestiveLantern);
+    let body = if look.cell_background && look.colors != crate::caps::Colors::None {
+        Span::styled(
+            format!(" {on_it} "),
+            ink(word).bg(Color::picture(red)).bold(),
+        )
+    } else {
+        Span::styled(format!("({on_it})"), ink(red).bold())
+    };
+    vec![
+        vec![rule(PLAIN_LANTERN_CELLS, look)],
+        vec![body],
+        vec![
+            Span::raw(" "),
+            Span::styled("''", ink(gold)),
+            Span::raw(" "),
+        ],
+    ]
+}
+
+const BURST_CELLS: usize = 8;
 /// Braille: two dots across and four down in each cell.
 const DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 /// One firework, `since` ms after it was let off (`None`: not yet).
-fn burst(which: usize, since: Option<u64>) -> [Vec<Span>; ROWS] {
+fn burst(which: usize, since: Option<u64>) -> Vec<Vec<Span>> {
     const RISE_MS: f32 = 300.0;
     const OPEN_MS: f32 = 500.0;
-    const REACH: f32 = 5.6;
+    const REACH: f32 = 7.6;
     let (cx, cy) = (BURST_CELLS as f32 - 0.5, (ROWS * 4) as f32 / 2.0 - 0.5);
     let mut mask = [[0u8; BURST_CELLS]; ROWS];
     let mut dot = |x: f32, y: f32| {
@@ -266,29 +311,36 @@ fn burst(which: usize, since: Option<u64>) -> [Vec<Span>; ROWS] {
     }
     let core = SPARKS[which % SPARKS.len()];
     let tip = SPARKS[(which + 2) % SPARKS.len()];
-    std::array::from_fn(|row| {
-        (0..BURST_CELLS)
-            .map(|cell| match mask[row][cell] {
-                0 => Span::raw(" "),
-                dots => {
-                    let outer = cell == 0 || cell + 1 == BURST_CELLS;
-                    let glyph = char::from_u32(0x2800 + u32::from(dots)).unwrap_or(' ');
-                    Span::styled(glyph.to_string(), ink(if outer { tip } else { core }))
-                }
-            })
-            .collect()
-    })
+    mask.iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(cell, dots)| match *dots {
+                    0 => Span::raw(" "),
+                    dots => {
+                        let outer = cell == 0 || cell + 1 == BURST_CELLS;
+                        let glyph = char::from_u32(0x2800 + u32::from(dots)).unwrap_or(' ');
+                        Span::styled(glyph.to_string(), ink(if outer { tip } else { core }))
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
+const PLAIN_BURST_CELLS: usize = 7;
+
 /// The same firework in characters every terminal has.
-fn plain_burst(which: usize, since: Option<u64>) -> [Vec<Span>; ROWS] {
+fn plain_burst(which: usize, since: Option<u64>) -> Vec<Vec<Span>> {
     let rows = match since {
         None => ["       ", "       ", "       "],
         Some(0..=299) => ["       ", "       ", "   .   "],
         Some(300..=549) => ["       ", "   *   ", "       "],
         Some(_) => ["  \\|/  ", " --*-- ", "  /|\\  "],
     };
-    rows.map(|row| vec![Span::styled(row, ink(SPARKS[which % SPARKS.len()]))])
+    rows.iter()
+        .map(|row| vec![Span::styled(*row, ink(SPARKS[which % SPARKS.len()]))])
+        .collect()
 }
 
 #[cfg(test)]
@@ -320,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn it_never_outgrows_its_width_or_three_rows() {
+    fn it_never_outgrows_its_width_or_four_rows() {
         let _locale = crate::i18n::test_lock();
         for season in [Season::NewYear, Season::Spring] {
             for width in 0..=200 {
@@ -359,7 +411,7 @@ mod tests {
                     };
                     for elapsed in [None, Some(0), Some(400), Some(1_200)] {
                         let drawn = rows(season, 100, look, elapsed);
-                        assert_eq!(drawn.len(), ROWS);
+                        assert_eq!(drawn.len(), PLAIN_ROWS);
                         assert!(drawn.windows(2).all(|w| w[0].width() == w[1].width()));
                         for ch in drawn
                             .iter()
