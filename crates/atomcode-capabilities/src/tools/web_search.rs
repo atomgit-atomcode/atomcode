@@ -37,6 +37,7 @@ pub enum SearchProvider {
     Tavily,
     Firecrawl,
     TinyFish,
+    Keenable,
     DuckDuckGo,
 }
 
@@ -48,6 +49,7 @@ impl SearchProvider {
             "tavily" => Self::Tavily,
             "firecrawl" => Self::Firecrawl,
             "tinyfish" => Self::TinyFish,
+            "keenable" => Self::Keenable,
             "duckduckgo" | "ddg" => Self::DuckDuckGo,
             _ => Self::Auto,
         }
@@ -60,6 +62,7 @@ impl SearchProvider {
             Self::Tavily => "tavily",
             Self::Firecrawl => "firecrawl",
             Self::TinyFish => "tinyfish",
+            Self::Keenable => "keenable",
             Self::DuckDuckGo => "duckduckgo",
         }
     }
@@ -137,6 +140,7 @@ impl WebSearchTool {
             (SearchProvider::Tavily, "TAVILY_API_KEY"),
             (SearchProvider::Firecrawl, "FIRECRAWL_API_KEY"),
             (SearchProvider::TinyFish, "TINYFISH_API_KEY"),
+            (SearchProvider::Keenable, "KEENABLE_API_KEY"),
         ]
         .into_iter()
         .filter_map(|(id, name)| env_key(name).map(|key| (id, key)))
