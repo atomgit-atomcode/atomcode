@@ -4,7 +4,7 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 // VSCode design system: timeline messages, violet brand, floating input.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { createBrowseRefresh, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, sessionSelectionDisposition } from './lib/sessionBrowse';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
 import { Workbench, hasUnsavedWorkbenchDrafts, persistWorkbenchState } from './components/Workbench';
@@ -96,6 +96,10 @@ export function App() {
   // What the runtime holding the browsed session (another terminal) is doing
   // with it; re-read while browsing so the view follows it there.
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
+  const browseAtEnd = useRef(false);
+  const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
+  const runtimeState = useRef({ shared: false, pendingWork: false });
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean }) => { runtimeState.current = state; }, []);
   const [browseForkError, setBrowseForkError] = useState<string | null>(null);
   const [executionActive, setExecutionActive] = useState(false);
   const executionActiveRef = useRef(false);
@@ -437,7 +441,8 @@ export function App() {
   }
 
   function handleSelectSession(session: SessionMetaWithProject) {
-    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current, browseSession !== null, session.activity != null);
+    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current,
+      heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
     if (disposition === 'browse') {
       setBrowseSession(session); setSidebarOpen(false); return;
@@ -524,23 +529,42 @@ export function App() {
   }
 
   useEffect(() => {
-    setBrowseActivity(browseSession?.activity ?? null);
+    setBrowseActivity(browseSession && heldElsewhere(browseSession.activity, browseSession.opens_in_place, runtimeState.current.shared)
+      ? browseSession.activity ?? null : null);
     setBrowseForkError(null);
+  }, [browseSession?.id, browseSession?.project_hash]);
+
+  // Follow who holds the watched session. Once the bound one has finished and
+  // nobody else holds this one, the read-only card has nothing left to protect:
+  // open it for typing — unless the person is reading back, or has its files open.
+  useEffect(() => {
     const hash = browseSession?.project_hash;
     const id = browseSession?.id;
     if (!hash || !id) return;
+    const idleSince = executionActive ? null : performance.now();
+    let settled = false;
     const refresh = createBrowseRefresh({
       needed: () => true,
       ready: () => !document.hidden,
-      read: () => getSessionActivity(hash, id),
-      apply: setBrowseActivity,
+      read: () => {
+        // Judged when asked: an answer from before the wait proves nothing.
+        settled = idleSince !== null && performance.now() - idleSince >= AUTO_CONTINUE_SETTLE_MS;
+        return getSessionActivity(hash, id);
+      },
+      apply: ({ activity, opensInPlace }) => {
+        const held = heldElsewhere(activity, opensInPlace, runtimeState.current.shared);
+        setBrowseActivity(held ? activity : null);
+        if (settled && !held && browseSession && !executionActiveRef.current && !runtimeState.current.pendingWork
+          && browseAtEnd.current && !forkingRef.current && historyWorkbench !== id) activateSession(browseSession);
+      },
     });
     const read = () => { void refresh.run(); };
     read();
+    const settle = window.setTimeout(read, AUTO_CONTINUE_SETTLE_MS + 50);
     const timer = window.setInterval(read, BROWSE_ACTIVITY_POLL_MS);
     document.addEventListener('visibilitychange', read);
-    return () => { refresh.stop(); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
-  }, [browseSession?.id, browseSession?.project_hash]);
+    return () => { refresh.stop(); window.clearTimeout(settle); window.clearInterval(timer); document.removeEventListener('visibilitychange', read); };
+  }, [browseSession?.id, browseSession?.project_hash, executionActive, historyWorkbench]);
 
   // A read-only workspace belongs to one browsed session: leaving it (another
   // session, or back to the bound one) closes it instead of revealing it later.
@@ -829,6 +853,8 @@ export function App() {
             onReturnToBound={() => setBrowseSession(null)}
             onContinueBrowse={() => { if (!executionActiveRef.current && browseSession) activateSession(browseSession); }}
             browseActivity={browseActivity}
+            onBrowseReadingEnd={reportReadingEnd}
+            onRuntimeState={reportRuntime}
             onForkBrowse={() => void handleForkBrowse()}
             browseForking={forking}
             browseForkError={browseForkError}

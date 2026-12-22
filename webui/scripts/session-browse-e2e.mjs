@@ -14,6 +14,8 @@ const third = { ...meta, id: 'slow-browse-fixture', name: 'Slow historical conve
 let releaseSlowHistory = null;
 let switchRejection = null;
 let switches = 0;
+// Who holds the watched session, as GET …/activity answers it.
+let holder = {activity:null, opens_in_place:false};
 let pagedBrowse = false;
 let failOlder = false;
 let refreshOnConnect = true;
@@ -52,6 +54,7 @@ const server = createServer(async (req, res) => {
   }
   if (path.startsWith('/workbench/')) return json([]);
   if (path === '/live/permission') return json({accepted:true});
+  if (path.endsWith('/activity')) return json(holder);
   if (path === '/live/switch_session') {
     switches++;
     let body=''; for await(const chunk of req)body+=chunk;
@@ -303,6 +306,8 @@ try {
   await page.getByText('Give your answer', {exact:true}).waitFor({state:'detached'});
   const memberApproval = (id) => ({type:'permission_request', request_id:id, approval_id:'token-'+id,
     session_scoped:true, tool_name:'dsh_followup', reason:'Allow member turn '+id, call_id:'member-'+id, arguments:'{}'});
+  // Another terminal opens the watched session meanwhile: finishing here must not take it.
+  holder = {activity:'open', opens_in_place:false};
   emit(memberApproval(43));
   emit(memberApproval(44));
   await page.getByText('Allow member turn 43', {exact:true}).waitFor();
@@ -312,13 +317,17 @@ try {
   await page.getByText('Allow member turn 44', {exact:true}).waitFor();
   await page.getByRole('button', {name:'Approve', exact:true}).click();
   await page.getByText('Allow member turn 44', {exact:true}).waitFor({state:'detached'});
-  await page.getByRole('button', {name:'Continue this session', exact:true}).waitFor();
+  await page.getByRole('button', {name:'Fork and continue', exact:true}).waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(await page.locator('.message-input').count(), 0, 'a session held elsewhere stays read-only');
+  assert.equal(switches, before);
   assert.equal(await page.getByText('Historical answer', {exact:true}).count(), 1);
   await page.getByRole('button', {name:'Return to original session', exact:true}).click();
   await page.locator('.message-input').waitFor();
   await page.getByText('The resource read boundary is ready.', {exact:false}).waitFor();
   assert.equal(await page.getByText('Background stream stays with A.', {exact:false}).count(), 1);
   assert.equal(switches, before);
+  holder = {activity:null, opens_in_place:false};
   await page.getByRole('button', {name:'Workspace', exact:true}).click();
   const panel = page.getByRole('complementary', {name:'Workspace panel'});
   await panel.waitFor();
@@ -456,18 +465,41 @@ try {
   messages[0].source_seq=12;
   emit(snapshot());
 
-  // Finishing does not silently activate the viewed history; continuing is explicit.
+  // Finishing opens the watched session for typing, but never under someone reading back.
   emit({type:'state', running:true});
   await page.locator('.session-running-mark').waitFor();
   if(width<600)await page.locator('.mobile-menu-btn').click();
   await page.locator('.session-item-main').filter({hasText:other.name}).click();
   await page.getByText('Historical answer',{exact:true}).waitFor();
   const beforeContinue=switches;
+  const watched=page.locator('.session-chat-column .messages-container');
+  await page.waitForTimeout(100);
+  await watched.evaluate(el=>{el.scrollTop=Math.floor((el.scrollHeight-el.clientHeight)/2);});
+  await page.waitForTimeout(50);
+  // The daemon's own idle runtime holding it is not another terminal.
+  holder={activity:'open',opens_in_place:true};
   emit({type:'state', running:false});
   await page.getByRole('button',{name:'Continue this session',exact:true}).waitFor();
-  assert.equal(switches,beforeContinue);
-  await page.getByRole('button',{name:'Continue this session',exact:true}).click();
+  await page.waitForTimeout(1500);
+  assert.equal(switches,beforeContinue,'reading back is not interrupted');
+  // A turn that starts right after the last one ends (a queued message) is not the end.
+  emit({type:'state', running:true});
+  await page.getByText('The task is still running',{exact:false}).waitFor();
+  await watched.evaluate(el=>{el.scrollTop=el.scrollHeight;});
+  emit({type:'state', running:false});
+  await page.waitForTimeout(300);
+  emit({type:'state', running:true});
+  await page.waitForTimeout(1500);
+  assert.equal(switches,beforeContinue,'the gap between queued turns does not switch');
+  // However long the gap: the runtime still holds a message for the bound session.
+  emit({type:'queue_changed', items:[{client_input_id:'queued-1',text:'Queued next',images:0}]});
+  emit({type:'state', running:false});
+  await page.waitForTimeout(1500);
+  assert.equal(switches,beforeContinue,'a queued message keeps the bound session in place');
+  emit({type:'queue_changed', items:[]});
   await page.locator('.message-input').waitFor();
+  assert.equal(await page.locator('.message-input').inputValue(),'Draft before leaving','the unsent draft survives');
+  holder={activity:null,opens_in_place:false};
   await page.waitForFunction(() => !document.querySelector('.session-browse-notice'));
   assert.equal(switches,beforeContinue+1);
   assert.deepEqual(errors, []);
@@ -552,7 +584,7 @@ try {
     await page.waitForFunction(() => !document.querySelector('.session-switch-notice'));
     await page.close();
   }
-  console.log('session browsing: history while running, return, completion retention, no rebind: passed');
+  console.log('session browsing: history while running, return, held elsewhere, auto-continue: passed');
 } finally {
   await browser.close();
   for (const client of clients) client.end();

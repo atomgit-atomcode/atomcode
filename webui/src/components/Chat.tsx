@@ -318,7 +318,12 @@ interface ChatProps {
   browseSession?: SessionMetaWithProject | null;
   onReturnToBound?: () => void;
   onContinueBrowse?: () => void;
-  /** Set while another runtime (a TUI in another terminal) holds the browsed session. */
+  /** The browsed history is on screen at its end (nobody is reading back). */
+  onBrowseReadingEnd?: (atEnd: boolean) => void;
+  /** Whether this page shares the live runtime, and whether that runtime still
+   *  owes the bound session work between turns (a goal, a loop, a queue). */
+  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean }) => void;
+  /** Set while a runtime this page cannot switch to (a TUI in another terminal) holds the browsed session. */
   browseActivity?: SessionActivity | null;
   onForkBrowse?: () => void;
   browseForking?: boolean;
@@ -533,7 +538,7 @@ function queueMenuChange(session:string, change:(signal:AbortSignal) => Promise<
   return pending;
 }
 
-export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
+export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrowseReadingEnd, onRuntimeState, browseActivity, onForkBrowse, browseForking, browseForkError, onExecutionState, sessionId, onSessionId, onForkSession, cwd, onPermission, pendingPermission, onPermissionResolved, activeSession, restoring, onLiveTurnDone, onOptimisticSession, onOpenCwd, onCwdChanged, onLanding, skillInsert, composerInsert, onSessionRenamed, onOpenPackages }: ChatProps) {
   const t = useT();
   const [compactTimeline, setCompactTimeline] = useState(() => window.matchMedia('(max-width: 767px)').matches);
   const limits = timelineLimits(compactTimeline);
@@ -5359,6 +5364,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
   }, [hasBlockingInteraction]);
 
   useEffect(() => { onExecutionState?.(busy || hasBlockingInteraction); }, [busy, hasBlockingInteraction, onExecutionState]);
+  const pendingWork = Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
+    || (sync ? liveQueue : queued).length > 0;
+  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork }); }, [sync, pendingWork, onRuntimeState]);
 
   // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
   const quickChips: { label: string; insert: string }[] = [
@@ -5390,7 +5398,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, browseA
       : t(localBusy ? 'browse.background' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
-        live={held === 'running' || held === 'waiting'}
+        live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
         renderMessages={(raw, viewport, executing) => <BrowseMessagesView messages={sessionMessagesToDisplay(raw, false)}
           projectHash={browseSession.project_hash} sessionId={browseSession.id} cwd={browseSession.working_dir || cwd} viewport={viewport} executing={executing}
           activity={held === 'waiting' ? 'waiting' : held === 'running' ? 'running' : 'syncing'} />} />

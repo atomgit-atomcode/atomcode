@@ -417,9 +417,16 @@ export interface SessionMeta {
   /** What a runtime holding the session (another terminal, this daemon) is
    *  doing with it. Only the per-project listing reports it; absent = nobody. */
   activity?: SessionActivity;
+  /** Held by the daemon's own runtime: a live page can switch to it as it is. */
+  opens_in_place?: boolean;
 }
 
 export type SessionActivity = 'open' | 'running' | 'waiting';
+
+export interface SessionHolder {
+  activity: SessionActivity | null;
+  opensInPlace: boolean;
+}
 
 export interface TeamMember {
   id: string;
@@ -582,13 +589,16 @@ export async function resolveSession(id: string): Promise<SessionMetaWithProject
 }
 
 /** What a runtime holding one session is doing — `null` when nobody holds it. */
-export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionActivity | null> {
+export async function getSessionActivity(projectHash: string, sessionId: string): Promise<SessionHolder> {
   const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/activity`, {
     headers: authHeaders(),
   });
-  const body = await readJson(resp) as { activity?: unknown };
+  const body = await readJson(resp) as { activity?: unknown; opens_in_place?: unknown };
   const activity = body?.activity;
-  return activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null;
+  return {
+    activity: activity === 'open' || activity === 'running' || activity === 'waiting' ? activity : null,
+    opensInPlace: body?.opens_in_place === true,
+  };
 }
 
 export interface CreateSessionResponse {

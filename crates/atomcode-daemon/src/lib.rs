@@ -2063,6 +2063,10 @@ pub struct SessionSummary {
     /// it. Absent when nobody holds it, and outside the per-project listing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<atomcode_capabilities::session::SessionActivity>,
+    /// Held by this daemon's own runtime, so a live page can switch to it as
+    /// it is ([`native_live::opens_in_place`]). Only said of a held session.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub opens_in_place: bool,
 }
 
 fn catalog_scan_in_root(
@@ -2174,6 +2178,7 @@ fn catalog_entry_to_session_summary(
         scheduled: entry.origin
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
+        opens_in_place: false,
     }
 }
 
@@ -2318,9 +2323,13 @@ fn list_sessions_in_root(
     let bucket = NativeSessionManager::with_root(sessions_root.join(project_hash));
     Ok(entries
         .iter()
-        .map(|entry| SessionSummary {
-            activity: session_activity(&bucket, &entry.id),
-            ..catalog_entry_to_session_summary(entry)
+        .map(|entry| {
+            let activity = session_activity(&bucket, &entry.id);
+            SessionSummary {
+                activity,
+                opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+                ..catalog_entry_to_session_summary(entry)
+            }
         })
         .collect())
 }
@@ -3172,7 +3181,8 @@ async fn get_todo_sources(
 }
 
 /// GET /projects/:hash/sessions/:id/activity - What a runtime holding the
-/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`.
+/// session is doing with it: `{"activity": "running" | "waiting" | "open" | null}`,
+/// and `opens_in_place` when that runtime is this daemon's own.
 ///
 /// One lease probe and a log tail, for a page watching a session another
 /// process holds; the listing answers the same for every row at once.
@@ -3184,11 +3194,17 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
-        bucket.activity(&id).map_err(std::io::Error::other)
+        let activity = bucket.activity(&id).map_err(std::io::Error::other)?;
+        let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
+        Ok((activity, opens_in_place))
     })
     .await
     {
-        Ok(activity) => Json(serde_json::json!({ "activity": activity })).into_response(),
+        Ok((activity, opens_in_place)) => Json(serde_json::json!({
+            "activity": activity,
+            "opens_in_place": opens_in_place,
+        }))
+        .into_response(),
         Err(error) => {
             let msg = format!("Failed to read session activity: {error}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
@@ -12780,6 +12796,11 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert_eq!(
             serde_json::to_value(&sessions[0]).unwrap()["activity"],
             "running"
+        );
+
+        assert!(
+            !sessions[0].opens_in_place,
+            "a lease this daemon's runtimes do not own is another terminal's"
         );
 
         drop(lease);
