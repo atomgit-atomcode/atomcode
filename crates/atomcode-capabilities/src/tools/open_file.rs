@@ -567,19 +567,10 @@ fn open_local_url_impl(url: &str) -> Result<String, String> {
         .stderr(std::process::Stdio::null());
     crate::process_utils::suppress_console_window_sync(&mut cmd);
     match cmd.spawn() {
-        Ok(_child) => {
-            let mut message = format!(
-                "Opened URL `{url}` via `{}`.",
-                strategy_command_name(&strategy)
-            );
-            if matches!(&strategy, OpenStrategy::OhosAa) {
-                // The device's ability manager answers before the browser has the page:
-                // on HarmonyOS PC it shows up seconds later, and saying so keeps a caller
-                // from reading the delay as a failure (#1680).
-                message.push_str(" The device's browser shows it a few seconds later.");
-            }
-            Ok(message)
-        }
+        Ok(_child) => Ok(format!(
+            "Opened URL `{url}` via `{}`.",
+            strategy_command_name(&strategy)
+        )),
         Err(e) => Err(format!(
             "open_file: failed to launch `{}` to open URL: {e}.\n\nURL for manual access:\n  {url}",
             strategy_command_name(&strategy),
