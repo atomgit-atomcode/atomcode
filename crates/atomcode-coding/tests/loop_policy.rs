@@ -4,11 +4,11 @@
 use atomcode_harness::agent::OnlySession;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use atomcode_harness::events::{AgentRequest, ModelRequest, ModelResponse, RequestError};
-use atomcode_harness::seams::{CompactionSvc, StopReason};
+use atomcode_harness::seams::{AgentNoticeSinkSvc, CompactionSvc, StopReason};
 use atomcode_harness::session::SessionEvent;
 use atomcode_harness::{plugins, run_turn};
 use atomcode_plexus::{App, ConfigTree, Layer, Next, Waterfall};
@@ -1869,6 +1869,43 @@ fn resumed_notice(log: &atomcode_harness::session::SessionLog) -> Option<String>
     })
 }
 
+/// A test sink that CAPTURES the non-persisted display notices instead of
+/// sending them to a driver.
+///
+/// The resumed-session hint is now non-persisted: it goes through the
+/// `agent-notice-sink` seam rather than the session log, so a test can no longer
+/// read it from `log.events()`. This sink stands in for the driver handle's event
+/// channel and records every `emit_warning`, so the tests pin the same facts
+/// (the hint was shown, and shown exactly once) against the captured notices.
+struct CapturingNoticeSink {
+    captured: Mutex<Vec<String>>,
+}
+
+impl atomcode_harness::seams::AgentNoticeSink for CapturingNoticeSink {
+    fn describe(&self) -> String {
+        "a test sink that captures non-persisted display notices".into()
+    }
+    fn emit_warning(&self, detail: String) -> bool {
+        self.captured.lock().expect("captured poisoned").push(detail);
+        true
+    }
+}
+
+/// Register `sink` as the `agent-notice-sink` on an app's ROOT context. The root
+/// context outlives every plugin, so the seam is filled before the compaction
+/// trigger runs and stays filled for the whole app lifetime.
+fn install_notice_sink(app: &App, sink: Arc<CapturingNoticeSink>) {
+    let _ = app
+        .context()
+        .provide::<AgentNoticeSinkSvc>(sink)
+        .expect("must provide the notice sink");
+}
+
+/// The non-persisted notices `sink` captured, in emission order.
+fn captured_notices(sink: &CapturingNoticeSink) -> Vec<String> {
+    sink.captured.lock().expect("captured poisoned").clone()
+}
+
 /// A resumed session's first request is the one that rides the whole stored
 /// history at the cold rate, and the pressure threshold is measured against a
 /// window the session may not have lived up to yet. These tests build the real
@@ -1925,13 +1962,18 @@ async fn a_resumed_session_is_told_once_its_context_came_back_heavy() {
     drop(app);
 
     // App two: the SAME session id, resumed. Its first request is the moment
-    // under test.
+    // under test. The hint is non-persisted, so a capturing sink stands in for
+    // the driver handle's event channel and records what the person is told.
     let resumed_rows = resume_rows(&id, store.to_str().unwrap());
     let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let sink = Arc::new(CapturingNoticeSink {
+        captured: Mutex::new(Vec::new()),
+    });
     let mut app = App::new(
         probe_registry("prompt"),
         tree(&dir, NEVER_STOPS, &resumed_rows),
     );
+    install_notice_sink(&app, sink.clone());
     app.start().await.expect("must mount");
     // Diagnostic: what the resumed tree actually says about resuming, and what
     // the log carried into the first request.
@@ -1947,62 +1989,45 @@ async fn a_resumed_session_is_told_once_its_context_came_back_heavy() {
         .iter()
         .map(atomcode_kernel::message::Message::estimate_tokens)
         .sum::<u32>();
-    let notice = resumed_notice(&log).unwrap_or_else(|| {
+    let captured = captured_notices(&sink);
+    let notice = captured.first().cloned().unwrap_or_else(|| {
         panic!(
             "the resumed session's first request is told the history came back heavy; \
              resume_flag={resume_flag:?}, events_after={events_before}, \
-             est_tokens={est}, notices={:?}",
-            log.events()
-                .iter()
-                .filter_map(|e| match &e.event {
-                    SessionEvent::Notice { notice, detail, .. } => {
-                        Some((
-                            format!("{notice:?}"),
-                            detail.chars().take(40).collect::<String>(),
-                        ))
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+             est_tokens={est}, captured={captured:?}"
         )
     });
     assert!(
         notice.contains("resumed with"),
         "the notice names what came back: {notice}"
     );
+    // Non-persisted: the hint is NOT in the session log — that is the whole point
+    // (a display fact must not couple to the session format version).
+    assert!(
+        resumed_notice(&log).is_none(),
+        "the non-persisted hint must not be written to the session log"
+    );
 
     // The latch is per session: a second turn does not say it again.
     run_turn(&app, "and again").await.unwrap();
-    let said = app
-        .context()
-        .only_session()
-        .unwrap()
-        .events()
-        .into_iter()
-        .filter(|e| {
-            matches!(
-                e.event,
-                SessionEvent::Notice {
-                    notice: atomcode_kernel::session::NoticeKind::ResumedContextHeavy,
-                    ..
-                }
-            )
-        })
-        .count();
     assert_eq!(
-        said, 1,
+        captured_notices(&sink).len(),
+        1,
         "the resume check latches per session: said once, not per turn"
     );
     drop(app);
 
     // A session that did NOT resume takes the untouched path: no notice at all.
     let dir = scratch("resume-fresh");
+    let sink = Arc::new(CapturingNoticeSink {
+        captured: Mutex::new(Vec::new()),
+    });
     let mut app = App::new(probe_registry("prompt"), tree(&dir, NEVER_STOPS, &[]));
+    install_notice_sink(&app, sink.clone());
     app.start().await.expect("must mount");
     run_turn(&app, "a fresh start").await.unwrap();
-    let log = app.context().only_session().unwrap();
     assert!(
-        resumed_notice(&log).is_none(),
+        captured_notices(&sink).is_empty(),
         "a fresh session is not told about a resume that did not happen"
     );
 }
@@ -2027,15 +2052,18 @@ async fn resume_policy_off_says_nothing_about_a_heavy_resumed_session() {
 
     let resumed_rows = resume_rows(&id, store.to_str().unwrap());
     let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let sink = Arc::new(CapturingNoticeSink {
+        captured: Mutex::new(Vec::new()),
+    });
     let mut app = App::new(
         probe_registry("off"),
         tree(&dir, NEVER_STOPS, &resumed_rows),
     );
+    install_notice_sink(&app, sink.clone());
     app.start().await.expect("must mount");
     run_turn(&app, "back after a long gap").await.unwrap();
-    let log = app.context().only_session().unwrap();
     assert!(
-        resumed_notice(&log).is_none(),
+        captured_notices(&sink).is_empty(),
         "`off` says nothing, even to a resumed session"
     );
 }
@@ -2066,10 +2094,14 @@ async fn resume_policy_auto_never_calls_a_model_and_falls_back_to_the_prompt() {
 
     let resumed_rows = resume_rows(&id, store.to_str().unwrap());
     let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let sink = Arc::new(CapturingNoticeSink {
+        captured: Mutex::new(Vec::new()),
+    });
     let mut app = App::new(
         resume_count_registry("auto", true, &attempts),
         tree(&dir, NEVER_STOPS, &resumed_rows),
     );
+    install_notice_sink(&app, sink.clone());
     app.start().await.expect("must mount");
     run_turn(&app, "back after a long gap").await.unwrap();
     let log = app.context().only_session().unwrap();
@@ -2080,12 +2112,15 @@ async fn resume_policy_auto_never_calls_a_model_and_falls_back_to_the_prompt() {
         0,
         "`auto` must not invoke the model fold even when the strategy would call one (no summary bill)"
     );
+    // The hint is non-persisted, so the capturing sink — not the log — is what
+    // proves the person was told.
     assert!(
-        resumed_notice(&log).is_some(),
+        !captured_notices(&sink).is_empty(),
         "a model-free `auto` that cannot fold model-free still tells the person the history is heavy"
     );
     // No "Compacting" start notice either: that notice announces a model call,
-    // which `auto` just refused to make.
+    // which `auto` just refused to make. It is a persisted notice, so the log is
+    // the right place to check it.
     let compacting = log
         .events()
         .iter()
@@ -2129,13 +2164,16 @@ async fn resume_policy_auto_folds_model_free_when_the_strategy_can() {
 
     let resumed_rows = resume_rows(&id, store.to_str().unwrap());
     let resumed_rows: Vec<&str> = resumed_rows.iter().map(String::as_str).collect();
+    let sink = Arc::new(CapturingNoticeSink {
+        captured: Mutex::new(Vec::new()),
+    });
     let mut app = App::new(
         resume_count_registry("auto", false, &attempts),
         tree(&dir, NEVER_STOPS, &resumed_rows),
     );
+    install_notice_sink(&app, sink.clone());
     app.start().await.expect("must mount");
     run_turn(&app, "back after a long gap").await.unwrap();
-    let log = app.context().only_session().unwrap();
     // The strategy answers model-free, so the fold runs exactly once (and commits
     // nothing, so the word stands). The model-free path is genuinely exercised.
     assert_eq!(
@@ -2143,8 +2181,10 @@ async fn resume_policy_auto_folds_model_free_when_the_strategy_can() {
         1,
         "`auto` runs the model-free fold once when the strategy can answer without a model"
     );
+    // The hint is non-persisted, so the capturing sink — not the log — is what
+    // proves the person was told.
     assert!(
-        resumed_notice(&log).is_some(),
+        !captured_notices(&sink).is_empty(),
         "a model-free fold that commits nothing still tells the person the history is heavy"
     );
 }

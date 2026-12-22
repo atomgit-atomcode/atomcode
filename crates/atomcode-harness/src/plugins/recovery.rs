@@ -155,9 +155,10 @@ pub(super) fn notice_with(
 /// no replay contract, so a driver that was not attached simply does not see it.
 ///
 /// Returns `true` when the sink is filled and a driver received the notice,
-/// `false` when no sink is filled (no driver row mounted) — a consumer that
-/// gets `false` must fall back to whatever it had before (a committed notice,
-/// or silence), never assume the hint was shown.
+/// `false` when no sink is filled (no driver row mounted) or the driver channel
+/// is already closed. There is NO committed-notice fallback: a once-only hint
+/// has no replay contract, so a consumer that gets `false` simply does not show
+/// the hint and writes nothing to the session log — never assume it was shown.
 pub(super) fn notice_non_persisted(ctx: &Context, detail: String) -> bool {
     match crate::agent::scoped(ctx).service::<crate::seams::AgentNoticeSinkSvc>() {
         Some(sink) => sink.emit_warning(detail),
