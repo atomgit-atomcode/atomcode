@@ -145,24 +145,11 @@ pub(super) fn notice_with(
     }
 }
 
-/// Show `detail` to the connected driver WITHOUT committing it to the session
-/// log — the non-persisted display path behind [`crate::seams::AgentNoticeSink`].
-///
-/// For a fact the screen needs exactly once at the moment it happens (a resumed
-/// session's "your history came back heavy" hint): persisting it would add a
-/// [`crate::session::NoticeKind`] variant that older readers cannot deserialize,
-/// coupling a display hint to the session format version. A once-only hint has
-/// no replay contract, so a driver that was not attached simply does not see it.
-///
-/// Returns `true` when the sink is filled and a driver received the notice,
-/// `false` when no sink is filled (no driver row mounted) or the driver channel
-/// is already closed. There is NO committed-notice fallback: a once-only hint
-/// has no replay contract, so a consumer that gets `false` simply does not show
-/// the hint and writes nothing to the session log — never assume it was shown.
-pub(super) fn notice_non_persisted(ctx: &Context, detail: String) -> bool {
-    match crate::agent::scoped(ctx).service::<crate::seams::AgentNoticeSinkSvc>() {
-        Some(sink) => sink.emit_warning(detail),
-        None => false,
+/// Tell a person once, without recording it in the session log
+/// ([`crate::seams::AgentNoticeSink`]). Dropped when nobody is there to see it.
+pub(super) fn hint(ctx: &Context, session: &str, detail: String) {
+    if let Some(sink) = crate::agent::scoped(ctx).service::<crate::seams::AgentNoticeSinkSvc>() {
+        sink.hint(session, detail);
     }
 }
 

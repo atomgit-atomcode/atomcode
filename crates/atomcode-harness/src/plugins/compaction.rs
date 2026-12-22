@@ -182,9 +182,7 @@ impl Plugin for CompactionSummaryPlugin {
     fn uses(&self) -> &'static [&'static str] {
         // `compaction` because it fills that slot; `llm` for the context window
         // the trigger measures against; `llm-utility` for the summary itself;
-        // `agent-notice-sink` because this row mounts the same resumed-session
-        // trigger as `compaction-tail`, which reaches the driver through that
-        // non-persisted seam (an unfilled sink simply drops the once-only hint).
+        // `agent-notice-sink` for what the trigger says about a resumed session.
         &["compaction", "llm", "llm-utility", "agent-notice-sink"]
     }
     fn provides(&self) -> &'static [&'static str] {

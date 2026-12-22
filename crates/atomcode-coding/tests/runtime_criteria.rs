@@ -3087,6 +3087,68 @@ async fn a_compaction_budget_comes_and_goes_with_its_model() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A resumed session whose history is heavy says so once, to whoever drives the
+/// runtime, and leaves nothing in the log an older release could not read.
+async fn a_heavy_resumed_session_is_said_once_and_not_logged() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut first = CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+        .await
+        .unwrap();
+    let id = first.session.clone().unwrap().id;
+    turn(&mut first, "search needle").await;
+    first.handle.shutdown().await.unwrap();
+    let _ = first.task.await;
+
+    let mut config = start(
+        env.project.path(),
+        &recorder,
+        SessionMode::Resume(id.clone()),
+    );
+    // Any stored history is heavy against this threshold.
+    config.agent.compact_threshold = 0.001;
+    recorder
+        .window
+        .store(config.agent.context_window, Ordering::SeqCst);
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+    let mut hints = Vec::new();
+    for text in ["noted", "again"] {
+        runtime.handle.submit(UserInput::from(text)).await.unwrap();
+        loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
+                    .await
+                    .expect("turn did not finish")
+                    .expect("runtime event stream closed");
+            match event.event {
+                CodingRuntimeEvent::TurnFinished(_) => break,
+                CodingRuntimeEvent::Agent(atomcode_kernel::event::AgentEvent::Hint(text)) => {
+                    hints.push(text)
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    assert!(hints[0].contains("resumed with"), "{hints:?}");
+    runtime.handle.shutdown().await.unwrap();
+    let _ = runtime.task.await;
+    let log = SessionManager::for_project(
+        env.project.path(),
+        &atomcode_coding::config::product_dirs_from_env(),
+    )
+    .load_events(&id)
+    .unwrap();
+    assert!(!log.iter().any(|logged| matches!(
+        logged.event,
+        atomcode_kernel::session::SessionEvent::Notice { .. }
+    )));
+}
+
 /// The notes the model was given about what the person did, containing `needle`.
 fn told<'a>(seen: &'a [Message], needle: &str) -> Vec<&'a Message> {
     seen.iter()
@@ -7793,6 +7855,7 @@ mod criteria {
     }
     criteria!(
         the_turn_is_stored_before_it_is_reported_finished,
+        a_heavy_resumed_session_is_said_once_and_not_logged,
         turn_files_are_workspace_relative_deltas_independent_of_later_edits,
         a_resumed_session_continues_the_stored_conversation,
         a_resumed_session_is_its_log_and_nothing_else,

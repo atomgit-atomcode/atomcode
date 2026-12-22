@@ -6194,7 +6194,7 @@ impl ChatRuntimeProjector {
                 // Emitting a terminal HTTP error here would create Error + Done for one turn.
                 vec![ChatEvent::Warning { message }]
             }
-            Agent::Warning(message) => vec![ChatEvent::Warning { message }],
+            Agent::Warning(message) | Agent::Hint(message) => vec![ChatEvent::Warning { message }],
             Agent::ProviderRetry {
                 attempt,
                 max_attempts,

@@ -130,10 +130,10 @@ pub enum NoticeKind {
     MemberNotRestored,
     /// A newly owned session contained an unfinished turn from a previous runtime.
     SessionInterrupted,
-    /// A resumed session came back with its context already heavy: the first
-    /// request would ride the whole stored history at the cold rate. `[compaction]
-    /// `resume_policy` decides whether this is only said (`prompt`) or also acted
-    /// on (`auto` folds old tool output first, without a model call).
+    /// A resumed session came back with its context already heavy. No longer
+    /// written — a released reader refuses a log with a kind it does not know,
+    /// so this is said as `AgentEvent::Hint` instead — but development builds
+    /// did write it, and those logs still have to open.
     ResumedContextHeavy,
 }
 

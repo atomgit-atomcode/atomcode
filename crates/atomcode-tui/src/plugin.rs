@@ -9438,6 +9438,21 @@ impl Tui {
                 }
                 true
             }
+            // `AgentEvent::Warning` has no arm: its text is a fact in the log,
+            // which the transcript draws. A hint is in no log.
+            AgentEvent::Hint(detail) => {
+                // The lead's, so not a line in a member's transcript.
+                if self.client.session() != self.client.root() {
+                    self.host.say_for(detail, false, 6_000);
+                    return true;
+                }
+                let mut stream = self.host.stream.write().expect("stream poisoned");
+                stream.writer("commands").emit(
+                    crate::block::Coord::default(),
+                    Arc::new(crate::content::NoticeBlock { detail }),
+                );
+                true
+            }
             // The other half of `Compacted`, and it used to fall through to
             // `_ => false`: a `/compact` that could not write its checkpoint
             // said nothing at all, so what a person saw was a command that did
@@ -21131,6 +21146,16 @@ mod command_transport_tests {
             .unwrap()
             .policy_panel
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hint_is_drawn_and_a_warning_is_left_to_the_log() {
+        let (host, tui) = assemble(Headless::new(100, 24));
+        let before = host.stream.read().unwrap().len();
+        assert!(!tui.on_event(AgentEvent::Warning("said by the log".into())));
+        assert_eq!(host.stream.read().unwrap().len(), before);
+        assert!(tui.on_event(AgentEvent::Hint("came back heavy".into())));
+        assert_eq!(host.stream.read().unwrap().len(), before + 1);
     }
 
     #[tokio::test]

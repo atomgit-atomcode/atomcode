@@ -685,20 +685,6 @@ impl Asker {
         }
     }
 
-    /// Show `detail` to the connected driver as a non-persisted [`AgentEvent::Warning`],
-    /// WITHOUT committing it to the session log. This is the non-persisted
-    /// display path behind [`crate::seams::AgentNoticeSink`]: a once-only hint
-    /// that must not couple a display fact to the session format version.
-    /// Returns whether a driver was attached to receive it — `false`
-    /// means the notice is dropped, not queued (a once-only hint has no replay
-    /// contract).
-    fn emit_warning_non_persisted(&self, detail: String) -> bool {
-        match self.events.lock().expect("events poisoned").as_ref() {
-            Some(events) => events.send(AgentEvent::Warning(detail)).is_ok(),
-            None => false,
-        }
-    }
-
     /// Deliver an answer. `false` means nobody was waiting for it.
     fn answer(&self, id: RequestId, value: Value) -> bool {
         let waiting = self.pending.lock().expect("pending poisoned").remove(&id);
@@ -2410,15 +2396,7 @@ impl Plugin for AgentHandlePlugin {
     }
 }
 
-/// The `agent-notice-sink` provider: the driver's event channel, wrapped as a
-/// non-persisted display seam.
-///
-/// The handle row holds the driver-facing [`AgentEvent`] channel; this exposes
-/// it so a plugin can show the connected driver a fact the screen needs WITHOUT
-/// committing it to the session log — a once-only hint that must not couple a
-/// display fact to the session format version. A tree with no driver has no sink
-/// to emit to (the seam is unfilled), and a consumer that finds it unfilled falls
-/// back to whatever it had before.
+/// The `agent-notice-sink` provider: the driver's own event channel.
 struct DriverNoticeSink {
     asker: Arc<Asker>,
 }
@@ -2427,8 +2405,18 @@ impl crate::seams::AgentNoticeSink for DriverNoticeSink {
     fn describe(&self) -> String {
         "the driver's event channel, for non-persisted display notices".into()
     }
-    fn emit_warning(&self, detail: String) -> bool {
-        self.asker.emit_warning_non_persisted(detail)
+    fn hint(&self, session: &str, detail: String) {
+        // One handle, one conversation: the events carry no session, so a
+        // member's or a delegated child's hint would read as the lead's.
+        let delegated = self
+            .asker
+            .ctx
+            .service::<AgentsSvc>()
+            .and_then(|agents| agents.by_session(session))
+            .is_some_and(|agent| agent.parent().is_some());
+        if !delegated {
+            self.asker.emit(AgentEvent::Hint(detail));
+        }
     }
 }
 

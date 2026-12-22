@@ -1268,13 +1268,7 @@ impl CompactBeforeRequest {
             utilization * 100.0
         );
         if self.resume_policy == ResumePolicy::Prompt {
-            // Non-persisted display: this hint is needed ONCE at the resume
-            // moment, not replayed from the log. Emitting it through the
-            // `agent-notice-sink` seam keeps the display fact out of the session
-            // log, so it does not couple a `NoticeKind` variant to the session
-            // format version. A tree with no driver row has no sink; the hint is
-            // then simply not shown (it has no replay contract).
-            super::recovery::notice_non_persisted(&self.ctx, detail);
+            super::recovery::hint(&self.ctx, session.id(), detail);
             return;
         }
         // `Auto`: fold so the NEXT request rides less than the whole history. No
@@ -1291,9 +1285,8 @@ impl CompactBeforeRequest {
         };
         if compaction.calls_model(session, &ask) {
             // Would call a model — `auto` promises no summary bill, so fall back
-            // to the prompt rather than incur the call. Non-persisted, same as
-            // the `Prompt` branch above.
-            super::recovery::notice_non_persisted(&self.ctx, detail);
+            // to the prompt rather than incur the call.
+            super::recovery::hint(&self.ctx, session.id(), detail);
             return;
         }
         let result = compaction.compact_attempt(session, &ask).await;
@@ -1303,8 +1296,7 @@ impl CompactBeforeRequest {
         }
         // Nothing foldable model-free: the person still deserves to know the
         // history came back heavy, so the prompt's word stands instead of silence.
-        // Non-persisted, same as the `Prompt` branch above.
-        super::recovery::notice_non_persisted(&self.ctx, detail);
+        super::recovery::hint(&self.ctx, session.id(), detail);
     }
 }
 
@@ -1343,11 +1335,8 @@ impl Plugin for CompactionPlugin {
     fn uses(&self) -> &'static [&'static str] {
         // It reads its own slot back through the context (so a later patch can
         // replace the strategy under it) and asks the model adapter for the
-        // context window it is compacting against. `agent-notice-sink` is the
-        // non-persisted display path the resumed-session hint reaches the driver
-        // through (a once-only fact that must not couple to the session format
-        // version); a tree with no sink row simply does not show the hint and
-        // writes nothing to the session log.
+        // context window it is compacting against. `agent-notice-sink` is
+        // where the trigger says a resumed session came back heavy.
         &["compaction", "llm", "agent-notice-sink"]
     }
     fn provides(&self) -> &'static [&'static str] {

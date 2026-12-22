@@ -4275,7 +4275,9 @@ pub(crate) async fn run_native_headless_detailed(
                     );
                 }
             }
-            CodingRuntimeEvent::Agent(KernelEvent::Warning(message))
+            CodingRuntimeEvent::Agent(
+                KernelEvent::Warning(message) | KernelEvent::Hint(message),
+            )
             | CodingRuntimeEvent::ControllerWarning(message)
             | CodingRuntimeEvent::PersistenceWarning(message) => {
                 if jsonl {

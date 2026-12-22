@@ -1355,33 +1355,22 @@ pub enum QuestionReply {
     Pending(atomcode_capabilities::tools::request_user_input::PendingUserQuestion),
 }
 
-/// A non-persisted display notice for the running driver.
+/// Tells the person something once, without recording it in the session log.
 ///
-/// A notice is a fact the screen needs and the model must not see. Most notices
-/// are committed to the session log ([`crate::session::NoticeKind`] via
-/// `SessionEvent::Notice`) so a driver that was not attached when it happened
-/// can still replay it. But a notice that only needs to be shown ONCE at the
-/// moment it happens — a resumed session's "your history came back heavy" hint,
-/// for instance — does not belong in the log: persisting it adds a `NoticeKind`
-/// variant that older readers cannot deserialize, coupling a display hint to the
-/// session format version. This seam is the non-persisted path: the provider
-/// (the driver handle) emits the event straight to the connected driver, the
-/// session log stays untouched, and a driver that was not attached simply does
-/// not see it — which is correct for a once-only hint.
+/// Most notices are committed ([`crate::session::NoticeKind`]) so a driver that
+/// was not attached can still replay them. One that only matters at the moment
+/// it happens — "this resumed session came back heavy" — is not worth a new
+/// `NoticeKind`: older releases refuse a log with a kind they do not know.
 ///
-/// The providers are the handle rows that hold the driver-facing event channel
-/// (`ui-handle` / `ui-handle-questions`); a tree with no driver has no sink to
-/// emit to, and a consumer that finds the seam unfilled simply drops the notice
-/// — a once-only hint has no replay contract, so there is no committed-notice
-/// fallback to return to.
+/// Filled by the handle rows (`ui-handle`, `ui-handle-questions`). Where nobody
+/// fills it, or no driver is connected, the hint is dropped; it is never
+/// committed instead.
 pub trait AgentNoticeSink: Send + Sync {
     fn describe(&self) -> String;
-    /// Show `detail` to the connected driver as a
-    /// [`atomcode_kernel::event::AgentEvent::Warning`], WITHOUT
-    /// committing it to the session log. Returns `false` when no driver is
-    /// attached OR the driver channel is already closed (the notice is dropped,
-    /// not queued — a once-only hint has no replay contract).
-    fn emit_warning(&self, detail: String) -> bool;
+    /// Show `detail`, which is about `session`, as an
+    /// [`atomcode_kernel::event::AgentEvent::Hint`]. Dropped when `session` is
+    /// not the conversation the driver is on.
+    fn hint(&self, session: &str, detail: String);
 }
 
 /// What a delegated task produced.

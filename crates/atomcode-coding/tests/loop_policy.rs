@@ -1875,7 +1875,7 @@ fn resumed_notice(log: &atomcode_harness::session::SessionLog) -> Option<String>
 /// The resumed-session hint is now non-persisted: it goes through the
 /// `agent-notice-sink` seam rather than the session log, so a test can no longer
 /// read it from `log.events()`. This sink stands in for the driver handle's event
-/// channel and records every `emit_warning`, so the tests pin the same facts
+/// channel and records every hint, so the tests pin the same facts
 /// (the hint was shown, and shown exactly once) against the captured notices.
 struct CapturingNoticeSink {
     captured: Mutex<Vec<String>>,
@@ -1885,9 +1885,11 @@ impl atomcode_harness::seams::AgentNoticeSink for CapturingNoticeSink {
     fn describe(&self) -> String {
         "a test sink that captures non-persisted display notices".into()
     }
-    fn emit_warning(&self, detail: String) -> bool {
-        self.captured.lock().expect("captured poisoned").push(detail);
-        true
+    fn hint(&self, _session: &str, detail: String) {
+        self.captured
+            .lock()
+            .expect("captured poisoned")
+            .push(detail);
     }
 }
 

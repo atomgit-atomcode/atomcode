@@ -1416,7 +1416,9 @@ impl NativeLiveWireProjector {
                     total: (meta.tokens.prompt + meta.tokens.completion) as usize,
                 },
                 Kernel::Error { message, .. } => LiveWireEvent::Error { message },
-                Kernel::Warning(message) => LiveWireEvent::Warning { message },
+                Kernel::Warning(message) | Kernel::Hint(message) => {
+                    LiveWireEvent::Warning { message }
+                }
                 Kernel::ProviderRetry {
                     attempt,
                     max_attempts,
