@@ -164,6 +164,8 @@ export type MessageBlock =
 
 /** A single chat message (user or assistant) */
 export interface ChatMessage {
+  /** History explicitly identified this tool round as automatic verification. */
+  verificationRound?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;

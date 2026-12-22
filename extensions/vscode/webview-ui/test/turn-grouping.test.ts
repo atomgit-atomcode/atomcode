@@ -144,7 +144,7 @@ test('summary split from its confirmation by a verification round stays visible'
     assistant('m2', '阶段进展：继续实现下一个游戏。', []),
     assistant('m3', '继续实现后续功能。', [tool('t2', 'write_file')]),
     assistant('m4', '最终总结：9 款新游戏全部完成并通过验收。', []),
-    assistant('m5', '', [tool('t3', 'bash')]),
+    { ...assistant('m5', '', [{ ...tool('t3', 'bash'), success: true, output: 'ok' }]), verificationRound: true },
     assistant('m6', '快速检查已通过，无需额外处理。', []),
   ];
 
@@ -166,4 +166,17 @@ test('summary split from its confirmation by a verification round stays visible'
     'm3-tool-t2',
     'm5-tool-t3',
   ]);
+});
+
+test('hidden todo actions still separate progress from the live answer', () => {
+  const message = assistant('live', '');
+  message.blocks = [
+    { id: 'progress', type: 'text', content: '更新任务列表' },
+    { id: 'plan', type: 'tool', tool: { ...tool('t', 'todowrite'), args: '{"todos":[]}' } },
+    { id: 'answer', type: 'text', content: '已完成' },
+    { id: 'last', type: 'tool', tool: tool('last') },
+  ];
+  const grouped = groupTurnBlocks([message]);
+  assert.deepEqual(grouped.answerTextParts, ['已完成']);
+  assert.deepEqual(grouped.processBlocks.map(item => item.block.id), ['progress', 'last']);
 });

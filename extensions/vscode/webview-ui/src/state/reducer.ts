@@ -1252,7 +1252,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           const callId = m.tool_result?.call_id;
           const output = textFromContent(m.content);
 
-          if (lastAssistant.toolCalls && output) {
+          if (lastAssistant.toolCalls && (output || m.tool_result)) {
             const targetIndex = callId
               ? lastAssistant.toolCalls.findIndex((tool) => tool.id === callId)
               : lastAssistant.toolCalls.findIndex((tool) => tool.output === undefined);
@@ -1264,7 +1264,8 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
                   ? {
                       ...tool,
                       output,
-                      success: m.tool_result?.success ?? true,
+                      // Legacy output alone cannot prove a verification succeeded.
+                      success: m.tool_result?.success,
                       status: (m.tool_result?.success === false ? 'error' : 'done') as 'done' | 'error',
                     }
                   : tool,
@@ -1324,6 +1325,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           id: messageId,
           role,
           text: displayText,
+          ...(internalOrigin === 'verify_cadence' ? { verificationRound: true } : {}),
           toolCalls,
           artifacts: role === 'assistant' && m.artifacts && m.artifacts.length > 0
             ? m.artifacts.map(mapHistoryArtifact)

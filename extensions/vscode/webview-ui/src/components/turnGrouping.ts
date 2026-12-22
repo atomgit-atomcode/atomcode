@@ -13,87 +13,68 @@ export interface TurnGroups {
   answerTextParts: string[];
 }
 
+function allBlocks(message: ChatMessage): MessageBlock[] {
+  return message.blocks?.length ? message.blocks : blocksFromLegacyMessage(message);
+}
+
+function visible(block: MessageBlock): boolean {
+  return block.type !== 'tool' || shouldRenderToolCall(block.tool);
+}
+
 export function filteredBlocks(message: ChatMessage): MessageBlock[] {
-  const allBlocks = message.blocks && message.blocks.length > 0 ? message.blocks : blocksFromLegacyMessage(message);
-  return allBlocks.filter((block) => block.type !== 'tool' || shouldRenderToolCall(block.tool));
+  return allBlocks(message).filter(visible);
 }
 
-function isProcessType(block: MessageBlock): boolean {
-  return block.type === 'reasoning' || block.type === 'tool';
+// Keep one prior summary only across explicitly verified rounds. A normal
+// tool run, a failed check or an adjacent reply may instead be a correction.
+function verifiedSummary(messages: ChatMessage[], blocks: MessageBlock[][], anchor: number) {
+  if (blocks[anchor].some(block => block.type === 'tool')) return [];
+  let prior = anchor - 1;
+  while (messages[prior]?.verificationRound) {
+    const checks = blocks[prior].filter(block => block.type === 'tool');
+    if (!checks.length || checks.some(({ tool }) =>
+      tool.status !== 'done' || !tool.success || tool.output === undefined)) return [];
+    prior--;
+  }
+  if (prior < 0 || prior === anchor - 1 || blocks[prior].some(block => block.type === 'tool')) return [];
+  return blocks[prior].filter(block => block.type === 'text' && block.content.trim());
 }
 
-function hasNonEmptyText(blocks: MessageBlock[]): boolean {
-  return blocks.some((block) => block.type === 'text' && block.content.trim().length > 0);
-}
-
-/** A message that carries tool calls together with text is narration, not a final answer. */
-function carriesToolCall(message: ChatMessage): boolean {
-  if ((message.toolCalls?.length ?? 0) > 0) return true;
-  const allBlocks = message.blocks && message.blocks.length > 0 ? message.blocks : blocksFromLegacyMessage(message);
-  return allBlocks.some((block) => block.type === 'tool');
-}
-
-/**
- * Split one completed turn's assistant blocks into folded process and visible
- * answer. Reasoning, tool calls, file artifacts and permission/question blocks
- * belong to the process fold; the final answer text and status notices (e.g.
- * a rate-limit/abort warning explaining why the turn ended) stay visible.
- *
- * The answer anchor is the last message that carries non-empty text: a model
- * can write its final answer and then run a few more actions, so requiring it
- * to live in the very last message would fold the answer away. When the harness
- * injects a continuation nudge (e.g. "verify your edits") after the model
- * already produced its summary, the model follows up with a short text-only
- * confirmation. Trailing text-only messages connected to the anchor only by
- * tool-only rounds therefore join the answer too, while the backward scan stops
- * at narration that couples text with tool calls. Empty text blocks never count
- * as an answer.
- */
-export function groupTurnBlocks(messages: ChatMessage[]): TurnGroups {
-  const perMessage = messages.map((message) => ({ message, blocks: filteredBlocks(message) }));
-
-  let answerAnchor = -1;
-  for (let index = perMessage.length - 1; index >= 0; index -= 1) {
-    if (hasNonEmptyText(perMessage[index].blocks)) {
-      answerAnchor = index;
+// Live messages span tool rounds, while history has one message per round.
+// Scan past trailing actions, then keep the final text up to the previous
+// tool boundary. Even a hidden todo call separates rounds.
+function answerBlocks(messages: ChatMessage[], blocks: MessageBlock[][]): Set<MessageBlock> {
+  const answer = new Set<MessageBlock>();
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    for (let j = blocks[i].length - 1; j >= 0; j--) {
+      const block = blocks[i][j];
+      if (block.type === 'tool' && answer.size) break;
+      if (block.type === 'text' && block.content.trim()) answer.add(block);
+    }
+    if (answer.size) {
+      for (const block of verifiedSummary(messages, blocks, i)) answer.add(block);
       break;
     }
   }
+  return answer;
+}
 
-  const answerMessageIndexes = new Set<number>();
-  if (answerAnchor >= 0) {
-    answerMessageIndexes.add(answerAnchor);
-    for (let index = answerAnchor - 1; index >= 0; index -= 1) {
-      const { message, blocks } = perMessage[index];
-      if (!hasNonEmptyText(blocks)) continue;
-      if (carriesToolCall(message)) break;
-      answerMessageIndexes.add(index);
-    }
-  }
-
+export function groupTurnBlocks(messages: ChatMessage[]): TurnGroups {
+  const perMessage = messages.map(allBlocks);
+  const answer = answerBlocks(messages, perMessage);
   const processBlocks: TurnBlockEntry[] = [];
   const answerItems: TurnBlockEntry[] = [];
   const answerTextParts: string[] = [];
 
-  perMessage.forEach(({ message, blocks }, index) => {
-    const ownsAnswerText = answerMessageIndexes.has(index);
+  perMessage.forEach((blocks, index) => {
     for (const block of blocks) {
-      if (isProcessType(block)) {
-        processBlocks.push({ block, messageId: message.id });
-      } else if (block.type === 'text') {
-        if (!block.content.trim()) continue;
-        if (ownsAnswerText) {
-          answerItems.push({ block, messageId: message.id });
-          answerTextParts.push(block.content);
-        } else {
-          processBlocks.push({ block, messageId: message.id });
-        }
-      } else if (block.type === 'status') {
-        // Status notices report how the turn ended (rate limit, abort, ...);
-        // folding them would hide the failure reason from the user.
-        answerItems.push({ block, messageId: message.id });
+      if (!visible(block) || (block.type === 'text' && !block.content.trim())) continue;
+      const entry = { block, messageId: messages[index].id };
+      if (block.type === 'status' || answer.has(block)) {
+        answerItems.push(entry);
+        if (block.type === 'text') answerTextParts.push(block.content);
       } else {
-        processBlocks.push({ block, messageId: message.id });
+        processBlocks.push(entry);
       }
     }
   });
