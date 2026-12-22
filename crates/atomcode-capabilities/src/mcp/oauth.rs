@@ -1220,11 +1220,20 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+// HarmonyOS has `target_os = "linux"` and no `xdg-open`: reach the device browser
+// via `aa` through the same helper `open_local_url` uses (MCP OAuth runs on a
+// blocking worker, so `open_url`'s bounded wait is safe here).
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn open_browser(url: &str) -> Result<()> {
+    atomcode_ohos_browser::open_url(url).map_err(anyhow::Error::msg)
+}
+
 // Termux ships `xdg-open` (termux-tools), handing the URL to Android. Not on
 // Android itself: this product runs inside an app process, which cannot launch
-// another app's activity — that path is the `target_os = "android"` arm above,
-// and keeping both would define `open_browser` twice on Android (E0428).
-#[cfg(target_os = "linux")]
+// another app's activity — that path is the `target_os = "android"` arm above.
+// HarmonyOS is excluded for the `open_browser` arm above (`not(target_env = "ohos")`),
+// so no two arms are ever defined on one target (E0428).
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 fn open_browser(url: &str) -> Result<()> {
     std::process::Command::new("xdg-open")
         .arg(url)

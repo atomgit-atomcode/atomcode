@@ -421,6 +421,7 @@ dependencies = [
  "anyhow",
  "atomcode-codingplan-crypto",
  "atomcode-config",
+ "atomcode-ohos-browser",
  "atomcode-telemetry",
  "base64",
  "fs2",
@@ -457,6 +458,7 @@ dependencies = [
  "atomcode-config",
  "atomcode-i18n",
  "atomcode-kernel",
+ "atomcode-ohos-browser",
  "base64",
  "chardetng",
  "chrono",
@@ -685,6 +687,13 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "atomcode-ohos-browser"
+version = "5.3.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

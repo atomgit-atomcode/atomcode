@@ -7839,6 +7839,38 @@ pub async fn launch_webui(
     launch_webui_with_port(host, port, sync, open_browser).await
 }
 
+/// Which browser launcher `/webui` uses. On HarmonyOS both paths reach the device
+/// browser via `aa`; `open_local_url` keeps the `aa` wait on `spawn_blocking`
+/// (plus the `ATOMCODE_OPEN_COMMAND` override) rather than blocking a runtime thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebuiBrowserLauncher {
+    LocalUrl,
+    AuthOpenBrowser,
+}
+
+fn webui_browser_launcher(ohos: bool) -> WebuiBrowserLauncher {
+    if ohos {
+        WebuiBrowserLauncher::LocalUrl
+    } else {
+        WebuiBrowserLauncher::AuthOpenBrowser
+    }
+}
+
+async fn open_webui_browser(url: &str) -> bool {
+    match webui_browser_launcher(cfg!(target_env = "ohos")) {
+        WebuiBrowserLauncher::LocalUrl => {
+            match atomcode_capabilities::tools::open_local_url(url).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(target: "atomcode::webui", %error, "webui browser auto-open failed");
+                    false
+                }
+            }
+        }
+        WebuiBrowserLauncher::AuthOpenBrowser => atomcode_auth::oauth::open_browser(url).is_ok(),
+    }
+}
+
 /// Launch with an explicit binding policy, including fixed ports from config.
 pub async fn launch_webui_with_port(
     host: &str,
@@ -7982,9 +8014,10 @@ pub async fn launch_webui_with_port(
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
     let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
+    let browser_opened = open_browser && open_webui_browser(&local_url).await;
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
-    } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
+    } else if browser_opened {
         format!("已在浏览器打开 webui：{local_url}")
     } else {
         format!("请手动在浏览器打开：{local_url}")
@@ -8082,6 +8115,15 @@ mod webui_qr_tests {
         assert_eq!(
             webui_qr_url("192.168.1.9", url.into()).as_deref(),
             Some(url)
+        );
+    }
+
+    #[test]
+    fn harmonyos_webui_browser_open_uses_local_url_opener_not_auth_xdg_open() {
+        assert_eq!(webui_browser_launcher(true), WebuiBrowserLauncher::LocalUrl);
+        assert_eq!(
+            webui_browser_launcher(false),
+            WebuiBrowserLauncher::AuthOpenBrowser
         );
     }
 }

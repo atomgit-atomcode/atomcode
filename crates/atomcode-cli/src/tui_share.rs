@@ -782,6 +782,9 @@ fn webui_options(
     args: &str,
     config: &atomcode_config::config::WebuiConfig,
 ) -> Result<WebuiOptions, String> {
+    // `/webui open` 沿用默认的本机绑定参数(含回环时的自动打开),让浏览器标签页被关掉或
+    // 上次没打开时能再敲一次;绑定、挂载与 token 仍走同一条 launch 路径,不另存状态。
+    let args = if args.trim() == "open" { "" } else { args };
     let mut host = None;
     let mut port = None;
     let mut open_browser = true;
@@ -1069,6 +1072,22 @@ mod tests {
             assert!(!options.open_browser);
         }
         assert!(!webui_options("lan").unwrap().open_browser);
+        assert_eq!(webui_options("open").unwrap(), webui_options("").unwrap());
+        assert_eq!(
+            webui_options("  open  ").unwrap(),
+            webui_options("").unwrap()
+        );
+        assert!(webui_options("open").unwrap().open_browser);
+        for invalid in ["open lan", "open --no-open", "open extra"] {
+            assert!(webui_options(invalid).is_err(), "{invalid}");
+        }
+        let mut lan_config = atomcode_config::config::WebuiConfig::default();
+        lan_config.host = Some("0.0.0.0".into());
+        assert!(
+            !super::webui_options("open", &lan_config)
+                .unwrap()
+                .open_browser
+        );
         for args in [
             "remote lan",
             "remote --local",
