@@ -27,7 +27,7 @@ function ChatApp() {
       {state.historyOpen && <SessionList variant="overlay" />}
       <div className={`session-body${state.searchOpen ? ' search-open' : ''}`}>
         {hasMessages ? <MessageList /> : <WelcomeScreen />}
-        {state.activeTodos.length > 0 && <TodoPanel items={state.activeTodos} />}
+        {state.activeTodos.length > 0 && <TodoPanel items={state.activeTodos} isGenerating={state.isGenerating} />}
         {state.persistenceWarning && (
           <div className="persistence-warning" role="status">
             <span aria-hidden="true">⚠</span>

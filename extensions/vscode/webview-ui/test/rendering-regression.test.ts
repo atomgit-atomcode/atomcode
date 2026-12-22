@@ -1260,6 +1260,25 @@ function testMarkdownTableRepairKeepsMarkedOneColumnRows() {
   assert.doesNotMatch(html, /<p>plain<\/p>/);
 }
 
+function testMarkdownTableWrapsWithColumnToggle() {
+  const markdown = [
+    '| 列一 | 列二 |',
+    '|--|--|',
+    '| 一段很长很长需要自动换行的单元格文字 | y |',
+  ].join('\n');
+  const html = markdownToHtml(markdown, false, {
+    copy: 'Copy',
+    expandTable: '展开表格列',
+    collapseTable: '收起表格列',
+  });
+
+  assert.match(html, /<div class="md-table-wrap"><button type="button" class="md-table-toggle" data-action="toggle-table"/);
+  assert.match(html, /<div class="md-table-scroll"><table>/);
+  assert.match(html, /<\/table>\s*<\/div><\/div>/);
+  assert.match(html, /data-expand-label="展开表格列"/);
+  assert.match(html, /data-collapse-label="收起表格列"/);
+}
+
 function testGenerationDoneReloadsFinishedSessionHistory() {
   const source = readSource(join(process.cwd(), 'src/chat/provider.ts'));
   const onDone = source.match(/onDone:\s*\([^)]*\)\s*=>\s*\{[\s\S]*?\n\s*\},\n\s*onStopped:/)?.[0] ?? '';
@@ -1334,6 +1353,7 @@ testMarkdownTableDoesNotSwallowFollowingFencedCode();
 testMarkdownTableRepairDoesNotChangeFencedCodeSamples();
 testMarkdownTableRepairDoesNotChangeHtmlBlocks();
 testMarkdownTableRepairKeepsMarkedOneColumnRows();
+testMarkdownTableWrapsWithColumnToggle();
 testGenerationDoneReloadsFinishedSessionHistory();
 testLogoutRequiresSetupOnlyForLoginDependentProvider();
 testToolDurationFormattingUsesMillisecondsBelowOneSecond();

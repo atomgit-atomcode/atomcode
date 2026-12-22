@@ -20,12 +20,13 @@ function currentTask(items: TodoItemData[]): TodoItemData | undefined {
     ?? items.find((item) => item.status !== 'completed');
 }
 
-export function TodoPanel({ items }: { items: TodoItemData[] }) {
+export function TodoPanel({ items, isGenerating }: { items: TodoItemData[]; isGenerating: boolean }) {
   const t = useT();
   const listId = useId();
   const hasOpenItems = items.some((item) => item.status !== 'completed');
   const [expanded, setExpanded] = useState(hasOpenItems);
   const previousHasOpenItems = useRef(hasOpenItems);
+  const previousGenerating = useRef(isGenerating);
   const completed = items.filter((item) => item.status === 'completed').length;
   const current = currentTask(items);
 
@@ -35,6 +36,15 @@ export function TodoPanel({ items }: { items: TodoItemData[] }) {
     }
     previousHasOpenItems.current = hasOpenItems;
   }, [hasOpenItems]);
+
+  useEffect(() => {
+    // Collapse once the turn that owned these tasks finishes; the user can
+    // reopen it while the summary stays visible.
+    if (previousGenerating.current && !isGenerating) {
+      setExpanded(false);
+    }
+    previousGenerating.current = isGenerating;
+  }, [isGenerating]);
 
   return (
     <aside

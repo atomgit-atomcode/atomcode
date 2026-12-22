@@ -81,3 +81,89 @@ test('a turn with no text has no answer', () => {
   assert.deepEqual(groups.answerTextParts, []);
   assert.deepEqual(groups.processBlocks.map((item) => item.block.id), ['m1-tool-t1', 'm2-tool-t2']);
 });
+
+test('file artifacts stay inside the process fold instead of leaking outside', () => {
+  const messages: ChatMessage[] = [
+    assistant('m1', '', []),
+    assistant('m2', '所有改动已完成。', []),
+  ];
+  messages[0].blocks = [
+    { id: 'm1-tool', type: 'tool', tool: tool('t1', 'write_file') },
+    {
+      id: 'm1-artifact',
+      type: 'artifact',
+      artifact: {
+        id: 'file-1',
+        artifactType: 'html',
+        title: 'Minesweeper.html',
+        language: 'html',
+        content: '',
+        status: 'complete',
+      },
+    },
+  ];
+
+  const groups = groupTurnBlocks(messages);
+  assert.deepEqual(groups.answerTextParts, ['所有改动已完成。']);
+  assert.deepEqual(groups.answerItems.map((item) => item.block.id), ['m2-text-0']);
+  // Tool calls and file-modification artifacts belong to the folded process,
+  // never to the visible answer area.
+  assert.deepEqual(groups.processBlocks.map((item) => item.block.id), ['m1-tool', 'm1-artifact']);
+});
+
+test('status notices stay visible outside the process fold', () => {
+  const messages: ChatMessage[] = [
+    assistant('m1', '', [tool('t1', 'bash')]),
+    assistant('m2', '部分结果已保留，请在新回合继续。', []),
+  ];
+  messages[1].blocks = [
+    {
+      id: 'm2-text',
+      type: 'text',
+      content: '部分结果已保留，请在新回合继续。',
+    },
+    {
+      id: 'm2-status',
+      type: 'status',
+      status: {
+        kind: 'warning',
+        message: 'Turn incomplete (rate_limited). Partial results were preserved; continue in a new turn.',
+      },
+    },
+  ];
+
+  const groups = groupTurnBlocks(messages);
+  assert.deepEqual(groups.answerItems.map((item) => item.block.id), ['m2-text', 'm2-status']);
+  assert.deepEqual(groups.answerTextParts, ['部分结果已保留，请在新回合继续。']);
+  assert.deepEqual(groups.processBlocks.map((item) => item.block.id), ['m1-tool-t1']);
+});
+
+test('summary split from its confirmation by a verification round stays visible', () => {
+  const messages: ChatMessage[] = [
+    assistant('m1', '开始检查相关文件。', [tool('t1', 'write_file')]),
+    assistant('m2', '阶段进展：继续实现下一个游戏。', []),
+    assistant('m3', '继续实现后续功能。', [tool('t2', 'write_file')]),
+    assistant('m4', '最终总结：9 款新游戏全部完成并通过验收。', []),
+    assistant('m5', '', [tool('t3', 'bash')]),
+    assistant('m6', '快速检查已通过，无需额外处理。', []),
+  ];
+
+  const groups = groupTurnBlocks(messages);
+  // The earlier summary and the trailing text-only confirmation are both the
+  // answer; the tool-only verification round between them does not hide it.
+  assert.deepEqual(groups.answerTextParts, [
+    '最终总结：9 款新游戏全部完成并通过验收。',
+    '快速检查已通过，无需额外处理。',
+  ]);
+  assert.deepEqual(groups.answerItems.map((item) => item.block.id), ['m4-text-0', 'm6-text-0']);
+  // Mid-turn text-only progress notes and narration tied to tool calls remain
+  // folded in the process.
+  assert.deepEqual(groups.processBlocks.map((item) => item.block.id), [
+    'm1-text-0',
+    'm1-tool-t1',
+    'm2-text-0',
+    'm3-text-0',
+    'm3-tool-t2',
+    'm5-tool-t3',
+  ]);
+});
