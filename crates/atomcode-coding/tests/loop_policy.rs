@@ -428,9 +428,9 @@ async fn the_effective_window_compacts_a_big_physical_window_earlier() {
     // prompt tokens clears 64 (128k * 0.0005), so compaction fires even though
     // the same history under the full 1M window would not.
     let script = "[[patch]]\nid = \"llm\"\nname = \"llm-replay\"\n\
-                  config = { context_window = 1000000, script = [ { text = \"ok\" } ] }";
-    let budget = format!(
-        "[[patch]]\nid = \"compaction-tail\"\nconfig = {{ threshold = {THRESHOLD}, keep_turns = 1, effective_window = 128000 }}"
+                  config = { context_window = 1000000, effective_window = 128000, script = [ { text = \"ok\" } ] }";
+    let eager = format!(
+        "[[patch]]\nid = \"compaction-tail\"\nconfig = {{ threshold = {THRESHOLD}, keep_turns = 1 }}"
     );
 
     let count_compactions = |log: &atomcode_harness::session::SessionLog| {
@@ -441,7 +441,7 @@ async fn the_effective_window_compacts_a_big_physical_window_earlier() {
     };
 
     let dir = scratch("effective-window");
-    let app = start(tree(&dir, script, &[&budget])).await;
+    let app = start(tree(&dir, script, &[&eager])).await;
     run_turn(&app, "first question").await.unwrap();
     run_turn(&app, "second question").await.unwrap();
     let log = app.context().only_session().unwrap();

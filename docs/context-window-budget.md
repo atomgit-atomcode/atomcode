@@ -74,8 +74,12 @@ budget from it; zero is not an automatic-discovery sentinel.
 （25%）全部改按 `effective_window` 计算，而溢出恢复与用量报告仍按物理
 `context_window`。付费账号上的大窗口模型因此不必等到接近物理上限才开始收。
 
-未设置时压缩压力按 `context_window` 计算，与之前完全一致。设置应不大于
-`context_window`（大于时无意义：压力永远不会超过物理容量）。
+预算属于模型：每次请求都按当前模型自己的预算算，切换模型（`/model`、模式绑定
+的模型）和使用其他模型的子 agent 都不会沿用上一个模型的预算。手动 `/compact`
+的保留量也按它算。
+
+未设置时压缩压力按 `context_window` 计算，与之前完全一致。值必须大于 0 且小于
+`context_window` 才生效；填 0 或大于 `context_window` 时会被忽略，并在启动时提示。
 
 ```toml
 [models."paid/big"]
@@ -97,6 +101,11 @@ usage reporting stay on the physical `context_window`. A big-window model on a
 paid account no longer has to climb near its physical limit before compaction
 starts.
 
+The budget belongs to the model: every request is measured against the current
+model's own budget, so a model switch (`/model`, or a model bound to a mode) and
+a subagent on another model never inherit the previous one's. A manual `/compact`
+sizes what it keeps by it too.
+
 Unset measures compaction pressure against `context_window` exactly as before.
-A value should not exceed `context_window` (above it, pressure can never cross
-the physical capacity anyway).
+A value takes effect only when it is above 0 and below `context_window`; 0 or a
+value above `context_window` is ignored, with a warning at startup.

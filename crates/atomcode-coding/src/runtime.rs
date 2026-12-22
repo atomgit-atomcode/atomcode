@@ -2255,7 +2255,7 @@ pub async fn compact_snapshot(
     };
     let floor = conversation.sacred_floor();
     let (recorded_window, used_tokens, _) = conversation.last_pressure();
-    let live_window = provider.context_window();
+    let live_window = provider.compaction_window();
     let ctx_window = if live_window > 0 {
         live_window
     } else {
@@ -13401,6 +13401,7 @@ fn build_goal_evaluator_provider(
                 evaluator.model = resolved.model.clone();
                 evaluator.provider_type = resolved.provider_type.clone();
                 evaluator.context_window = resolved.context_window as u32;
+                evaluator.effective_window = resolved.effective_window.map(|value| value as u32);
                 evaluator.chat_options.max_tokens = resolved.max_tokens.map(|value| value as u32);
                 evaluator.thinking_type = resolved.thinking_type.clone();
                 evaluator.thinking_keep = resolved.thinking_keep.clone();

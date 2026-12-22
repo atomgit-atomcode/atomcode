@@ -141,10 +141,6 @@ struct SummaryRow {
     /// `[compaction].resume_policy`.
     #[serde(default = "default_resume_policy")]
     resume_policy: String,
-    /// The compaction budget window, shared with the model-free row for the same
-    /// reason. Read from the current model's `[models.<id>].effective_window`.
-    #[serde(default)]
-    effective_window: Option<u32>,
 }
 
 fn default_resume_policy() -> String {
@@ -172,7 +168,6 @@ impl Default for SummaryRow {
             timeout_secs: default_timeout(),
             threshold: default_threshold(),
             resume_policy: default_resume_policy(),
-            effective_window: None,
         }
     }
 }
@@ -207,12 +202,11 @@ impl Plugin for CompactionSummaryPlugin {
             .map_err(|e| e.to_string())?;
         // The same trigger the model-free row mounts. Without it a swapped-in
         // strategy would be one that never fires.
-        loop_policy::mount_compaction_trigger_full(
+        loop_policy::mount_compaction_trigger_with_policy(
             ctx,
             row.threshold,
             None,
             loop_policy::ResumePolicy::parse(&row.resume_policy),
-            row.effective_window,
         );
         Ok(())
     }

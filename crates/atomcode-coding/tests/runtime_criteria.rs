@@ -141,7 +141,11 @@ fn assert_compaction_replays_sent_prefix(recorder: &Recorder, at: usize) {
 const CUT_OFF: &str = "Section 1: overview. The player picks a face and a skin tone; \
     Section 2: levels. Thirty seconds each, three misses and it is over. Section 3: art.";
 
-struct RecordingProvider(Arc<Recorder>);
+struct RecordingProvider {
+    recorder: Arc<Recorder>,
+    /// The budget of the model it was built for.
+    budget: Option<u32>,
+}
 
 #[async_trait::async_trait]
 impl LlmProvider for RecordingProvider {
@@ -150,7 +154,11 @@ impl LlmProvider for RecordingProvider {
     }
 
     fn context_window(&self) -> u32 {
-        self.0.window.load(Ordering::SeqCst)
+        self.recorder.window.load(Ordering::SeqCst)
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.budget.unwrap_or_else(|| self.context_window())
     }
 
     async fn chat_stream(
@@ -159,13 +167,17 @@ impl LlmProvider for RecordingProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        self.0.requests.lock().unwrap().push(messages.to_vec());
+        self.recorder
+            .requests
+            .lock()
+            .unwrap()
+            .push(messages.to_vec());
         let mut names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
         names.sort();
-        self.0.tools.lock().unwrap().push(names);
-        self.0.defs.lock().unwrap().push(tools.to_vec());
-        self.0.options.lock().unwrap().push(options.clone());
-        let n = self.0.count.fetch_add(1, Ordering::SeqCst) + 1;
+        self.recorder.tools.lock().unwrap().push(names);
+        self.recorder.defs.lock().unwrap().push(tools.to_vec());
+        self.recorder.options.lock().unwrap().push(options.clone());
+        let n = self.recorder.count.fetch_add(1, Ordering::SeqCst) + 1;
         // A prompt that names a file to read asks for it once; the result comes
         // back as the next request's last message, and is echoed.
         // A request tail (a plan-mode reminder, a skill nudge) rides after the
@@ -375,7 +387,7 @@ impl LlmProvider for RecordingProvider {
             Some(m)
                 if m.role == Role::User
                     && m.text == "blip"
-                    && !self.0.blipped.swap(true, Ordering::SeqCst) =>
+                    && !self.recorder.blipped.swap(true, Ordering::SeqCst) =>
             {
                 return Err(ProviderError {
                     retryable: false,
@@ -537,14 +549,14 @@ impl LlmProvider for RecordingProvider {
             Some(m) if m.role == Role::Tool => StreamEvent::TextDelta(format!("saw: {}", m.text)),
             _ => StreamEvent::TextDelta(format!("answer {n}")),
         };
-        let delay = self.0.answer_delay_ms.load(Ordering::SeqCst);
+        let delay = self.recorder.answer_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
         Ok(Box::pin(futures::stream::iter(vec![
             first,
             StreamEvent::Usage(TokenUsage {
-                prompt: match self.0.prompt_tokens.load(Ordering::SeqCst) {
+                prompt: match self.recorder.prompt_tokens.load(Ordering::SeqCst) {
                     0 => 10,
                     reported => reported,
                 },
@@ -561,7 +573,7 @@ struct RecordingFactory(Arc<Recorder>);
 impl CodingProviderFactory for RecordingFactory {
     fn build(
         &self,
-        _config: &CodingAgentConfig,
+        config: &CodingAgentConfig,
         _session_id: Option<&str>,
     ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
         // Credentials that stopped working, which is the product's own error
@@ -571,7 +583,10 @@ impl CodingProviderFactory for RecordingFactory {
                 "credentials expired".into(),
             ));
         }
-        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider(self.0.clone()));
+        let provider: Arc<dyn LlmProvider> = Arc::new(RecordingProvider {
+            recorder: self.0.clone(),
+            budget: config.effective_window,
+        });
         self.0.built.lock().unwrap().push(Arc::downgrade(&provider));
         Ok(provider)
     }
@@ -3032,6 +3047,43 @@ async fn a_smaller_model_gets_a_compacted_first_request() {
     assert!(!seen
         .iter()
         .any(|m| m.role == Role::Tool && m.text.contains("needle number 1")));
+    runtime.handle.shutdown().await.unwrap();
+}
+
+/// A model's compaction budget is its own: it applies from the first request
+/// after switching to the model, and is gone after switching away.
+async fn a_compaction_budget_comes_and_goes_with_its_model() {
+    let env = env();
+    let lines: String = (0..200)
+        .map(|n| format!("needle number {n} in a haystack of text\n"))
+        .collect();
+    std::fs::write(env.project.path().join("hay.txt"), lines).unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut config = start(env.project.path(), &recorder, SessionMode::Fresh);
+    config.agent.context_window = 1_000_000;
+    config.agent.effective_window = Some(256_000);
+    recorder.window.store(1_000_000, Ordering::SeqCst);
+    let budgeted = config.agent.clone();
+    let mut plain = budgeted.clone();
+    plain.model = "recorder-plain".into();
+    plain.effective_window = None;
+    let mut runtime = CodingRuntime::start(config).await.unwrap();
+
+    turn(&mut runtime, "search needle").await;
+    recorder.prompt_tokens.store(300_000, Ordering::SeqCst);
+    turn(&mut runtime, "noted").await;
+    runtime.handle.reassemble_provider(plain).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "carry on").await;
+    assert!(
+        !outcomes.iter().any(|outcome| outcome.committed),
+        "300k of an unbudgeted 1M window was compacted: the budget stayed behind"
+    );
+    runtime.handle.reassemble_provider(budgeted).await.unwrap();
+    let outcomes = turn_reporting_compactions(&mut runtime, "and on").await;
+    assert!(
+        outcomes.iter().any(|outcome| outcome.committed),
+        "300k is past a 256k budget"
+    );
     runtime.handle.shutdown().await.unwrap();
 }
 
@@ -7714,6 +7766,12 @@ mod criteria {
     #[serial_test::serial(engine)]
     async fn a_smaller_model_gets_a_compacted_first_request() {
         super::a_smaller_model_gets_a_compacted_first_request().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(engine)]
+    async fn a_compaction_budget_comes_and_goes_with_its_model() {
+        super::a_compaction_budget_comes_and_goes_with_its_model().await;
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

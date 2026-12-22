@@ -582,12 +582,6 @@ pub(crate) struct CompactionRow {
     /// model-free, so no summary bill. Read from `[compaction].resume_policy`.
     #[serde(default = "default_resume_policy")]
     pub(crate) resume_policy: String,
-    /// The compaction budget window the trigger and the strategy measure
-    /// pressure against, when it is smaller than the model's physical window.
-    /// Unset measures against the physical window exactly as before. Read from
-    /// the current model's `[models.<id>].effective_window`.
-    #[serde(default)]
-    pub(crate) effective_window: Option<u32>,
 }
 
 impl Default for CompactionRow {
@@ -596,7 +590,6 @@ impl Default for CompactionRow {
             threshold: default_threshold(),
             keep_turns: default_keep(),
             resume_policy: default_resume_policy(),
-            effective_window: None,
         }
     }
 }
@@ -938,9 +931,6 @@ struct CompactBeforeRequest {
     ctx: Context,
     threshold: f32,
     token_limit: Option<u32>,
-    /// The compaction budget window, when the current model pins one smaller
-    /// than its physical window. `None` measures against the physical window.
-    effective_window: Option<u32>,
     /// Stage attempts and their per-session hints.
     gate: CompactionGate,
     /// `[compaction].resume_policy`, applied once per resumed session.
@@ -1093,17 +1083,13 @@ impl Waterfall<AgentRequest> for CompactBeforeRequest {
         // Context pressure is measured from what the provider last reported,
         // not estimated from the text: the provider is the authority on its own
         // tokenizer.
-        let physical_window = crate::agent::scoped(&self.ctx)
+        //
+        // Measured against the running agent's own model, asked each time: a
+        // model may state a compaction budget smaller than what it can hold.
+        let window = crate::agent::scoped(&self.ctx)
             .service::<crate::seams::LlmSvc>()
-            .map(|p| p.context_window())
+            .map(|p| p.compaction_window())
             .unwrap_or(0);
-        // A model that pins a compaction budget smaller than its physical window
-        // is measured against the budget: a 1M-window model on a paid account
-        // compacts as if its window were the pinned number, while overflow
-        // recovery (which only the provider's refusal can trigger) still has the
-        // physical window to work with. Unset measures against the physical
-        // window exactly as before.
-        let window = self.effective_window.unwrap_or(physical_window);
         let used = session.last_prompt_tokens();
 
         let trigger_tokens = self
@@ -1377,12 +1363,11 @@ impl Plugin for CompactionPlugin {
                 keep_turns: row.keep_turns,
             }))
             .map_err(|e| e.to_string())?;
-        mount_compaction_trigger_full(
+        mount_compaction_trigger_with_policy(
             ctx,
             row.threshold,
             None,
             ResumePolicy::parse(&row.resume_policy),
-            row.effective_window,
         );
         Ok(())
     }
@@ -1405,7 +1390,7 @@ pub fn mount_compaction_trigger_with_limit(
     threshold: f32,
     token_limit: Option<u32>,
 ) {
-    mount_compaction_trigger_full(ctx, threshold, token_limit, ResumePolicy::default(), None);
+    mount_compaction_trigger_with_policy(ctx, threshold, token_limit, ResumePolicy::default());
 }
 
 /// [`mount_compaction_trigger_with_limit`], with the resumed-session policy.
@@ -1417,28 +1402,11 @@ pub fn mount_compaction_trigger_with_policy(
     token_limit: Option<u32>,
     resume_policy: ResumePolicy,
 ) {
-    mount_compaction_trigger_full(ctx, threshold, token_limit, resume_policy, None);
-}
-
-/// [`mount_compaction_trigger_with_limit`], with the resumed-session policy
-/// and the per-model compaction budget window. When the window is set, the
-/// trigger and every strategy behind it measure pressure against it instead of
-/// the model's physical one — overflow recovery and usage reporting stay on the
-/// physical window. Unset keeps the physical-window behaviour exactly. This is
-/// the entry the product rows use: they carry both knobs.
-pub fn mount_compaction_trigger_full(
-    ctx: &Context,
-    threshold: f32,
-    token_limit: Option<u32>,
-    resume_policy: ResumePolicy,
-    effective_window: Option<u32>,
-) {
     let _ = ctx.on_waterfall::<AgentRequest>(
         Arc::new(CompactBeforeRequest {
             ctx: ctx.clone(),
             threshold,
             token_limit,
-            effective_window,
             gate: CompactionGate::new(),
             resume_policy,
             resume_checked: Mutex::new(HashMap::new()),

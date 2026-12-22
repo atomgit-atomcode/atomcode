@@ -362,8 +362,12 @@ pub(crate) fn chat_runtime_config(
     // (which no longer lives in `config.providers`) still builds a runtime.
     let resolved = config.provider_config_for_selection(provider_name);
     let p = resolved.as_ref();
-    let (permission_rules, startup_warnings) =
+    let (permission_rules, mut startup_warnings) =
         atomcode_coding::config::permission_rules_from_config(&config.permissions);
+    // Only a model profile can state a compaction budget; a legacy provider
+    // entry has none.
+    let profile = config.models.get(provider_name);
+    startup_warnings.extend(profile.and_then(|m| m.effective_window_problem(provider_name)));
     atomcode_coding::CodingRuntimeConfig {
         require_approval_hook: false,
         startup_warnings,
@@ -374,16 +378,6 @@ pub(crate) fn chat_runtime_config(
             .stub_recent_budget
             .map(|limit| limit.get()),
         compact_resume_policy: config.compaction.resume_policy.clone(),
-        // The budget window comes from the resolved model, not `[compaction]`:
-        // a model that pins one smaller than its physical window compacts
-        // against the budget. `effective_window` lives on the resolved model
-        // (`ResolvedModelConfig`), not on the `ProviderConfig` projection above,
-        // so it is read through `resolve_model` directly. An unresolved or
-        // legacy selection keeps the physical-window default.
-        compact_effective_window: config
-            .resolve_model(Some(provider_name))
-            .ok()
-            .and_then(|r| (r.effective_window > 0).then_some(r.effective_window as u32)),
         dirs: atomcode_coding::config::product_dirs_from_env(),
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
         base_url: p.and_then(|p| p.base_url.clone()).unwrap_or_default(),
@@ -407,6 +401,9 @@ pub(crate) fn chat_runtime_config(
         provider_name: provider_name.to_string(),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
+        effective_window: profile
+            .and_then(|m| m.compaction_budget())
+            .map(|value| value as u32),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
         mcp: true,
         telemetry: Some(telemetry),

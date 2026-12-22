@@ -635,6 +635,10 @@ impl LlmProvider for MeteredProvider {
     fn context_window(&self) -> u32 {
         self.inner.context_window()
     }
+
+    fn compaction_window(&self) -> u32 {
+        self.inner.compaction_window()
+    }
     /// Forwarded, not defaulted: this is a decorator, and answering `false` here
     /// would tell every front end behind it that a vision model is blind.
     fn supports_vision(&self) -> bool {

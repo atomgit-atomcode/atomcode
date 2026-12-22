@@ -1456,6 +1456,7 @@ impl Config {
             if model.context_window == 0 {
                 diags.push(format!("model `{id}` has context_window = 0"));
             }
+            diags.extend(model.effective_window_problem(id));
             if model.max_tokens == Some(0) {
                 diags.push(format!("model `{id}` has max_tokens = 0"));
             }
@@ -1749,7 +1750,7 @@ impl Config {
                 .supports_vision
                 .unwrap_or_else(|| crate::util::model_name_suggests_vision(&model.model)),
             context_window: model.context_window,
-            effective_window: model.effective_window.unwrap_or(model.context_window),
+            effective_window: model.compaction_budget(),
             max_tokens: model.max_tokens,
             system_prompt: model.system_prompt.clone(),
             user_agent: account.user_agent.clone(),
@@ -5227,6 +5228,35 @@ model = "demo"
         );
         // The persistent account + models survive.
         assert!(rendered.contains("aliyun-default"));
+    }
+
+    #[test]
+    fn only_a_smaller_positive_effective_window_is_a_budget() {
+        let resolve = |window: serde_json::Value| {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "provider_accounts": { "acc": { "provider": "openai", "api_key": "sk-x" } },
+                "models": { "acc/m": {
+                    "account": "acc", "model": "m",
+                    "context_window": 1000, "effective_window": window
+                } }
+            }))
+            .unwrap();
+            (
+                cfg.resolve_model(Some("acc/m")).unwrap().effective_window,
+                cfg.validate_provider_accounts_and_models().join("\n"),
+            )
+        };
+        assert_eq!(resolve(serde_json::Value::Null), (None, String::new()));
+        assert_eq!(resolve(400.into()), (Some(400), String::new()));
+        assert_eq!(resolve(1000.into()), (None, String::new()));
+        for bad in [0, 1001] {
+            let (budget, said) = resolve(bad.into());
+            assert_eq!(budget, None);
+            assert!(
+                said.contains(&format!("effective_window = {bad}")) && said.contains("ignored"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

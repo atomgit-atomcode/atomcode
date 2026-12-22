@@ -897,6 +897,7 @@ config = { script = [ { text = "Done." } ] }
 /// reads a file, and it reports the prompt it was sent as its measured usage.
 struct SmallWindow {
     window: u32,
+    budget: Option<u32>,
     rounds: AtomicU32,
     largest: Mutex<u64>,
 }
@@ -909,6 +910,10 @@ impl atomcode_kernel::provider::LlmProvider for SmallWindow {
 
     fn context_window(&self) -> u32 {
         self.window
+    }
+
+    fn compaction_window(&self) -> u32 {
+        self.budget.unwrap_or(self.window)
     }
 
     async fn chat_stream(
@@ -953,6 +958,100 @@ impl atomcode_kernel::provider::LlmProvider for SmallWindow {
     }
 }
 
+/// Keeps the windows it was asked to compact against; compacts nothing.
+struct AskedWindows(Arc<Mutex<Vec<u32>>>);
+
+#[async_trait]
+impl atomcode_harness::seams::Compaction for AskedWindows {
+    fn describe(&self) -> String {
+        "records what it is asked".into()
+    }
+    async fn compact(
+        &self,
+        _: &atomcode_harness::session::SessionLog,
+        ask: &atomcode_harness::seams::CompactionAsk,
+    ) -> Option<atomcode_harness::seams::CompactionDecision> {
+        self.0.lock().unwrap().push(ask.window);
+        None
+    }
+}
+
+struct AskedWindowsRow(Arc<Mutex<Vec<u32>>>);
+
+#[async_trait]
+impl atomcode_plexus::Plugin for AskedWindowsRow {
+    fn name(&self) -> &'static str {
+        "compaction-asked-windows"
+    }
+    fn provides(&self) -> &'static [&'static str] {
+        &["compaction"]
+    }
+    fn description(&self) -> &'static str {
+        "records the window each compaction is asked against"
+    }
+    async fn apply(
+        &self,
+        ctx: &atomcode_plexus::Context,
+        _: &serde_json::Value,
+    ) -> Result<(), String> {
+        let _ = ctx
+            .provide::<atomcode_harness::seams::CompactionSvc>(Arc::new(AskedWindows(
+                self.0.clone(),
+            )))
+            .map_err(|e| e.to_string())?;
+        plugins::loop_policy::mount_compaction_trigger(ctx, 0.0000001);
+        Ok(())
+    }
+}
+
+/// One trigger serves the whole tree, so what it measures against has to be
+/// the running agent's model: a child is not held to its parent's compaction
+/// budget, and its own budget is not lost.
+#[tokio::test]
+async fn a_child_on_its_own_model_is_compacted_against_that_models_budget() {
+    let script = r#"
+[[patch]]
+id = "llm"
+name = "llm-replay"
+config = { context_window = 1000000, effective_window = 256000, script = [
+  { text = "Delegating.", calls = [ { name = "task", args = { task = "look around" } } ] },
+  { text = "The subagent reported back." },
+] }
+"#;
+    let swap = "[[remove]]\nid = \"compaction-tail\"\n\n\
+                [[insert]]\nid = \"compaction-asked-windows\"\nname = \"compaction-asked-windows\"";
+    for (budget, expected) in [(None, 400_000), (Some(90_000), 90_000)] {
+        let dir = scratch("child-budget");
+        for n in 0..8 {
+            std::fs::write(dir.join(format!("f{n}.txt")), format!("file {n}\n")).unwrap();
+        }
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = plugins::catalog();
+        registry.register(Arc::new(AskedWindowsRow(asked.clone())));
+        let mut app = App::new(registry, tree(&dir, script, &[YOLO, swap]));
+        app.start().await.expect("must mount");
+        let child = Arc::new(SmallWindow {
+            window: 400_000,
+            budget,
+            rounds: AtomicU32::new(0),
+            largest: Mutex::new(0),
+        });
+        let _delegated = app
+            .context()
+            .provide::<atomcode_harness::seams::DelegatedLlmSvc>(child.clone())
+            .expect("delegated model");
+        let _ = run_turn(&app, "delegate").await;
+
+        assert!(child.rounds.load(Ordering::SeqCst) > 1, "the child ran");
+        let asked: std::collections::BTreeSet<u32> = asked.lock().unwrap().drain(..).collect();
+        assert_eq!(
+            asked,
+            [expected, 256_000].into_iter().collect(),
+            "the child's window and the parent's, each its own"
+        );
+    }
+}
+
 /// A child on a model of its own is sized against that model's window, not
 /// its parent's: the conversation's long-context model must not let a child
 /// on a small one be sent more than it can take.
@@ -974,6 +1073,7 @@ config = { context_window = 1000000, script = [
     let app = start(tree(&dir, script, &[YOLO])).await;
     let child = Arc::new(SmallWindow {
         window: 8_000,
+        budget: None,
         rounds: AtomicU32::new(0),
         largest: Mutex::new(0),
     });

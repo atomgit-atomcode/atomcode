@@ -1981,9 +1981,11 @@ async fn compact(
     let ask = crate::seams::CompactionAsk {
         history_limit: None,
         trigger: trigger.clone(),
+        // The window the automatic trigger measures against, so a fold asked for
+        // by hand keeps no more than an automatic one would.
         window: ctx
             .service::<LlmSvc>()
-            .map(|p| p.context_window())
+            .map(|p| p.compaction_window())
             .unwrap_or(0),
         used_tokens: log.last_prompt_tokens(),
     };

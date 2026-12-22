@@ -109,6 +109,7 @@ impl DefaultCodingProviderFactory {
 struct ModelDefaultsProvider {
     inner: Arc<dyn LlmProvider>,
     reasoning_effort: Option<ReasoningEffort>,
+    compaction_window: u32,
 }
 
 #[async_trait::async_trait]
@@ -118,6 +119,9 @@ impl LlmProvider for ModelDefaultsProvider {
     }
     fn context_window(&self) -> u32 {
         self.inner.context_window()
+    }
+    fn compaction_window(&self) -> u32 {
+        self.compaction_window
     }
     fn supports_vision(&self) -> bool {
         self.inner.supports_vision()
@@ -337,6 +341,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
         let provider: Arc<dyn LlmProvider> = Arc::new(ModelDefaultsProvider {
             inner: provider,
             reasoning_effort: cfg.chat_options.reasoning_effort,
+            compaction_window: cfg.compaction_window(),
         });
         if let Some(session_id) = session_id {
             provider.bind_session_id(session_id);
@@ -413,6 +418,8 @@ pub fn derive_tier_config(
     tier.api_key = provider.resolved_api_key().unwrap_or_default();
     tier.provider_type = provider.provider_type.clone();
     tier.context_window = provider.context_window as u32;
+    // A legacy-shaped entry has no budget; the host model's is not its own.
+    tier.effective_window = None;
     tier.chat_options.max_tokens = provider.max_tokens.map(|value| value as u32);
     tier.thinking_type = provider.thinking_type.clone();
     tier.thinking_keep = provider.thinking_keep.clone();
@@ -475,6 +482,7 @@ pub fn derive_tier_config_from_resolved(
     tier.api_key = resolved.api_key.clone().unwrap_or_default();
     tier.provider_type = resolved.provider_type.clone();
     tier.context_window = resolved.context_window as u32;
+    tier.effective_window = resolved.effective_window.map(|value| value as u32);
     tier.chat_options.max_tokens = resolved.max_tokens.map(|value| value as u32);
     tier.thinking_type = resolved.thinking_type.clone();
     tier.thinking_keep = resolved.thinking_keep.clone();
@@ -665,6 +673,7 @@ mod tests {
         let provider = ModelDefaultsProvider {
             inner: inner.clone(),
             reasoning_effort: Some(ReasoningEffort::High),
+            compaction_window: 100_000,
         };
         let options = ChatOptions {
             max_tokens: Some(77),
@@ -714,6 +723,7 @@ mod tests {
             let provider = ModelDefaultsProvider {
                 inner: inner.clone(),
                 reasoning_effort: effort,
+                compaction_window: 100_000,
             };
             drop(
                 provider
@@ -744,6 +754,7 @@ mod tests {
         let provider = ModelDefaultsProvider {
             inner: inner.clone(),
             reasoning_effort: Some(ReasoningEffort::Max),
+            compaction_window: 100_000,
         };
         for prefer_no_thinking in [true, false] {
             let opts = ChatOptions {
@@ -764,9 +775,11 @@ mod tests {
         let provider = ModelDefaultsProvider {
             inner: inner.clone(),
             reasoning_effort: Some(ReasoningEffort::High),
+            compaction_window: 100_000,
         };
         assert_eq!(provider.model_name(), inner.model_name());
         assert_eq!(provider.context_window(), inner.context_window());
+        assert_eq!(provider.compaction_window(), 100_000);
         assert_eq!(provider.supports_vision(), inner.supports_vision());
         assert_eq!(provider.effort_levels(), inner.effort_levels());
         provider.bind_session_id("test-session");
@@ -785,6 +798,67 @@ mod tests {
         cfg.context_window = 64_000;
         cfg.user_agent = Some("test-agent".into());
         cfg
+    }
+
+    /// From the file to the provider, on every way a model gets chosen: the
+    /// provider states its own model's budget and never the previous one's.
+    #[test]
+    fn a_model_states_its_own_compaction_budget() {
+        let source: atomcode_config::config::Config = serde_json::from_value(serde_json::json!({
+            "default_model": "acc/budget",
+            "provider_accounts": { "acc": {
+                "provider": "openai", "api_key": "sk-x", "base_url": "http://localhost:1/v1"
+            } },
+            "models": {
+                "acc/budget": { "account": "acc", "model": "b", "context_window": 1000000, "effective_window": 256000 },
+                "acc/plain": { "account": "acc", "model": "p", "context_window": 512000 },
+                "acc/wrong": { "account": "acc", "model": "w", "context_window": 512000, "effective_window": 900000 }
+            }
+        }))
+        .unwrap();
+        let started = |id: &str| {
+            crate::CodingRuntimeConfig::from_config(
+                &source,
+                std::path::Path::new("/tmp"),
+                crate::config::product_dirs_from_env(),
+                Some(id),
+                None,
+                false,
+                true,
+            )
+        };
+        let windows = |cfg: &CodingAgentConfig| {
+            let provider = DefaultCodingProviderFactory::new("ua")
+                .build(cfg, None)
+                .unwrap();
+            (provider.context_window(), provider.compaction_window())
+        };
+        let budget = started("acc/budget").agent_config();
+        let plain = started("acc/plain").agent_config();
+        assert_eq!(windows(&budget), (1_000_000, 256_000));
+        assert_eq!(windows(&plain), (512_000, 512_000));
+        let wrong = started("acc/wrong");
+        assert_eq!(windows(&wrong.agent_config()), (512_000, 512_000));
+        assert!(
+            wrong
+                .startup_warnings
+                .iter()
+                .any(|w| w.contains("effective_window = 900000")),
+            "{:?}",
+            wrong.startup_warnings
+        );
+
+        // A mode's model and a delegated one are derived from the current config.
+        let resolved = |id: &str| source.resolve_model(Some(id)).unwrap();
+        let to_plain = derive_tier_config_from_resolved(&budget, &resolved("acc/plain"));
+        assert_eq!(windows(&to_plain), (512_000, 512_000));
+        let to_budget = derive_tier_config_from_resolved(&plain, &resolved("acc/budget"));
+        assert_eq!(windows(&to_budget), (1_000_000, 256_000));
+        let legacy = resolved("acc/plain").to_provider_config();
+        assert_eq!(
+            windows(&derive_tier_config(&budget, "p", &legacy)),
+            (512_000, 512_000)
+        );
     }
 
     #[test]

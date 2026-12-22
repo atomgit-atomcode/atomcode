@@ -145,6 +145,19 @@ pub trait LlmProvider: Send + Sync {
     fn context_window(&self) -> u32 {
         0
     }
+    /// The window compaction pressure is measured against, in tokens. It is the
+    /// physical [`context_window`](Self::context_window) unless this model was
+    /// given a smaller budget, and never exceeds it. 0 = unknown.
+    ///
+    /// Asked of the provider on every request, so a model switch and a child on
+    /// a model of its own are each measured against the model they really use.
+    ///
+    /// A wrapper that delegates MUST forward this, exactly as it forwards
+    /// [`context_window`](Self::context_window): one that forgets silently
+    /// drops the budget of every model behind it.
+    fn compaction_window(&self) -> u32 {
+        self.context_window()
+    }
     /// Whether this backend can carry image content in a user message.
     ///
     /// FALSE by default, and deliberately so. An adapter that needs images

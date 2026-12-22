@@ -86,6 +86,10 @@ pub struct CodingAgentConfig {
     pub working_dir: PathBuf,
     /// Model context window in tokens (forwarded to the provider). Default 128k.
     pub context_window: u32,
+    /// `[models.<id>].effective_window` of this model: a budget smaller than
+    /// `context_window` that compaction pressure is measured against. `None`
+    /// when it has none. Read it through [`Self::compaction_window`].
+    pub effective_window: Option<u32>,
     /// Liveness: max wait without content progress, once the first content byte
     /// has arrived (inter-token). Default 300s, override via `ATOMCODE_STREAM_TIMEOUT_SECS`.
     /// The prefill / first-token wait is governed separately by `first_token_timeout`.
@@ -212,11 +216,6 @@ pub struct CodingAgentConfig {
     /// history (`[compaction].resume_policy`): `"off"`, `"prompt"` (default) or
     /// `"auto"`. None keeps the default.
     pub compact_resume_policy: Option<String>,
-    /// The compaction budget window for the current model, from the model's
-    /// `[models.<id>].effective_window`. None measures compaction pressure
-    /// against the physical `context_window` exactly as before. The physical
-    /// window still governs overflow recovery and usage reporting.
-    pub compact_effective_window: Option<u32>,
     /// Web search backend: auto (default), exa, parallel, tavily, firecrawl,
     /// tinyfish or legacy duckduckgo/ddg. An explicit backend stays pinned.
     pub web_search_provider: Option<String>,
@@ -333,9 +332,6 @@ pub struct CodingRuntimeConfig {
     /// `[compaction].resume_policy`: what the first request of a resumed session
     /// does about its stored history. None keeps the default (`"prompt"`).
     pub compact_resume_policy: Option<String>,
-    /// The compaction budget window from the current model's
-    /// `[models.<id>].effective_window`. None keeps the physical-window default.
-    pub compact_effective_window: Option<u32>,
     /// Explicit trusted skill roots from `[skills].extra_dirs`.
     pub extra_skill_dirs: Vec<String>,
     /// See [`CodingAgentConfig::dirs`].
@@ -362,6 +358,8 @@ pub struct CodingRuntimeConfig {
     pub provider_name: String,
     pub working_dir: PathBuf,
     pub context_window: u32,
+    /// See [`CodingAgentConfig::effective_window`].
+    pub effective_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub mcp: bool,
     pub telemetry: Option<Arc<atomcode_telemetry::Telemetry>>,
@@ -743,6 +741,10 @@ impl CodingRuntimeConfig {
             }
         };
         let r = resolved.as_ref();
+        startup_warnings.extend(r.and_then(|r| {
+            let id = &r.selection_id;
+            config.models.get(id)?.effective_window_problem(id)
+        }));
         // The external agents are resolved again at each spawn site
         // (`parts::prepare_from_config`); what they said about the file is said
         // once, here.
@@ -756,8 +758,6 @@ impl CodingRuntimeConfig {
                 .stub_recent_budget
                 .map(|limit| limit.get()),
             compact_resume_policy: config.compaction.resume_policy.clone(),
-            compact_effective_window: r
-                .and_then(|r| (r.effective_window > 0).then_some(r.effective_window as u32)),
             extra_skill_dirs: config.skills.extra_dirs.clone(),
             dirs: dirs.clone(),
             api_key: r.and_then(|r| r.api_key.clone()).unwrap_or_default(),
@@ -782,6 +782,7 @@ impl CodingRuntimeConfig {
             provider_name: r.map(|r| r.selection_id.clone()).unwrap_or_default(),
             working_dir: working_dir.to_path_buf(),
             context_window: r.map(|r| r.context_window as u32).unwrap_or(128_000),
+            effective_window: r.and_then(|r| r.effective_window).map(|value| value as u32),
             max_tokens: r.and_then(|r| r.max_tokens).map(|value| value as u32),
             mcp: true,
             telemetry,
@@ -870,8 +871,8 @@ impl CodingRuntimeConfig {
         config.compact_token_limit = self.compact_token_limit;
         config.compact_stub_recent_budget = self.compact_stub_recent_budget;
         config.compact_resume_policy = self.compact_resume_policy.clone();
-        config.compact_effective_window = self.compact_effective_window;
         config.context_window = self.context_window;
+        config.effective_window = self.effective_window;
         config.supports_vision = self.supports_vision;
         config.supports_reasoning_effort =
             atomcode_config::config::endpoint_supports_reasoning_effort(
@@ -963,6 +964,8 @@ pub fn apply_provider_config(
         config.api_key = api_key.unwrap_or_default();
     }
     config.context_window = provider.context_window as u32;
+    // A legacy-shaped entry has no budget; the previous model's is not its own.
+    config.effective_window = None;
     config.chat_options.max_tokens = provider.max_tokens.map(|value| value as u32);
     config.chat_options.reasoning_effort = atomcode_kernel::provider::ReasoningEffort::from_config(
         provider.reasoning_effort.as_deref(),
@@ -1326,6 +1329,16 @@ pub fn resolve_turn_max_rounds(configured: u32, env: Option<&str>) -> u32 {
 }
 
 impl CodingAgentConfig {
+    /// The window compaction pressure is measured against: the model's budget
+    /// when it has one, never more than what it can physically hold.
+    pub fn compaction_window(&self) -> u32 {
+        match self.effective_window.filter(|budget| *budget > 0) {
+            Some(budget) if self.context_window > 0 => budget.min(self.context_window),
+            Some(budget) => budget,
+            None => self.context_window,
+        }
+    }
+
     /// Whether a present human is attending this run (see [`Self::interactive`]). The verify
     /// mount sites gate on THIS accessor — not on a raw field — so the "is a human here to ask
     /// for a check?" decision and its rationale live in one place: attended → don't FORCE a
@@ -1371,6 +1384,7 @@ impl CodingAgentConfig {
             tool_search: Default::default(),
             working_dir: working_dir.into(),
             context_window: 128_000,
+            effective_window: None,
             stream_timeout: default_stream_timeout(),
             first_token_timeout: default_first_token_timeout(),
             request_timeout: Some(Duration::from_secs(300)),
@@ -1402,7 +1416,6 @@ impl CodingAgentConfig {
             compact_token_limit: None,
             compact_stub_recent_budget: None,
             compact_resume_policy: None,
-            compact_effective_window: None,
             web_search_provider: None,
             web_search_api_key: None,
             lsp: Default::default(),
@@ -2267,6 +2280,7 @@ impl std::fmt::Debug for CodingAgentConfig {
             .field("working_dir", &self.working_dir)
             .field("dirs", &self.dirs)
             .field("context_window", &self.context_window)
+            .field("effective_window", &self.effective_window)
             .field("stream_timeout", &self.stream_timeout)
             .field("first_token_timeout", &self.first_token_timeout)
             .field("request_timeout", &self.request_timeout)
