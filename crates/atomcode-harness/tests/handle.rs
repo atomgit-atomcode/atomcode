@@ -728,11 +728,11 @@ async fn malformed_tool_names_get_one_retry_despite_changing_suffixes() {
     let dir = scratch("malformed-tool-name");
     std::fs::write(dir.join("input.txt"), "CORRECTED_CALL_RAN").unwrap();
     let script = replay(
-        r#"{ calls = [ { name = "todowriteough11z35b</argValue>", args = {} } ] },
-           { calls = [ { name = "todowriteough11z36b</argValue>", args = {} } ] },
-           { calls = [ { name = "read_file</argValue>", args = {} } ] },
+        r#"{ calls = [ { name = "todowriteitr=1</arg_value>", args = {} } ] },
+           { calls = [ { name = "todowriteitr=2</arg_value>", args = {} } ] },
+           { calls = [ { name = "read_file</arg_key>", args = {} } ] },
            { calls = [ { name = "read_file", args = { file_path = "input.txt" } },
-                       { name = "todowriteough11z37b</argValue>", args = {} } ] },
+                       { name = "todowriteitr=3</arg_value>", args = {} } ] },
            { text = "Corrected." }"#,
     );
     let app = start(tree(&dir, &script, &[])).await;

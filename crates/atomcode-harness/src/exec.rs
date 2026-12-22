@@ -556,7 +556,12 @@ async fn execute(
 
 /// Suggestions describe only the live catalog. They never repair or dispatch a call.
 fn unknown_tool_message(name: &str, available: &[String]) -> String {
-    if name.contains("</argValue>") || name.contains("</argKey>") {
+    // The model's own argument markup (GLM) that the serving side failed to
+    // split off the name. No tool name can contain it.
+    if ["arg_value>", "arg_key>"]
+        .iter()
+        .any(|tag| name.contains(tag))
+    {
         return MALFORMED_TOOL_NAME.into();
     }
     let leaf = |name: &str| {
@@ -771,6 +776,14 @@ mod tests {
     fn tool_suggestions_preserve_live_names_and_handle_malformed_names() {
         let names = vec!["read_file".to_string()];
         assert!(unknown_tool_message("READ_FILE", &names).contains("`read_file`"));
+        // GLM's wire tags. The screen shows them as `</argValue>`: a tool name's
+        // underscores are display-cased away (`display_tool_name`).
+        for tag in ["</arg_value>", "</arg_key>", "<arg_value>", "<arg_key>"] {
+            assert_eq!(
+                unknown_tool_message(&format!("todowriteitr=1{tag}"), &names),
+                super::MALFORMED_TOOL_NAME
+            );
+        }
         for requested in ["".to_string(), "读取文件".repeat(100), "build".to_string()] {
             let message = unknown_tool_message(&requested, &names);
             assert!(message.contains("unknown tool"));
