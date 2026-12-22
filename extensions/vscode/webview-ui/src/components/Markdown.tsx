@@ -28,7 +28,7 @@ interface MarkdownProps {
 export function markdownToHtml(
   content: string,
   streaming = false,
-  labels: { copy?: string } = {},
+  labels: { copy?: string; expandTable?: string; collapseTable?: string } = {},
 ): string {
   const renderer = new marked.Renderer();
   renderer.code = function (code: string, infostring?: string) {
@@ -36,6 +36,18 @@ export function markdownToHtml(
   };
   renderer.html = function (html: string) {
     return escapeHtml(html);
+  };
+  const renderDefaultTable = renderer.table.bind(renderer);
+  renderer.table = function (header: string, body: string) {
+    const expandLabel = escapeHtml(labels.expandTable ?? 'Expand table columns');
+    const collapseLabel = escapeHtml(labels.collapseTable ?? 'Collapse table columns');
+    const table = renderDefaultTable(header, body);
+    return `<div class="md-table-wrap"><button type="button" class="md-table-toggle" data-action="toggle-table"` +
+      ` data-expand-label="${expandLabel}" data-collapse-label="${collapseLabel}"` +
+      ` title="${expandLabel}" aria-label="${expandLabel}">` +
+      `<span class="md-table-toggle-expand">${expandLabel}</span>` +
+      `<span class="md-table-toggle-collapse">${collapseLabel}</span>` +
+      `</button><div class="md-table-scroll">${table}</div></div>\n`;
   };
   const renderDefaultLink = renderer.link.bind(renderer);
   renderer.link = function (href: string, title: string | null | undefined, text: string) {
@@ -61,7 +73,18 @@ export function Markdown({ content, streaming = false, searchQuery }: MarkdownPr
       return;
     }
     const btn = target.closest('.copy-button') as HTMLElement | null;
-    if (!btn) return;
+    if (!btn) {
+      const tableToggle = target.closest('.md-table-toggle') as HTMLElement | null;
+      if (tableToggle) {
+        const wrap = tableToggle.closest('.md-table-wrap') as HTMLElement | null;
+        if (!wrap) return;
+        const expanded = wrap.classList.toggle('is-expanded');
+        const label = (expanded ? tableToggle.dataset.collapseLabel : tableToggle.dataset.expandLabel) ?? '';
+        tableToggle.title = label;
+        tableToggle.setAttribute('aria-label', label);
+      }
+      return;
+    }
     const wrapper = btn.closest('.code-block-wrapper') as HTMLElement | null;
     if (!wrapper) return;
     const codeEl = wrapper.querySelector('pre code');
@@ -89,7 +112,11 @@ export function Markdown({ content, streaming = false, searchQuery }: MarkdownPr
   }, [handleActions]);
 
   const html = useMemo(() => {
-    const raw = markdownToHtml(content, streaming, { copy: t('assistant.copy') });
+    const raw = markdownToHtml(content, streaming, {
+      copy: t('assistant.copy'),
+      expandTable: t('table.expand'),
+      collapseTable: t('table.collapse'),
+    });
     const highlighted = searchQuery && searchQuery.trim()
       ? highlightHtml(raw, searchQuery)
       : raw;

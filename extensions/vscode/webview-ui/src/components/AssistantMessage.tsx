@@ -246,13 +246,13 @@ export function TurnAssistantGroup({
   const [expanded, setExpanded] = useState<boolean | undefined>(undefined);
   const [reasoningExpanded, setReasoningExpanded] = useState<Record<string, boolean>>({});
 
-  const { earlyVisible, processBlocks, answerItems, answerTextParts } = groupTurnBlocks(messages);
+  const { processBlocks, answerItems, answerTextParts } = groupTurnBlocks(messages);
 
   const hasError = processBlocks.some(({ block }) =>
     block.type === 'tool' && (block.tool.status === 'error' || block.tool.status === 'incomplete'));
   const dotClass = getDotClass(false, hasError);
   const hasProcess = processBlocks.length > 0;
-  const hasAnswer = answerItems.length > 0 || earlyVisible.length > 0;
+  const hasAnswer = answerItems.length > 0;
 
   const processMatched = processBlocks.some(({ messageId }) => matchedMessageIds?.has(messageId));
   const isCurrentMatch = Boolean(currentMatchMessageId)
@@ -319,7 +319,6 @@ export function TurnAssistantGroup({
     <div className={`timeline-message ${dotClass}${className}`}>
       <div className="assistant-message-content" ref={contentRef}>
         <div className="assistant-block-list">
-          {earlyVisible.map(({ block, messageId }) => renderBlock(block, messageId))}
           {hasProcess && (
             <details className="turn-process" open={isOpen || forceOpen}>
               <summary
