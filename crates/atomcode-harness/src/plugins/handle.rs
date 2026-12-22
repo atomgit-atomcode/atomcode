@@ -685,6 +685,20 @@ impl Asker {
         }
     }
 
+    /// Show `detail` to the connected driver as a non-persisted [`AgentEvent::Warning`],
+    /// WITHOUT committing it to the session log. This is the non-persisted
+    /// display path behind [`crate::seams::AgentNoticeSink`]: a once-only hint
+    /// that must not couple a display fact to the session format version.
+    /// Returns whether a driver was attached to receive it — `false`
+    /// means the notice is dropped, not queued (a once-only hint has no replay
+    /// contract).
+    fn emit_warning_non_persisted(&self, detail: String) -> bool {
+        match self.events.lock().expect("events poisoned").as_ref() {
+            Some(events) => events.send(AgentEvent::Warning(detail)).is_ok(),
+            None => false,
+        }
+    }
+
     /// Deliver an answer. `false` means nobody was waiting for it.
     fn answer(&self, id: RequestId, value: Value) -> bool {
         let waiting = self.pending.lock().expect("pending poisoned").remove(&id);
@@ -2375,13 +2389,16 @@ impl Plugin for AgentHandlePlugin {
     fn provides(&self) -> &'static [&'static str] {
         // A driver renders prompts and answers them, so it fills the asking
         // seams too — and the standalone rows that would otherwise claim them
-        // must stand down.
+        // must stand down. `agent-notice-sink` is the non-persisted display
+        // path: the driver's own event channel, so a once-only hint reaches the
+        // connected driver without touching the session log.
         &[
             "ui",
             "agent-handle",
             "user-questions",
             "approval",
             "tool-driver",
+            "agent-notice-sink",
         ]
     }
     fn description(&self) -> &'static str {
@@ -2390,6 +2407,28 @@ impl Plugin for AgentHandlePlugin {
 
     async fn apply(&self, ctx: &Context, config: &Value) -> Result<(), String> {
         mount_handle(ctx, config, true).await
+    }
+}
+
+/// The `agent-notice-sink` provider: the driver's event channel, wrapped as a
+/// non-persisted display seam.
+///
+/// The handle row holds the driver-facing [`AgentEvent`] channel; this exposes
+/// it so a plugin can show the connected driver a fact the screen needs WITHOUT
+/// committing it to the session log — a once-only hint that must not couple a
+/// display fact to the session format version. A tree with no driver has no sink
+/// to emit to (the seam is unfilled), and a consumer that finds it unfilled falls
+/// back to whatever it had before.
+struct DriverNoticeSink {
+    asker: Arc<Asker>,
+}
+
+impl crate::seams::AgentNoticeSink for DriverNoticeSink {
+    fn describe(&self) -> String {
+        "the driver's event channel, for non-persisted display notices".into()
+    }
+    fn emit_warning(&self, detail: String) -> bool {
+        self.asker.emit_warning_non_persisted(detail)
     }
 }
 
@@ -2416,7 +2455,17 @@ impl Plugin for QuestionsHandlePlugin {
         &["tools", "llm", "compaction", "session-defaults", "commands"]
     }
     fn provides(&self) -> &'static [&'static str] {
-        &["ui", "agent-handle", "user-questions", "tool-driver"]
+        // `agent-notice-sink` because this row shares `mount_handle` with
+        // `ui-handle`, which fills that seam unconditionally — declaring it
+        // here keeps the audit honest (ProvidedButNotDeclared) and the capability
+        // map complete for a tree mounted on this row.
+        &[
+            "ui",
+            "agent-handle",
+            "user-questions",
+            "tool-driver",
+            "agent-notice-sink",
+        ]
     }
     fn description(&self) -> &'static str {
         "the AgentHandle protocol, asking the driver questions; approvals are the tree's own rows"
@@ -2462,6 +2511,15 @@ async fn mount_handle(ctx: &Context, config: &Value, approvals: bool) -> Result<
     // already there.
     let _ = ctx
         .provide::<UserQuestionsSvc>(asker.clone())
+        .map_err(|e| e.to_string())?;
+    // The non-persisted display seam, filled alongside the asking seams: the
+    // driver's own event channel, so a once-only hint reaches the connected
+    // driver without touching the session log (and without coupling a display
+    // fact to the session format version).
+    let _ = ctx
+        .provide::<crate::seams::AgentNoticeSinkSvc>(Arc::new(DriverNoticeSink {
+            asker: asker.clone(),
+        }))
         .map_err(|e| e.to_string())?;
     if approvals {
         let _ = ctx
