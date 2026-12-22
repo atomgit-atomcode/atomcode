@@ -52,8 +52,10 @@ pub const ERASE_LINE: &str = "\x1b[K";
 /// next prompt. With it the terminal wraps the text in markers and it arrives
 /// as one event, which is what `Input::Paste` was always written for.
 ///
-/// DECSCUSR selects a blinking bar for the composer. The terminal handles
-/// blinking between frames, and leaving the UI resets the cursor style.
+/// DECSCUSR selects a blinking bar for the composer in this template. On
+/// HarmonyOS HiShell, which draws `5 q` with an invisible cursor, the runtime
+/// helpers [`enter`] and [`transcript_back`] switch it to a steady block `2 q`.
+/// Leaving the UI resets the cursor style.
 ///
 /// The keyboard protocol is not in here: it is [`KEYS_ON`], asked for only
 /// where the input reader can read what it turns on
@@ -1500,6 +1502,19 @@ mod tests {
             TRANSCRIPT_BACK
         );
         assert!(LEAVE.contains("\x1b[0 q") && TRANSCRIPT_OUT.contains("\x1b[0 q"));
+
+        // Pin the public entry wiring (`cfg!(target_env = "ohos")`), not just the
+        // private helper, so a dropped wrapper in either entry fails this test.
+        for seq in [enter(), transcript_back()] {
+            if cfg!(target_env = "ohos") {
+                assert!(
+                    seq.contains("\x1b[2 q") && !seq.contains("\x1b[5 q"),
+                    "{seq:?}"
+                );
+            } else {
+                assert!(seq.contains("\x1b[5 q"), "{seq:?}");
+            }
+        }
     }
 
     #[test]
