@@ -2436,6 +2436,11 @@ struct CompactionCodingRow {
     /// does about its stored history. Unset keeps the default (`"prompt"`).
     #[serde(default = "default_resume_policy")]
     resume_policy: String,
+    /// The compaction budget window from the current model's
+    /// `[models.<id>].effective_window`. Unset measures pressure against the
+    /// physical window exactly as before.
+    #[serde(default)]
+    effective_window: Option<u32>,
 }
 
 fn default_resume_policy() -> String {
@@ -2565,11 +2570,12 @@ impl Plugin for CompactionCodingPlugin {
                 provider: self.0.clone(),
             }))
             .map_err(|e| e.to_string())?;
-        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_with_policy(
+        atomcode_harness::plugins::loop_policy::mount_compaction_trigger_full(
             ctx,
             row.threshold,
             row.token_limit,
             atomcode_harness::plugins::loop_policy::ResumePolicy::parse(&row.resume_policy),
+            row.effective_window,
         );
         Ok(())
     }

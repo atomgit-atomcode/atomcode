@@ -374,6 +374,16 @@ pub(crate) fn chat_runtime_config(
             .stub_recent_budget
             .map(|limit| limit.get()),
         compact_resume_policy: config.compaction.resume_policy.clone(),
+        // The budget window comes from the resolved model, not `[compaction]`:
+        // a model that pins one smaller than its physical window compacts
+        // against the budget. `effective_window` lives on the resolved model
+        // (`ResolvedModelConfig`), not on the `ProviderConfig` projection above,
+        // so it is read through `resolve_model` directly. An unresolved or
+        // legacy selection keeps the physical-window default.
+        compact_effective_window: config
+            .resolve_model(Some(provider_name))
+            .ok()
+            .and_then(|r| (r.effective_window > 0).then_some(r.effective_window as u32)),
         dirs: atomcode_coding::config::product_dirs_from_env(),
         api_key: p.and_then(|p| p.api_key.clone()).unwrap_or_default(),
         base_url: p.and_then(|p| p.base_url.clone()).unwrap_or_default(),

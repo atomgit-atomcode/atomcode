@@ -517,6 +517,9 @@ fn insert_account_models(
                 context_window: request
                     .context_window
                     .unwrap_or_else(|| default_context_window_for(&provider_type)),
+                // Discovery gives a window, never a compaction budget; pressure
+                // is measured against the physical window until a person pins one.
+                effective_window: None,
                 max_tokens: request.max_tokens,
                 capable_model: None,
                 // Discovery gives a name and a window, never prose about what
