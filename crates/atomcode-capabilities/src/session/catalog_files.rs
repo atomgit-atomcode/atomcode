@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use super::*;
@@ -41,6 +41,79 @@ impl Print {
 
     fn settled(&self) -> bool {
         self.modified.elapsed().is_ok_and(|age| age >= SETTLED)
+    }
+}
+
+/// What the files a session's name is found in looked like: its index and its
+/// conversation, in every format one may be stored in.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConversationPrint(Vec<Option<Print>>);
+
+impl SessionManager {
+    /// The session's files as they are now, to tell later whether something
+    /// found in them still holds. `None` if they cannot vouch for that: none is
+    /// there, one cannot be looked at, or one was written a moment ago.
+    pub fn conversation_print(&self, id: &str) -> Option<ConversationPrint> {
+        let paths = [
+            self.meta_path(id),
+            self.events_path(id),
+            self.snapshot_path(id),
+            self.legacy_path(id),
+        ];
+        let mut prints = Vec::with_capacity(paths.len());
+        for path in paths {
+            prints.push(match fs::symlink_metadata(path.ok()?) {
+                Ok(metadata) => Some(Print::of(&metadata).filter(Print::settled)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            });
+        }
+        prints
+            .iter()
+            .any(Option::is_some)
+            .then_some(ConversationPrint(prints))
+    }
+}
+
+/// How much of the files being read side by side is in memory at once. Nearly
+/// all are a few kilobytes and never wait here; a legacy session is read whole
+/// and may be as large as this, and is then read alone.
+static IN_MEMORY: Budget = Budget::new(MAX_LEGACY_SESSION_BYTES as u64);
+
+struct Budget {
+    limit: u64,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+struct Share<'a>(&'a Budget, u64);
+
+impl Budget {
+    const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait until `bytes` more fit. A file of unknown size counts as the largest.
+    fn take(&self, bytes: Option<u64>) -> Share<'_> {
+        let bytes = bytes.unwrap_or(self.limit).min(self.limit);
+        let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut used = self
+            .freed
+            .wait_while(used, |used| *used + bytes > self.limit)
+            .unwrap_or_else(PoisonError::into_inner);
+        *used += bytes;
+        Share(self, bytes)
+    }
+}
+
+impl Drop for Share<'_> {
+    fn drop(&mut self) {
+        *self.0.used.lock().unwrap_or_else(PoisonError::into_inner) -= self.1;
+        self.0.freed.notify_all();
     }
 }
 
@@ -137,6 +210,7 @@ fn read_one(source: &Source) -> Answer {
     let parsed = recall(&source.file, source.print).unwrap_or_else(|| {
         #[cfg(test)]
         tests::READS.lock().unwrap().push(source.file.clone());
+        let _share = IN_MEMORY.take(source.print.map(|print| print.len));
         let read = if source.legacy {
             read_legacy_catalog_meta(&source.file, &source.id).map(Parsed::Legacy)
         } else {
@@ -186,6 +260,7 @@ fn read_one(source: &Source) -> Answer {
     match recall(&log, print) {
         Some(Parsed::Prompt(found)) => answer.unindexed = found,
         _ => {
+            let _share = IN_MEMORY.take(print.map(|print| print.len));
             let found = match manager.logs_a_prompt(&source.id) {
                 Ok(found) => Some(found),
                 Err(SessionStoreError::Io { .. }) => None,
@@ -288,6 +363,30 @@ mod tests {
             assert_eq!(scan.entries.len(), 1);
             assert_eq!(reads(root.path()), ["s.meta"]);
         }
+    }
+
+    #[test]
+    fn files_read_side_by_side_stay_within_the_budget() {
+        let budget = Budget::new(100);
+        let (held, peak) = (Mutex::new(0u64), Mutex::new(0u64));
+        // The last two are larger than the budget and of unknown size: alone.
+        let mut sizes = vec![Some(40); 60];
+        sizes.extend([Some(1_000), None]);
+        side_by_side(&sizes, |size| {
+            let share = budget.take(*size);
+            let now = {
+                let mut held = held.lock().unwrap();
+                *held += share.1;
+                *held
+            };
+            let mut peak = peak.lock().unwrap();
+            *peak = now.max(*peak);
+            drop(peak);
+            std::thread::sleep(Duration::from_millis(1));
+            *held.lock().unwrap() -= share.1;
+        });
+        assert!(*peak.lock().unwrap() <= 100);
+        assert_eq!(*budget.used.lock().unwrap(), 0);
     }
 
     #[test]

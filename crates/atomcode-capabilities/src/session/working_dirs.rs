@@ -53,11 +53,14 @@ impl WorkingDirs {
 #[derive(Default)]
 struct Slow {
     answer: Option<(bool, Instant)>,
-    /// A probe is still out, so no second one is sent after it.
+    /// A probe has started and not answered, so no second one is sent after it.
+    /// Never set for a directory that only stands in a queue: the workers ahead
+    /// of it may never come back, and it would not be looked at again.
     asking: bool,
 }
 
 type Records = Arc<Mutex<HashMap<PathBuf, Slow>>>;
+type Queue = Arc<Mutex<VecDeque<PathBuf>>>;
 
 struct Prober {
     probe: fn(&Path) -> bool,
@@ -88,7 +91,6 @@ impl Prober {
                 }
                 let stale = record.answer.is_none_or(|(_, at)| at.elapsed() >= REFRESH);
                 if stale && !record.asking {
-                    record.asking = true;
                     later.push_back(dir.to_path_buf());
                 }
             }
@@ -96,7 +98,7 @@ impl Prober {
         drop(self.send(later));
 
         let mut waiting: HashSet<PathBuf> = now.iter().cloned().collect();
-        let answers = self.send(now);
+        let (answers, queue) = self.send(now);
         let deadline = Instant::now() + PATIENCE;
         while !waiting.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -116,6 +118,10 @@ impl Prober {
             // Workers answer under this lock, so what is not in the channel now
             // is still out.
             let mut slow = lock(&self.slow);
+            // Not begun: left to the next listing, which has workers of its own.
+            for dir in lock(&queue).drain(..) {
+                waiting.remove(&dir);
+            }
             for (dir, there) in answers.try_iter() {
                 waiting.remove(&dir);
                 if !there {
@@ -131,11 +137,11 @@ impl Prober {
 
     /// Probe `dirs` on threads of their own. The answers come back on the
     /// channel, and a slow one is kept whether or not anybody still listens.
-    fn send(&self, dirs: VecDeque<PathBuf>) -> mpsc::Receiver<(PathBuf, bool)> {
+    /// The queue holds the directories no worker has taken yet.
+    fn send(&self, dirs: VecDeque<PathBuf>) -> (mpsc::Receiver<(PathBuf, bool)>, Queue) {
         let (answer, answers) = mpsc::channel();
         let workers = dirs.len().min(WORKERS);
         let queue = Arc::new(Mutex::new(dirs));
-        let mut started = 0;
         for _ in 0..workers {
             let (probe, records) = (self.probe, self.slow.clone());
             let (queue, answer) = (queue.clone(), answer.clone());
@@ -143,6 +149,9 @@ impl Prober {
                 let Some(dir) = lock(&queue).pop_front() else {
                     return;
                 };
+                if let Some(record) = lock(&records).get_mut(&dir) {
+                    record.asking = true;
+                }
                 let asked = Instant::now();
                 let there = probe(&dir);
                 let mut records = lock(&records);
@@ -161,17 +170,9 @@ impl Prober {
                 let _ = answer.send((dir, there));
             };
             let thread = std::thread::Builder::new().name("working-dirs".into());
-            started += usize::from(thread.spawn(worker).is_ok());
+            let _ = thread.spawn(worker);
         }
-        if started == 0 {
-            let mut records = lock(&self.slow);
-            for dir in lock(&queue).iter() {
-                if let Some(record) = records.get_mut(dir) {
-                    record.asking = false;
-                }
-            }
-        }
-        answers
+        (answers, queue)
     }
 }
 
@@ -237,5 +238,50 @@ mod tests {
             assert!(Instant::now() < until, "the late answer was lost");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Every worker of a listing stuck on a dead drive: the directories queued
+    /// behind them are on their own drives, and the next listing asks them.
+    #[test]
+    fn a_directory_queued_behind_stuck_ones_is_asked_by_the_next_listing() {
+        static STUCK: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        fn probe(dir: &Path) -> bool {
+            if dir.starts_with("/stuck") {
+                STUCK.fetch_add(1, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            false
+        }
+        // More than there are workers, so some stay queued whatever the order.
+        let dirs: Vec<PathBuf> = (0..WORKERS * 2)
+            .map(|n| PathBuf::from(format!("/stuck/{n}")))
+            .collect();
+        let long_ago = Instant::now().checked_sub(REFRESH);
+        // Directories never asked about, then ones whose slow answer ran out.
+        for known in [None, long_ago.map(|at| (true, at))] {
+            STUCK.store(0, Ordering::SeqCst);
+            let prober = Prober::new(probe);
+            if known.is_some() {
+                for dir in &dirs {
+                    let (answer, asking) = (known, false);
+                    lock(&prober.slow).insert(dir.clone(), Slow { answer, asking });
+                }
+            }
+            for listing in 1..=2 {
+                prober.ask(dirs.iter().map(PathBuf::as_path));
+                let until = Instant::now() + Duration::from_secs(10);
+                while STUCK.load(Ordering::SeqCst) < WORKERS * listing {
+                    assert!(Instant::now() < until, "queued ones were never asked");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            prober.ask(dirs.iter().map(PathBuf::as_path));
+            assert_eq!(gone(&prober, &["/gone"]), ["/gone"]);
+            assert_eq!(STUCK.load(Ordering::SeqCst), WORKERS * 2, "asked twice");
+        }
+        RELEASE.store(true, Ordering::SeqCst);
     }
 }

@@ -5251,6 +5251,7 @@ fn scan_catalog_cached(sessions_root: &Path) -> CatalogScan {
 
 #[path = "catalog_files.rs"]
 mod catalog_files;
+pub use catalog_files::ConversationPrint;
 
 /// Max worker threads for a parallel catalog scan — bounded like omp's session
 /// lister so a huge history can't spawn hundreds of threads. Falls back to 1 when

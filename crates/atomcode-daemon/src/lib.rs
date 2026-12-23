@@ -13147,19 +13147,6 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(!project.join(format!("{session_id}.meta")).exists());
         assert!(!project.join(format!("{session_id}.snapshot")).exists());
         assert!(!project.join(format!("{session_id}.ui.json")).exists());
-
-        // Reading the conversation for its name is done once: the same entry
-        // is named again without the file.
-        let mut entries = catalog_scan_in_root(tmp.path()).unwrap().entries;
-        std::fs::remove_dir_all(&project).unwrap();
-        crate::legacy_convert::repair_catalog_names_for_display_in_root(tmp.path(), &mut entries);
-        assert_eq!(entries[0].name, sessions[0].name);
-        assert!(
-            !atomcode_capabilities::session::SessionMeta::name_needs_fallback(
-                &entries[0].name,
-                &entries[0].id
-            )
-        );
     }
 
     #[tokio::test]
