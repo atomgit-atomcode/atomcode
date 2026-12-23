@@ -14816,7 +14816,9 @@ fn persist_runtime_undo(
                         sidecars.removed_presentation.push((index, entry));
                     }
                 }
-                meta.message_count = message_count;
+                meta.message_count = plan
+                    .as_ref()
+                    .map_or(message_count, |plan| plan.message_count());
                 meta.turn_count = u32::try_from(meta.turn_stats.len()).map_err(|_| {
                     SessionStoreError::Corrupt {
                         kind: "session mutation",
@@ -26435,6 +26437,91 @@ type = "openai"
             Err(RuntimeError::Unavailable)
         );
         runtime.handle.shutdown().await.unwrap();
+    }
+
+    /// The index counts the conversation the log holds, also where a memory
+    /// outlives the turns that go: after an undo, after a restore the live log
+    /// can say and one it cannot, and still after the next turn and a reopen.
+    #[tokio::test]
+    #[serial_test::serial(atomcode_home)]
+    async fn the_index_counts_what_the_log_holds_after_a_change() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::env::set_var("ATOMCODE_HOME", home.path());
+        let manager = atomcode_capabilities::session::SessionManager::for_project(
+            project.path(),
+            &crate::config::product_dirs_from_env(),
+        );
+        for how in ["undo", "restore-said", "restore-rebuilt"] {
+            let mut memory = Message::system("=== MEMORY ===\n- prefers tabs");
+            memory.synthetic = true;
+            let initial = SessionSnapshot::new(vec![
+                Message::user("first"),
+                Message::assistant("ok", Vec::new()),
+                memory,
+                Message::user("second"),
+                Message::assistant("ok", Vec::new()),
+            ]);
+            persist_native_session(&manager, how, project.path(), &initial);
+            let open = || {
+                let mut start = native_start(false);
+                start.agent.working_dir = project.path().to_path_buf();
+                start.prepare.session = crate::SessionMode::Resume(how.into());
+                CodingRuntime::start(start)
+            };
+            let agree = |when: &str| {
+                let held = manager.load_snapshot(how).unwrap().messages;
+                let indexed = manager.read_meta(how).unwrap().message_count;
+                assert_eq!(indexed as usize, held.len(), "{how}, {when}: {held:?}");
+                held
+            };
+            let mut runtime = open().await.unwrap();
+            let mut target = manager.load_snapshot(how).unwrap();
+            target.messages.truncate(2);
+            match how {
+                "undo" => runtime
+                    .handle
+                    .undo_to_prompt(Some(2))
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                "restore-said" => runtime
+                    .handle
+                    .restore_snapshot(target)
+                    .await
+                    .map(|_| ())
+                    .unwrap(),
+                _ => {
+                    target.messages.push(Message::user("replacement"));
+                    target
+                        .messages
+                        .push(Message::assistant("replaced", Vec::new()));
+                    runtime
+                        .handle
+                        .restore_snapshot(target)
+                        .await
+                        .map(|_| ())
+                        .unwrap()
+                }
+            }
+            let held = agree("changed");
+            assert!(held.iter().any(|m| m.text.starts_with("=== MEMORY")));
+            runtime
+                .handle
+                .submit(UserInput::from("next"))
+                .await
+                .unwrap();
+            while !matches!(
+                next_native_event(&mut runtime).await,
+                CodingRuntimeEvent::TurnFinished(_)
+            ) {}
+            runtime.handle.shutdown().await.unwrap();
+            drop(runtime);
+            agree("after a turn");
+            let runtime = open().await.unwrap();
+            runtime.handle.shutdown().await.unwrap();
+            agree("opened again");
+        }
     }
 
     /// An undo or a restore whose rebuild fails is taken back, also where a memory

@@ -2077,6 +2077,11 @@ impl ConversationChange {
     pub fn snapshot(&self) -> SessionSnapshot {
         snapshot_of(&self.after)
     }
+
+    /// What the session's index counts once the change is appended.
+    pub fn message_count(&self) -> u32 {
+        u32::try_from(self.snapshot().messages.len()).unwrap_or(u32::MAX)
+    }
 }
 
 /// Snapshot-format sidecars and their names beside an event log.

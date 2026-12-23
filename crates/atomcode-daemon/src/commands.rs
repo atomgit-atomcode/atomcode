@@ -207,7 +207,6 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
     let events = session.manager.load_events(session.lease.id())?;
     let undo =
         atomcode_coding::runtime::undo_snapshot_to_prompt(&expected_snapshot, &events, target)?;
-    let persisted_message_count = u32::try_from(undo.snapshot.messages.len())?;
     let target = undo.snapshot.messages.clone();
     let manager = &session.manager;
     let lease = &session.lease;
@@ -239,7 +238,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = persisted_message_count;
+            meta.message_count = plan.message_count();
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",
@@ -267,7 +266,6 @@ fn commit_native_compaction(
     let expected_snapshot = session.loaded.snapshot;
     let mut snapshot = expected_snapshot.clone();
     snapshot.messages = messages;
-    let persisted_message_count = u32::try_from(snapshot.messages.len())?;
     let target = snapshot.messages.clone();
     let manager = &session.manager;
     let lease = &session.lease;
@@ -301,7 +299,7 @@ fn commit_native_compaction(
                 })
                 .collect();
             presentation.retain_turns(&surviving_turn_ids);
-            meta.message_count = persisted_message_count;
+            meta.message_count = plan.message_count();
             meta.turn_count =
                 u32::try_from(meta.turn_stats.len()).map_err(|_| SessionStoreError::TooLarge {
                     kind: "session turn stats",

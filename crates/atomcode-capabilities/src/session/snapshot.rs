@@ -1054,6 +1054,21 @@ fn reindex_compacted_sidecars(
 }
 
 impl SnapshotHook {
+    /// How many of `messages` the session keeps, which is what its index
+    /// counts: a log does not hold the system prompt, a snapshot does.
+    fn stored_count(&self, messages: &[Message]) -> u32 {
+        let events = self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| self.mgr.is_event_session(lease.id()));
+        let count = if events {
+            super::events::without_system_prompt(messages).len()
+        } else {
+            messages.len()
+        };
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     fn save_compaction(&self, snapshot: &SessionSnapshot) -> Result<(), SessionStoreError> {
         if let Some(lease) = &self.lease {
             return self.mgr.commit_native_runtime_mutation(
@@ -1061,6 +1076,7 @@ impl SnapshotHook {
                 snapshot,
                 |current_snapshot, meta, presentation| {
                     reindex_compacted_sidecars(current_snapshot, snapshot, meta, presentation);
+                    meta.message_count = self.stored_count(&snapshot.messages);
                     Ok(())
                 },
             );
@@ -1410,11 +1426,12 @@ impl LifecycleHooks for SnapshotHook {
             .unwrap_or_default();
 
         let msg_count = convo.messages.len();
+        let stored_count = self.stored_count(&convo.messages);
         let update_meta = |meta: &mut SessionMeta| {
             meta.auto_name_from_messages(&convo.messages);
             meta.updated_at = now;
             meta.turn_count = meta.turn_count.saturating_add(1);
-            meta.message_count = msg_count as u32;
+            meta.message_count = stored_count;
             // Only legacy position-only stats can be judged by message count.
             // Native stats have stable turn ids and are reindexed exclusively by
             // the explicit compaction/undo seams.
@@ -2458,6 +2475,47 @@ mod tests {
         CompactionCheckpoint::save(&hook, &snapshot).expect("checkpoint save");
 
         assert_eq!(manager.load_snapshot("compact-now").unwrap(), snapshot);
+    }
+
+    /// A log does not hold the system prompt, and its index does not count it.
+    #[tokio::test]
+    async fn an_event_session_does_not_count_the_system_prompt() {
+        let (_, manager, _dir) = hook("counted");
+        let lease = manager.acquire_lease("counted").unwrap();
+        let mut meta = SessionMeta::new("counted", "/p", 1);
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new("counted"),
+                &meta,
+            )
+            .unwrap();
+        let held = vec![Message::user("go"), Message::assistant("ok", vec![])];
+        manager
+            .append_conversation_change(&lease, &held, 1)
+            .unwrap();
+        let hook =
+            SnapshotHook::new(manager.clone(), "counted", "/p", &test_dirs()).with_lease(lease);
+        let mut sent = vec![Message::system("You are a coding agent")];
+        sent.extend(held);
+        let mut convo = Conversation::new();
+        convo.messages = sent;
+        let snapshot = SessionSnapshot::from_conversation(&convo);
+
+        hook.turn_complete(
+            &convo,
+            &StopReason::Stopped,
+            &TurnCtx {
+                turn_id: 1,
+                ..TurnCtx::default()
+            },
+        )
+        .await;
+        assert_eq!(manager.read_meta("counted").unwrap().message_count, 2);
+
+        hook.save_compaction(&snapshot).unwrap();
+        assert_eq!(manager.read_meta("counted").unwrap().message_count, 2);
     }
 
     #[test]
