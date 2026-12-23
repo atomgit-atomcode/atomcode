@@ -378,8 +378,17 @@ pub fn worker_exit_code() -> Option<i32> {
     // terminal/process group. The watchdog also ends a worker whose host is
     // gone (killed, crashed: nothing of the host's own cleanup ran) and bounds
     // one whose native keyring call is blocked.
+    //
+    // The host names itself in the request: asked for here, the parent of a
+    // worker whose host is already gone would be whoever adopted it.
     #[cfg(unix)]
-    let host = unsafe { libc::getppid() };
+    let host = args.get(4).and_then(|s| s.to_str()?.parse::<i32>().ok());
+    #[cfg(unix)]
+    let orphaned = move || Some(unsafe { libc::getppid() }) != host;
+    #[cfg(unix)]
+    if orphaned() {
+        return Some(1);
+    }
     #[cfg(unix)]
     unsafe {
         if libc::setsid() == -1 && libc::getsid(0) != libc::getpid() {
@@ -391,7 +400,7 @@ pub fn worker_exit_code() -> Option<i32> {
         while Instant::now() < deadline {
             // An orphan is handed to another parent.
             #[cfg(unix)]
-            if unsafe { libc::getppid() } != host {
+            if orphaned() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -402,7 +411,7 @@ pub fn worker_exit_code() -> Option<i32> {
         }
         std::process::exit(2);
     });
-    let code = if args.len() == 4 {
+    let code = if args.len() == 5 {
         args[3]
             .to_str()
             .and_then(|s| s.parse::<usize>().ok())
@@ -434,6 +443,7 @@ pub fn unlock_registered_cancellable(
             .arg(WORKER_COMMAND)
             .arg(root)
             .arg(index.to_string())
+            .arg(std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

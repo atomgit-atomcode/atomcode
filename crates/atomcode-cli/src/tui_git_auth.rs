@@ -561,7 +561,10 @@ mod tests {
         });
         let started = Instant::now();
         finish(&state, Duration::from_millis(50));
-        assert!(started.elapsed() >= Duration::from_millis(50));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(50), "{waited:?}");
+        // Far above the limit, for a loaded machine; far below never.
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
     }
 
     #[tokio::test]
