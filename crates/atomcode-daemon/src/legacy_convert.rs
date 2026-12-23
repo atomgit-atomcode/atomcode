@@ -1151,6 +1151,27 @@ fn catalog_for_bucket_in_root(
     Ok(entries)
 }
 
+/// The names found for sessions whose stored one stays a placeholder: a legacy
+/// file, which is never written back, or a conversation that offers no better.
+/// Finding one reads the whole conversation, so it is done once per version of
+/// it, not once per listing. Keyed by where the session is, valued by the entry
+/// as it was (updated at, messages, stored name) and the name found.
+#[allow(clippy::type_complexity)]
+fn display_names() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<(std::path::PathBuf, String), ((i64, usize, String), String)>,
+> {
+    static NAMES: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(std::path::PathBuf, String), ((i64, usize, String), String)>,
+        >,
+    > = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Hydrate only placeholder names for catalog display. Native repairs are
 /// persisted by the strict aggregate loader; legacy-only views stay read-only.
 /// A damaged entry keeps its scanned name and never hides healthy sessions.
@@ -1162,8 +1183,21 @@ pub(crate) fn repair_catalog_names_for_display_in_root(
         if !SessionMeta::name_needs_fallback(&entry.name, &entry.id) {
             continue;
         }
+        let place = (sessions_root.join(&entry.project_bucket), entry.id.clone());
+        let now = (entry.updated_at_ms, entry.message_count, entry.name.clone());
+        let known = display_names().get(&place).cloned();
+        if let Some((_, name)) = known.filter(|(then, _)| *then == now) {
+            entry.name = name;
+            continue;
+        }
         match load_catalog_session_view_in_root(sessions_root, entry) {
-            Ok(view) => entry.name = view.meta.name,
+            Ok(view) => {
+                // Before the first commit nothing in the entry says the log grew.
+                if entry.message_count > 0 {
+                    display_names().insert(place, (now, view.meta.name.clone()));
+                }
+                entry.name = view.meta.name;
+            }
             Err(error) => tracing::warn!(
                 session_id = %entry.id,
                 error = %error,

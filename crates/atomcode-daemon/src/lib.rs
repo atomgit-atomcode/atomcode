@@ -2348,15 +2348,17 @@ fn project_sessions(
     let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     let bucket = NativeSessionManager::with_root(sessions_root.join(project_hash));
+    // One lease file each, whatever changed: a lock leaves no trace to go by.
+    let activity = atomcode_capabilities::session::side_by_side(&entries, |entry| {
+        session_activity(&bucket, &entry.id)
+    });
     entries
         .iter()
-        .map(|entry| {
-            let activity = session_activity(&bucket, &entry.id);
-            SessionSummary {
-                activity,
-                opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
-                ..catalog_entry_to_session_summary(entry, &dirs)
-            }
+        .zip(activity)
+        .map(|(entry, activity)| SessionSummary {
+            activity,
+            opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
+            ..catalog_entry_to_session_summary(entry, &dirs)
         })
         .collect()
 }
@@ -13145,6 +13147,19 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(!project.join(format!("{session_id}.meta")).exists());
         assert!(!project.join(format!("{session_id}.snapshot")).exists());
         assert!(!project.join(format!("{session_id}.ui.json")).exists());
+
+        // Reading the conversation for its name is done once: the same entry
+        // is named again without the file.
+        let mut entries = catalog_scan_in_root(tmp.path()).unwrap().entries;
+        std::fs::remove_dir_all(&project).unwrap();
+        crate::legacy_convert::repair_catalog_names_for_display_in_root(tmp.path(), &mut entries);
+        assert_eq!(entries[0].name, sessions[0].name);
+        assert!(
+            !atomcode_capabilities::session::SessionMeta::name_needs_fallback(
+                &entries[0].name,
+                &entries[0].id
+            )
+        );
     }
 
     #[tokio::test]

@@ -2009,11 +2009,15 @@ impl RuntimeControl {
         };
         let mut sessions = scope_sessions(all, working_dir.as_deref(), here_bucket.as_deref());
         // Only the rows the picker shows are probed: a lease and a log tail each.
-        for session in &mut sessions {
-            if let Some(bucket) = buckets.get(&session.id) {
-                let bucket = SessionManager::with_root(sessions_root.join(bucket));
-                session.held = held_activity(&bucket, &session.id);
-                session.title = heading(&bucket, &session.id, session.title.take());
+        let probed = atomcode_capabilities::session::side_by_side(&sessions, |session| {
+            let bucket = SessionManager::with_root(sessions_root.join(buckets.get(&session.id)?));
+            let held = held_activity(&bucket, &session.id);
+            Some((held, heading(&bucket, &session.id, session.title.clone())))
+        });
+        for (session, probed) in sessions.iter_mut().zip(probed) {
+            if let Some((held, title)) = probed {
+                session.held = held;
+                session.title = title;
             }
         }
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
