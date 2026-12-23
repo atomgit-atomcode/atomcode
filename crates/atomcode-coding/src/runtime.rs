@@ -8203,6 +8203,15 @@ fn spawn_runtime_owner_with_optional_agent(
                             && request_generation == generation
                             && agent_available
                         {
+                            // Between turns a `/compact` may be all there is to
+                            // stop, and the branches below tell the agent only
+                            // about a turn. Its own end reports the compaction.
+                            if compactions.is_active()
+                                && !kernel_turn_open
+                                && (active_turn.is_none() || held_turn.is_some())
+                            {
+                                let _ = send_agent_command(&agent, AgentCommand::Cancel);
+                            }
                             if let Some(runtime) = resources.as_ref() {
                                 runtime.parts.team_manager.stop_all().await;
                             }
@@ -9876,7 +9885,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             continue;
                         }
                         let forking = matches!(&target, ReprepareTarget::Fork { .. });
-                        if forking && (active_turn.is_some() || !pending_requests.is_empty() || held_turn.is_some()
+                        if forking && (active_turn.is_some() || compactions.is_active() || !pending_requests.is_empty() || held_turn.is_some()
                             || pending_mcp_reconnect.is_some() || background_jobs.pending() || background_jobs.uncollected()
                             || goal.as_ref().is_some_and(|g| g.active) || loop_state.as_ref().is_some_and(|l| l.active)) {
                             let _ = done.send(Err(RuntimeError::Busy));
@@ -10002,7 +10011,12 @@ fn spawn_runtime_owner_with_optional_agent(
                                 | ReconfigureKind::ResumeSession
                                 | ReconfigureKind::ChangeDirectory
                         );
-                        if active_turn.is_some() && (reuses_current_session || changes_session) {
+                        // A compaction between turns is work of this session's too:
+                        // replacing the agent would drop it unfinished. A person
+                        // who would rather leave stops it first (`Cancel`).
+                        if (active_turn.is_some() && (reuses_current_session || changes_session))
+                            || (agent_available && compactions.is_active() && changes_session)
+                        {
                             resources = Some(runtime);
                             let _ = done.send(Err(RuntimeError::Busy));
                             continue;

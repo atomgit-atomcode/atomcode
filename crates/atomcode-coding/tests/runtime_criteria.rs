@@ -5388,6 +5388,102 @@ async fn a_committed_compaction_is_stored_at_once_and_reported_truthfully() {
     runtime.handle.shutdown().await.unwrap();
 }
 
+/// A `/compact` between turns is not dropped by leaving the session: every way
+/// out is refused while it runs. The person's stop ends it, and then they can go.
+///
+/// Negative control: without the guard the first `fresh_session` succeeds; without
+/// the forwarded cancel the compaction outlives the stop and the wait times out.
+async fn a_running_compaction_holds_the_session_until_it_is_stopped() {
+    use atomcode_coding::runtime::CompactionCompletion;
+    use atomcode_coding::RuntimeError;
+    let env = env();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut runtime =
+        CodingRuntime::start(start(env.project.path(), &recorder, SessionMode::Fresh))
+            .await
+            .unwrap();
+    let first = runtime.session.clone().unwrap().id;
+    turn(&mut runtime, "another conversation").await;
+    let fresh = runtime.handle.fresh_session().await.unwrap();
+    let here = fresh.session_id.clone().unwrap();
+    for n in 0..6 {
+        turn(
+            &mut runtime,
+            &format!("prompt {n} {}", "context ".repeat(500)),
+        )
+        .await;
+    }
+    let before = runtime.handle.snapshot().await.unwrap().messages.len();
+
+    // Longer than the test may take: only the stop can end this summary.
+    let asked = recorder.requests.lock().unwrap().len();
+    recorder.answer_delay_ms.store(120_000, Ordering::SeqCst);
+    runtime.handle.compact(None).unwrap();
+    let limit = std::time::Duration::from_secs(10);
+    tokio::time::timeout(limit, async {
+        while recorder.requests.lock().unwrap().len() == asked {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the summary was never asked for");
+
+    let handle = &runtime.handle;
+    let generation = handle.status().generation;
+    assert_eq!(
+        handle.fresh_session().await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.resume_session(first.clone()).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.fork_session(&here).await.unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle
+            .change_directory(elsewhere.path().to_path_buf())
+            .await
+            .unwrap_err(),
+        RuntimeError::Busy
+    );
+    assert_eq!(
+        handle.status().generation,
+        generation,
+        "nothing was rebuilt"
+    );
+
+    handle.cancel().await.unwrap();
+    let completion = loop {
+        let event = tokio::time::timeout(limit, runtime.events.recv())
+            .await
+            .expect("the stop did not reach the compaction")
+            .expect("runtime event stream closed");
+        if let CodingRuntimeEvent::CompactionFinished { completion } = event.event {
+            break completion;
+        }
+    };
+    assert!(
+        matches!(completion, CompactionCompletion::Failed { .. }),
+        "ended by the stop, not by being replaced: {completion:?}"
+    );
+    recorder.answer_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(
+        runtime.handle.snapshot().await.unwrap().messages.len(),
+        before,
+        "a stopped compaction changes nothing"
+    );
+
+    // The stop was the compaction's alone: the next turn runs, and the way out is open.
+    turn(&mut runtime, "still here").await;
+    let resumed = runtime.handle.resume_session(first.clone()).await.unwrap();
+    assert_eq!(resumed.session_id, Some(first));
+    runtime.handle.shutdown().await.unwrap();
+}
+
 /// A question a tool puts to the person reaches the driver, and the person's
 /// answer reaches the tool — and through it, the model.
 async fn a_tools_question_reaches_the_person_and_the_answer_comes_back() {
@@ -7943,6 +8039,7 @@ mod criteria {
         an_exhausted_plan_window_pauses_until_its_reset,
         a_brief_rate_limit_is_waited_out,
         a_committed_compaction_is_stored_at_once_and_reported_truthfully,
+        a_running_compaction_holds_the_session_until_it_is_stopped,
         a_tools_question_reaches_the_person_and_the_answer_comes_back,
         a_delegated_subtask_is_reported_narrated_and_billed,
         a_team_run_reaches_the_team_panel,

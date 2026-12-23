@@ -8982,6 +8982,46 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
     task.abort();
 }
 
+/// One Escape stops a `/compact` run between turns — there is no turn to stop,
+/// and leaving the session is refused while it runs, so without this there is no
+/// way out of a summary that hangs. The last prompt was not running: it stays out
+/// of the composer.
+#[tokio::test]
+async fn escape_stops_a_compaction_between_turns() {
+    let dir = scratch("esc-stops-compaction");
+    let (s, agent) = start_with_agent_events(tree(&dir, &replay(r#"{ text = "ok" }"#), &[])).await;
+    let task = s.open().await;
+    s.term.type_line("EARLIER-PROMPT");
+    until(&s, "ok").await;
+    s.quiet().await;
+    agent
+        .send(atomcode_kernel::event::AgentEvent::CompactionStarted {
+            trigger: atomcode_kernel::message::CompactTrigger::Manual { focus: None },
+        })
+        .expect("the screen is listening");
+    until(&s, "正在压缩").await;
+
+    s.term.press(KeyPress::plain(Key::Esc));
+    for _ in 0..100 {
+        if !part_text(&s, "live").contains("正在压缩") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !part_text(&s, "live").contains("正在压缩"),
+        "{}",
+        s.screen()
+    );
+    assert!(
+        !part_text(&s, "input").contains("EARLIER-PROMPT"),
+        "{}",
+        s.screen()
+    );
+    task.abort();
+    let _ = task.await;
+}
+
 /// A compaction the turn outlived stops saying 正在压缩.
 ///
 /// `Compacted`/`CompactionFailed` are not the only way a summary ends. When the

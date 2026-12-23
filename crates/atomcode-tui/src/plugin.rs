@@ -11282,7 +11282,17 @@ impl Tui {
                 // this screen did not start (`/init`, `/setup`, a member's report
                 // waking the lead) and the instant between a send and its
                 // `TurnStarted`; without it esc armed a double-tap there.
-                if m.turn_in_flight() || !client.settled() {
+                let working = m.turn_in_flight() || !client.settled();
+                // A `/compact` between turns is all there is to stop. No prompt
+                // was running, so none comes back into the composer; its own end
+                // says it was stopped.
+                if m.compacting_since.is_some() && !working {
+                    m.disarm_escape();
+                    drop(m);
+                    self.stop_turn(client);
+                    return false;
+                }
+                if working {
                     m.disarm_escape();
                     // Marked here, on the key, not on `AgentEvent::Cancelled`: the
                     // kernel cancels a turn for its own reasons too (a mid-turn

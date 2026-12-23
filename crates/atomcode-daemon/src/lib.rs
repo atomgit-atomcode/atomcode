@@ -2777,7 +2777,7 @@ fn format_navigation_rejection(error: &crate::live_hub::HubError, action: &str) 
         // client must issue it again once the turn is done.
         HubError::ActiveTurn => (
             "not applied",
-            "The current session is still working on its turn. Try again in a moment.",
+            "The current session is still working (a turn or a compaction). Try again in a moment.",
         ),
         HubError::RuntimeRejected(reason) => ("rejected", reason.as_str()),
         HubError::Unbound => (
