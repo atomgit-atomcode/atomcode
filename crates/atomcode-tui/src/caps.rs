@@ -354,10 +354,16 @@ pub fn cell_background_for(
 /// per arrow burst, not once per screen.
 pub fn mouse_reported() -> bool {
     static REPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *REPORTED.get_or_init(|| {
-        mouse_reported_for(cfg!(target_env = "ohos"), |k| std::env::var(k).ok())
-            && !crate::tmux_mouse::disabled()
-    })
+    *REPORTED.get_or_init(|| wheel_may_send_arrows() && !crate::tmux_mouse::disabled())
+}
+
+/// Whether a burst of arrows can be this terminal's wheel, the mouse being the
+/// terminal's. Not [`mouse_reported`]: tmux with `mouse off` keeps the mouse
+/// from us, but the terminal around it still turns its wheel into arrows and
+/// tmux passes them on.
+pub(crate) fn wheel_may_send_arrows() -> bool {
+    static ARROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARROWS.get_or_init(|| mouse_reported_for(cfg!(target_env = "ohos"), |k| std::env::var(k).ok()))
 }
 
 fn mouse_reported_for(ohos: bool, env: impl Fn(&str) -> Option<String>) -> bool {

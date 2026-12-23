@@ -3414,7 +3414,7 @@ impl UserInterface for Tui {
                     }
                     if arrows_scroll(
                         self.surface.mouse(),
-                        crate::caps::mouse_reported(),
+                        crate::caps::wheel_may_send_arrows(),
                         alternate_scroll || browser,
                         self.arrows_reach_the_composer()
                             && (browser || !(n == 1 && self.caret_moves_within_draft(up))),
@@ -13364,11 +13364,11 @@ fn single_arrow_scroll_enabled() -> bool {
 /// PageUp/PageDown always page the conversation.
 fn arrows_scroll(
     mouse_held: bool,
-    mouse_reported: bool,
+    wheel_may_send_arrows: bool,
     single_arrow_scroll: bool,
     would_scroll: bool,
 ) -> bool {
-    !mouse_held && (mouse_reported || single_arrow_scroll) && would_scroll
+    !mouse_held && (wheel_may_send_arrows || single_arrow_scroll) && would_scroll
 }
 
 fn input_wake(input: Input, approval: Option<ApprovalInput>) -> Wake {

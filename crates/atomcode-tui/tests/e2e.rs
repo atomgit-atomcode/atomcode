@@ -30,6 +30,20 @@ fn _isolate_atomcode_home() {
     atomcode_kernel::test_support::isolate_home();
 }
 
+/// Set in the child process of the one test that wants a tmux around it.
+const IN_TMUX: &str = "ATOMCODE_TEST_IN_TMUX";
+
+/// Run from a tmux pane, the screen asks that tmux whether its mouse is off —
+/// and with `mouse off`, tmux's default, these tests saw a terminal that never
+/// reports one. The answer must not depend on the shell the tests start from.
+#[ctor::ctor]
+fn _not_in_the_developers_tmux() {
+    if std::env::var_os(IN_TMUX).is_none() {
+        std::env::remove_var("TMUX");
+        std::env::remove_var("TMUX_PANE");
+    }
+}
+
 /// These frames are asserted in Chinese, for the reason the lib's own
 /// `_tests_assert_in_chinese` gives. `tests/language.rs` holds the other half.
 #[ctor::ctor]
@@ -11131,6 +11145,77 @@ async fn the_wheel_as_arrows_scrolls_while_the_mouse_is_handed_back() {
         s.screen()
     );
 
+    task.abort();
+    let _ = task.await;
+}
+
+/// tmux with `mouse off` keeps the mouse from the app, but the terminal around
+/// it still sends its wheel as arrows: a burst scrolls the conversation there
+/// too, and a lone ↑ is still the key that recalls.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
+    // A child, because tmux's answer is asked for once per process.
+    if std::env::var_os(IN_TMUX).is_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = scratch("tmux-mouse-off");
+        let tmux = bin.join("tmux");
+        std::fs::write(&tmux, "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off",
+                "--nocapture",
+            ])
+            .env(IN_TMUX, "1")
+            .env("PATH", path)
+            .env("TMUX", "/nowhere,1,0")
+            .env("TMUX_PANE", "%0")
+            .env_remove("ATOMCODE_MOUSE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let dir = scratch("tmux-wheel-arrows");
+    let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
+    s.term.set_mouse(false);
+    let task = s.open().await;
+    s.term.type_line("REMEMBERED-PROMPT");
+    until(&s, "LINE-60").await;
+    s.quiet().await;
+    // Taking it is refused, so this really is the tmux case.
+    s.term.press(KeyPress::ctrl('g'));
+    until(&s, "tmux mouse=off").await;
+    assert!(!s.term.mouse());
+    let recalled = |s: &Session| part_text(s, "input").contains("REMEMBERED-PROMPT");
+
+    for _ in 0..4 {
+        s.term.arrows(true, 3);
+    }
+    s.quiet().await;
+    assert!(!recalled(&s), "{}", s.screen());
+    assert!(!s.screen().contains("LINE-60"), "{}", s.screen());
+
+    for _ in 0..4 {
+        s.term.arrows(false, 3);
+    }
+    s.quiet().await;
+    assert!(s.screen().contains("LINE-60"), "{}", s.screen());
+
+    s.term.press(KeyPress::plain(Key::Up));
+    s.quiet().await;
+    assert!(recalled(&s), "{}", s.screen());
     task.abort();
     let _ = task.await;
 }
