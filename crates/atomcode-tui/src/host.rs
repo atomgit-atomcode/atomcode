@@ -1934,12 +1934,8 @@ impl Host {
         m.title = None;
         // The replacement session's mode is read from its host after switching.
         m.mode = None;
-        // The Usage page's figures belong to the session that left: a stale
-        // `fetched_at` inside the TTL would let the next session's reopen RIDE
-        // them (the freshness contract re-asks only a stale/absent/failed page),
-        // drawing the previous conversation's allowance over the new one's.
-        // Cleared here so a reopen after switching always re-asks.
-        m.usage = None;
+        // (`m.usage` is cleared by `switch_view`, which this calls — the one
+        // view-switch choke point, also reached by `look_at`.)
     }
 
     /// Where the session on screen works, as its host answered: what the status
@@ -2040,6 +2036,15 @@ impl Host {
         // left. Carried across `/resume`, `/clear` or a member switch it sat in the
         // arriving session's empty composer, one Tab or → from being sent there.
         m.suggestion = None;
+        // The Usage page's figures belong to the session that left: a stale
+        // `fetched_at` inside the TTL would let the arriving view's reopen RIDE
+        // them (the freshness contract re-asks only a stale/absent/failed page),
+        // drawing the previous conversation's allowance over the new one's. This
+        // is the ONE view-switch choke point — `switch_session` (`/cd`) calls it,
+        // and `look_at` (member/background switch) calls it directly — so clearing
+        // here covers both; a `switch_session`-only clear would leave the member
+        // path riding the old figures.
+        m.usage = None;
     }
 
     /// Which team panel row a screen point is on, when it is a row that switches

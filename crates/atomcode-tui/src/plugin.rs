@@ -1490,11 +1490,13 @@ fn reopen_usage_plan(
     page: Option<&crate::settings::UsagePage>,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
-    let (stamp, windows_answered, has_stats, stats_answered) = usage_page_reopen_scalars(page);
-    reopen_decision(stamp, windows_answered, has_stats, stats_answered, now)
+    // The mapping returns four scalars; the decision judges three (`has_stats`
+    // is part of the pinned mapping but the decision no longer branches on it).
+    let (stamp, windows_answered, _has_stats, stats_answered) = usage_page_reopen_scalars(page);
+    reopen_decision(stamp, windows_answered, stats_answered, now)
 }
 
-/// The decision the page-reader reduces to: the four scalars the contract
+/// The decision the page-reader reduces to: the three scalars the contract
 /// actually judges. Split out so a caller that already holds the page under a
 /// lock can decide WITHOUT cloning the 60-day stats — the scalars are `Copy`
 /// or cheap `Option`s, so reading them under the lock costs nothing the full
@@ -1502,13 +1504,6 @@ fn reopen_usage_plan(
 fn reopen_decision(
     fetched_at: Option<tokio::time::Instant>,
     windows_answered: bool,
-    // The spend side's completeness is part of the pinned scalar contract and the
-    // shared mapping feeds it, but the ride decision no longer branches on it:
-    // the failure gates (`windows_answered`/`stats_answered`) plus freshness
-    // decide every reachable page shape (the host's spend side is always complete
-    // when no failure is recorded). Kept so the mapping and the test surface stay
-    // one contract; `_` marks it intentionally unread here.
-    _has_stats: bool,
     stats_answered: bool,
     now: tokio::time::Instant,
 ) -> ReopenPlan {
@@ -8262,7 +8257,12 @@ impl Tui {
     /// (models/daily/series), and cloning it to decide spends that copy for
     /// nothing — [`reopen_decision`] takes the scalars.
     fn ask_usage_if_stale(&self) {
-        let (stamp, windows_answered, has_stats, stats_answered) = {
+        // The shared mapping returns four scalars; the decision judges three
+        // (`has_stats` is part of the pinned page->scalar mapping but the ride
+        // decision no longer branches on it — the failure gates plus freshness
+        // decide every reachable page shape). Destructure all four so the
+        // mapping stays one code path with the test surface, and pass the three.
+        let (stamp, windows_answered, _has_stats, stats_answered) = {
             let m = self.host.moment.read().expect("moment poisoned");
             // The SAME mapping the unit-test surface uses, so the two cannot
             // drift: a field rename or a changed `.is_none()` here fails the
@@ -8272,7 +8272,6 @@ impl Tui {
         match reopen_decision(
             stamp,
             windows_answered,
-            has_stats,
             stats_answered,
             tokio::time::Instant::now(),
         ) {
@@ -11426,15 +11425,15 @@ impl Tui {
             Action::ToggleSettings => {
                 drop(m);
                 let _ = self.host.toggle_settings();
-                // The rows are read when the panel opens, not once at start-up:
-                // a file edited behind the screen's back is whatever the file
-                // says, and a list frozen at launch would quietly lie. `toggle`
-                // closes an open panel and opens a closed one, so right after
-                // this the panel is either gone (nothing to refresh) or freshly
-                // opened on its remembered tab — the Usage-page freshness
-                // judgment for a fresh open is made by `OpenStatus | OpenUsage`,
-                // not here (a `refresh_usage_page_if_stale` under `settings_open`
-                // would be dead: the panel is never open on this branch's exit).
+                // `toggle` closes an open panel; opening a closed one lands it on
+                // `Panel::new()`'s default tab (Config), never a remembered tab —
+                // so a Usage page is never what this branch opens onto. The rows
+                // are read when the panel opens, not once at start-up: a file
+                // edited behind the screen's back is whatever the file says, and
+                // a list frozen at launch would quietly lie. The Usage-page
+                // freshness judgment for an arrival on the page is made by
+                // `OpenStatus | OpenUsage` (which land on the requested tab), not
+                // here.
                 if self.host.settings_open() {
                     self.refresh_settings();
                     self.fetch_status();
@@ -23386,7 +23385,7 @@ mod usage_page_tests {
     /// unguarded `if changed` re-asked on every scroll key.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_scroll_on_the_usage_page_does_not_reask_even_when_stale() {
-        let (host, tui, _app, asked, _answered) = wired(vec![window(12)]);
+        let (_host, tui, _app, asked, _answered) = wired(vec![window(12)]);
         // Land on the Usage page. `open_settings_on(Usage)` puts the panel there
         // but does not ask; one Tab press OFF and back ONTO Usage is the arrival
         // that fires the first full answer (which stamps `fetched_at`). Tab cycle:
@@ -23439,13 +23438,6 @@ mod usage_page_tests {
             "a tab arrival onto the stale Usage page re-asks: {}",
             page_asks(&asked)
         );
-        let _ = host
-            .moment
-            .read()
-            .unwrap()
-            .usage
-            .as_ref()
-            .map(|p| p.fetched_at);
     }
 }
 
