@@ -224,6 +224,7 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             let plan = manager.plan_conversation_change(
                 lease.id(),
                 &target,
+                &undo.taken_back,
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
             )?;
             let visible = plan.visible_turns();
@@ -283,6 +284,7 @@ fn commit_native_compaction(
             let plan = manager.plan_conversation_change(
                 lease.id(),
                 &target,
+                &[],
                 u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
             )?;
             if let SnapshotCompactionMutation::Replace { .. } = mutation {

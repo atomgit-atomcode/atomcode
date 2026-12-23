@@ -1725,17 +1725,19 @@ impl SessionManager {
 
     /// What making this session's conversation `target` would append, stamped
     /// `at` — planned, not appended, so what is kept beside the log can be
-    /// brought along before the one write that commits it.
+    /// brought along before the one write that commits it. `taken_back` is as in
+    /// [`events_to_undo`].
     pub fn plan_conversation_change(
         &self,
         id: &str,
         target: &[Message],
+        taken_back: &[SeqNo],
         at: u64,
     ) -> SessionResult<ConversationChange> {
         let mark = self.events_mark(id)?;
         let mut after = self.load_events(id)?;
         let next = after.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
-        let change: Vec<LoggedEvent> = events_to_become(&after, target)
+        let change: Vec<LoggedEvent> = events_to_undo(&after, target, taken_back)
             .into_iter()
             .enumerate()
             .map(|(offset, event)| LoggedEvent {
@@ -1760,7 +1762,7 @@ impl SessionManager {
         target: &[Message],
         at: u64,
     ) -> SessionResult<u64> {
-        let plan = self.plan_conversation_change(lease.id(), target, at)?;
+        let plan = self.plan_conversation_change(lease.id(), target, &[], at)?;
         self.append_events(lease, &plan.change)?;
         Ok(plan.mark)
     }
@@ -2208,6 +2210,18 @@ pub fn same_conversation(a: &[Message], b: &[Message]) -> bool {
 /// saying who put it there (`keep_origins`). Either way a memory or a
 /// compaction summary already injected stays, as it does for every undo.
 pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<SessionEvent> {
+    events_to_undo(events, target, &[])
+}
+
+/// [`events_to_become`] for an undo, which knows more than `target` shows:
+/// `taken_back` are the injections it left out ahead of the prompt it goes back
+/// to. Another that reads the same may have stayed, and the messages alone
+/// cannot say which of the two it was.
+pub fn events_to_undo(
+    events: &[LoggedEvent],
+    target: &[Message],
+    taken_back: &[SeqNo],
+) -> Vec<SessionEvent> {
     if same_conversation(&derive_messages_with_meta(events), target) {
         return Vec::new();
     }
@@ -2231,7 +2245,9 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
             at: 0,
             event: rewound(*to),
         });
-        if same_conversation(&derive_messages_with_meta(&probe), target) {
+        if taken_back.iter().all(|seq| seq >= to)
+            && same_conversation(&derive_messages_with_meta(&probe), target)
+        {
             return vec![rewound(*to)];
         }
         probe.pop();
@@ -2269,7 +2285,7 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
         .unwrap_or(next);
     let mut change = vec![rewound(from)];
     let mut reseeded = events_from_snapshot(&SessionSnapshot::new(target.to_vec()), 1);
-    keep_origins(&mut reseeded, events);
+    keep_origins(&mut reseeded, events, taken_back);
     let offset = reseeded
         .iter()
         .map(|e| e.event.turn())
@@ -2288,11 +2304,10 @@ pub fn events_to_become(events: &[LoggedEvent], target: &[Message]) -> Vec<Sessi
 /// Give the injections of `reseeded`, rebuilt from messages that cannot say who
 /// put them there, the origin they have in `events`.
 ///
-/// One is the same when it reads the same between the same two prompts. Where
-/// `events` holds more of a text there than `reseeded` does, some were taken
-/// back, and an undo takes back only a prompt's own skills and reminders: those
-/// are the ones gone, the last first.
-fn keep_origins(reseeded: &mut [LoggedEvent], events: &[LoggedEvent]) {
+/// One is the same when it reads the same between the same two prompts, those
+/// `taken_back` aside. Where that still leaves a different number of them, by
+/// different hands, which is which is not known and is not guessed.
+fn keep_origins(reseeded: &mut [LoggedEvent], events: &[LoggedEvent], taken_back: &[SeqNo]) {
     let by_seq: std::collections::HashMap<SeqNo, &SessionEvent> = events
         .iter()
         .map(|logged| (logged.seq, &logged.event))
@@ -2309,7 +2324,11 @@ fn keep_origins(reseeded: &mut [LoggedEvent], events: &[LoggedEvent]) {
             prompts += 1;
             continue;
         }
-        if let Some(event @ SessionEvent::Injected { .. }) = by_seq.get(&traced.source.seq()) {
+        let seq = traced.source.seq();
+        if taken_back.contains(&seq) {
+            continue;
+        }
+        if let Some(event @ SessionEvent::Injected { .. }) = by_seq.get(&seq) {
             held.entry((prompts, message.display_text().to_string()))
                 .or_default()
                 .push(event);
@@ -2333,22 +2352,15 @@ fn keep_origins(reseeded: &mut [LoggedEvent], events: &[LoggedEvent]) {
         }
     }
     for (place, slots) in rebuilt {
-        let Some(mut held) = held.remove(&place) else {
+        let Some(held) = held.remove(&place) else {
             continue;
         };
-        while held.len() > slots.len() {
-            let gone = held.iter().rposition(|event| {
-                matches!(
-                    event,
-                    SessionEvent::Injected {
-                        origin: InjectionOrigin::Skill { .. }
-                            | InjectionOrigin::Reminder
-                            | InjectionOrigin::Continuation,
-                        ..
-                    }
-                )
-            });
-            held.remove(gone.unwrap_or(held.len() - 1));
+        let by = |event: &SessionEvent| match event {
+            SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+            _ => None,
+        };
+        if held.len() != slots.len() && held.iter().any(|event| by(event) != by(held[0])) {
+            continue;
         }
         for (slot, original) in slots.into_iter().zip(held) {
             // Its own words with it: what a teammate said is framed when it is
@@ -5333,8 +5345,9 @@ mod tests {
     }
 
     /// A conversation committed again says who put each thing there, as it did
-    /// the first time: the model reads the same words, once framed, and of two
-    /// that read alike the one an undo took back is the skill or the reminder.
+    /// the first time, and the model reads the same words, once framed. Of some
+    /// that read alike, an undo says which it took back; without that, nobody
+    /// is named.
     #[test]
     fn a_reseed_keeps_who_said_what() {
         let peer = InjectionOrigin::Peer {
@@ -5376,26 +5389,32 @@ mod tests {
         // Before the second prompt, with one of the three that read alike left.
         target.truncate(4);
 
-        let mut after = log.clone();
-        let change = events_to_become(&log, &target);
-        assert!(change.len() > 1, "said as one fact: {change:?}");
-        after.extend(
-            (100..)
-                .zip(change)
-                .map(|(seq, event)| logged(seq, 0, event)),
-        );
-        assert!(same_conversation(
-            &derive_messages_with_meta(&after),
-            &target
-        ));
-        let origins: Vec<&InjectionOrigin> = after[log.len()..]
-            .iter()
-            .filter_map(|logged| match &logged.event {
-                SessionEvent::Injected { origin, .. } => Some(origin),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(origins, [&skill, &peer, &extension]);
+        let origins = |taken_back: &[SeqNo]| -> Vec<InjectionOrigin> {
+            let change = events_to_undo(&log, &target, taken_back);
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            let mut after = log.clone();
+            after.extend(
+                (100..)
+                    .zip(change)
+                    .map(|(seq, event)| logged(seq, 0, event)),
+            );
+            assert!(same_conversation(
+                &derive_messages_with_meta(&after),
+                &target
+            ));
+            after[log.len()..]
+                .iter()
+                .filter_map(|logged| match &logged.event {
+                    SessionEvent::Injected { origin, .. } => Some(origin.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let left = |last| [skill.clone(), peer.clone(), last];
+        assert_eq!(origins(&[7, 8]), left(InjectionOrigin::Reminder));
+        assert_eq!(origins(&[6, 8]), left(extension.clone()));
+        assert_eq!(origins(&[6, 7]), left(skill.clone()));
+        assert_eq!(origins(&[]), left(InjectionOrigin::Continuation));
     }
 
     /// The writer that appended a change can take it back while nobody has read

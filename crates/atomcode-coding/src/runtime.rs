@@ -603,6 +603,9 @@ impl Drop for RewindTransactionGuard {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SnapshotUndoResult {
     pub snapshot: SessionSnapshot,
+    /// The log's injections ahead of the prompt that went back with it, for
+    /// `events_to_undo`.
+    pub taken_back: Vec<u64>,
     pub restored_prompt: String,
     pub target_n: usize,
     pub prompts_before: usize,
@@ -3833,6 +3836,7 @@ impl CodingRuntimeHandle {
                 code_rewound_to,
                 original,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -5057,6 +5061,7 @@ pub enum CodingRuntimeControl {
         code_rewound_to: Option<u64>,
         original: Arc<SessionSnapshot>,
         truncated: SessionSnapshot,
+        taken_back: Vec<u64>,
         restored_prompt: String,
         target_n: usize,
         prompts_before: usize,
@@ -10366,6 +10371,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         code_rewound_to,
                         original,
                         truncated,
+                        taken_back,
                         restored_prompt,
                         target_n,
                         prompts_before,
@@ -10391,11 +10397,12 @@ fn spawn_runtime_owner_with_optional_agent(
                         // nothing is rebuilt (`docs/adr/0022` §2) — as long as
                         // the log can say the change; see `live_can_say`.
                         let live = live_root_agent(&runtime)
-                            .filter(|live| live_can_say(live, &truncated.messages));
+                            .filter(|live| live_can_say(live, &truncated.messages, &taken_back));
                         let undo_sidecars = match persist_runtime_undo(
                             &mut runtime,
                             Some(original.as_ref()),
                             &truncated,
+                            &taken_back,
                             live.as_ref(),
                         ) {
                             Ok(sidecars) => sidecars,
@@ -10668,7 +10675,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let live = (active_turn.is_none() && !compactions.is_active())
                             .then(|| live_root_agent(&runtime))
                             .flatten()
-                            .filter(|live| live_can_say(live, &snapshot.messages));
+                            .filter(|live| live_can_say(live, &snapshot.messages, &[]));
                         if let Some(live) = live {
                             let original = current_runtime_snapshot(&runtime)
                                 .or_else(|| runtime.parts.runtime_resume_snapshot());
@@ -10676,6 +10683,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 &mut runtime,
                                 original.as_ref(),
                                 &snapshot,
+                                &[],
                                 Some(&live),
                             ) {
                                 Ok(_) => {
@@ -10787,6 +10795,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             &mut runtime,
                             original.as_ref(),
                             &snapshot,
+                            &[],
                             None,
                         );
                         let candidate = match persisted.as_ref() {
@@ -14581,16 +14590,24 @@ impl RuntimeCommands for CodingRuntimeHandle {
 /// make a *restore* send something to the model. So a candidate the log cannot
 /// say goes the other way, through a rebuilt runtime, which is what a
 /// conversation that did not come out of this log always needed.
-fn live_can_say(live: &atomcode_harness::agent::Agent, target: &[Message]) -> bool {
+fn live_can_say(
+    live: &atomcode_harness::agent::Agent,
+    target: &[Message],
+    taken_back: &[u64],
+) -> bool {
     use atomcode_harness::session::SessionEvent;
-    atomcode_capabilities::session::events::events_to_become(&live.session().events(), target)
-        .iter()
-        .all(|event| {
-            matches!(
-                event,
-                SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
-            )
-        })
+    atomcode_capabilities::session::events::events_to_undo(
+        &live.session().events(),
+        target,
+        taken_back,
+    )
+    .iter()
+    .all(|event| {
+        matches!(
+            event,
+            SessionEvent::Rewound { .. } | SessionEvent::Compacted { .. }
+        )
+    })
 }
 
 /// The conversation's own agent, live in the mounted tree — what a change to
@@ -14689,14 +14706,16 @@ fn persist_runtime_undo(
     runtime: &mut RuntimeResources,
     expected_snapshot: Option<&SessionSnapshot>,
     snapshot: &SessionSnapshot,
+    taken_back: &[u64],
     live: Option<&Arc<atomcode_harness::agent::Agent>>,
 ) -> Result<Option<NativeUndoSidecars>, NativePersistenceError> {
     let Some(binding) = runtime.parts.session.as_ref() else {
         runtime.parts.set_runtime_resume(snapshot.clone());
         if let Some(live) = live {
-            let change = atomcode_capabilities::session::events::events_to_become(
+            let change = atomcode_capabilities::session::events::events_to_undo(
                 &live.session().events(),
                 &snapshot.messages,
+                taken_back,
             );
             commit_into_live_log(runtime, live, change)?;
         }
@@ -14742,6 +14761,7 @@ fn persist_runtime_undo(
                         binding.manager.plan_conversation_change(
                             &binding.id,
                             &snapshot.messages,
+                            taken_back,
                             u64::try_from(atomcode_capabilities::session::now_ms()).unwrap_or(0),
                         )
                     })
@@ -14949,6 +14969,7 @@ async fn native_session_health_error(runtime: &RuntimeResources) -> Option<Strin
 
 struct RuntimeUndoPlan {
     truncated: Vec<Message>,
+    taken_back: Vec<u64>,
     restored_prompt: String,
     target_n: usize,
     prompts_before: usize,
@@ -14975,6 +14996,7 @@ pub fn undo_snapshot_to_prompt(
     truncated.messages = plan.truncated;
     Ok(SnapshotUndoResult {
         snapshot: truncated,
+        taken_back: plan.taken_back,
         restored_prompt: plan.restored_prompt,
         target_n: plan.target_n,
         prompts_before: plan.prompts_before,
@@ -15055,6 +15077,8 @@ pub fn undo_to_turn_in_log(
         prompts_before: prompts(&atomcode_capabilities::session::events::snapshot_of(events)),
         restored_prompt,
         snapshot,
+        // Everything from the turn's start on, which is one fact in the log.
+        taken_back: Vec::new(),
     })
 }
 
@@ -15105,7 +15129,7 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
 
 /// Which of the messages from `opening` up to the `nth` prompt (from 0) were
 /// put there for that prompt alone: what was observed about the workspace, or a
-/// skill it invoked or was matched to.
+/// skill it invoked or was matched to. Each is the event it was made from.
 ///
 /// The event a message was made from says who put it there. An invoked skill has
 /// an origin of its own. The other two are reminders among others, told apart by
@@ -15116,7 +15140,7 @@ fn given_for_one_input(
     opening: &[Message],
     events: &[atomcode_harness::session::LoggedEvent],
     nth: usize,
-) -> Vec<bool> {
+) -> Vec<Option<u64>> {
     use atomcode_harness::session::{derive_traced, InjectionOrigin, SessionEvent};
     let traced = derive_traced(events);
     let prompt = traced
@@ -15138,7 +15162,7 @@ fn given_for_one_input(
         }
         events.iter().find_map(|logged| match &logged.event {
             SessionEvent::Injected { origin, .. } if logged.seq == traced.source.seq() => {
-                Some(origin)
+                Some((logged.seq, origin))
             }
             _ => None,
         })
@@ -15146,13 +15170,17 @@ fn given_for_one_input(
     opening
         .iter()
         .enumerate()
-        .map(|(index, message)| match origin_of(index, message) {
-            Some(InjectionOrigin::Skill { .. }) => true,
-            Some(InjectionOrigin::Reminder | InjectionOrigin::Continuation) => {
-                atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
-                    || atomcode_capabilities::skills::auto_load::is_context(&message.text)
-            }
-            _ => false,
+        .map(|(index, message)| {
+            let (seq, origin) = origin_of(index, message)?;
+            let given = match origin {
+                InjectionOrigin::Skill { .. } => true,
+                InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
+                    atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
+                        || atomcode_capabilities::skills::auto_load::is_context(&message.text)
+                }
+                _ => false,
+            };
+            given.then_some(seq)
         })
         .collect()
 }
@@ -15196,12 +15224,13 @@ fn compute_runtime_undo(
     truncated.extend(
         messages[opening..index]
             .iter()
-            .zip(given)
-            .filter(|(_, given)| !given)
+            .zip(&given)
+            .filter(|(_, given)| given.is_none())
             .map(|(message, _)| message.clone()),
     );
     Ok(RuntimeUndoPlan {
         truncated,
+        taken_back: given.into_iter().flatten().collect(),
         restored_prompt: messages[index].text.clone(),
         target_n: target,
         prompts_before: available,
@@ -20544,6 +20573,7 @@ mod tests {
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -26128,6 +26158,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -26211,6 +26242,7 @@ type = "openai"
                 expected_revision: original.revision,
                 original: original.undo_snapshot,
                 truncated: undo.snapshot,
+                taken_back: undo.taken_back,
                 restored_prompt: undo.restored_prompt,
                 target_n: undo.target_n,
                 prompts_before: undo.prompts_before,
@@ -26444,10 +26476,15 @@ type = "openai"
 
         let mut truncated = original_snapshot.clone();
         truncated.messages.truncate(2);
-        let receipt =
-            persist_runtime_undo(&mut resources, Some(&original_snapshot), &truncated, None)
-                .unwrap()
-                .expect("native undo must retain a sidecar rollback receipt");
+        let receipt = persist_runtime_undo(
+            &mut resources,
+            Some(&original_snapshot),
+            &truncated,
+            &[],
+            None,
+        )
+        .unwrap()
+        .expect("native undo must retain a sidecar rollback receipt");
         assert_eq!(
             manager.load_snapshot(id).unwrap().messages,
             truncated.messages
@@ -26524,6 +26561,7 @@ type = "openai"
             &mut resources,
             Some(&original_snapshot),
             &second_truncated,
+            &[],
             None,
         )
         .unwrap()
@@ -26719,7 +26757,7 @@ type = "openai"
     #[test]
     fn an_undo_after_an_undo_still_knows_who_said_what() {
         use atomcode_harness::session::{
-            InjectionOrigin::{Extension, Skill},
+            InjectionOrigin::{Extension, Reminder, Skill},
             LoggedEvent,
         };
         let extension = Extension {
@@ -26738,7 +26776,11 @@ type = "openai"
             let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
             let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
             let messages = undone.snapshot.messages;
-            let change = atomcode_capabilities::session::events::events_to_become(log, &messages);
+            let change = atomcode_capabilities::session::events::events_to_undo(
+                log,
+                &messages,
+                &undone.taken_back,
+            );
             assert!(change.len() > 1, "said as one fact: {change:?}");
             append(log, change);
             let texts = messages.into_iter().map(|message| message.text);
@@ -26752,6 +26794,19 @@ type = "openai"
         assert_eq!(left_by_undo(&log, 1), [matched.as_str()]);
 
         let skill = Skill { name: "x".into() };
+        // Two that read alike: the one that stays is itself, in either order.
+        let (of_skill, reminder) = (("same", skill.clone()), ("same", Reminder));
+        for both in [
+            [of_skill.clone(), reminder.clone()],
+            [reminder.clone(), of_skill.clone()],
+        ] {
+            let mut log = log_of(&[(&both, "first")]);
+            assert_eq!(undo(&mut log, 1), ["same"]);
+            let instead = log_of(&[(&[], "instead")]);
+            append(&mut log, instead.into_iter().map(|l| l.event).collect());
+            assert_eq!(left_by_undo(&log, 1), ["same"]);
+        }
+
         let mut log = log_of(&[
             (&[("kept", extension.clone())], "first"),
             (
