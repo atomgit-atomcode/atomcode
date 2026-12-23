@@ -465,6 +465,20 @@ try {
   messages[0].source_seq=12;
   emit(snapshot());
 
+  // Compressing between turns: another session is only browsed, so the compression is not cut short.
+  const beforeCompression=switches;
+  emit({type:'context_compacting', active:true});
+  await page.locator('.conversation-activity').waitFor();
+  if(width<600)await page.locator('.mobile-menu-btn').click();
+  await page.locator('.session-item-main').filter({hasText:other.name}).click();
+  await page.getByText('is summarizing its context',{exact:false}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Continue this session',exact:true}).count(),0);
+  assert.equal(switches,beforeCompression);
+  await page.getByRole('button',{name:'Return to running session',exact:true}).click();
+  await page.locator('.conversation-activity').getByRole('timer').waitFor();
+  emit({type:'context_compacting', active:false});
+  await page.locator('.conversation-activity').waitFor({state:'detached'});
+
   // Finishing opens the watched session for typing, but never under someone reading back.
   emit({type:'state', running:true});
   await page.locator('.session-running-mark').waitFor();

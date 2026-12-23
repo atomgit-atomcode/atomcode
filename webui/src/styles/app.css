@@ -1162,6 +1162,10 @@ body {
   text-overflow: ellipsis;
   margin-right: auto;
 }
+.conversation-activity-hint {
+  padding: 0 6px 3px 21px;
+  font-size: 0.8125rem;
+}
 
 /* Centered responsive input column (input box + cwd breadcrumb below it; see --app-content-max-width). */
 .input-wrap {

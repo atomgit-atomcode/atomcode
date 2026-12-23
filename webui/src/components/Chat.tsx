@@ -758,6 +758,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     compactingRef.current = active;
     setCompression(active ? { since: performance.now() - elapsedMs, utilization } : null);
   }
+  // Said beside the progress when Enter is refused, so the kept draft is explained.
+  const [sendHeld, setSendHeld] = useState(false);
+  useEffect(() => { if (!compacting) setSendHeld(false); }, [compacting]);
+  function heldByCompaction(): boolean {
+    const held = compactCommandRef.current || compactingRef.current;
+    if (held) setSendHeld(true);
+    return held;
+  }
   const [modelPhase, setModelPhase] = useState<'waiting' | 'replying' | 'retrying'>('waiting');
   const summaryCountRef = useRef<number | null>(null);
   function resetSummaryCount() {
@@ -3805,7 +3813,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (parsed && slashCommandMap.has(parsed.name)) {
         // Preserve the existing command gate: this fix only makes ordinary
         // prompts queueable while a turn is active.
-        if (modeState.pendingMode || compactCommandRef.current || compactingRef.current) return;
+        if (modeState.pendingMode || heldByCompaction()) return;
         setInput('');
         if (textareaRef.current) textareaRef.current.style.height = 'auto';
         setSlashOpen(false);
@@ -3832,7 +3840,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       }
       const ids = sessionAttachmentIds(attachments, sessionId);
       if (!ids) { pushCommandNotice(t('chat.recoveryBlocked')); return; }
-      if (modeState.pendingMode || compactCommandRef.current || compactingRef.current) return;
+      if (modeState.pendingMode || heldByCompaction()) return;
       const generation = sessionGenerationRef.current;
       const show = (message: string) => {
         if (syncRef.current === sync && renderedSessionIdRef.current === sessionId && sessionGenerationRef.current === generation && message) pushCommandNotice(message);
@@ -3904,7 +3912,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       Boolean(modeState.pendingMode),
       compactCommandRef.current || compactingRef.current,
     );
-    if (disposition === 'blocked') return;
+    if (disposition === 'blocked') { heldByCompaction(); return; }
 
     if (!chatRecoveryPolicy(chatRecoveryRef.current).allowSend) {
       pushCommandNotice(t('chat.recoveryBlocked'));
@@ -5385,7 +5393,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     : runningTool?.kind === 'tool' ? t('chat.runningTool', { name: runningTool.tool.name })
     : modelPhase === 'retrying' ? t('chat.retrying')
     : modelPhase === 'replying' ? t('chat.replying') : t('chat.waiting');
-  const activityBar = activity && <ConversationActivity label={activity} compression={compression} />;
+  const activityBar = activity && <ConversationActivity label={activity} compression={compression} hint={sendHeld && compacting ? t('context.sendHeld') : undefined} />;
   const stopShortcutEligible = sync && busy && !blockingInteraction && !browseSession && !searchOpen && !slashOpen && !atOpen;
   useEffect(() => {
     if (!stopShortcutEligible || !sessionId) return;
@@ -5435,7 +5443,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     return () => cancelAnimationFrame(frame);
   }, [hasBlockingInteraction]);
 
-  useEffect(() => { onExecutionState?.(busy || hasBlockingInteraction); }, [busy, hasBlockingInteraction, onExecutionState]);
+  // Compressing counts as executing: rebinding to another session would cut it short.
+  const executing = busy || hasBlockingInteraction || compacting;
+  useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
     || (sync ? liveQueue : queued).length > 0;
   useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork }); }, [sync, pendingWork, onRuntimeState]);
@@ -5461,13 +5471,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   if (browseSession) {
     const target = activeSession?.name || sessionId || '';
-    const localBusy = busy || hasBlockingInteraction;
     // Held by another runtime: only a copy can be continued here.
     const held = browseActivity ?? null;
     const description = held === 'running' ? t('browse.heldRunning')
       : held === 'waiting' ? t('browse.heldWaiting')
       : held === 'open' ? t('browse.heldOpen')
-      : t(localBusy ? 'browse.background' : 'browse.ready', { name: target });
+      : t(busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
@@ -5485,9 +5494,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             {browseForkError && <span class="session-browse-description" role="alert">{browseForkError}</span>}
           </div>
           <div class="session-browse-actions">
-            <button class="session-browse-return" onClick={onReturnToBound}>{t(localBusy ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
-            {!localBusy && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
-            {!localBusy && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
+            <button class="session-browse-return" onClick={onReturnToBound}>{t(executing ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
+            {!executing && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
+            {!executing && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
           </div>
         </div>
       </div>
@@ -6709,8 +6718,9 @@ function ToolRowView({ tool: original, polls }: { tool: ToolRow; polls?: ToolRow
 }
 
 // Tick only this small readout, never the entire transcript.
-function ConversationActivity({ label, compression }: {
+function ConversationActivity({ label, compression, hint }: {
   label: string;
+  hint?: string;
   compression: { since: number; utilization?: number } | null;
 }) {
   const t = useT();
@@ -6723,9 +6733,10 @@ function ConversationActivity({ label, compression }: {
     return () => window.clearInterval(timer);
   }, [since]);
   const seconds = compression ? Math.max(0, Math.floor((now - compression.since) / 1000)) : 0;
-  return <div class="conversation-activity">
+  return <><div class="conversation-activity">
     <span role="status">{label}</span>
     {compression?.utilization != null && <span>{t('context.pressure', { percent: Math.round(compression.utilization * 100) })}</span>}
     {compression && <span role="timer">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>}
-  </div>;
+  </div>
+  {hint && <div class="conversation-activity-hint" role="status">{hint}</div>}</>;
 }

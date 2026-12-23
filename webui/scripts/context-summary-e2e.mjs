@@ -98,9 +98,13 @@ try {
     await draft.fill('Continue');
     await draft.press('Enter');
     assert.equal(await draft.inputValue(), 'Continue');
+    const hint = page.locator('.conversation-activity-hint');
+    await hint.getByText('Send again once this finishes; your draft is kept').waitFor();
+    assert(await hint.evaluate(el => el.scrollWidth <= el.clientWidth));
     assert(await page.locator('.input-turn-controls .btn-send').isDisabled());
     emit({ type: 'context_compacting', active: false });
     await activity.waitFor({state:'detached'});
+    await hint.waitFor({state:'detached'});
     assert(await page.locator('.input-turn-controls .btn-send').isEnabled());
     emit({ type: 'state', running: true });
     await activity.getByText('Thinking…').waitFor();
