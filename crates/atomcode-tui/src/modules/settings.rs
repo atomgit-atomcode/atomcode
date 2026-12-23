@@ -2509,16 +2509,6 @@ mod tests {
         }
     }
 
-    /// The Usage page draws what the account service counted, and says when it
-    /// counted nothing.
-    ///
-    /// The second half is the criterion that matters. A bar is read as a
-    /// proportion of the thing it is named after, so a window whose percentage
-    /// the host did not report must not get an empty track — that reads as
-    /// "none used", which is a claim, and the honest answer is that nobody
-    /// said. The first version of this page had no percentage to draw at all
-    /// (`usage_percent` was being dropped in `daemon/runtime_host.rs`) and drew
-    /// time through the window instead; this pins the fixed behaviour.
     /// The holiday decoration heads the page on its dates, and gives way first:
     /// to the setting, and to a screen the page itself fills.
     #[test]
@@ -2553,6 +2543,16 @@ mod tests {
         assert!(m.festive_since.is_none(), "nothing left to animate");
     }
 
+    /// The Usage page draws what the account service counted, and says when it
+    /// counted nothing.
+    ///
+    /// The second half is the criterion that matters. A bar is read as a
+    /// proportion of the thing it is named after, so a window whose percentage
+    /// the host did not report must not get an empty track — that reads as
+    /// "none used", which is a claim, and the honest answer is that nobody
+    /// said. The first version of this page had no percentage to draw at all
+    /// (`usage_percent` was being dropped in `daemon/runtime_host.rs`) and drew
+    /// time through the window instead; this pins the fixed behaviour.
     #[test]
     fn the_usage_page_draws_what_was_counted_and_no_bar_for_what_was_not() {
         let counted = usage_page(crate::settings::UsagePage {
