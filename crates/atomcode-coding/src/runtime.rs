@@ -26902,6 +26902,113 @@ type = "openai"
         }
     }
 
+    /// A session of the old format that had been compacted, converted, undone,
+    /// written and opened again: its summary is there once, and it is the one
+    /// that stood, also when the session was compacted again since.
+    #[test]
+    fn an_undo_in_a_converted_session_keeps_one_summary() {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let stands = |text: &str| {
+            let mut message = Message::system(text);
+            message.synthetic = true;
+            message
+        };
+        let memory = "=== MEMORY ===\n- prefers tabs";
+        for (session, again, n, by_turn) in [
+            (&["SUMMARY"][..], false),
+            (&["SUMMARY", memory][..], false),
+            (&["SUMMARY"][..], true),
+            (&["SUMMARY", memory][..], true),
+        ]
+        .into_iter()
+        .flat_map(|(session, again)| {
+            [(1, false), (1, true), (2, false), (2, true)]
+                .map(|(n, by_turn)| (session, again, n, by_turn))
+        })
+        // The first prompt is folded away by the second compaction.
+        .filter(|(_, again, n, _)| !again || *n == 2)
+        {
+            let home = tempfile::tempdir().unwrap();
+            let manager = || {
+                atomcode_capabilities::session::SessionManager::with_root(
+                    home.path().join("0123456789abcdef"),
+                )
+            };
+            let mut messages: Vec<Message> = session.iter().map(|text| stands(text)).collect();
+            for prompt in ["first", "second"] {
+                messages.push(Message::synthetic_user(&observed));
+                messages.push(Message::synthetic_user("kept"));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let old = SessionSnapshot::new(messages);
+            persist_native_session(&manager(), "old", home.path(), &old);
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            store.open_for_resume(&lease).unwrap();
+            assert!(store.is_event_session("old"));
+
+            let mut log = store.load_events("old").unwrap();
+            if again {
+                let through = log
+                    .iter()
+                    .find(|e| matches!(e.event, SessionEvent::AssistantMessage { .. }))
+                    .unwrap()
+                    .seq;
+                let compacted = LoggedEvent {
+                    seq: log.iter().map(|e| e.seq).max().unwrap() + 1,
+                    at: 1,
+                    event: SessionEvent::Compacted {
+                        turn: 2,
+                        through,
+                        summary: "NEWER".into(),
+                        from: 0,
+                    },
+                };
+                store
+                    .append_events(&lease, std::slice::from_ref(&compacted))
+                    .unwrap();
+                log.push(compacted);
+            }
+            let snapshot = store.load_snapshot("old").unwrap();
+            let undone = if by_turn {
+                undo_to_turn_in_log(&log, n).unwrap()
+            } else {
+                let nth = if again { 1 } else { n as usize };
+                undo_snapshot_to_prompt(&snapshot, &log, Some(nth)).unwrap()
+            };
+            let plan = store
+                .plan_conversation_change("old", &undone.snapshot.messages, &undone.taken_back, 2)
+                .unwrap();
+            store.append_events(&lease, &plan.change).unwrap();
+            drop((lease, store));
+
+            let store = manager();
+            let lease = store.acquire_lease("old").unwrap();
+            let (opened, _) = store.open_for_resume(&lease).unwrap();
+            let texts: Vec<&str> = opened
+                .snapshot
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect();
+            // By turn, a compaction made since is taken back with the turn.
+            let newer = again && !by_turn;
+            let mut left = session.to_vec();
+            if newer {
+                left[0] = "NEWER";
+            }
+            if n == 2 && !newer {
+                left.extend([observed.as_str(), "kept", "first", "ok"]);
+            }
+            left.push("kept");
+            assert_eq!(texts, left, "again {again}, before {n}, by turn {by_turn}");
+        }
+    }
+
     #[tokio::test]
     async fn persisted_snapshot_uses_v2_strategy_and_kernel_apply() {
         use atomcode_kernel::stream::StreamEvent;

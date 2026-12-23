@@ -2305,6 +2305,60 @@ pub fn events_to_undo(
     let mut change = vec![rewound(from)];
     let mut reseeded = events_from_snapshot(&SessionSnapshot::new(target.to_vec()), 1);
     keep_origins(&mut reseeded, events, taken_back);
+    // What stands for the session outlives the rewind, so it is not said again.
+    // A summary that outlives it and is not the one `target` has is one a later
+    // compaction, taken back with the rest, had replaced: it is replaced again.
+    probe.push(LoggedEvent {
+        seq: next,
+        at: 0,
+        event: change[0].clone(),
+    });
+    let stands = |event: &SessionEvent| {
+        matches!(
+            event,
+            SessionEvent::Injected {
+                origin: InjectionOrigin::Memory | InjectionOrigin::CompactionSummary,
+                ..
+            }
+        )
+    };
+    let kept: Vec<String> = derive_messages_with_meta(&probe)
+        .into_iter()
+        .filter(|message| message.role == Role::System)
+        .map(|message| message.text)
+        .collect();
+    let wanted: Vec<&str> = reseeded
+        .iter()
+        .filter_map(|logged| match &logged.event {
+            SessionEvent::Injected { text, .. } if stands(&logged.event) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if kept
+        .iter()
+        .any(|text| !text.starts_with(MEMORY_INJECTION_HEADER))
+    {
+        if kept == wanted {
+            reseeded.retain(|logged| !stands(&logged.event));
+        } else if let Some(at) = reseeded.iter().position(|logged| {
+            matches!(
+                &logged.event,
+                SessionEvent::Injected {
+                    origin: InjectionOrigin::CompactionSummary,
+                    ..
+                }
+            )
+        }) {
+            if let SessionEvent::Injected { text, .. } = reseeded.remove(at).event {
+                change.push(SessionEvent::Compacted {
+                    turn,
+                    through: next,
+                    summary: text,
+                    from: 0,
+                });
+            }
+        }
+    }
     let offset = reseeded
         .iter()
         .map(|e| e.event.turn())
