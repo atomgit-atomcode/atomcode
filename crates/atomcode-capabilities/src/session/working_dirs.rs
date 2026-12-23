@@ -49,6 +49,15 @@ impl WorkingDirs {
     }
 }
 
+/// Why a directory is probed.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// A listing waits for the answer.
+    Listing,
+    /// Its remembered answer ran out, and nobody waits.
+    Refresh,
+}
+
 /// What is known of a slow directory. A prompt one has no record.
 #[derive(Default)]
 struct Slow {
@@ -57,6 +66,12 @@ struct Slow {
     /// Never set for a directory that only stands in a queue: the workers ahead
     /// of it may never come back, and it would not be looked at again.
     asking: bool,
+}
+
+impl Slow {
+    fn due(&self) -> bool {
+        !self.asking && self.answer.is_none_or(|(_, at)| at.elapsed() >= REFRESH)
+    }
 }
 
 type Records = Arc<Mutex<HashMap<PathBuf, Slow>>>;
@@ -80,25 +95,24 @@ impl Prober {
         let mut out = WorkingDirs::default();
         let (mut now, mut later) = (VecDeque::new(), VecDeque::new());
         {
-            let mut slow = lock(&self.slow);
+            let slow = lock(&self.slow);
             for dir in dirs {
-                let Some(record) = slow.get_mut(dir) else {
+                let Some(record) = slow.get(dir) else {
                     now.push_back(dir.to_path_buf());
                     continue;
                 };
                 if record.answer.is_some_and(|(there, _)| !there) {
                     out.gone.insert(dir.to_path_buf());
                 }
-                let stale = record.answer.is_none_or(|(_, at)| at.elapsed() >= REFRESH);
-                if stale && !record.asking {
+                if record.due() {
                     later.push_back(dir.to_path_buf());
                 }
             }
         }
-        drop(self.send(later));
+        drop(self.send(later, For::Refresh));
 
         let mut waiting: HashSet<PathBuf> = now.iter().cloned().collect();
-        let (answers, queue) = self.send(now);
+        let (answers, queue) = self.send(now, For::Listing);
         let deadline = Instant::now() + PATIENCE;
         while !waiting.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -138,7 +152,7 @@ impl Prober {
     /// Probe `dirs` on threads of their own. The answers come back on the
     /// channel, and a slow one is kept whether or not anybody still listens.
     /// The queue holds the directories no worker has taken yet.
-    fn send(&self, dirs: VecDeque<PathBuf>) -> (mpsc::Receiver<(PathBuf, bool)>, Queue) {
+    fn send(&self, dirs: VecDeque<PathBuf>, why: For) -> (mpsc::Receiver<(PathBuf, bool)>, Queue) {
         let (answer, answers) = mpsc::channel();
         let workers = dirs.len().min(WORKERS);
         let queue = Arc::new(Mutex::new(dirs));
@@ -149,8 +163,13 @@ impl Prober {
                 let Some(dir) = lock(&queue).pop_front() else {
                     return;
                 };
-                if let Some(record) = lock(&records).get_mut(&dir) {
-                    record.asking = true;
+                match lock(&records).get_mut(&dir) {
+                    // It stood in the queue while a later listing had it asked.
+                    record if why == For::Refresh && !record.as_ref().is_some_and(|r| r.due()) => {
+                        continue;
+                    }
+                    Some(record) => record.asking = true,
+                    None => {}
                 }
                 let asked = Instant::now();
                 let there = probe(&dir);
@@ -280,8 +299,16 @@ mod tests {
             }
             prober.ask(dirs.iter().map(PathBuf::as_path));
             assert_eq!(gone(&prober, &["/gone"]), ["/gone"]);
+
+            // The first listing's workers, free again, find nothing left to do.
+            RELEASE.store(true, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&prober.slow) > 1 {
+                assert!(Instant::now() < until, "the workers never finished");
+                std::thread::sleep(Duration::from_millis(5));
+            }
             assert_eq!(STUCK.load(Ordering::SeqCst), WORKERS * 2, "asked twice");
+            RELEASE.store(false, Ordering::SeqCst);
         }
-        RELEASE.store(true, Ordering::SeqCst);
     }
 }
