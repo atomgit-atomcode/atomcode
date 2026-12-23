@@ -60,3 +60,13 @@ incremental = false
 [env]
 CFLAGS_x86_64_pc_windows_msvc = "-DTREE_SITTER_HIDE_SYMBOLS"
 CFLAGS_aarch64_pc_windows_msvc = "-DTREE_SITTER_HIDE_SYMBOLS"
+
+# 测试会建临时 git 仓库并提交,不能触发开发者自己的全局 hook:commitlint 之类的
+# `core.hooksPath` 会拒掉 `init` 这种提交信息,2026-12-23 实测 113 个用例因此误报
+# 失败(#1197)。这里让 cargo 启动的程序都不跑 git hook,新增的测试也自动生效。
+#
+# 代价:`cargo run` 起的开发版执行 git 提交时同样跳过 hook;安装版不受影响。
+# 需要 hook 时在外部设 `GIT_CONFIG_COUNT=0`,同名变量以外部为准。
+GIT_CONFIG_COUNT = "1"
+GIT_CONFIG_KEY_0 = "core.hooksPath"
+GIT_CONFIG_VALUE_0 = "/dev/null"
