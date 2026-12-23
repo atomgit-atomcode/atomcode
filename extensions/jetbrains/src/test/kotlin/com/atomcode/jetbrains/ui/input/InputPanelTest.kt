@@ -33,6 +33,20 @@ class InputPanelTest {
     }
 
     @Test
+    fun `a disabled send button says why and stays off after a turn`() {
+        SwingUtilities.invokeAndWait {
+            val panel = newPanel()
+            panel.disableSend("no browser")
+            panel.setGenerating(true)
+            panel.setGenerating(false)
+
+            val send = findButton(panel) { it.text.contains("发送") }!!
+            assertFalse(send.isEnabled)
+            assertEquals("no browser", send.toolTipText)
+        }
+    }
+
+    @Test
     fun `approval mode selector exposes all modes and dispatches selection`() {
         val selected = mutableListOf<ApprovalMode>()
         val panel = InputPanel(

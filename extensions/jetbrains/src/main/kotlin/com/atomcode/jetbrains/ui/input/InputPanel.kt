@@ -419,6 +419,14 @@ class InputPanel(
         inputArea.requestFocusInWindow()
     }
 
+    /** Sending would go nowhere the person can see; [reason] is said on the button. */
+    fun disableSend(reason: String) {
+        sendButton.isEnabled = false
+        sendButton.toolTipText = reason
+        sendButton.cursor = Cursor.getDefaultCursor()
+        applyTheme()
+    }
+
     fun setGenerating(generating: Boolean) {
         actionCards.show(actionPanel, if (generating) STOP_CARD else SEND_CARD)
     }
@@ -780,7 +788,7 @@ class InputPanel(
             toolButtons += this
             addMouseListener(object : MouseAdapter() {
                 override fun mouseEntered(e: MouseEvent) {
-                    background = CLICKABLE_HOVER_BG
+                    if (isEnabled) background = CLICKABLE_HOVER_BG
                 }
 
                 override fun mouseExited(e: MouseEvent) {
@@ -810,7 +818,7 @@ class InputPanel(
             button.border = clickableBorder(horizontal = if (button in compactToolButtons) 8 else 12)
         }
 
-        sendButton.foreground = SEND_FG
+        sendButton.foreground = if (sendButton.isEnabled) SEND_FG else DISABLED_FG
         sendButton.background = SEND_BG
         sendButton.border = clickableBorder(horizontal = 12)
 

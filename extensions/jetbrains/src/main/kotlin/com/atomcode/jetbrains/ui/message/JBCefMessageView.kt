@@ -5,12 +5,11 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.colors.EditorColorsManager
-import com.intellij.ui.JBColor
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.UIUtil
 import java.awt.BorderLayout
 import java.awt.Color
 import javax.swing.BorderFactory
-import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 import javax.swing.UIManager
@@ -25,6 +24,7 @@ import javax.swing.UIManager
  */
 class JBCefMessageView(
     private val onHomeAction: (String) -> Unit = {},
+    private val onUnavailable: () -> Unit = {},
 ) : JPanel(BorderLayout()) {
     private val gson = Gson()
     private data class BrowserTheme(val dark: Boolean, val bg: String, val fg: String)
@@ -58,6 +58,11 @@ class JBCefMessageView(
     private var bridge: JBCefMessageBridge? = null
 
     @Volatile private var jsReady = false
+
+    /** The IDE has no usable JCEF, so nothing sent here will ever be drawn. */
+    var unavailable = false
+        private set
+
     private val pendingCalls = mutableListOf<String>()
     private var initialized = false
     private var assistantUpdateSequence = 0L
@@ -125,13 +130,17 @@ class JBCefMessageView(
         } else {
             LOG.warn("AtomCode message rendering failed to initialize JCEF", cause)
         }
+        unavailable = true
+        pendingCalls.clear()
         removeAll()
-        add(JLabel("AtomCode message rendering is unavailable in this IDE runtime.").apply {
-            foreground = JBColor.GRAY
-            border = BorderFactory.createEmptyBorder(16, 16, 16, 16)
-        }, BorderLayout.NORTH)
+        val text = MessageViewUnavailable.text(MessageViewUnavailable.currentDetails(cause))
+        add(
+            JBScrollPane(MessageViewUnavailable.panel(text)).apply { border = BorderFactory.createEmptyBorder() },
+            BorderLayout.CENTER,
+        )
         revalidate()
         repaint()
+        onUnavailable()
     }
 
     fun dispose() {
@@ -210,15 +219,11 @@ class JBCefMessageView(
 
     private fun sendJs(fn: String, vararg args: String) {
         val escaped = args.joinToString(",") { arg -> gson.toJson(arg) }
-        val call = "$fn($escaped)"
-        if (jsReady) {
-            executeJs(call)
-        } else {
-            pendingCalls.add(call)
-        }
+        sendRawJs("$fn($escaped)")
     }
 
     private fun sendRawJs(call: String) {
+        if (unavailable) return
         if (jsReady) {
             executeJs(call)
         } else {
