@@ -15107,8 +15107,11 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
 /// put there for that prompt alone: what was observed about the workspace, or a
 /// skill it invoked or was matched to.
 ///
-/// A skill's text is any text, so what says it is one is the event the message
-/// was made from, not another event that happens to read the same.
+/// The event a message was made from says who put it there. An invoked skill has
+/// an origin of its own. The other two are reminders among others, told apart by
+/// their words, and only among those: whatever an extension or a teammate said is
+/// theirs. A continuation counts as one, being what every injection becomes in a
+/// log rebuilt from a snapshot (`events_from_snapshot`).
 fn given_for_one_input(
     opening: &[Message],
     events: &[atomcode_harness::session::LoggedEvent],
@@ -15128,29 +15131,28 @@ fn given_for_one_input(
     let sources = prompt
         .and_then(|prompt| prompt.checked_sub(opening.len()).map(|from| from..prompt))
         .map(|stretch| &traced[stretch]);
-    let is_skill = |index: usize, message: &Message| {
-        let Some(traced) = sources.map(|sources| &sources[index]) else {
-            return false;
-        };
-        traced.message.text == message.text
-            && events.iter().any(|logged| {
-                logged.seq == traced.source.seq()
-                    && matches!(
-                        logged.event,
-                        SessionEvent::Injected {
-                            origin: InjectionOrigin::Skill { .. },
-                            ..
-                        }
-                    )
-            })
+    let origin_of = |index: usize, message: &Message| {
+        let traced = &sources?[index];
+        if traced.message.text != message.text {
+            return None;
+        }
+        events.iter().find_map(|logged| match &logged.event {
+            SessionEvent::Injected { origin, .. } if logged.seq == traced.source.seq() => {
+                Some(origin)
+            }
+            _ => None,
+        })
     };
     opening
         .iter()
         .enumerate()
-        .map(|(index, message)| {
-            atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
-                || atomcode_capabilities::skills::auto_load::is_context(&message.text)
-                || is_skill(index, message)
+        .map(|(index, message)| match origin_of(index, message) {
+            Some(InjectionOrigin::Skill { .. }) => true,
+            Some(InjectionOrigin::Reminder | InjectionOrigin::Continuation) => {
+                atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
+                    || atomcode_capabilities::skills::auto_load::is_context(&message.text)
+            }
+            _ => false,
         })
         .collect()
 }
@@ -26686,6 +26688,30 @@ type = "openai"
             log.push(logged);
         }
         assert_eq!(left_by_undo(&log, 1), ["same words"]);
+    }
+
+    /// An extension may say anything, the words of a matched skill or of the
+    /// workspace reminder included: what it said is still its own. A session
+    /// rebuilt from a snapshot no longer knows who said it, and goes by the words.
+    #[test]
+    fn what_an_extension_said_stays_whatever_it_reads_like() {
+        use atomcode_harness::session::InjectionOrigin::{Continuation, Extension, Reminder};
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        for text in [
+            atomcode_capabilities::skills::auto_load::context("debugging", "body"),
+            atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+                .reminder(1)
+                .unwrap(),
+        ] {
+            let log = log_of(&[(&[(&text, extension.clone()), (&text, Reminder)], "first")]);
+            assert_eq!(left_by_undo(&log, 1), [text.as_str()]);
+            let log = log_of(&[(&[(&text, Continuation)], "first")]);
+            assert!(left_by_undo(&log, 1).is_empty());
+        }
     }
 
     #[tokio::test]
