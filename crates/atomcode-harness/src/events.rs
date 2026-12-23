@@ -191,6 +191,26 @@ impl RequestError {
         }
     }
 
+    /// [`Self::empty`], naming what whoever runs the endpoint needs to find the
+    /// request. The status is the 2xx every opened stream had: kept in the text
+    /// only, because `http_status` means the provider refused.
+    pub fn empty_from(requested_model: &str, response: &ModelResponse) -> Self {
+        let mut error = Self::empty();
+        let model = response
+            .provider_model
+            .as_deref()
+            .unwrap_or(requested_model);
+        error.message.push_str(" (HTTP 2xx");
+        if !model.is_empty() {
+            error.message.push_str(&format!("; model: {model}"));
+        }
+        if let Some(id) = &response.provider_response_id {
+            error.message.push_str(&format!("; request ID: {id}"));
+        }
+        error.message.push(')');
+        error
+    }
+
     pub fn is_rate_limited(&self) -> bool {
         self.http_status == Some(429)
     }

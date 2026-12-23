@@ -861,6 +861,15 @@ impl Waterfall<AgentRequest> for StreamRecovery {
             let transport = error.code.as_deref()
                 == Some(atomcode_kernel::stream::STREAM_TRANSPORT_INTERRUPTED_CODE);
             let idle = error.code.as_deref() == Some(super::agent_loop::STREAM_IDLE_CODE);
+            // A gateway relaying its upstream's 5xx inside the open stream breaks
+            // a started reply just as a dropped connection does. Only once
+            // something streamed: before that it is a plain retry, which
+            // `llm-retry` owns.
+            let server_failed =
+                atomcode_kernel::stream::is_server_failure_status(error.http_status)
+                    && !error.context_overflow
+                    && (error.partial.is_some() || error.unexecuted_tool_output);
+            let interrupted = (error.http_status.is_none() && (transport || idle)) || server_failed;
             let has_text = error
                 .partial
                 .as_ref()
@@ -883,8 +892,7 @@ impl Waterfall<AgentRequest> for StreamRecovery {
             } else {
                 self.max_recoveries
             };
-            let eligible = error.http_status.is_none()
-                && (transport || idle)
+            let eligible = interrupted
                 && (!error.unexecuted_tool_output || proven_undispatched)
                 && (has_text || confirmed || proven_undispatched || reasoning_retry);
             let turn = session.current_turn();
@@ -929,7 +937,7 @@ impl Waterfall<AgentRequest> for StreamRecovery {
                 })
                 .flatten();
             let Some(attempt) = attempt else {
-                if error.http_status.is_none() && (transport || idle) {
+                if interrupted {
                     use atomcode_config::i18n::{t, Msg};
                     let why = if error.unexecuted_tool_output && !proven_undispatched {
                         Msg::StreamRecoveryUnsafeTools

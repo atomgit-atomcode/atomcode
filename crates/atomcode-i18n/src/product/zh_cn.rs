@@ -23,6 +23,8 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "  ⚠ 登录凭证已失效 — 正在重新登录...\n".into(),
         Msg::ChatAuthExpired =>
             "认证已过期，请执行 /login 重新登录".into(),
+        Msg::ChatFreshAuthRejected { detail } =>
+            format!("刚刷新的登录凭据仍被服务端拒绝（HTTP 401），可能是服务端问题。请稍后重试；若持续出现，再执行 /login 重新登录。服务端返回：{detail}").into(),
         Msg::ChatEndpointNotFound { code, url, suggestion, detail } => {
             let try_it = suggestion.map(|s| format!("，可以试试 {s}")).unwrap_or_default();
             let said = if detail.trim().is_empty() {

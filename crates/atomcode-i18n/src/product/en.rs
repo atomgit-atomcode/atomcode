@@ -108,6 +108,8 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         }
         Msg::ChatAuthExpired =>
             "Authentication expired — please run /login to sign in again".into(),
+        Msg::ChatFreshAuthRejected { detail } =>
+            format!("The server refused a login credential that was just refreshed (HTTP 401), so the problem may be on its side. Try again shortly; if it keeps happening, run /login. The server said: {detail}").into(),
         Msg::NetworkConnectHint => "Connection failed. Check your network, firewall and proxy settings (/proxy or HTTPS_PROXY), then retry /login.".into(),
         Msg::LoginProxyRefused => "Proxy connection refused. Check that the proxy is running on the configured port. If direct access is allowed, use /proxy no_proxy and retry /login.".into(),
         Msg::NetworkConnectHintNoResolver =>

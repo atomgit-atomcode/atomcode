@@ -36,6 +36,12 @@ pub enum Msg<'a> {
     /// verbatim server error so user-supplied API keys (sk-...) get
     /// the diagnostic detail.
     ChatAuthExpired,
+    /// A credential refreshed moments ago was refused as well (401), so the
+    /// login itself is probably fine. Carries what the server said. `detail`
+    /// comes last: a front end recognises the message by the part before it.
+    ChatFreshAuthRejected {
+        detail: &'a str,
+    },
     /// An OpenAI-compatible request reached a path the server does not have
     /// (404 / 405): almost always a base_url missing its version path. Names
     /// the address that was asked, the version path to try when the base_url

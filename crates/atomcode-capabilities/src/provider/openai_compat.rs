@@ -1006,6 +1006,7 @@ impl LlmProvider for OpenAiCompatProvider {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                let header_request_id = upstream_request_id(resp.headers()).map(str::to_string);
                 let mut dec = SseDecoder::new()
                     .reading(&url, &content_type)
                     .hearing(reasoning_field.clone());
@@ -1043,6 +1044,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                 if retry::is_replay_sensitive_event(&ev)
                                     || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                 {
+                                    if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                        pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                    }
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 watchdog.observe(&ev);
@@ -1076,6 +1080,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                     if retry::is_replay_sensitive_event(&ev)
                                         || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                     {
+                                        if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                            pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                        }
                                         for metadata in pending_metadata.drain(..) { yield metadata; }
                                     }
                                     watchdog.observe(&ev);
@@ -1162,6 +1169,9 @@ impl LlmProvider for OpenAiCompatProvider {
                                 if retry::is_replay_sensitive_event(&ev)
                                     || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
                                 {
+                                    if !emitted_replay_sensitive && matches!(ev, StreamEvent::Done { .. }) {
+                                        pending_metadata.extend(dec.missing_response_id(&header_request_id));
+                                    }
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 watchdog.observe(&ev);
@@ -1304,6 +1314,35 @@ fn authentication_expired_error(code: u16) -> ProviderError {
     }
 }
 
+/// How long to wait before the one resend after a refreshed credential was
+/// itself refused: long enough for a gateway's instances to agree on it.
+const FRESH_CREDENTIAL_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(2)
+};
+
+/// A credential obtained moments ago was refused too. Signing in again would
+/// only produce another one like it, so this does not claim the login expired;
+/// it keeps what the server said, which is what the gateway's owner needs.
+fn fresh_credential_rejected_error(code: u16, body: &str, bearer: Option<&str>) -> ProviderError {
+    // Before extraction, which shortens a long body and could cut a token in two.
+    let detail = match bearer.filter(|bearer| !bearer.is_empty()) {
+        Some(bearer) => extract_error_detail(&body.replace(bearer, "[redacted]")),
+        None => extract_error_detail(body),
+    };
+    ProviderError {
+        retryable: false,
+        message: atomcode_config::i18n::t(atomcode_config::i18n::Msg::ChatFreshAuthRejected {
+            detail: detail.trim(),
+        })
+        .into_owned(),
+        http_status: Some(code),
+        code: Some("fresh_credential_rejected".to_string()),
+        ..Default::default()
+    }
+}
+
 /// Open one chat/completions stream, retrying the OPEN (transient status /
 /// transport) per `policy`. Builds the request fresh each attempt so a signer
 /// (if any) re-auths with a new nonce/timestamp. Returns the live `Response` on
@@ -1358,6 +1397,7 @@ async fn open_stream_attempts(
     let mut timeout_pool_refreshed = false;
     let mut tls12_probe = false;
     let mut auth_recovery_attempted = false;
+    let mut fresh_credential_resent = false;
     let mut first_wire_attempt = true;
     loop {
         // The caller reserved the first OPEN at its provider boundary. The
@@ -1511,8 +1551,27 @@ async fn open_stream_attempts(
                                     }
                                 }
                             } else {
-                                let _ = resp.bytes().await;
-                                return Err(authentication_expired_error(code));
+                                let body = client
+                                    .headers
+                                    .redact(&resp.text().await.unwrap_or_default());
+                                // The gateway's instances can disagree about a
+                                // valid token for a moment. One resend, and only
+                                // if the shared allowance still has an attempt:
+                                // running out must not hide this 401.
+                                let attempt_left = request_recovery.map_or(true, |budget| {
+                                    let state = budget.snapshot();
+                                    state.attempts < state.max_attempts
+                                });
+                                if !fresh_credential_resent && attempt_left {
+                                    fresh_credential_resent = true;
+                                    tokio::time::sleep(FRESH_CREDENTIAL_WAIT).await;
+                                    continue;
+                                }
+                                return Err(fresh_credential_rejected_error(
+                                    code,
+                                    &body,
+                                    rejected.bearer.as_deref(),
+                                ));
                             }
                         }
                     }
@@ -2570,6 +2629,17 @@ impl SseDecoder {
         out
     }
 
+    /// The response header's request id, for a reply that ended with nothing in
+    /// it and never named itself: the only handle left on what went wrong.
+    fn missing_response_id(&mut self, header: &Option<String>) -> Option<StreamEvent> {
+        if self.response_id_seen {
+            return None;
+        }
+        let id = header.clone()?;
+        self.response_id_seen = true;
+        Some(StreamEvent::ResponseId(id))
+    }
+
     /// Finalize an explicit completion, flushing buffered tool calls and usage.
     fn finish_completed(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
@@ -3536,8 +3606,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
-            .expect(2)
+            .respond_with(ResponseTemplate::new(401).set_body_string(
+                r#"{"error":{"message":"Gitcode auth: token rejected (token-1)"}}"#,
+            ))
+            .expect(3)
             .mount(&server)
             .await;
 
@@ -3556,9 +3628,112 @@ mod tests {
             .err()
             .expect("a second 401 must terminate recovery");
         assert_eq!(error.http_status, Some(401));
-        assert_eq!(error.code.as_deref(), Some("authentication_expired"));
-        assert!(error.message.contains("/login"));
+        assert_eq!(error.code.as_deref(), Some("fresh_credential_rejected"));
+        assert!(!error.retryable);
+        assert!(
+            error.message.contains("Gitcode auth: token rejected"),
+            "what the gateway said is the evidence: {}",
+            error.message
+        );
+        assert!(!error.message.contains("token-1"), "{}", error.message);
         assert_eq!(signer.recoveries.load(Ordering::SeqCst), 1);
+    }
+
+    /// #1300: one gateway instance refuses the token another one accepts.
+    #[tokio::test]
+    async fn a_fresh_credential_refused_once_is_resent() {
+        // `None`: no shared allowance. `Some(2)`: it runs out at the second
+        // 401, which must surface as itself and not as an exhausted budget.
+        for total in [Some(2), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(401).set_body_string("token rejected"))
+                .up_to_n_times(2)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    "text/event-stream",
+                ))
+                .mount(&server)
+                .await;
+            let signer = std::sync::Arc::new(RecoveringSigner {
+                generation: AtomicUsize::new(0),
+                recoveries: AtomicUsize::new(0),
+            });
+            let mut cfg =
+                OpenAiCompatConfig::new("unused", format!("{}/v1", server.uri()), "test-model");
+            cfg.request_signer = Some(signer.clone());
+            let budget = total.map(|total| {
+                let budget = atomcode_kernel::provider::RequestRecoveryBudget::new(
+                    total,
+                    Duration::from_secs(60),
+                );
+                budget.try_attempt().unwrap();
+                budget
+            });
+            let options = ChatOptions {
+                request_recovery: budget,
+                ..Default::default()
+            };
+            let result = OpenAiCompatProvider::new(cfg)
+                .unwrap()
+                .chat_stream(&[Message::user("hi")], &[], &options)
+                .await;
+            if total.is_some() {
+                let error = result.err().expect("no attempt left to resend with");
+                assert_eq!(error.code.as_deref(), Some("fresh_credential_rejected"));
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            } else {
+                let events: Vec<_> = result.expect("the resend is accepted").collect().await;
+                assert!(events
+                    .iter()
+                    .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok")));
+                assert_eq!(server.received_requests().await.unwrap().len(), 3);
+            }
+            assert_eq!(signer.recoveries.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// An empty reply carries the header's request id when its body named none;
+    /// a reply with an id of its own keeps that one.
+    #[tokio::test]
+    async fn an_empty_reply_is_identified_by_the_response_header() {
+        for (body, expected) in [
+            ("", "req-header-1"),
+            ("data: [DONE]\n\n", "req-header-1"),
+            (
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[]}\n\ndata: [DONE]\n\n",
+                "chatcmpl-1",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-request-id", "req-header-1")
+                        .set_body_raw(body, "text/event-stream"),
+                )
+                .mount(&server)
+                .await;
+            let provider =
+                OpenAiCompatProvider::new(OpenAiCompatConfig::new("k", server.uri(), "m")).unwrap();
+            let events: Vec<_> = provider
+                .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+                .await
+                .unwrap()
+                .collect()
+                .await;
+            let ids: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::ResponseId(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, [expected], "{body:?}");
+        }
     }
 
     async fn recovery_failure(kind: RecoveryFailure) -> ProviderError {

@@ -740,7 +740,7 @@ async fn stream_attempt(
         }
         // Nothing at all: a typed failure so a retry policy can decide, rather
         // than silently producing an empty assistant message.
-        return Err(RequestError::empty().into());
+        return Err(RequestError::empty_from(provider.model_name(), &out).into());
     }
     Ok(out)
 }
