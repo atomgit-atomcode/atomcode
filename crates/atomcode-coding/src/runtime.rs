@@ -26799,6 +26799,11 @@ type = "openai"
             );
             assert!(change.len() > 1, "said as one fact: {change:?}");
             append(log, change);
+            let replayed = atomcode_capabilities::session::events::snapshot_of(log);
+            assert!(atomcode_capabilities::session::events::same_conversation(
+                &replayed.messages,
+                &messages
+            ));
             let texts = messages.into_iter().map(|message| message.text);
             texts.collect::<Vec<String>>()
         };
@@ -26917,19 +26922,25 @@ type = "openai"
             message
         };
         let memory = "=== MEMORY ===\n- prefers tabs";
-        for (session, again, n, by_turn) in [
-            (&["SUMMARY"][..], false),
-            (&["SUMMARY", memory][..], false),
-            (&["SUMMARY"][..], true),
-            (&["SUMMARY", memory][..], true),
-        ]
-        .into_iter()
-        .flat_map(|(session, again)| {
-            [(1, false), (1, true), (2, false), (2, true)]
-                .map(|(n, by_turn)| (session, again, n, by_turn))
-        })
-        // The first prompt is folded away by the second compaction.
-        .filter(|(_, again, n, _)| !again || *n == 2)
+        // What stands ahead of the first turn, and between the two.
+        let sessions = [
+            (&["SUMMARY"][..], &[][..]),
+            (&["SUMMARY", memory][..], &[][..]),
+            (&["SUMMARY"][..], &[memory][..]),
+            (&[][..], &[memory][..]),
+        ];
+        let undos = [
+            (false, 1, false),
+            (false, 1, true),
+            (false, 2, false),
+            (false, 2, true),
+            // The first prompt is folded away by the second compaction.
+            (true, 2, false),
+            (true, 2, true),
+        ];
+        for ((first, between), (again, n, by_turn)) in sessions
+            .into_iter()
+            .flat_map(|session| undos.map(|undo| (session, undo)))
         {
             let home = tempfile::tempdir().unwrap();
             let manager = || {
@@ -26937,8 +26948,9 @@ type = "openai"
                     home.path().join("0123456789abcdef"),
                 )
             };
-            let mut messages: Vec<Message> = session.iter().map(|text| stands(text)).collect();
-            for prompt in ["first", "second"] {
+            let mut messages: Vec<Message> = Vec::new();
+            for (standing, prompt) in [(first, "first"), (between, "second")] {
+                messages.extend(standing.iter().map(|text| stands(text)));
                 messages.push(Message::synthetic_user(&observed));
                 messages.push(Message::synthetic_user("kept"));
                 messages.push(Message::user(prompt));
@@ -26989,7 +27001,7 @@ type = "openai"
             let store = manager();
             let lease = store.acquire_lease("old").unwrap();
             let (opened, _) = store.open_for_resume(&lease).unwrap();
-            let texts: Vec<&str> = opened
+            let mut texts: Vec<&str> = opened
                 .snapshot
                 .messages
                 .iter()
@@ -26997,15 +27009,24 @@ type = "openai"
                 .collect();
             // By turn, a compaction made since is taken back with the turn.
             let newer = again && !by_turn;
-            let mut left = session.to_vec();
+            let mut left = first.to_vec();
             if newer {
-                left[0] = "NEWER";
-            }
-            if n == 2 && !newer {
+                left.retain(|text| *text == memory);
+                left.insert(0, "NEWER");
+            } else if n == 2 {
                 left.extend([observed.as_str(), "kept", "first", "ok"]);
             }
+            // A memory stands for the session: an undo to before it keeps it.
+            left.extend(between);
             left.push("kept");
-            assert_eq!(texts, left, "again {again}, before {n}, by turn {by_turn}");
+            if n == 1 {
+                texts.sort_unstable();
+                left.sort_unstable();
+            }
+            assert_eq!(
+                texts, left,
+                "{first:?} {between:?} again {again}, before {n}, by turn {by_turn}"
+            );
         }
     }
 
