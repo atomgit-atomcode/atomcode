@@ -434,7 +434,8 @@ atomcode -p "比较这两张截图" --image before.png --image after.png
 | `Ctrl+T` | 切换 `reasoning_effort` |
 | `Ctrl+O` | 显示 / 隐藏工具输出与思考过程（详细模式） |
 | `Ctrl+U` | 清空当前行 |
-| `Ctrl+W` | 删除一个单词 |
+| `Ctrl+W / Ctrl+Backspace / Alt+Backspace` | 删除前一个单词（有些终端把 `Ctrl+Backspace` 发成 `^H`，只会删一个字符，请用 `Ctrl+W`） |
+| `Ctrl+Left / Ctrl+Right` | 前移 / 后移一个单词（也可用 `Alt+Left / Alt+Right`、`Alt+B / Alt+F`） |
 | `Ctrl+K` | 删除到行尾 |
 | `Ctrl+V / Ctrl+Alt+V` | 把剪贴板里的图片以 `[Image #N]` 附加到输入框（文本用终端自己的粘贴）；Windows Terminal 下用 `Ctrl+Alt+V` 或 `/paste` |
 

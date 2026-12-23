@@ -469,7 +469,8 @@ Then just type what you want:
 | `Ctrl+T` | Cycle `reasoning_effort` |
 | `Ctrl+O` | Show / hide tool output and reasoning (verbose mode) |
 | `Ctrl+U` | Clear line |
-| `Ctrl+W` | Delete word |
+| `Ctrl+W / Ctrl+Backspace / Alt+Backspace` | Delete the previous word (terminals that send `^H` for `Ctrl+Backspace` delete one character; use `Ctrl+W` there) |
+| `Ctrl+Left / Ctrl+Right` | Move one word left / right (also `Alt+Left / Alt+Right`, `Alt+B / Alt+F`) |
 | `Ctrl+K` | Delete to end of line |
 | `Ctrl+V / Ctrl+Alt+V` | Attach the image on the clipboard as `[Image #N]` (text goes through your terminal's own paste). On Windows Terminal use `Ctrl+Alt+V` or `/paste` |
 

@@ -590,9 +590,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
   ── Input ──
     Enter                           send the message
     Shift+Enter / Ctrl+J            insert a new line
-    Ctrl+W                          delete the previous word
+    Ctrl+W / Ctrl+Backspace         delete the previous word (Option+Backspace on Mac)
     Ctrl+D                          delete forward; when idle and empty, press twice to quit
     Ctrl+B / Ctrl+F                 move one character left / right
+    Ctrl+Left / Ctrl+Right          move one word left / right (also Alt+Left / Alt+Right, Alt+B / Alt+F)
     Ctrl+A / Ctrl+E                 start / end of the current line
     Ctrl+U / Ctrl+K                 delete to line start / end
     Ctrl+Z                          suspend to the shell, fg to return (not on Windows)

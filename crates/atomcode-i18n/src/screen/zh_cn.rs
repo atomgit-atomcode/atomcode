@@ -555,9 +555,10 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
   ── 输入 ──
     Enter                           发送消息
     Shift+Enter / Ctrl+J            插入换行
-    Ctrl+W                          删除前一个单词
+    Ctrl+W / Ctrl+Backspace         删除前一个单词；中文删到标点为止（Mac 用 Option+Backspace）
     Ctrl+D                          删除当前字符；空闲且输入为空时连按两次退出
     Ctrl+B / Ctrl+F                 前移 / 后移一个字符
+    Ctrl+Left / Ctrl+Right          前移 / 后移一个单词（也可用 Alt+Left / Alt+Right、Alt+B / Alt+F）
     Ctrl+A / Ctrl+E                 到当前行首 / 行尾
     Ctrl+U / Ctrl+K                 删除到当前行首 / 行尾
     Ctrl+Z                          挂起回到 shell，fg 回来（Windows 不支持）

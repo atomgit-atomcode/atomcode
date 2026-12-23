@@ -9885,6 +9885,10 @@ impl Tui {
         if !matches!(action, Action::Escape) {
             m.disarm_escape();
         }
+        // The column up/down is keeping belongs to that run of presses.
+        if !matches!(action, Action::CaretUp | Action::CaretDown) {
+            m.caret_goal = None;
+        }
         let deleting = matches!(action, Action::Backspace | Action::DeleteForward);
         let had_selection = deleting && m.selection.is_some_and(|selection| !selection.is_empty());
         let selected_input = if deleting && m.stream_selection.is_none() {
@@ -10283,33 +10287,16 @@ impl Tui {
                 return false;
             }
             Action::DeleteWord => {
-                // A marker is one word: Ctrl+W with the caret just past (or inside)
-                // an `[Image #N]` removes the whole chip, never the `7]` tail that
-                // the space inside the marker would otherwise cut back to.
-                if let Some(span) = crate::attach::marker_spans(&m.input)
-                    .into_iter()
-                    .find(|s| s.start < m.caret && m.caret <= s.end)
-                {
-                    m.input.replace_range(span.clone(), "");
-                    m.caret = span.start;
-                } else {
-                    let caret = m.caret;
-                    // Safe on the caret's invariant, not on luck: every writer of
-                    // `m.caret` above lands it on a character boundary — insert
-                    // adds `len_utf8`, the arrows and backspace walk to
-                    // `is_char_boundary`, a click goes through
-                    // `input::offset_at`, which adds the byte length of a
-                    // `take_width` prefix. Add a sixth writer and it must do the
-                    // same, or this is where it panics.
-                    #[allow(
-                        clippy::string_slice,
-                        reason = "the caret is kept on a character boundary by every writer of it"
-                    )]
-                    let head = m.input[..caret].trim_end();
-                    let cut = head.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                    m.input.replace_range(cut..caret, "");
-                    m.caret = cut;
-                }
+                let caret = m.caret;
+                let from = crate::text::step_word(&m.input, caret, false);
+                m.input.replace_range(from..caret, "");
+                m.caret = from;
+            }
+            Action::CaretWordLeft => {
+                m.caret = crate::text::step_word(&m.input, m.caret, false);
+            }
+            Action::CaretWordRight => {
+                m.caret = crate::text::step_word(&m.input, m.caret, true);
             }
             Action::Clear => {
                 m.clear_composer();
@@ -10393,18 +10380,29 @@ impl Tui {
             Action::CaretUp | Action::CaretDown => {
                 use crate::modules::input;
                 let up = matches!(action, Action::CaretUp);
+                // Taken, so that leaving for the history drops it too.
+                let goal = m.caret_goal.take();
                 let w = input::layout_width(&m, self.surface.size().0);
                 let (row, col, rows) = input::caret_row(&m.input, m.caret, w);
                 let inside = if up { row > 0 } else { row + 1 < rows };
                 if inside {
                     // The column is kept, the way a text editor keeps it:
-                    // moving down and back up lands where it started.
+                    // moving down and back up lands where it started, even
+                    // when a row on the way was too short to hold it.
+                    let col = goal
+                        .filter(|goal| goal.caret == m.caret && goal.width == w)
+                        .map_or(col, |goal| goal.col);
                     let to = if up { row - 1 } else { row + 1 };
                     let landed = input::offset_at(&m.input, to, col, w);
                     // Vertical movement maps by column and can land between a
                     // marker's characters; snap it out so the chip invariant holds
                     // for Up/Down too, not only the horizontal arrows.
                     m.caret = crate::attach::snap_caret_out_of_marker(&m.input, landed);
+                    m.caret_goal = Some(crate::moment::CaretGoal {
+                        col,
+                        caret: m.caret,
+                        width: w,
+                    });
                 } else if up {
                     // 第一次往回翻的时候,把这个项目里别的会话打过的东西也拿来。
                     // 拿一次,而且只在有人真的去翻历史时才拿 —— 开机就扫一遍
@@ -13177,6 +13175,7 @@ fn dismisses_suggestion(action: &Action) -> bool {
             | Action::DeleteToEnd
             | Action::Clear
             | Action::CaretLeft
+            | Action::CaretWordLeft
             | Action::CaretHome
             | Action::CaretEnd
             | Action::CaretUp
@@ -19873,6 +19872,94 @@ mod skills_menu_tests {
             tui.act(action, &tui.client);
             assert_eq!(host.moment.read().unwrap().history_at, None);
         }
+    }
+
+    /// The keys as a terminal reports them, through the shipped bindings.
+    #[test]
+    fn ctrl_and_alt_move_and_delete_by_word() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (host, tui) = screen();
+        let keys = crate::keymap::Keys::new();
+        keys.add(&crate::keymap::Default_).unwrap();
+        let hit = |code, mods| {
+            let input = crate::surface::from_crossterm(Event::Key(KeyEvent::new(code, mods)));
+            let Some(crate::surface::Input::Key(press)) = input else {
+                panic!("not a key: {input:?}")
+            };
+            tui.act(keys.resolve(press).expect("bound"), &tui.client);
+            let m = host.moment.read().unwrap();
+            (m.input.clone(), m.caret)
+        };
+        let (ctrl, alt) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
+        let line = "fix login";
+        for (code, mods) in [
+            (KeyCode::Left, ctrl),
+            (KeyCode::Left, alt),
+            (KeyCode::Char('b'), alt),
+        ] {
+            type_line(&host, line);
+            assert_eq!(hit(code, mods), (line.into(), 4));
+        }
+        for (code, mods) in [
+            (KeyCode::Right, ctrl),
+            (KeyCode::Right, alt),
+            (KeyCode::Char('f'), alt),
+        ] {
+            host.moment.write().unwrap().caret = 0;
+            assert_eq!(hit(code, mods), (line.into(), 3));
+        }
+        for (code, mods) in [
+            (KeyCode::Backspace, ctrl),
+            (KeyCode::Backspace, alt),
+            (KeyCode::Char('w'), ctrl),
+        ] {
+            type_line(&host, line);
+            assert_eq!(hit(code, mods), ("fix ".into(), 4));
+        }
+        // A plain Backspace over some SSH links is `^H`: one character.
+        type_line(&host, line);
+        assert_eq!(hit(KeyCode::Char('h'), ctrl).0, "fix logi");
+        // The line above is left alone.
+        type_line(&host, "first line\nsecond");
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "first line\n");
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "first line");
+        // A caret in the middle keeps what follows it.
+        type_line(&host, "请修复，页面");
+        host.moment.write().unwrap().caret = "请修复，".len();
+        assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "请修复页面");
+    }
+
+    #[test]
+    fn up_and_down_keep_their_column_past_a_short_row() {
+        let (host, tui) = screen();
+        let text = "first line\na\nthird line";
+        let caret = || host.moment.read().unwrap().caret;
+        type_line(&host, text);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), "first line\na".len());
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), "first line".len());
+        tui.act(Action::CaretDown, &tui.client);
+        tui.act(Action::CaretDown, &tui.client);
+        assert_eq!(caret(), text.len());
+        // Moving sideways picks a new column.
+        tui.act(Action::CaretUp, &tui.client);
+        tui.act(Action::CaretLeft, &tui.client);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), 0);
+        // So does a caret put somewhere without a key, as a click does.
+        type_line(&host, text);
+        tui.act(Action::CaretUp, &tui.client);
+        host.moment.write().unwrap().caret = "first line\na\nth".len();
+        tui.act(Action::CaretUp, &tui.client);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(caret(), 2);
+        // And a line recalled from the history starts afresh.
+        assert!(host.moment.read().unwrap().caret_goal.is_some());
+        host.moment.write().unwrap().history = Arc::new(vec!["older".into()]);
+        tui.act(Action::CaretUp, &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, "older");
+        assert_eq!(host.moment.read().unwrap().caret_goal, None);
     }
 
     #[test]

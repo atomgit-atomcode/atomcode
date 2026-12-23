@@ -3304,14 +3304,16 @@ pub fn is_paste_burst(chars: &[char]) -> bool {
 fn repeats_editing(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     match code {
-        KeyCode::Backspace
-        | KeyCode::Delete
-        | KeyCode::Left
-        | KeyCode::Right
-        | KeyCode::Up
-        | KeyCode::Down
-        | KeyCode::Home
-        | KeyCode::End => (mods & !KeyModifiers::SHIFT).is_empty(),
+        // With Ctrl or Alt these go by word, which is held down just the same.
+        KeyCode::Backspace | KeyCode::Left | KeyCode::Right => {
+            (mods & !KeyModifiers::SHIFT).is_empty()
+                || mods == KeyModifiers::CONTROL
+                || mods == KeyModifiers::ALT
+        }
+        KeyCode::Char('b' | 'f') => mods == KeyModifiers::ALT,
+        KeyCode::Delete | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
+            (mods & !KeyModifiers::SHIFT).is_empty()
+        }
         KeyCode::Char('h' | '?') => mods == KeyModifiers::CONTROL,
         _ => false,
     }
@@ -3518,8 +3520,15 @@ mod tests {
                 assert_eq!(from_crossterm(Event::Key(release)), None);
             }
         }
-        for c in ['h', '?'] {
-            let mut key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for (code, mods) in [
+            (KeyCode::Char('h'), KeyModifiers::CONTROL),
+            (KeyCode::Char('?'), KeyModifiers::CONTROL),
+            (KeyCode::Left, KeyModifiers::CONTROL),
+            (KeyCode::Right, KeyModifiers::ALT),
+            (KeyCode::Backspace, KeyModifiers::CONTROL),
+            (KeyCode::Char('b'), KeyModifiers::ALT),
+        ] {
+            let mut key = KeyEvent::new(code, mods);
             let press = from_crossterm(Event::Key(key));
             key.kind = KeyEventKind::Repeat;
             assert_eq!(from_crossterm(Event::Key(key)), press);

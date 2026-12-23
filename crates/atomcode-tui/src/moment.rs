@@ -484,6 +484,16 @@ pub struct HeldGoalEnd {
     pub usage: Option<atomcode_host_api::TokenTotals>,
 }
 
+/// See [`Moment::caret_goal`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaretGoal {
+    pub col: usize,
+    /// Where the caret was left, and the width it was laid out at: a caret
+    /// moved since, or a resized field, makes the column mean nothing.
+    pub caret: usize,
+    pub width: u16,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Moment {
     /// Running shell jobs reported by the same host that answers `/work`.
@@ -499,6 +509,9 @@ pub struct Moment {
     pub input: String,
     /// Byte offset of the caret within `input`.
     pub caret: usize,
+    /// The column a run of up/down is keeping, so passing a short row does not
+    /// lose it. Good only while the caret is where that move left it.
+    pub caret_goal: Option<CaretGoal>,
     pub focus: Option<String>,
     /// What this session is called, from the newest `Titled` fact.
     ///

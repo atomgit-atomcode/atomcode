@@ -177,6 +177,10 @@ pub enum Action {
     Clear,
     CaretLeft,
     CaretRight,
+    /// Over the previous word — the same stretch [`Action::DeleteWord`] takes
+    /// out (`crate::text::step_word`).
+    CaretWordLeft,
+    CaretWordRight,
     CaretHome,
     CaretEnd,
     /// Up a row inside what is being typed — or, at the top of it, back to the
@@ -473,7 +477,7 @@ impl Keys {
         let mut candidate = map.clone();
         for (press, action) in km.bindings() {
             if newline.as_ref().is_some_and(|keys| keys.contains(&press))
-                && action != Action::Newline
+                && !yields_to_newline(press, &action)
             {
                 return Err(format!(
                     "{} conflicts with custom newline",
@@ -510,7 +514,7 @@ impl Keys {
                 ));
             }
             if let Some((_, action)) = map.get(key) {
-                if *action != Action::Newline {
+                if !yields_to_newline(*key, action) {
                     return Err(format!(
                         "{} is already assigned to another action",
                         chord_name(*key)
@@ -616,6 +620,16 @@ impl Keys {
     }
 }
 
+/// Whether a custom newline may take this chord over. The word chords have
+/// spares, and arrived after people could already have chosen one of them.
+fn yields_to_newline(press: KeyPress, action: &Action) -> bool {
+    match action {
+        Action::Newline | Action::CaretWordLeft | Action::CaretWordRight => true,
+        Action::DeleteWord => press.key == Key::Backspace,
+        _ => false,
+    }
+}
+
 /// The bindings the shipped TUI comes with.
 pub struct Default_;
 
@@ -690,6 +704,31 @@ impl Keymap for Default_ {
             ),
             (KeyPress::plain(Key::Left), Action::CaretLeft),
             (KeyPress::plain(Key::Right), Action::CaretRight),
+            // By word. Ctrl+arrow is what Windows and Linux terminals send,
+            // Alt+arrow and `ESC b` / `ESC f` what the ones on a Mac do.
+            (KeyPress::new(Key::Left, Mods::CTRL), Action::CaretWordLeft),
+            (KeyPress::new(Key::Left, Mods::ALT), Action::CaretWordLeft),
+            (
+                KeyPress::new(Key::Char('b'), Mods::ALT),
+                Action::CaretWordLeft,
+            ),
+            (
+                KeyPress::new(Key::Right, Mods::CTRL),
+                Action::CaretWordRight,
+            ),
+            (KeyPress::new(Key::Right, Mods::ALT), Action::CaretWordRight),
+            (
+                KeyPress::new(Key::Char('f'), Mods::ALT),
+                Action::CaretWordRight,
+            ),
+            // Only where the terminal reports the modifier. One that sends `^H`
+            // for Ctrl+Backspace cannot be told from one whose plain Backspace
+            // is `^H`, so that byte stays one character (see `ctrl('h')`).
+            (
+                KeyPress::new(Key::Backspace, Mods::CTRL),
+                Action::DeleteWord,
+            ),
+            (KeyPress::new(Key::Backspace, Mods::ALT), Action::DeleteWord),
             (KeyPress::plain(Key::Home), Action::CaretHome),
             (KeyPress::plain(Key::End), Action::CaretEnd),
             (KeyPress::plain(Key::PageUp), Action::PageScroll(-1)),
@@ -836,6 +875,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_custom_newline_takes_over_a_word_chord_but_not_ctrl_w() {
+        for chord in ["alt+b", "alt+f", "ctrl+left", "alt+backspace"] {
+            let press = parse_chord(chord).unwrap();
+            let custom = parse_newline_bindings(chord).unwrap();
+            let keys = Keys::new();
+            keys.add(&Default_).unwrap();
+            keys.set_newline_bindings(custom.clone()).unwrap();
+            assert_eq!(keys.resolve(press), Some(Action::Newline), "{chord}");
+            // The setting read before the bindings mount answers the same.
+            let keys = Keys::new();
+            keys.set_newline_bindings(custom).unwrap();
+            keys.add(&Default_).unwrap();
+            assert_eq!(keys.resolve(press), Some(Action::Newline), "{chord}");
+        }
+        assert!(validate_newline_bindings("ctrl+w").is_err());
     }
 
     #[test]

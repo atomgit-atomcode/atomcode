@@ -662,6 +662,104 @@ pub(crate) fn step_caret(text: &str, caret: usize, forward: bool) -> usize {
     }
 }
 
+/// What a grapheme is to a word move: a run of one kind is one word.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordKind {
+    Space,
+    /// Letters and digits of a script that puts spaces between words, and `_`.
+    Word,
+    /// Chinese, Japanese and Korean. Apart from [`WordKind::Word`] so `修复login`
+    /// is two; there is no dictionary here to split a run of it any finer.
+    Cjk,
+    /// Punctuation, symbols, emoji.
+    Other,
+}
+
+fn word_kind(grapheme: &str) -> WordKind {
+    let Some(c) = grapheme.chars().next() else {
+        return WordKind::Space;
+    };
+    if c.is_whitespace() {
+        WordKind::Space
+    } else if matches!(c,
+        '\u{1100}'..='\u{11FF}'          // Hangul Jamo
+        | '\u{3005}'..='\u{3007}'        // 々 〆 〇
+        | '\u{3040}'..='\u{30FA}'        // kana, up to the middle dot
+        | '\u{30FC}'..='\u{31FF}'        // ー, Bopomofo, Hangul compatibility Jamo
+        | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF66}'..='\u{FF9F}'        // half-width katakana
+        | '\u{20000}'..='\u{3FFFF}'
+    ) {
+        WordKind::Cjk
+    } else if c.is_alphanumeric() || c == '_' {
+        WordKind::Word
+    } else {
+        WordKind::Other
+    }
+}
+
+/// How many bytes one word move covers, over graphemes given in the direction
+/// of travel: the spaces first, then one run of one kind.
+///
+/// It never crosses a line break along with anything else. At one, the break is
+/// the whole move, so deleting a word can join two lines but never eat into the
+/// line above.
+fn word_len<'a>(graphemes: impl Iterator<Item = &'a str>) -> usize {
+    let mut len = 0;
+    let mut run = None;
+    for g in graphemes {
+        if g.contains('\n') {
+            return if len == 0 { g.len() } else { len };
+        }
+        let kind = word_kind(g);
+        match run {
+            None if kind == WordKind::Space => {}
+            None => run = Some(kind),
+            Some(current) if current == kind => {}
+            Some(_) => break,
+        }
+        len += g.len();
+    }
+    len
+}
+
+/// Where a word move from the caret lands. `Ctrl+W` and `Ctrl+←` share it, so
+/// what one steps over is what the other takes out.
+///
+/// An `[Image #N]` is one word: it is never entered, and never swallowed by the
+/// run of punctuation beside it.
+#[allow(
+    clippy::string_slice,
+    reason = "cuts are at `snap`'s boundary or at a marker's ASCII `[` / `]` edge"
+)]
+pub(crate) fn step_word(text: &str, caret: usize, forward: bool) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let at = snap(text, caret);
+    let spaces = |c: char| c.is_whitespace() && c != '\n';
+    let markers = crate::attach::marker_spans(text);
+    if forward {
+        let rest = &text[at..];
+        let word = at + rest.len() - rest.trim_start_matches(spaces).len();
+        match markers.into_iter().find(|m| m.end > at) {
+            Some(m) if m.start <= word => m.end,
+            m => {
+                let until = m.map_or(text.len(), |m| m.start);
+                at + word_len(text[at..until].graphemes(true))
+            }
+        }
+    } else {
+        let word = text[..at].trim_end_matches(spaces).len();
+        match markers.into_iter().rev().find(|m| m.start < at) {
+            Some(m) if m.end >= word => m.start,
+            m => {
+                let from = m.map_or(0, |m| m.end);
+                at - word_len(text[from..at].graphemes(true).rev())
+            }
+        }
+    }
+}
+
 /// Consume one escape sequence, if the cursor is sitting on the `ESC` that
 /// begins one.
 ///
@@ -697,6 +795,64 @@ fn eat_escape(chars: &mut Peekable<Chars<'_>>) {
 
 #[cfg(test)]
 mod tests {
+    /// Every stop from one end of `text` to the other, `|` between them.
+    fn word_stops(text: &str, forward: bool) -> String {
+        let mut at = if forward { 0 } else { text.len() };
+        let mut stops = Vec::new();
+        loop {
+            let next = super::step_word(text, at, forward);
+            if next == at {
+                break;
+            }
+            stops.push(next);
+            at = next;
+        }
+        assert_eq!(at, if forward { text.len() } else { 0 }, "{text:?}");
+        let mut out = text.to_string();
+        stops.pop();
+        stops.sort_unstable();
+        for stop in stops.into_iter().rev() {
+            out.insert(stop, '|');
+        }
+        out
+    }
+
+    #[test]
+    fn a_word_move_stops_at_spaces_punctuation_scripts_and_line_breaks() {
+        for (back, forward) in [
+            ("hello |world", "hello| world"),
+            (
+                "请帮我修复登录页面|，|然后运行测试",
+                "请帮我修复登录页面|，|然后运行测试",
+            ),
+            ("修复|login_page2|页面", "修复|login_page2|页面"),
+            ("src|/|main|.|rs", "src|/|main|.|rs"),
+            ("one |two|\n|three", "one| two|\n|three"),
+            ("one|\n|  |\n|two  ", "one|\n|  |\n|two|  "),
+            ("カタカナ|・|テスト", "カタカナ|・|テスト"),
+            ("ok |👨‍👩‍👧👍", "ok| 👨‍👩‍👧👍"),
+            ("a |[Image #7] |b", "a| [Image #7]| b"),
+            ("看图|[Image #7]|。|好", "看图|[Image #7]|。|好"),
+            ("|[Image #1]|[Image #2]", "|[Image #1]|[Image #2]"),
+        ] {
+            let plain = back.replace('|', "");
+            assert_eq!(word_stops(&plain, false), back.trim_start_matches('|'));
+            assert_eq!(word_stops(&plain, true), forward.trim_start_matches('|'));
+        }
+    }
+
+    #[test]
+    fn a_word_move_from_any_offset_lands_on_a_boundary_and_advances() {
+        let text = "a [Image #7] 中文，e\u{301}x\r\n👨‍👩‍👧 z";
+        for caret in 0..=text.len() + 1 {
+            let back = super::step_word(text, caret, false);
+            let on = super::step_word(text, caret, true);
+            assert!(text.is_char_boundary(back) && text.is_char_boundary(on));
+            assert!(back < caret || caret == 0);
+            assert!(on > super::snap(text, caret) || on == text.len());
+        }
+    }
+
     /// A `cd` into the directory the call ran in says nothing and goes; one
     /// anywhere else, or one chained with `;`, stays.
     #[test]
