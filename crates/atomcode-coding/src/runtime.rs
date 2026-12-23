@@ -3758,7 +3758,13 @@ impl CodingRuntimeHandle {
     pub async fn undo_to_prompt(&self, nth: Option<usize>) -> Result<UndoResult, RuntimeError> {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, nth)?;
+        let undo = self
+            .undo_target(
+                generation,
+                original.revision,
+                UndoTo::Prompt(original.undo_snapshot.clone(), nth),
+            )
+            .await?;
         self.apply_undo(
             generation,
             original.revision,
@@ -3779,7 +3785,7 @@ impl CodingRuntimeHandle {
         let generation = self.status().generation;
         let original = self.snapshot_with_revision().await?;
         let undo = self
-            .undo_target(generation, original.revision, turn)
+            .undo_target(generation, original.revision, UndoTo::Turn(turn))
             .await?;
         self.apply_undo(
             generation,
@@ -3791,19 +3797,20 @@ impl CodingRuntimeHandle {
         .await
     }
 
-    /// The conversation before `turn`, as the control loop reads it off the log.
+    /// The conversation an undo goes back to, as the control loop reads it off
+    /// the log.
     async fn undo_target(
         &self,
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
     ) -> Result<SnapshotUndoResult, RuntimeError> {
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::UndoTarget {
                 generation,
                 expected_revision,
-                turn,
+                to,
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
@@ -4018,8 +4025,12 @@ impl CodingRuntimeHandle {
         }
         let undo = if scope.restores_conversation() {
             Some(
-                self.undo_target(catalog.generation.0, catalog.revision, point.turn_id)
-                    .await?,
+                self.undo_target(
+                    catalog.generation.0,
+                    catalog.revision,
+                    UndoTo::Turn(point.turn_id),
+                )
+                .await?,
             )
         } else {
             None
@@ -5060,7 +5071,7 @@ pub enum CodingRuntimeControl {
     UndoTarget {
         generation: u64,
         expected_revision: u64,
-        turn: u64,
+        to: UndoTo,
         done: oneshot::Sender<Result<SnapshotUndoResult, RuntimeError>>,
     },
     /// Whether a goal or a loop is running, and how far it has got.
@@ -7598,9 +7609,23 @@ fn spawn_runtime_owner_with_optional_agent(
                     Some(CodingRuntimeControl::UndoTarget {
                         generation: request_generation,
                         expected_revision,
-                        turn,
+                        to,
                         done,
                     }) => {
+                        // A prompt is looked up in the snapshot that came with
+                        // it; whether that still stands is `ApplyUndo`'s check.
+                        let turn = match to {
+                            UndoTo::Turn(turn) => turn,
+                            UndoTo::Prompt(snapshot, nth) => {
+                                let events = resources
+                                    .as_ref()
+                                    .and_then(|runtime| session_events(runtime).ok())
+                                    .unwrap_or_default();
+                                let _ =
+                                    done.send(undo_snapshot_to_prompt(&snapshot, &events, nth));
+                                continue;
+                            }
+                        };
                         if request_generation != generation
                             || expected_revision != conversation_revision
                             || active_turn.is_some()
@@ -14907,11 +14932,23 @@ struct RuntimeUndoPlan {
     prompts_before: usize,
 }
 
+/// What an undo goes back to before.
+pub enum UndoTo {
+    /// The log's turn.
+    Turn(u64),
+    /// The `nth` prompt of this conversation, or its last.
+    Prompt(Arc<SessionSnapshot>, Option<usize>),
+}
+
+/// Going back to before the `nth` prompt of `snapshot`. `events` is the log it
+/// was projected from, which knows what a message no longer says: that a text
+/// ahead of a prompt is the skill the prompt invoked.
 pub fn undo_snapshot_to_prompt(
     snapshot: &SessionSnapshot,
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<SnapshotUndoResult, RuntimeError> {
-    let plan = compute_runtime_undo(&snapshot.messages, nth)?;
+    let plan = compute_runtime_undo(&snapshot.messages, events, nth)?;
     let mut truncated = snapshot.clone();
     truncated.messages = plan.truncated;
     Ok(SnapshotUndoResult {
@@ -15044,8 +15081,24 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
         .collect()
 }
 
+/// Whether `text`, ahead of a prompt, was put there for that prompt alone: what
+/// was observed about the workspace, or a skill it invoked or was matched to.
+fn given_for_one_input(text: &str, events: &[atomcode_harness::session::LoggedEvent]) -> bool {
+    use atomcode_harness::session::{InjectionOrigin, SessionEvent};
+    atomcode_capabilities::worktree_status::is_start_reminder(text)
+        || atomcode_capabilities::skills::auto_load::is_context(text)
+        || events.iter().any(|logged| {
+            matches!(&logged.event, SessionEvent::Injected {
+                text: injected,
+                origin: InjectionOrigin::Skill { .. },
+                ..
+            } if injected == text)
+        })
+}
+
 fn compute_runtime_undo(
     messages: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
     nth: Option<usize>,
 ) -> Result<RuntimeUndoPlan, RuntimeError> {
     let prompt_indices: Vec<usize> = messages
@@ -15068,10 +15121,11 @@ fn compute_runtime_undo(
             available,
         });
     };
-    // What was observed about the workspace for this input goes back with it:
-    // left behind, it would describe an input that is no longer there, and the
-    // log could not say the change as the turn taken back (`live_can_say`). Any
-    // other reminder that rode in ahead of the prompt stays.
+    // What was put there for this input goes back with it: left behind, it would
+    // belong to an input that is no longer there, and the log could not say the
+    // change as the turn taken back (`live_can_say`). Anything else that rode in
+    // ahead of the prompt stays: what a session is told once when it starts is
+    // not told again.
     let opening = messages[..index]
         .iter()
         .rposition(|message| !message.synthetic)
@@ -15080,9 +15134,7 @@ fn compute_runtime_undo(
     truncated.extend(
         messages[opening..index]
             .iter()
-            .filter(|message| {
-                !atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
-            })
+            .filter(|message| !given_for_one_input(&message.text, events))
             .cloned(),
     );
     Ok(RuntimeUndoPlan {
@@ -20413,7 +20465,7 @@ mod tests {
             })
             .unwrap();
         let original = snapshot_task.await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         handle.compact(Some("in flight".into())).unwrap();
         assert!(matches!(
@@ -25708,8 +25760,8 @@ type = "openai"
         let (_home, _project, _generated, runtime, point) = mutating_rewind_runtime(false).await;
         let catalog = runtime.handle.rewind_points().await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo =
-            undo_snapshot_to_prompt(&original.undo_snapshot, Some(point.prompt_number)).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], Some(point.prompt_number))
+            .unwrap();
         let target_snapshot = undo.snapshot.clone();
         let (done, result) = oneshot::channel();
         runtime
@@ -25987,7 +26039,7 @@ type = "openai"
         }
 
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.snapshot, &[], None).unwrap();
 
         runtime
             .handle
@@ -26050,7 +26102,7 @@ type = "openai"
         start.prepare.session = crate::SessionMode::Resume(id.into());
         let runtime = CodingRuntime::start(start).await.unwrap();
         let original = runtime.handle.snapshot_with_revision().await.unwrap();
-        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, None).unwrap();
+        let undo = undo_snapshot_to_prompt(&original.undo_snapshot, &[], None).unwrap();
         let newer = SessionSnapshot::new(vec![
             Message::user("first prompt"),
             Message::assistant("first answer", Vec::new()),
@@ -26470,7 +26522,7 @@ type = "openai"
         snapshot.turn_counter = 9;
         snapshot.request_counter = 12;
 
-        let undo = undo_snapshot_to_prompt(&snapshot, Some(2)).unwrap();
+        let undo = undo_snapshot_to_prompt(&snapshot, &[], Some(2)).unwrap();
 
         assert_eq!(undo.restored_prompt, "second");
         assert_eq!(undo.prompts_before, 2);
@@ -26491,9 +26543,27 @@ type = "openai"
             Message::assistant("answer", Vec::new()),
             Message::synthetic_user("another reminder"),
             observed(2),
+            Message::synthetic_user("the skill's body"),
+            Message::synthetic_user(atomcode_capabilities::skills::auto_load::context(
+                "debugging",
+                "body",
+            )),
             Message::user("second"),
         ];
-        let undone = |nth| compute_runtime_undo(&messages, nth).unwrap().truncated;
+        let log = [atomcode_harness::session::LoggedEvent {
+            seq: 1,
+            at: 1,
+            event: atomcode_harness::session::SessionEvent::Injected {
+                turn: 2,
+                text: "the skill's body".into(),
+                origin: atomcode_harness::session::InjectionOrigin::Skill { name: "x".into() },
+            },
+        }];
+        let undone = |nth| {
+            compute_runtime_undo(&messages, &log, nth)
+                .unwrap()
+                .truncated
+        };
         assert_eq!(undone(Some(2)), messages[..4]);
         assert!(undone(Some(1)).is_empty());
     }

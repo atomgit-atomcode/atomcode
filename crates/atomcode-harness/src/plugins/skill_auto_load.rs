@@ -99,7 +99,7 @@ impl AutoSkills {
                 Ok(body) => (skill.name.clone(), body),
             },
         };
-        let content = format!("Automatically loaded static skill: {name}. Follow its workflow for this task; it grants no tool permissions.\n\n{body}");
+        let content = auto_load::context(&name, &body);
         let window = ctx
             .service::<LlmSvc>()
             .map(|provider| provider.context_window())

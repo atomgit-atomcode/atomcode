@@ -1922,7 +1922,7 @@ async fn an_undo_to_a_named_point_goes_back_to_before_that_turn() {
 /// same-session rebuild ADR 0022 rules out.
 #[tokio::test]
 async fn an_undo_reaches_the_subscriber_as_a_fact_and_rebuilds_nothing() {
-    undone_live(&env()).await;
+    undone_live(&env(), Vec::new(), vec![message("first thing")]).await;
 }
 
 /// The same in a repository with changes in it, where every input is preceded
@@ -1930,14 +1930,8 @@ async fn an_undo_reaches_the_subscriber_as_a_fact_and_rebuilds_nothing() {
 #[tokio::test]
 async fn an_undo_in_a_dirty_repository_rebuilds_nothing_either() {
     let env = env();
-    assert!(std::process::Command::new("git")
-        .args(["init", "-q", "--template="])
-        .current_dir(env.project.path())
-        .status()
-        .unwrap()
-        .success());
-    std::fs::write(env.project.path().join("new.txt"), "new").unwrap();
-    let mut connection = undone_live(&env).await;
+    dirty_repository(&env);
+    let mut connection = undone_live(&env, Vec::new(), vec![message("first thing")]).await;
 
     connection.commands.send(message("instead")).unwrap();
     through_turn(&mut connection).await;
@@ -1955,16 +1949,84 @@ async fn an_undo_in_a_dirty_repository_rebuilds_nothing_either() {
     assert_eq!(observed(asked), 1, "{asked:#?}");
 }
 
-async fn undone_live(env: &Env) -> HostConnection {
-    let (mut connection, front_end) = connected_as(env, SubagentPolicy::Disabled, None).await;
+/// The same when the input brought a skill with it, invoked by name or matched
+/// to the task, in a repository with changes in it: the skill's text was for
+/// that input. Not the first input: what the session is told once when it
+/// starts stays, and is ahead of that one.
+#[tokio::test]
+async fn an_undo_takes_back_the_skill_its_input_brought() {
+    let invoked = AgentCommand::Invoke {
+        id: "skill".into(),
+        session: String::new(),
+        name: "skills".into(),
+        args: "steps now".into(),
+        images: Vec::new(),
+    };
+    for (input, body) in [
+        (invoked, "SKILL BODY"),
+        (
+            message("排查一下为什么程序崩溃"),
+            "Automatically loaded static skill",
+        ),
+    ] {
+        let env = env();
+        dirty_repository(&env);
+        let skills = env.project.path().join("skills");
+        std::fs::create_dir_all(skills.join("steps")).unwrap();
+        std::fs::write(
+            skills.join("steps/SKILL.md"),
+            "---\nname: steps\ndescription: test\n---\nSKILL BODY",
+        )
+        .unwrap();
+        let mut connection =
+            undone_live(&env, vec![skills], vec![message("first thing"), input]).await;
+        let had = |messages: &[Message]| messages.iter().any(|m| m.text.contains(body));
+        let last = |env: &Env| {
+            let requests = env.script.requests.lock().unwrap();
+            let asked = requests
+                .iter()
+                .rfind(|(_, m)| m.iter().any(|m| m.text == "first thing"));
+            asked.unwrap().1.clone()
+        };
+        assert!(had(&last(&env)), "the setup brought no {body}");
+        connection.commands.send(message("instead")).unwrap();
+        through_turn(&mut connection).await;
+        let asked = last(&env);
+        assert!(asked.iter().any(|m| m.text == "instead"));
+        assert!(!had(&asked), "{asked:#?}");
+    }
+}
+
+fn dirty_repository(env: &Env) {
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "--template="])
+        .current_dir(env.project.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(env.project.path().join("new.txt"), "new").unwrap();
+}
+
+/// Say each of `inputs`, undo the last, and hold that it was one fact in the
+/// log and no rebuild.
+async fn undone_live(
+    env: &Env,
+    skills: Vec<std::path::PathBuf>,
+    inputs: Vec<AgentCommand>,
+) -> HostConnection {
+    let (mut connection, front_end) =
+        connected_full(env, SubagentPolicy::Disabled, None, skills).await;
     let session = connection.session.clone();
     connection.commands.send(subscribe(&session)).unwrap();
-    connection.commands.send(message("first thing")).unwrap();
-    let seen = [
-        through_turn(&mut connection).await,
-        quiet(&mut connection).await,
-    ]
-    .concat();
+    let mut seen = Vec::new();
+    for mut input in inputs {
+        if let AgentCommand::Invoke { session: to, .. } = &mut input {
+            to.clone_from(&session);
+        }
+        connection.commands.send(input).unwrap();
+        seen.extend(through_turn(&mut connection).await);
+    }
+    seen.extend(quiet(&mut connection).await);
     let latest = last_seen(&seen, &session);
     let apps = front_end.apps_fed();
 

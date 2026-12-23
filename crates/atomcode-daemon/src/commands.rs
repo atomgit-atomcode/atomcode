@@ -204,7 +204,9 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
         return Ok(CommandResult::Undo { undone: 0 });
     }
     let target = arg.trim().parse::<usize>().ok();
-    let undo = atomcode_coding::runtime::undo_snapshot_to_prompt(&expected_snapshot, target)?;
+    let events = session.manager.load_events(session.lease.id())?;
+    let undo =
+        atomcode_coding::runtime::undo_snapshot_to_prompt(&expected_snapshot, &events, target)?;
     let persisted_message_count = u32::try_from(undo.snapshot.messages.len())?;
     let target = undo.snapshot.messages.clone();
     let manager = &session.manager;

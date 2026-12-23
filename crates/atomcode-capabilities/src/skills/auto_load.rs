@@ -7,6 +7,18 @@ pub mod issue;
 
 pub const DEBUGGING: &str = include_str!("auto_load/debugging.md");
 
+const LOADED: &str = "Automatically loaded static skill: ";
+
+/// What the model is given when `body` is loaded for a task.
+pub fn context(name: &str, body: &str) -> String {
+    format!("{LOADED}{name}. Follow its workflow for this task; it grants no tool permissions.\n\n{body}")
+}
+
+/// Whether `text` was loaded for one input by this selection.
+pub fn is_context(text: &str) -> bool {
+    text.starts_with(LOADED) || text == issue::TRIAGE
+}
+
 pub enum Selection {
     IssueTriage,
     BuiltinDebugging,
