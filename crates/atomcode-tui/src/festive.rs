@@ -8,9 +8,12 @@
 //!
 //! * no decorative Unicode, or no colour: the fireworks are `\|/` instead of
 //!   braille, in three rows;
-//! * those, or no cell background: a lantern is its character on a red patch, or
-//!   in brackets, hanging from a rule. A patch is a painted space, the tassel two
-//!   quotes, and the rule comes from [`crate::caps::Glyph`];
+//! * only the basic glyphs (`Caps::basic_glyphs`): the same fireworks, and the
+//!   lanterns drawn without `▀`, which those fonts lack;
+//! * no block characters, colour or cell background: a lantern is its character
+//!   on a red patch, or in brackets, hanging from a rule. A patch is a painted
+//!   space, the tassel two quotes, and the rule comes from
+//!   [`crate::caps::Glyph`];
 //! * a language whose machine may have no Chinese font: the lantern is blank
 //!   (`Msg::FestiveLantern`).
 //!
@@ -71,6 +74,9 @@ pub fn next_frame(elapsed: u64) -> Option<std::time::Duration> {
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
     pub unicode: bool,
+    /// Without `unicode`: block characters still draw, all but `▀`
+    /// ([`crate::caps::console_safe`]).
+    pub basic_glyphs: bool,
     pub colors: crate::caps::Colors,
     pub cell_background: bool,
     /// What the lanterns hang from, as this terminal writes a rule.
@@ -78,12 +84,14 @@ pub struct Look {
 }
 
 impl Look {
-    /// Whether the picture can be drawn as meant: block and braille characters,
-    /// in colour, and for a lantern two colours to a cell.
+    /// Whether the four-row picture can be drawn, in colour: braille for a
+    /// firework; for a lantern, block characters and two colours to a cell.
     fn full(&self, season: Season) -> bool {
-        self.unicode
-            && self.colors != crate::caps::Colors::None
-            && (season == Season::NewYear || self.cell_background)
+        self.colors != crate::caps::Colors::None
+            && match season {
+                Season::NewYear => self.unicode,
+                Season::Spring => (self.unicode || self.basic_glyphs) && self.cell_background,
+            }
     }
 }
 
@@ -91,6 +99,7 @@ impl From<&crate::caps::Caps> for Look {
     fn from(caps: &crate::caps::Caps) -> Self {
         Self {
             unicode: caps.unicode,
+            basic_glyphs: caps.basic_glyphs,
             colors: caps.colors,
             cell_background: caps.cell_background,
             string: caps.g(crate::caps::Glyph::Horizontal),
@@ -102,6 +111,7 @@ impl From<&crate::block::ShapeCaps> for Look {
     fn from(caps: &crate::block::ShapeCaps) -> Self {
         Self {
             unicode: caps.unicode,
+            basic_glyphs: caps.basic_glyphs,
             colors: caps.colors,
             cell_background: caps.cell_background,
             string: caps.g(crate::caps::Glyph::Horizontal),
@@ -176,7 +186,7 @@ pub fn rows(season: Season, width: usize, look: Look, elapsed: Option<u64>) -> V
         let part = match (season, full) {
             (Season::NewYear, true) => burst(i, since),
             (Season::NewYear, false) => plain_burst(i, since),
-            (Season::Spring, true) => lantern(lit),
+            (Season::Spring, true) => lantern(lit, look.unicode),
             (Season::Spring, false) => plain_lantern(lit, look),
         };
         for (row, spans) in out.iter_mut().zip(part) {
@@ -214,23 +224,30 @@ const SPARKS: [u8; 5] = [178, 39, 141, 203, 36];
 const LANTERN_CELLS: usize = 6;
 
 /// A lantern: a round red body between two gold rims, and the tassel. Two
-/// pixels to a cell, one above the other, like the mascot.
-fn lantern(lit: bool) -> Vec<Vec<Span>> {
+/// pixels to a cell, one above the other, like the mascot. Without `▀`
+/// (`upper`) the top rim is a `▄` with its colours swapped, and the bottom
+/// corners, which would need the ground's own colour, are left open.
+fn lantern(lit: bool, upper: bool) -> Vec<Vec<Span>> {
     let (red, word, gold) = if lit {
         (RED, GLOW, GOLD)
     } else {
         (RED_OUT, GOLD_OUT, GOLD_OUT)
     };
     let on_red = |fg: u8| ink(fg).bg(Color::picture(red));
-    let rim = |half: &str| Span::styled(half.repeat(LANTERN_CELLS - 2), on_red(gold));
+    let rim = |half: &str, style: Style| Span::styled(half.repeat(LANTERN_CELLS - 2), style);
     let shoulder = |half: &'static str| Span::styled(half, ink(red));
+    let (top, corner) = if upper {
+        (rim("▀", on_red(gold)), shoulder("▀"))
+    } else {
+        (rim("▄", ink(red).bg(Color::picture(gold))), Span::raw(" "))
+    };
     vec![
-        vec![shoulder("▄"), rim("▀"), shoulder("▄")],
+        vec![shoulder("▄"), top, shoulder("▄")],
         vec![Span::styled(
             format!("  {}  ", t(Msg::FestiveLantern)),
             on_red(word).bold(),
         )],
-        vec![shoulder("▀"), rim("▄"), shoulder("▀")],
+        vec![corner.clone(), rim("▄", on_red(gold)), corner],
         vec![
             Span::raw("  "),
             Span::styled("''", ink(gold)),
@@ -349,6 +366,7 @@ mod tests {
 
     const FULL: Look = Look {
         unicode: true,
+        basic_glyphs: false,
         colors: crate::caps::Colors::True,
         cell_background: true,
         string: "-",
@@ -405,6 +423,7 @@ mod tests {
                 for cell_background in [true, false] {
                     let look = Look {
                         unicode: false,
+                        basic_glyphs: false,
                         colors,
                         cell_background,
                         string: "-",
@@ -423,6 +442,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A font with only the basic glyphs (PuTTY, an unnamed SSH client, a classic
+    /// Windows console) gets the round lantern, in characters it has.
+    #[test]
+    fn a_basic_font_gets_the_round_lantern_in_glyphs_it_has() {
+        let _locale = crate::i18n::test_lock();
+        let look = Look {
+            unicode: false,
+            basic_glyphs: true,
+            ..FULL
+        };
+        let words = format!("{}{}", greeting(Season::Spring), t(Msg::FestiveLantern));
+        for elapsed in [None, Some(0), Some(1_200)] {
+            let drawn = rows(Season::Spring, 100, look, elapsed);
+            assert_eq!(drawn.len(), ROWS);
+            assert!(drawn.windows(2).all(|w| w[0].width() == w[1].width()));
+            assert!(drawn[0].plain().contains('▄'));
+            for ch in drawn
+                .iter()
+                .flat_map(|row| row.plain().chars().collect::<Vec<_>>())
+            {
+                let safe = ch.is_ascii() || crate::caps::console_safe(ch);
+                assert!(safe || words.contains(ch), "{ch:?}");
+            }
+        }
+        assert_eq!(rows(Season::NewYear, 100, look, None).len(), PLAIN_ROWS);
+        let flat = Look {
+            cell_background: false,
+            ..look
+        };
+        assert_eq!(rows(Season::Spring, 100, flat, None).len(), PLAIN_ROWS);
     }
 
     #[test]
