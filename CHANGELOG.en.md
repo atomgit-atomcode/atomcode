@@ -24,7 +24,7 @@ For whoever edits this file; this block is never shown.
 - Compiled into the binary; rebuild to see a change.
 -->
 
-## v5.3.1
+## v5.3.1 (2026-12-24)
 
 ### Overview
 

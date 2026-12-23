@@ -22,7 +22,7 @@
   英文界面读它，某个版本没有英文节时显示这里的中文节。Issues 只写在这份里，英文界面也显示这里的。
 -->
 
-## v5.3.1
+## v5.3.1 (2026-12-24)
 
 ### 概览
 
@@ -61,7 +61,7 @@
 
 ### Issues
 
-待发布版本，收录 [v5.3.1 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/55)下的全部 issue，不区分状态与标签，包含标记但未关闭的条目。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
+本节收录 [v5.3.1 里程碑](https://atomgit.com/atomgit_atomcode/atomcode/milestones/55)下的全部 issue，不区分状态与标签。此列表用于关联跟踪，不表示所有条目均已实现或完成发布验收。
 
 - [#1902 /webui 启动后默认不能选择模型，仅默认Qwen4, 在控制台下/login一次后再刷新web才可以出来glm5.3](https://atomgit.com/atomgit_atomcode/atomcode/issues/1902)
 - [#1903 webui中增加额度剩余功能，防止请求超限后中断任务](https://atomgit.com/atomgit_atomcode/atomcode/issues/1903)
