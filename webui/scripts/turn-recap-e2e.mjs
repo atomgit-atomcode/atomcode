@@ -36,6 +36,7 @@ const server = createServer(async (req, res) => {
     emit(res, { type: 'state', running: false });
     return;
   }
+  if (['/live/stop', '/chat/stop', '/live/message'].includes(path)) return json({ accepted: true });
   if (path === '/chat') {
     chat = res;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -122,6 +123,8 @@ try {
       const response = sync ? live : chat;
       emit(response, { ...(sync ? { type: 'state', running: false } : { type: 'done', session_id: id }),
         stop_reason: reason, stats: stats(turnId, duration) });
+      // The daemon follows done(cancelled) with a legacy stopped event.
+      if (!sync && reason === 'cancelled') emit(response, { type: 'stopped' });
       if (!sync) response.end();
     };
 
@@ -150,9 +153,36 @@ try {
     assert.match(await recap.textContent(), /^Recap · Work complete/);
     assert.match(await recap.locator('..').textContent(), /Answer 2/);
     assert.ok(await recap.evaluate((node) => node.scrollWidth <= node.clientWidth));
+    const stopPath = sync ? '/live/stop' : '/chat/stop';
+    await Promise.all([page.waitForResponse(response => response.url().endsWith(stopPath)),
+      page.locator('.btn-stop').click()]);
+    const resume = page.getByRole('button', { name: 'Continue previous task' });
+    assert.equal(await resume.count(), 0, 'stop acknowledgement alone cannot resume a turn');
     finish(3, 120_000, 'cancelled');
     await page.locator('.btn-stop').waitFor({ state: 'hidden' });
     assert.equal(requests.has(3), false);
+    await resume.waitFor();
+    await input.fill('A different task');
+    assert.equal(await resume.count(), 0);
+    assert.ok(await page.locator('.btn-send').isEnabled());
+    await input.fill('');
+    await input.blur();
+    const [submitted] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith(sync ? '/live/message' : '/chat')),
+      resume.click(),
+    ]);
+    const body = submitted.request().postDataJSON();
+    assert.equal(body.session_id, id);
+    assert.match(body.message, /^Continue the interrupted task/);
+    assert.equal(body.queue, undefined);
+    if (sync) {
+      emit(live, { type: 'user', text: body.message });
+      emit(live, { type: 'state', running: true });
+    }
+    await page.locator('.btn-stop').waitFor();
+    finish(6, 100);
+    await page.locator('.btn-stop').waitFor({ state: 'hidden' });
+    assert.equal(await resume.count(), 0, 'normal completion clears Continue');
 
     if (sync) {
       emit(live, { type: 'loop_changed', active: true, round: 1, elapsed_secs: 0, label: 'Fixture' });
@@ -164,9 +194,13 @@ try {
       finish(5, 120_000);
       const respondLate = await awaitRequest(5);
       assert.equal(requests.has(4), false);
+      await start(7);
+      finish(7, 100, 'cancelled');
+      await resume.waitFor();
       liveSession = other;
       emit(live, { type: 'session_switched', session_id: other });
       await page.locator('.session-title-text').filter({ hasText: other }).waitFor();
+      assert.equal(await resume.count(), 0, 'Continue must not follow a session switch');
       const lateResponse = page.waitForResponse((response) => response.url().endsWith('/chat/recap'));
       respondLate('Late recap from the previous session');
       await lateResponse;
@@ -176,7 +210,7 @@ try {
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log('PASS: live and detached recaps, short and cancelled turns, autonomy, tab-away, narrow layout and late session switch');
+  console.log('PASS: live and detached recaps, short turns, stop and continue, autonomy, tab-away, narrow layout and late session switch');
 } finally {
   await browser.close();
   server.closeAllConnections();

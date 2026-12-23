@@ -594,7 +594,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // without a stale closure (refs always reflect the latest render value).
   const busyRef = useRef(false);
   busyRef.current = busy;
+  // Only a confirmed cancellation in this view can offer a follow-up.
+  // A normal completion also uses the wire reason "stopped".
+  const [cancelledTurn, setCancelledTurn] = useState<{
+    session: string; generation: number; sync: boolean;
+  } | null>(null);
   function setBusy(next: boolean) {
+    if (next) setCancelledTurn(null);
     // SSE callbacks and composer events can occur before Preact commits the
     // next render. Keep the ref authoritative synchronously so an active
     // `/chat` turn cannot be mistaken for an idle direct-send window.
@@ -623,6 +629,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     stats: TurnStats | undefined,
     autonomous = false,
   ) {
+    setCancelledTurn(session && stopReason === 'cancelled'
+      ? { session, generation: sessionGenerationRef.current, sync: syncRef.current }
+      : null);
     const ts = Date.now();
     const elapsed = stats?.duration_ms ?? ts - (turnStartedAtRef.current ?? ts);
     const turnId = stats?.turn_id;
@@ -2131,6 +2140,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       liveLifecycleRef.current = lifecycle.state;
       const restored = restoreLiveSnapshot(loaded);
       setMessages(restored.messages.length > 0 ? restored.messages : []);
+      // A reconnect can replace the transcript even for the same session.
+      // Its snapshot cannot confirm that the last turn is still interrupted.
+      setCancelledTurn(null);
       setBusy(restored.running);
       if (queueDisposition.discardQueued) {
         setQueued([]);
@@ -4864,6 +4876,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     ? Boolean(stopSessionId)
     : true) &&
     (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+  const canContinue = !awaitingConversation && cancelledTurn && cancelledTurn.session === sessionId
+    && cancelledTurn.generation === sessionGenerationRef.current && cancelledTurn.sync === sync
+    && (!sync || stopSessionId === sessionId) && !busy && !canStop && recoveryPolicy.allowSend
+    && !input.trim() && !attachments.length && !(sync ? liveQueue : queued).length;
+  function continueTurn() {
+    // A new SSE turn or a session switch may precede the next render.
+    if (!canContinue || syncRef.current !== sync || busyRef.current || compactingRef.current || modeState.pendingMode
+      || cancelledTurn.generation !== sessionGenerationRef.current || activeIdRef.current !== sessionId
+      || (sync && liveSessionIdRef.current !== sessionId)) return;
+    void deliver(t('chat.continuePrompt'), []);
+  }
   const goalBarSession = sync && sessionId === liveSessionIdRef.current ? sessionId : null;
   const goalControlId = goalProgress?.control_id;
   const showGoalBar = goalBarSession && goalControlId !== undefined && goalProgress?.condition?.trim()
@@ -4903,7 +4926,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5159,6 +5182,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
                   <span class="stop-square" />
                 </button>
               </>
+            ) : canContinue ? (
+              <button class="btn-send" onClick={continueTurn}
+                disabled={Boolean(modeState.pendingMode) || compacting}
+                title={t('chat.continueTurn')} aria-label={t('chat.continueTurn')}>
+                <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+                  <path fill="currentColor" d="M5 2.5v13L16 9z" />
+                </svg>
+              </button>
             ) : (
               <button
                 class="btn-send"
