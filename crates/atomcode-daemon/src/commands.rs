@@ -1086,8 +1086,10 @@ mod tests {
     use atomcode_capabilities::session::{StorageOwner, TurnStat};
 
     #[tokio::test]
-    #[serial_test::serial(env)]
     async fn standalone_fork_keeps_the_source_even_while_another_runtime_holds_it() {
+        let _home = crate::atomcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let previous = std::env::var_os("ATOMCODE_HOME");

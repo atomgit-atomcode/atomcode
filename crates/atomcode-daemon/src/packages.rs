@@ -3312,11 +3312,6 @@ mod tests {
         );
     }
 
-    /// `packages_root()` reads the product dir from the environment, which is
-    /// process-global. Tests that point it at a temp tree must not overlap, or
-    /// one test's tree is silently used by another.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn aliases_appear_in_the_record() {
         with_temp_root(|| {
@@ -3994,8 +3989,13 @@ mod tests {
         });
     }
 
+    /// `packages_root()` reads the product dir from the environment, which is
+    /// process-global. Tests that point it at a temp tree must not overlap, or
+    /// one test's tree is silently used by another.
     fn with_temp_root<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::atomcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // The package root comes from the product dirs, which come from the
         // environment. Point it at a throwaway tree for the duration.
         let dir = tempfile::tempdir().unwrap();
