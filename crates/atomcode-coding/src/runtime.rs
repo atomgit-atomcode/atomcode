@@ -26714,6 +26714,56 @@ type = "openai"
         }
     }
 
+    /// An undo the log cannot say commits the conversation again. The next one
+    /// still knows what is an extension's and what is a skill's.
+    #[test]
+    fn an_undo_after_an_undo_still_knows_who_said_what() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Extension, Skill},
+            LoggedEvent,
+        };
+        let extension = Extension {
+            namespace: "dsh".into(),
+            id: "x".into(),
+            source: Default::default(),
+        };
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let append = |log: &mut Vec<LoggedEvent>, more: Vec<_>| {
+            for event in more {
+                let seq = log.len() as u64 + 1;
+                log.push(LoggedEvent { seq, at: 1, event });
+            }
+        };
+        let undo = |log: &mut Vec<LoggedEvent>, nth| {
+            let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+            let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+            let messages = undone.snapshot.messages;
+            let change = atomcode_capabilities::session::events::events_to_become(log, &messages);
+            assert!(change.len() > 1, "said as one fact: {change:?}");
+            append(log, change);
+            let texts = messages.into_iter().map(|message| message.text);
+            texts.collect::<Vec<String>>()
+        };
+
+        let mut log = log_of(&[(&[(&matched, extension.clone())], "first")]);
+        assert_eq!(undo(&mut log, 1), [matched.as_str()]);
+        let instead = log_of(&[(&[], "instead")]);
+        append(&mut log, instead.into_iter().map(|l| l.event).collect());
+        assert_eq!(left_by_undo(&log, 1), [matched.as_str()]);
+
+        let skill = Skill { name: "x".into() };
+        let mut log = log_of(&[
+            (&[("kept", extension.clone())], "first"),
+            (
+                &[("kept", extension.clone()), ("the skill's body", skill)],
+                "second",
+            ),
+            (&[("kept", extension)], "third"),
+        ]);
+        undo(&mut log, 3);
+        assert_eq!(left_by_undo(&log, 2), ["kept", "first", "kept"]);
+    }
+
     #[tokio::test]
     async fn persisted_snapshot_uses_v2_strategy_and_kernel_apply() {
         use atomcode_kernel::stream::StreamEvent;
