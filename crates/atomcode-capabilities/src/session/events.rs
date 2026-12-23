@@ -2201,7 +2201,8 @@ pub fn same_conversation(a: &[Message], b: &[Message]) -> bool {
 /// The facts that, appended to `events`, make its projection `target`.
 ///
 /// Nothing when it already is. When `target` is what the log held before one
-/// of its turns, a [`SessionEvent::Rewound`] to that turn — an undo, a rewind
+/// of its turns, or before the first thing an undo takes back ahead of one, a
+/// [`SessionEvent::Rewound`] to there — an undo, a rewind
 /// of the conversation, a restore to an earlier point. When it is a summary
 /// followed by the log from one of its turns on, a [`SessionEvent::Compacted`]
 /// through the turn before. Otherwise the whole conversation is taken back and
@@ -2239,7 +2240,15 @@ pub fn events_to_undo(
         })
         .collect();
     let mut probe = events.to_vec();
-    for to in starts.iter().rev() {
+    // Only ahead of the start: from inside the turn, its start would be left.
+    let ahead = taken_back.iter().min().filter(|first| {
+        events
+            .iter()
+            .skip_while(|logged| logged.seq != **first)
+            .find(|logged| !matches!(logged.event, SessionEvent::Injected { .. }))
+            .is_some_and(|logged| matches!(logged.event, SessionEvent::TurnStart { .. }))
+    });
+    for to in starts.iter().rev().chain(ahead) {
         probe.push(LoggedEvent {
             seq: next,
             at: 0,
@@ -2278,11 +2287,21 @@ pub fn events_to_undo(
             probe.pop();
         }
     }
-    let from = starts
-        .first()
-        .copied()
-        .or_else(|| events.first().map(|e| e.seq))
-        .unwrap_or(next);
+    // From the first thing said, which in a log converted from a snapshot, or
+    // committed again as below, is ahead of the first turn's start: left out, it
+    // would stay when it should go, and be there twice when it should stay.
+    let from = events
+        .iter()
+        .find(|logged| match &logged.event {
+            SessionEvent::TurnStart { .. } => true,
+            SessionEvent::Injected { origin, .. } => !matches!(
+                origin,
+                InjectionOrigin::Memory | InjectionOrigin::CompactionSummary
+            ),
+            _ => false,
+        })
+        .or(events.first())
+        .map_or(next, |logged| logged.seq);
     let mut change = vec![rewound(from)];
     let mut reseeded = events_from_snapshot(&SessionSnapshot::new(target.to_vec()), 1);
     keep_origins(&mut reseeded, events, taken_back);

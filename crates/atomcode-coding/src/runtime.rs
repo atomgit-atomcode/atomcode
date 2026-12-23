@@ -15038,13 +15038,24 @@ pub fn undo_to_turn_in_log(
     if atomcode_harness::session::rewound_turns(events).contains(&turn) {
         return Err(unavailable());
     }
-    let to = events
+    let start = events
         .iter()
-        .find_map(|logged| {
-            matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn)
-                .then_some(logged.seq)
-        })
+        .position(|logged| matches!(logged.event, SessionEvent::TurnStart { turn: t } if t == turn))
         .ok_or_else(unavailable)?;
+    let to = events[start].seq;
+    // In a log converted from a snapshot, or committed again, what was given for
+    // the turn's input is ahead of its start, and goes back with it.
+    let taken_back: Vec<u64> = events[..start]
+        .iter()
+        .rev()
+        .map_while(|logged| match &logged.event {
+            SessionEvent::Injected { origin, text, .. } => {
+                Some(is_for_one_input(origin, text).then_some(logged.seq))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
     let restored_prompt = events
         .iter()
         .find_map(|logged| match &logged.event {
@@ -15053,6 +15064,7 @@ pub fn undo_to_turn_in_log(
         })
         .unwrap_or_default();
     let mut rewound = events.to_vec();
+    rewound.retain(|logged| !taken_back.contains(&logged.seq));
     rewound.push(LoggedEvent {
         seq: events.iter().map(|e| e.seq).max().unwrap_or(0) + 1,
         at: 0,
@@ -15077,8 +15089,7 @@ pub fn undo_to_turn_in_log(
         prompts_before: prompts(&atomcode_capabilities::session::events::snapshot_of(events)),
         restored_prompt,
         snapshot,
-        // Everything from the turn's start on, which is one fact in the log.
-        taken_back: Vec::new(),
+        taken_back,
     })
 }
 
@@ -15127,21 +15138,34 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
         .collect()
 }
 
-/// Which of the messages from `opening` up to the `nth` prompt (from 0) were
-/// put there for that prompt alone: what was observed about the workspace, or a
-/// skill it invoked or was matched to. Each is the event it was made from.
+/// Whether what `origin` injected was put there for one input alone: what was
+/// observed about the workspace, or a skill it invoked or was matched to.
 ///
-/// The event a message was made from says who put it there. An invoked skill has
-/// an origin of its own. The other two are reminders among others, told apart by
-/// their words, and only among those: whatever an extension or a teammate said is
-/// theirs. A continuation counts as one, being what every injection becomes in a
-/// log rebuilt from a snapshot (`events_from_snapshot`).
+/// An invoked skill has an origin of its own. The other two are reminders among
+/// others, told apart by their words, and only among those: whatever an extension
+/// or a teammate said is theirs. A continuation counts as one, being what every
+/// injection becomes in a log rebuilt from a snapshot (`events_from_snapshot`).
+fn is_for_one_input(origin: &atomcode_harness::session::InjectionOrigin, text: &str) -> bool {
+    use atomcode_harness::session::InjectionOrigin;
+    match origin {
+        InjectionOrigin::Skill { .. } => true,
+        InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
+            atomcode_capabilities::worktree_status::is_start_reminder(text)
+                || atomcode_capabilities::skills::auto_load::is_context(text)
+        }
+        _ => false,
+    }
+}
+
+/// Which of the messages from `opening` up to the `nth` prompt (from 0) were
+/// put there for that prompt alone, each as the event it was made from: that
+/// event says who put it there.
 fn given_for_one_input(
     opening: &[Message],
     events: &[atomcode_harness::session::LoggedEvent],
     nth: usize,
 ) -> Vec<Option<u64>> {
-    use atomcode_harness::session::{derive_traced, InjectionOrigin, SessionEvent};
+    use atomcode_harness::session::{derive_traced, SessionEvent};
     let traced = derive_traced(events);
     let prompt = traced
         .iter()
@@ -15172,15 +15196,7 @@ fn given_for_one_input(
         .enumerate()
         .map(|(index, message)| {
             let (seq, origin) = origin_of(index, message)?;
-            let given = match origin {
-                InjectionOrigin::Skill { .. } => true,
-                InjectionOrigin::Reminder | InjectionOrigin::Continuation => {
-                    atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
-                        || atomcode_capabilities::skills::auto_load::is_context(&message.text)
-                }
-                _ => false,
-            };
-            given.then_some(seq)
+            is_for_one_input(origin, &message.text).then_some(seq)
         })
         .collect()
 }
@@ -26794,6 +26810,15 @@ type = "openai"
         assert_eq!(left_by_undo(&log, 1), [matched.as_str()]);
 
         let skill = Skill { name: "x".into() };
+        // A turn that opened is taken back from its start, not from inside it.
+        let inside = [
+            ("kept", extension.clone()),
+            ("the skill's body", skill.clone()),
+        ];
+        let mut log = log_of(&[(&inside, "first")]);
+        assert_eq!(undo(&mut log, 1), ["kept"]);
+        assert!(atomcode_harness::session::rewound_turns(&log).contains(&1));
+
         // Two that read alike: the one that stays is itself, in either order.
         let (of_skill, reminder) = (("same", skill.clone()), ("same", Reminder));
         for both in [
@@ -26817,6 +26842,64 @@ type = "openai"
         ]);
         undo(&mut log, 3);
         assert_eq!(left_by_undo(&log, 2), ["kept", "first", "kept"]);
+    }
+
+    /// A log converted from a snapshot has what was given for a prompt ahead of
+    /// its turn's start rather than inside the turn. It goes back all the same,
+    /// what stays is there once, and what is replayed is what was planned.
+    #[test]
+    fn an_undo_in_a_converted_log_takes_back_what_is_ahead_of_the_turn() {
+        use atomcode_harness::session::LoggedEvent;
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        for given in [
+            &[observed.as_str()][..],
+            &["kept", &observed][..],
+            &[&observed, "kept"][..],
+        ] {
+            let kept: Vec<&str> = given.iter().copied().filter(|t| *t == "kept").collect();
+            let mut messages = Vec::new();
+            for prompt in ["first", "second"] {
+                messages.extend(given.iter().map(|text| Message::synthetic_user(*text)));
+                messages.push(Message::user(prompt));
+                messages.push(Message::assistant("ok", Vec::new()));
+            }
+            let log = atomcode_capabilities::session::events::events_from_snapshot(
+                &SessionSnapshot::new(messages),
+                1,
+            );
+            let before_first = kept.clone();
+            let before_second = [given, &["first", "ok"], &kept].concat();
+            for (n, left) in [(1, before_first), (2, before_second)] {
+                let snapshot = atomcode_capabilities::session::events::snapshot_of(&log);
+                for undone in [
+                    undo_snapshot_to_prompt(&snapshot, &log, Some(n)).unwrap(),
+                    undo_to_turn_in_log(&log, n as u64).unwrap(),
+                ] {
+                    let change = atomcode_capabilities::session::events::events_to_undo(
+                        &log,
+                        &undone.snapshot.messages,
+                        &undone.taken_back,
+                    );
+                    // Nothing to keep after it: back to one place in the log.
+                    let one_fact = given.last() != Some(&"kept");
+                    assert_eq!(change.len() == 1, one_fact, "{change:?}");
+                    let mut after = log.clone();
+                    for event in change {
+                        let seq = after.len() as u64 + 1;
+                        after.push(LoggedEvent { seq, at: 1, event });
+                    }
+                    let replayed = atomcode_capabilities::session::events::snapshot_of(&after);
+                    let texts = |snapshot: &SessionSnapshot| -> Vec<String> {
+                        let messages = snapshot.messages.iter();
+                        messages.map(|message| message.text.clone()).collect()
+                    };
+                    assert_eq!(texts(&undone.snapshot), left);
+                    assert_eq!(texts(&replayed), left);
+                }
+            }
+        }
     }
 
     #[tokio::test]
