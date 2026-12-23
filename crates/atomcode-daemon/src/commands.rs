@@ -1,7 +1,9 @@
 //! `POST /command`: 无状态斜杠命令执行器（对已持久化会话/记忆施加一次性变更）。
 use axum::{extract::State, response::IntoResponse, Json};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 use crate::AppState;
 use atomcode_capabilities::memory::MemoryStore;
@@ -80,6 +82,9 @@ pub(crate) enum CommandResult {
         removed_messages: usize,
         before_tokens: usize,
         after_tokens: usize,
+        /// Stopped through `/chat/stop`; the history is as it was.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     Whoami {
         logged_in: bool,
@@ -362,6 +367,7 @@ async fn exec_native_compact(
         removed_messages: compacted.outcome.removed_messages,
         before_tokens: compacted.outcome.estimated_tokens_before,
         after_tokens: compacted.outcome.estimated_tokens_after,
+        stopped: false,
     })
 }
 
@@ -641,11 +647,68 @@ async fn exec_compact(
     provider: Option<&str>,
     arg: &str,
     telemetry: Arc<atomcode_telemetry::Telemetry>,
+    compactions: &RunningCompactions,
 ) -> anyhow::Result<CommandResult> {
     let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for compact"))?;
     let native = load_native_command_session(working_dir, project_hash, sid)?
         .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
-    exec_native_compact(provider, arg, native, working_dir, telemetry).await
+    // Registered once the session's lease is held, so there is one per session.
+    let running = compactions.start(sid);
+    // The commit runs after the last await, in one piece: a stop comes before it
+    // and nothing is written, or comes too late and all of it is.
+    tokio::select! {
+        biased;
+        _ = running.stop.cancelled() => Ok(CommandResult::Compact {
+            diagnostic: None,
+            applied: false,
+            removed_messages: 0,
+            before_tokens: 0,
+            after_tokens: 0,
+            stopped: true,
+        }),
+        result = exec_native_compact(provider, arg, native, working_dir, telemetry) => result,
+    }
+}
+
+/// The `/command` compactions under way, by session, so `/chat/stop` can end one.
+#[derive(Clone, Default)]
+pub(crate) struct RunningCompactions(Arc<std::sync::Mutex<HashMap<String, CancellationToken>>>);
+
+struct RunningCompaction<'a> {
+    owner: &'a RunningCompactions,
+    session: String,
+    stop: CancellationToken,
+}
+
+impl RunningCompactions {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, CancellationToken>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn start(&self, session: &str) -> RunningCompaction<'_> {
+        let stop = CancellationToken::new();
+        self.sessions().insert(session.to_string(), stop.clone());
+        RunningCompaction {
+            owner: self,
+            session: session.to_string(),
+            stop,
+        }
+    }
+
+    /// Whether `session` had a compaction to stop.
+    pub(crate) fn stop(&self, session: &str) -> bool {
+        let running = self.sessions().get(session).cloned();
+        running.is_some_and(|stop| {
+            stop.cancel();
+            true
+        })
+    }
+}
+
+impl Drop for RunningCompaction<'_> {
+    fn drop(&mut self) {
+        self.owner.sessions().remove(&self.session);
+    }
 }
 
 fn exec_whoami() -> anyhow::Result<CommandResult> {
@@ -1053,6 +1116,7 @@ pub(crate) async fn run_command(
                 req.provider.as_deref(),
                 &req.arg,
                 state.telemetry.clone(),
+                &state.compactions,
             )
             .await
         }
@@ -1086,6 +1150,19 @@ mod tests {
     use atomcode_capabilities::memory::MemoryStore;
     use atomcode_capabilities::session::PresentationFile;
     use atomcode_capabilities::session::{StorageOwner, TurnStat};
+
+    #[test]
+    fn a_running_compaction_is_stopped_by_its_own_session_only() {
+        let compactions = RunningCompactions::default();
+        assert!(!compactions.stop("s1"), "nothing runs yet");
+        let running = compactions.start("s1");
+        let other = compactions.start("s2");
+        assert!(compactions.stop("s1"));
+        assert!(running.stop.is_cancelled());
+        assert!(!other.stop.is_cancelled());
+        drop(running);
+        assert!(!compactions.stop("s1"), "gone once it ended");
+    }
 
     #[tokio::test]
     async fn standalone_fork_keeps_the_source_even_while_another_runtime_holds_it() {

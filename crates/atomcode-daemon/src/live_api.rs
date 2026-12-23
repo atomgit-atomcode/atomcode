@@ -1022,6 +1022,9 @@ pub(crate) enum LiveWireEvent {
         utilization: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<String>,
+        /// Someone stopped it: not a failure, and the history is as it was.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        stopped: bool,
     },
     #[serde(rename = "context_summary")]
     ContextSummary { count: u64, record: bool },
@@ -1322,6 +1325,7 @@ impl NativeLiveWireProjector {
                         _ => None,
                     },
                     diagnostic: None,
+                    stopped: false,
                 })
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1333,6 +1337,7 @@ impl NativeLiveWireProjector {
                         elapsed_ms: None,
                         utilization: None,
                         diagnostic: Some(message),
+                        stopped: false,
                     });
                 }
                 if outcome.committed {
@@ -1353,6 +1358,7 @@ impl NativeLiveWireProjector {
                     elapsed_ms: None,
                     utilization: None,
                     diagnostic: None,
+                    stopped: false,
                 });
             }
             crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
@@ -1363,6 +1369,18 @@ impl NativeLiveWireProjector {
                     elapsed_ms: None,
                     utilization: None,
                     diagnostic: None,
+                    stopped: false,
+                })
+            }
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionFinished {
+                completion: CompactionCompletion::Failed { error, .. },
+            }) if error.is_stopped() => {
+                return Some(LiveWireEvent::ContextCompacting {
+                    active: false,
+                    elapsed_ms: None,
+                    utilization: None,
+                    diagnostic: None,
+                    stopped: true,
                 })
             }
             _ => {}

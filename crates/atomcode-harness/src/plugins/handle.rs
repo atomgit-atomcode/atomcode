@@ -1999,9 +1999,7 @@ async fn compact(
         _ = stop.cancelled() => {
             let _ = events.send(AgentEvent::CompactionFailed {
                 trigger,
-                error: atomcode_kernel::checkpoint::CompactionCheckpointError::new(
-                    "stopped before it finished",
-                ),
+                error: atomcode_kernel::checkpoint::CompactionCheckpointError::stopped(),
             });
             return;
         }

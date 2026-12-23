@@ -976,6 +976,8 @@ pub struct AppState {
     pub(crate) terminals: workbench::Terminals,
     /// Admitted background chat operations and their session/request aliases.
     active_chats: ActiveChatRegistry,
+    /// `/compact` runs of sessions without a live runtime, for `/chat/stop`.
+    compactions: commands::RunningCompactions,
     /// In-flight OAuth login sessions (login_id -> entry)
     pub(crate) login_sessions: LoginSessionsStore,
     /// Serializes external OAuth attempt creation with capacity accounting.
@@ -7146,7 +7148,9 @@ async fn stop_chat(
     daemon_scope(&state, session_uuid, client_mode, || async move {
         // The legacy payload field is named `session_id`, but WebUI sends its
         // first-turn request id here. The registry intentionally resolves both.
-        if state_clone.active_chats.stop_alias(&req.session_id).await {
+        if state_clone.active_chats.stop_alias(&req.session_id).await
+            || state_clone.compactions.stop(&req.session_id)
+        {
             state_clone.telemetry.track(Event::UseCommand {
                 type_: "stop".into(),
                 success: Some(true),
@@ -9563,6 +9567,7 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         project: project_store,
         terminals,
         active_chats: ActiveChatRegistry::default(),
+        compactions: Default::default(),
         login_sessions: Arc::new(RwLock::new(HashMap::new())),
         login_start_lock: Arc::new(Mutex::new(())),
         daemon_instance_id: Arc::from(uuid::Uuid::new_v4().to_string()),
@@ -11576,6 +11581,7 @@ mod tests {
             })),
             terminals: workbench::Terminals::default(),
             active_chats: ActiveChatRegistry::default(),
+            compactions: Default::default(),
             login_sessions: Arc::new(RwLock::new(HashMap::new())),
             login_start_lock: Arc::new(Mutex::new(())),
             daemon_instance_id: Arc::from("chat-test-instance"),

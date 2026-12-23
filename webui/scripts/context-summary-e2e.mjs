@@ -28,7 +28,7 @@ const server = createServer(async (req, res) => {
   if (path.startsWith('/sessions/resolve/')) return json(meta);
   if (path === '/projects/fixture/sessions/' + id) return json({ ...meta, messages, summary_count: baseline });
   if (path.endsWith('/transcript')) return json({ session_id: id, turns: [] });
-  if (path === '/live/compact') return json({ accepted: true });
+  if (path === '/live/compact' || path === '/live/stop') return json({ accepted: true });
   if (path === '/live/message') return json({ accepted: true, disposition: 'queued', generation: 1, turn_id: 1 });
   if (path === '/live/switch_session') return json({ ok: true });
   if (path === '/live/mode') return json({ mode: 'build' });
@@ -102,7 +102,12 @@ try {
     await hint.getByText('Send again once this finishes; your draft is kept').waitFor();
     assert(await hint.evaluate(el => el.scrollWidth <= el.clientWidth));
     assert(await page.locator('.input-turn-controls .btn-send').isDisabled());
-    emit({ type: 'context_compacting', active: false });
+    const stop = page.waitForRequest(req => req.url().endsWith('/live/stop'));
+    await page.locator('.btn-stop').click();
+    assert.equal((await stop).postDataJSON().session_id, id);
+    emit({ type: 'context_compacting', active: false, stopped: true });
+    await page.getByText('Compaction stopped; the history is unchanged').waitFor();
+    assert.equal(await page.locator('.btn-stop').count(), 0);
     await activity.waitFor({state:'detached'});
     await hint.waitFor({state:'detached'});
     assert(await page.locator('.input-turn-controls .btn-send').isEnabled());

@@ -3103,7 +3103,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               if (commandGeneration !== sessionGenerationRef.current) return;
               pushCommandNotice(res.diagnostic ?? t('cmd.compact.done', { n: res.removed_messages, before: res.before_tokens, after: res.after_tokens }));
             } else {
-              pushCommandNotice(res.diagnostic ?? t('cmd.compact.none'));
+              pushCommandNotice(res.diagnostic ?? t(res.stopped ? 'cmd.compact.stopped' : 'cmd.compact.none'));
             }
             return;
           }
@@ -3228,6 +3228,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     switch (event.type) {
       case 'context_compacting':
         setCompacting(event.active, event.elapsed_ms, event.utilization);
+        if (event.stopped) pushCommandNotice(t('cmd.compact.stopped'));
         if (event.diagnostic) pushCommandNotice(event.diagnostic);
         break;
       case 'context_summary':
@@ -4101,7 +4102,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const stillCurrent = () => stopGeneration === sessionGenerationRef.current
       && (requestAlias === null || requestIdRef.current === requestAlias);
     try {
-      if (requestAlias) {
+      if (!sync && compactCommandRef.current && activeIdRef.current) {
+        // `/command` answers that it was stopped, which releases the composer.
+        await stopChat(activeIdRef.current);
+      } else if (requestAlias) {
         const detached = abortRef.current === null;
         const stopSession = activeIdRef.current;
         await stopChat(requestAlias);
@@ -4914,6 +4918,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     ? Boolean(stopSessionId)
     : true) &&
     (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+  // A `/compact` between turns has no turn to stop, only itself: the live
+  // runtime's when sharing, this window's own `/command` otherwise.
+  const canStopCompaction = !canStop && (sync
+    ? Boolean(stopSessionId) && runtimeCompression !== null
+    : Boolean(sessionId) && commandSince !== null);
   const canContinue = !awaitingConversation && cancelledTurn && cancelledTurn.session === sessionId
     && cancelledTurn.generation === sessionGenerationRef.current && cancelledTurn.sync === sync
     && (!sync || stopSessionId === sessionId) && !busy && !canStop && recoveryPolicy.allowSend
@@ -4964,7 +4973,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     }} />, [sessionId, awaitingConversation, historyHint, attachmentIds, inputQueue, occurrences, claimedName, claimAttachments, projectedDraft, submitting, pendingSteers.length,
       input, draft.owner, draft.revision, busy, landing, serverHistory, serverHistoryLoading, serverHistoryError]);
   const inputBox = (
-    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
+    <div data-conversation-session={sessionId ?? ''} data-conversation-region="composer" class={'input-box' + (messages.length > 0 ? ' can-collapse' : '') + (canStop || canStopCompaction ? ' is-running' : '') + (canContinue || pendingImages.length || attachError || currentTurnModel || (!sync && busy && provider !== runtimeModel?.provider) ? ' has-input-detail' : '')}>
       {sync ? (
         <QueuedCards
           items={liveQueue.map((item) => ({ id: item.client_input_id, text: item.text, images: item.images }))}
@@ -5200,15 +5209,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             onDefaultChange={followDefaultProvider}
           />
           <div class="input-turn-controls">
-            {canStop ? (
+            {canStop || canStopCompaction ? (
               <>
                 {/* /live folds this into the active turn; /chat queues it for the next turn. */}
                 {recoveryPolicy.allowSend && (input.trim() || pendingImages.length > 0) && (
                   <button
                     class="btn-send"
                     onClick={sendMessage}
-                    title={t('chat.queue')}
-                    aria-label={t('chat.queue')}
+                    disabled={canStopCompaction}
+                    title={t(canStop ? 'chat.queue' : 'chat.send')}
+                    aria-label={t(canStop ? 'chat.queue' : 'chat.send')}
                   >
                     ↑
                   </button>
