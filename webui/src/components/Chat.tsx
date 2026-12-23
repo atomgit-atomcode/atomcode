@@ -323,7 +323,7 @@ interface ChatProps {
   onBrowseReadingEnd?: (atEnd: boolean) => void;
   /** Whether this page shares the live runtime, and whether that runtime still
    *  owes the bound session work between turns (a goal, a loop, a queue). */
-  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean }) => void;
+  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean }) => void;
   /** Set while a runtime this page cannot switch to (a TUI in another terminal) holds the browsed session. */
   browseActivity?: SessionActivity | null;
   onForkBrowse?: () => void;
@@ -5448,7 +5448,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => { onExecutionState?.(executing); }, [executing, onExecutionState]);
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
     || (sync ? liveQueue : queued).length > 0;
-  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork }); }, [sync, pendingWork, onRuntimeState]);
+  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting }); }, [sync, pendingWork, compacting, onRuntimeState]);
 
   // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
   const quickChips: { label: string; insert: string }[] = [

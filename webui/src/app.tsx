@@ -98,8 +98,20 @@ export function App() {
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
   const browseAtEnd = useRef(false);
   const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
-  const runtimeState = useRef({ shared: false, pendingWork: false });
-  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean }) => { runtimeState.current = state; }, []);
+  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false });
+  const [newChatHeld, setNewChatHeld] = useState(false);
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean }) => {
+    runtimeState.current = state;
+    if (!state.shared || !state.compacting) setNewChatHeld(false);
+  }, []);
+  // A new conversation or directory rebinds the shared runtime, which drops a
+  // running compression. Refuse before anything is created, and say why.
+  function heldByCompaction(): boolean {
+    if (!runtimeState.current.shared || !runtimeState.current.compacting) return false;
+    setNewChatHeld(true);
+    setSidebarOpen(false);
+    return true;
+  }
   const [browseForkError, setBrowseForkError] = useState<string | null>(null);
   const [executionActive, setExecutionActive] = useState(false);
   const executionActiveRef = useRef(false);
@@ -436,6 +448,7 @@ export function App() {
   }
 
   function handleNewSession() {
+    if (heldByCompaction()) return;
     setSidebarOpen(false);
     openNewSession(cwd || undefined);
   }
@@ -490,6 +503,7 @@ export function App() {
   // beat; here openNewSession's response re-pins projectHash directly, so an
   // already-expanded project stays open.
   function handleNewInProject(path: string) {
+    if (heldByCompaction()) return;
     setSidebarOpen(false);
     setCwd(path);
     openNewSession(path || undefined);
@@ -714,7 +728,7 @@ export function App() {
         onSessionDeleted={handleSessionDeleted}
         onPickSkill={(name) => { setBrowseSession(null); setSkillInsert({ name, seq: Date.now() }); }}
         onOpenRemote={() => setSettingsSection('remote')}
-        onOpenCwd={() => setShowCwd(true)}
+        onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
         onOpenSourceControl={() => setShowSourceControl(true)}
         onOpenPackages={openPackages}
       />
@@ -842,6 +856,7 @@ export function App() {
         <div class="session-body app-sidebar">
           <FileViewerContext.Provider value={fileViewer}>
           <div class="session-chat-column">
+          {newChatHeld && <div class="session-fork-notice" role="status"><span>{t('context.newChatHeld')}</span></div>}
           {forkNotice?.id === sessionId && <div class="session-fork-notice" role="status"><span>{forkNotice.text}</span></div>}
           <ArtifactWorkspaceProvider version={`${sessionListVersion}:${executionActive}:${browseActivity}`} value={{
             sessionId: displayedSessionId,
@@ -871,7 +886,7 @@ export function App() {
             restoring={restoring}
             onLiveTurnDone={() => setSessionListVersion((v) => v + 1)}
             onOptimisticSession={handleOptimisticSession}
-            onOpenCwd={() => setShowCwd(true)}
+            onOpenCwd={() => { if (!heldByCompaction()) setShowCwd(true); }}
             onCwdChanged={handleCwdChanged}
             onLanding={setIsLanding}
             skillInsert={skillInsert}

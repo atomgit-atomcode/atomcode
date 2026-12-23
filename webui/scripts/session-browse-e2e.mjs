@@ -14,6 +14,7 @@ const third = { ...meta, id: 'slow-browse-fixture', name: 'Slow historical conve
 let releaseSlowHistory = null;
 let switchRejection = null;
 let switches = 0;
+let creates = 0;
 // Who holds the watched session, as GET …/activity answers it.
 let holder = {activity:null, opens_in_place:false};
 let pagedBrowse = false;
@@ -100,6 +101,7 @@ const server = createServer(async (req, res) => {
   if (path === '/live/mode') return json({ mode: 'build' });
   if (path === '/live/session') return json({ success: true, session_id: id });
   if (path === '/chat/active') { setTimeout(() => json([]), 200); return; }
+  if (path === '/sessions' && req.method === 'POST') { creates++; res.statusCode = 503; return json('fixture refuses'); }
   if (path === '/sessions' || path === '/projects/fixture/sessions') return json([meta, other, third]);
   if (path === '/projects' || path === '/skills') return json([]);
   try {
@@ -476,7 +478,20 @@ try {
   assert.equal(switches,beforeCompression);
   await page.getByRole('button',{name:'Return to running session',exact:true}).click();
   await page.locator('.conversation-activity').getByRole('timer').waitFor();
+  // Nor is it cut short by a new chat or another directory: both wait, and nothing is created.
+  const held=page.getByText('Start a new chat or switch directory once it finishes',{exact:false});
+  if(width<600)await page.locator('.mobile-menu-btn').click();
+  await page.locator('.sidebar-action').filter({hasText:'New chat'}).click();
+  await held.waitFor();
+  await page.locator('.conversation-activity').getByRole('timer').waitFor();
+  assert.equal(creates,0);
+  // The compact composer folds its directory button away until focused.
+  if(width<600)await page.locator('.message-input').click();
+  await page.locator('.input-cwd').click();
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator('.cwd-picker').count(),0);
   emit({type:'context_compacting', active:false});
+  await held.waitFor({state:'detached'});
   await page.locator('.conversation-activity').waitFor({state:'detached'});
 
   // Finishing opens the watched session for typing, but never under someone reading back.
