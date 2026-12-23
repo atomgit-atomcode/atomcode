@@ -375,16 +375,27 @@ pub fn worker_exit_code() -> Option<i32> {
         return None;
     }
     // A worker owns its session, so timeout cleanup cannot signal the host's
-    // terminal/process group. The watchdog also bounds a worker whose host dies
-    // while a native keyring call is blocked.
+    // terminal/process group. The watchdog also ends a worker whose host is
+    // gone (killed, crashed: nothing of the host's own cleanup ran) and bounds
+    // one whose native keyring call is blocked.
+    #[cfg(unix)]
+    let host = unsafe { libc::getppid() };
     #[cfg(unix)]
     unsafe {
         if libc::setsid() == -1 && libc::getsid(0) != libc::getpid() {
             return Some(1);
         }
     }
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(35));
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        while Instant::now() < deadline {
+            // An orphan is handed to another parent.
+            #[cfg(unix)]
+            if unsafe { libc::getppid() } != host {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         #[cfg(unix)]
         unsafe {
             libc::kill(-libc::getpid(), libc::SIGKILL);

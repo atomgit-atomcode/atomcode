@@ -340,7 +340,11 @@ fn running_instances() -> Option<usize> {
 /// for a later refresh, and this runs off the main thread: growing the file
 /// table of a process with more than one thread waits for an RCU grace period,
 /// 16-36 ms for each doubling. Holding some 330 files made a 3 ms scan take 70,
-/// on every launch. Nothing here refreshes often enough to want them kept.
+/// on every launch.
+///
+/// The limit is `sysinfo`'s own global: every later `System` in this process
+/// keeps no file open either. It changes no answer, only whether a *repeated*
+/// refresh reopens a file, and every other use here is a scan made once.
 fn process_names() -> sysinfo::System {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     // Says `false` where there is no such limit to set, which is fine.

@@ -105,3 +105,63 @@ fn an_invalid_worker_request_never_creates_a_profile_or_prints_credentials() {
     assert!(output.stderr.is_empty());
     assert!(!profile.exists());
 }
+
+/// A host that is killed runs none of its own cleanup, so the worker has to
+/// notice by itself. It is held in `connect` by an agent whose queue is full,
+/// which only Linux makes wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_worker_does_not_outlive_a_killed_host() {
+    use std::io::BufRead;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::{Duration, Instant};
+    // Alive and not a zombie waiting for whoever adopted it.
+    let running = |pid: &str| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    };
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("auth")).unwrap();
+    std::fs::write(
+        root.path().join("auth/ssh-keys.json"),
+        r#"{"version":1,"keys":[{"path":"/k","digest":"d","namespace":"n","lifetime_secs":null,"active":true}]}"#,
+    )
+    .unwrap();
+    let socket = root.path().join("agent");
+    let _agent = UnixListener::bind(&socket).unwrap();
+    // Fill the queue: the connection that has to wait stays behind, waiting.
+    let (filled, progress) = std::sync::mpsc::channel();
+    let path = socket.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok(stream) = UnixStream::connect(&path) {
+            held.push(stream);
+            let _ = filled.send(());
+        }
+    });
+    while progress.recv_timeout(Duration::from_millis(500)).is_ok() {}
+
+    let mut host = std::process::Command::new("sh")
+        .args(["-c", "\"$0\" __ssh-key-worker \"$1\" 0 & echo $!; wait"])
+        .arg(assert_cmd::cargo::cargo_bin("atomcode"))
+        .arg(root.path())
+        .env("SSH_AUTH_SOCK", &socket)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut worker = String::new();
+    std::io::BufReader::new(host.stdout.take().unwrap())
+        .read_line(&mut worker)
+        .unwrap();
+    let worker = worker.trim();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(running(worker), "the worker is held by its agent");
+
+    host.kill().unwrap();
+    host.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while running(worker) {
+        assert!(Instant::now() < deadline, "the worker outlived its host");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
