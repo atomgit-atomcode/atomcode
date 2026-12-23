@@ -1093,11 +1093,10 @@ impl Tool for BashStartTool {
             .is_some()
         {
             concat!(
-                "For short build/install/test output, start the original command unchanged; \
-                 do not append `| head`, `| tail` or `| tee`, or end with a status-printing \
-                 echo. Instead set `output_tail_lines: 12` on `bash_poll`, not on `bash_start`; \
-                 the poll preserves process status and links saved captured output.\n\n",
-                base!()
+                base!(),
+                " Start the original command unchanged, without output filters or a \
+                 status-printing echo: for short output set `output_tail_lines` on \
+                 `bash_poll`, not here."
             )
         } else {
             base!()
@@ -1109,7 +1108,7 @@ impl Tool for BashStartTool {
             "properties": {
                 "command": { "type": "string", "description": "The shell command to run in the background" },
                 "notify_on_exit": { "type": "boolean", "default": true,
-                    "description": "Completion notifications default on in supporting hosts for bounded work (builds/tests). Set false for servers/watchers or manual polling. After notification, use bash_poll to collect output." }
+                    "description": "Set false for servers/watchers or manual polling." }
             },
             "required": ["command"]
         })
@@ -1232,27 +1231,20 @@ impl Tool for PreviewedPoll {
 fn poll_description(preview: bool) -> &'static str {
     macro_rules! base { () => {
         "Read output produced by a background `bash_start` job since your last poll, plus \
-         whether it is still running or has exited. Waits up to wait_ms (default 10000, \
-         clamped to this tool's maximum). The default wait_until=exit accumulates output \
-         until exit, status change or the wait deadline. Set wait_until=output to also \
-         return early on new output. To wait for a build or test to finish, use one long \
-         wait instead of a stream of short polls. A wait_ms of 0 checks immediately. Use this instead \
-         of shell sleep. If this job has notify_on_exit enabled and the host resumes you on \
-         completion, end your response and collect once with wait_ms 0 after the notification. \
-         Otherwise wait with bash_poll and repeat while it reports \
-         running. A wait timeout leaves the \
-         job running; it does not mean failure. Do not restart a running build. \
-         When a poll has no new output and still reports running, avoid repeated waiting \
-         narration or a new status update for each check. Report meaningful new output, \
-         completion, failure, or a changed plan instead. Read-only."
+         whether it is still running or has exited. Read-only. Waits up to wait_ms, until exit \
+         or, with wait_until=output, new output. To wait for a build or test to finish, use \
+         one long wait instead of a stream of short polls or shell sleep. If this job has \
+         notify_on_exit enabled and the host resumes you on completion, end your response and \
+         collect once with wait_ms 0 after the notification. Otherwise wait with bash_poll and \
+         repeat while it reports running. A wait timeout leaves the job running; it does not \
+         mean failure. Do not restart a running build. While there is no new output, do not \
+         narrate each check: report meaningful output, completion, failure, or a changed plan."
     }; }
     if preview {
         concat!(
-            "Use `output_tail_lines: 12` to return only a short output tail while keeping \
-             the job's real status. Read omitted captured output with `fetch_output` when \
-             saved. Request preview here instead of piping the original build/test through \
-             head/tail/tee or ending it with a status-printing echo.\n\n",
-            base!()
+            base!(),
+            " Pass `output_tail_lines: 12` for a short tail with the job's real status, \
+             not a filter or a closing echo in the command."
         )
     } else {
         base!()
@@ -1272,8 +1264,8 @@ impl Tool for BashPollTool {
             "type": "object",
             "properties": {
                 "job_id": { "type": "string", "description": "The job id returned by bash_start" },
-                "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "Default exit accumulates output during the bounded wait; output returns early on new output. Both return on status changes." },
-                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "Maximum wait in milliseconds, clamped to this tool's maximum. Use a long value when waiting for completion; 0 checks immediately. See wait_until for what ends the wait early." }
+                "wait_until": { "type": "string", "enum": ["exit", "output"], "default": "exit", "description": "exit (default) accumulates output during the wait; output returns early on new output. Both return on status changes." },
+                "wait_ms": { "type": "integer", "minimum": 0, "default": DEFAULT_POLL_WAIT_MS, "description": "Maximum wait in milliseconds, clamped to this tool's maximum; 0 checks immediately." }
             },
             "required": ["job_id"]
         })

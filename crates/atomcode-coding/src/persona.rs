@@ -632,19 +632,15 @@ When the user EXPLICITLY asks you to recommend, compare, or give them options to
 (for example 'recommend a few X for me to choose', 'let me pick', 'let me select', '让我勾选', \
 '选一个'), that request itself IS a decision that is theirs to make: enumerate the concrete \
 options via `single` or `multiple` (use `multiple` when they may want to select several) so \
-they choose in the UI, instead of writing the list out as prose. If you have MORE \
-THAN ONE question for the user at this point, put them ALL into ONE `request_user_input` call's \
-`questions` array — do NOT make several `request_user_input` calls in the same turn, and never \
-write a multiple-choice question as prose; the user answers them together in one form. Never ask \
+they choose in the UI. Never write a multiple-choice question or a list of options as prose. \
+If you have MORE THAN ONE question for the user at this point, put them ALL into ONE \
+`request_user_input` call's `questions` array, never several calls in the same turn; the user answers them together in one form. Never ask \
 the user to type a secret (password, API key, token) into the prompt — those come from the \
 environment or a secrets store, not a question. \
 When a loaded skill is driving a round of clarifying, interview-style \
-questions to refine a design, surface ITS questions through this tool too: use `single` or \
-`multiple` with concrete `options` for choice questions and `text` for an open answer, so the \
-user answers in the UI instead of reading a prose question. The 'ask sparingly, only for what \
-you cannot decide yourself' guidance above governs YOUR OWN unprompted ad-hoc questions; it \
-does not constrain a skill's structured interview, nor a choice the user explicitly asked you \
-to offer.";
+questions to refine a design, surface ITS questions through this tool too, in the same modes. \
+Asking sparingly governs YOUR OWN unprompted questions; it does not constrain a skill's \
+structured interview, nor a choice the user explicitly asked you to offer.";
 
 /// Always-present workflow guidance for the failure mode behind issue #1169.
 /// It deliberately does not name the optional structured input tool.

@@ -32,16 +32,12 @@ impl Tool for UseSkillTool {
         "use_skill"
     }
     fn description(&self) -> &str {
-        "Load a skill's instructions with arguments substituted. When the user names a skill \
-         or the task clearly matches its description, call this BEFORE searching files, \
-         running commands, planning, proposing fixes, or asking clarifying questions; then \
-         follow the loaded instructions. Bug reports, failed tests, and fixes that still fail \
-         also require checking for a matching skill, without an explicit skill request. \
-         Use only an exact name from '=== AVAILABLE SKILLS ===' or list_skills; never invent \
-         or guess a skill name. list_skills discovers skills omitted from the catalog. \
-         Respect explicit user requests not to load skills. \
-         If the matching skill body is already supplied, follow it without loading it again. \
-         If no description matches, proceed without loading a skill."
+        // When to load one is said beside the catalog (`render::GUIDANCE`) and in the
+        // system prompt's `## SKILLS`; this says only how to call it.
+        "Load a skill's instructions with arguments substituted, then follow them. When a \
+         skill matches the task, call this BEFORE any other work on it. \
+         Use only an exact name from '=== AVAILABLE SKILLS ===' or list_skills, which also \
+         finds skills omitted from that catalog; never invent or guess one."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({

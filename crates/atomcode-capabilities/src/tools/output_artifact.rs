@@ -191,7 +191,7 @@ pub(crate) fn shell_preview_lines(
 pub(crate) fn add_shell_preview_schema(schema: &mut serde_json::Value) {
     schema["properties"]["output_tail_lines"] = serde_json::json!({
         "type": "integer", "minimum": 1, "maximum": 2000,
-        "description": "Optional final output lines to show (1–2000, also bounded to a 12KiB UTF-8 preview). Execution is unchanged; process status is retained separately. Omitted captured text is saved as an artifact when within storage limits. Use this instead of shell output filters."
+        "description": "Show only the final N output lines (at most 12KiB), instead of using shell output filters. Execution and process status are unchanged; read omitted output with `fetch_output` when saved."
     });
 }
 /// Stable prefix embedded in a conversation-visible result when the complete

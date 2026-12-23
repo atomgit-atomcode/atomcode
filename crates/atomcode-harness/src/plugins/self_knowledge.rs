@@ -243,17 +243,12 @@ impl Tool for DescribeSelf {
     }
 
     fn description(&self) -> &str {
-        "Report how this agent is actually assembled and how to work it: the \
-         session id and what the rows that keep this session say about it (where \
-         it is stored, how it is continued), which service slots are filled, which tools are registered, \
-         how to change things and add capabilities — model, memory, skills, MCP \
-         servers, plugins, layout — with the files and commands involved \
-         (`aspect: operations`), and the user-settings catalog including language \
-         (`aspect: settings`). It reports YOU, the running agent, not the project. \
-         Every answer is generated from the running system, so none of it can be \
-         out of date; it is read-only and cheap when queried narrowly. \
-         `aspect: overview` (the default) returns session information and tool names \
-         without repeating tool descriptions or setup documentation."
+        // What each aspect holds is said once, in the parameter.
+        "Report how this agent is actually assembled and how to work it: its session, \
+         services, tools, models and settings, and how to change or extend them, with the \
+         files and commands involved. It reports YOU, the running agent, not the project. \
+         Every answer is generated from the running system, so none of it can be out of \
+         date; it is read-only, and cheap when queried by a specific `aspect`."
     }
 
     fn parameters_schema(&self) -> Value {
