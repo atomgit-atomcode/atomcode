@@ -1954,14 +1954,11 @@ impl RuntimeControl {
         // 的会话是看不见的——选择器宁可多列一行。
         // Work done in the background for another conversation (a review) is
         // not offered: its result went back to that conversation.
+        let dirs = atomcode_capabilities::session::WorkingDirs::of(&scan.entries);
         let all: Vec<(String, StoredSession)> = scan
             .entries
             .into_iter()
-            .filter(|entry| {
-                entry.has_conversation()
-                    && !entry.delegated()
-                    && entry.working_directory_available()
-            })
+            .filter(|entry| entry.has_conversation() && !entry.delegated() && dirs.available(entry))
             .map(|entry| {
                 (
                     entry.project_bucket,

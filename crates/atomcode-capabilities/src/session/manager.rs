@@ -375,20 +375,28 @@ impl CatalogEntry {
     /// Whether the original workspace can still be offered for resume. A
     /// missing path (or a file replacing it) is unavailable; transient I/O and
     /// permission errors do not silently hide a person's history.
+    ///
+    /// Asks the file system every time. A listing of many sessions asks
+    /// [`super::WorkingDirs`] instead.
     pub fn working_directory_available(&self) -> bool {
-        match fs::metadata(&self.working_dir) {
-            Ok(meta) => meta.is_dir(),
-            Err(error) => !matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ),
-        }
+        directory_available(&self.working_dir)
     }
 
     /// Work done in the background for another conversation: found by id,
     /// but not offered in a picker or to `--continue`.
     pub fn delegated(&self) -> bool {
         self.origin == SessionOrigin::Delegated
+    }
+}
+
+/// See [`CatalogEntry::working_directory_available`].
+pub(super) fn directory_available(dir: &Path) -> bool {
+    match fs::metadata(dir) {
+        Ok(meta) => meta.is_dir(),
+        Err(error) => !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ),
     }
 }
 

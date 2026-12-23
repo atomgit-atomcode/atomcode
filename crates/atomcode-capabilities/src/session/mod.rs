@@ -40,6 +40,7 @@ pub mod snapshot;
 pub mod status_reminder;
 pub mod transcript;
 mod usage_provider;
+mod working_dirs;
 pub mod worklog;
 pub use context::SessionContextHook;
 pub use events::SessionActivity;
@@ -64,6 +65,7 @@ pub use snapshot::{CodeRewindUnavailable, RewindTransactionReceipt, SnapshotHook
 pub use status_reminder::StatusReminderHook;
 pub use transcript::{ToolRecord, TurnRecord, TurnTimestamp, UsageRecord};
 pub use usage_provider::UsageRecordingProvider;
+pub use working_dirs::WorkingDirs;
 pub use worklog::{
     build_worklog_prompt, build_worklog_prompt_for, collect_day_turns, local_day_window_ms,
     resolve_worklog_date, WorklogTurn,

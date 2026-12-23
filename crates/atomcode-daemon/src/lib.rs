@@ -183,7 +183,9 @@ use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use atomcode_auth as auth;
-use atomcode_capabilities::session::{SessionManager as NativeSessionManager, SessionStoreError};
+use atomcode_capabilities::session::{
+    SessionManager as NativeSessionManager, SessionStoreError, WorkingDirs,
+};
 use atomcode_coding::CodingRuntimeEvent;
 use atomcode_config::config::Config;
 use atomcode_telemetry::detect_repo_origin;
@@ -2007,7 +2009,7 @@ fn projects_from_catalog(
     entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> Vec<ProjectInfo> {
-    let entries = visible_catalog_entries(root, entries, active);
+    let (entries, _) = visible_catalog_entries(root, entries, active);
     let mut by_project = std::collections::BTreeMap::<String, ProjectInfo>::new();
     for entry in entries {
         // A project is counted by what its session list shows.
@@ -2165,6 +2167,7 @@ mod catalog_diagnostic_log_tests {
 
 fn catalog_entry_to_session_summary(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionSummary {
     SessionSummary {
         id: entry.id.clone(),
@@ -2174,7 +2177,7 @@ fn catalog_entry_to_session_summary(
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
         message_count: entry.message_count,
         file_size: 0,
-        working_directory_available: entry.working_directory_available(),
+        working_directory_available: dirs.available(entry),
         scheduled: entry.origin
             == atomcode_capabilities::session::manager::SessionOrigin::Scheduled,
         activity: None,
@@ -2184,10 +2187,11 @@ fn catalog_entry_to_session_summary(
 
 fn catalog_entry_with_project(
     entry: &atomcode_capabilities::session::CatalogEntry,
+    dirs: &WorkingDirs,
 ) -> SessionMetaWithProject {
     SessionMetaWithProject {
         project_hash: entry.project_bucket.clone(),
-        meta: catalog_entry_to_session_summary(entry),
+        meta: catalog_entry_to_session_summary(entry, dirs),
     }
 }
 
@@ -2236,6 +2240,7 @@ fn catalog_entry_is_visible(
     sessions_root: &std::path::Path,
     entry: &atomcode_capabilities::session::CatalogEntry,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
+    dirs: &WorkingDirs,
 ) -> bool {
     if active.is_some_and(|location| {
         location.id == entry.id && location.project_bucket == entry.project_bucket
@@ -2250,7 +2255,7 @@ fn catalog_entry_is_visible(
     if crate::native_live::background_session_hidden(&entry.id) {
         return false;
     }
-    if !entry.working_directory_available() {
+    if !dirs.available(entry) {
         return false;
     }
     if entry.has_conversation() {
@@ -2264,14 +2269,19 @@ fn catalog_entry_is_visible(
 }
 
 /// Every list and its project count use the same visibility and fork identity.
+/// Also returns the working directories as they were asked about, once for all rows.
 fn visible_catalog_entries(
     root: &std::path::Path,
     mut entries: Vec<atomcode_capabilities::session::CatalogEntry>,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
-) -> Vec<atomcode_capabilities::session::CatalogEntry> {
-    entries.retain(|entry| catalog_entry_is_visible(root, entry, active));
+) -> (
+    Vec<atomcode_capabilities::session::CatalogEntry>,
+    WorkingDirs,
+) {
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| catalog_entry_is_visible(root, entry, active, &dirs));
     NativeSessionManager::collapse_fork_lineages(&mut entries);
-    entries
+    (entries, dirs)
 }
 
 static SESSION_CATALOG_IO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -2297,41 +2307,58 @@ where
 
 /// List sessions for a project
 fn list_sessions(project_hash: &str) -> std::io::Result<Vec<SessionSummary>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(project_sessions(
+        &root,
+        entries,
         project_hash,
         active.as_ref(),
-    )
+    ))
 }
 
+#[cfg(test)]
 fn list_sessions_in_root(
     sessions_root: &std::path::Path,
     project_hash: &str,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionSummary>> {
-    let entries = catalog_scan_in_root(sessions_root)?
-        .entries
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(project_sessions(
+        sessions_root,
+        entries,
+        project_hash,
+        active,
+    ))
+}
+
+/// One project's rows, out of a scan of the whole catalog.
+fn project_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    project_hash: &str,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionSummary> {
+    let entries = entries
         .into_iter()
         .filter(|entry| entry.project_bucket == project_hash)
         .collect();
-    let mut entries = visible_catalog_entries(sessions_root, entries, active);
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     let bucket = NativeSessionManager::with_root(sessions_root.join(project_hash));
-    Ok(entries
+    entries
         .iter()
         .map(|entry| {
             let activity = session_activity(&bucket, &entry.id);
             SessionSummary {
                 activity,
                 opens_in_place: activity.is_some() && native_live::opens_in_place(&entry.id),
-                ..catalog_entry_to_session_summary(entry)
+                ..catalog_entry_to_session_summary(entry, &dirs)
             }
         })
-        .collect())
+        .collect()
 }
 
 /// A listed session's activity. A probe that fails leaves the row unmarked
@@ -2348,29 +2375,36 @@ fn session_activity(
 
 /// List all sessions across all projects
 fn list_all_sessions() -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let scan = catalog_scan_in_root(&NativeSessionManager::sessions_root(
-        &atomcode_coding::config::product_dirs_from_env(),
-    ))?;
-    let active = active_catalog_location(&scan.entries);
-    list_all_sessions_in_root(
-        &NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env()),
-        active.as_ref(),
-    )
+    let root =
+        NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
+    let entries = catalog_scan_in_root(&root)?.entries;
+    let active = active_catalog_location(&entries);
+    Ok(newest_sessions(&root, entries, active.as_ref()))
 }
 
+#[cfg(test)]
 fn list_all_sessions_in_root(
     sessions_root: &std::path::Path,
     active: Option<&atomcode_capabilities::session::CatalogLocation>,
 ) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let mut entries = visible_catalog_entries(
-        sessions_root,
-        catalog_scan_in_root(sessions_root)?.entries,
-        active,
-    );
+    let entries = catalog_scan_in_root(sessions_root)?.entries;
+    Ok(newest_sessions(sessions_root, entries, active))
+}
+
+/// The newest rows of every project, out of a scan of the whole catalog.
+fn newest_sessions(
+    sessions_root: &std::path::Path,
+    entries: Vec<atomcode_capabilities::session::CatalogEntry>,
+    active: Option<&atomcode_capabilities::session::CatalogLocation>,
+) -> Vec<SessionMetaWithProject> {
+    let (mut entries, dirs) = visible_catalog_entries(sessions_root, entries, active);
     // Bound snapshot hydration to the same newest-50 surface the API returns.
     entries.truncate(50);
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    Ok(entries.iter().map(catalog_entry_with_project).collect())
+    entries
+        .iter()
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
+        .collect()
 }
 
 /// Resolve a (possibly short) session id to its full record by scanning bucket
@@ -2395,8 +2429,9 @@ fn resolve_session_in_root(
             source,
         }
     })?;
-    scan.find(id_prefix)
-        .map(|entry| entry.as_ref().map(catalog_entry_with_project))
+    scan.find(id_prefix).map(|entry| {
+        entry.map(|entry| catalog_entry_with_project(&entry, &WorkingDirs::of([&entry])))
+    })
 }
 
 pub(crate) fn resolve_session_by_id(
@@ -4184,8 +4219,9 @@ fn search_sessions_by_name_in_root(
                 && !entry.delegated()
                 && !crate::native_live::background_session_hidden(&entry.id)
         })
-        .filter(|entry| include_unavailable || entry.working_directory_available())
         .collect();
+    let dirs = WorkingDirs::of(&entries);
+    entries.retain(|entry| include_unavailable || dirs.available(entry));
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
     Ok(entries
         .iter()
@@ -4198,7 +4234,7 @@ fn search_sessions_by_name_in_root(
                     .contains(&keyword_lower)
                 || entry.id.to_lowercase().starts_with(&keyword_lower)
         })
-        .map(catalog_entry_with_project)
+        .map(|entry| catalog_entry_with_project(entry, &dirs))
         .collect())
 }
 
@@ -4234,11 +4270,12 @@ async fn session_reference_candidates(
                 std::cmp::Reverse(e.updated_at_ms),
             )
         });
+        entries.truncate(100);
+        let dirs = WorkingDirs::of(&entries);
         Ok::<_, std::io::Error>(
             entries
                 .iter()
-                .take(100)
-                .map(catalog_entry_with_project)
+                .map(|entry| catalog_entry_with_project(entry, &dirs))
                 .collect::<Vec<_>>(),
         )
     })
@@ -12974,12 +13011,14 @@ File: login.ts\n```ts\nlet timeout = 10;\n```\n\nUser question: 修复登录超�
         assert!(catalog_entry_is_visible(
             root.path(),
             &entry("cut-off", true),
-            None
+            None,
+            &WorkingDirs::default()
         ));
         assert!(!catalog_entry_is_visible(
             root.path(),
             &entry("empty", false),
-            None
+            None,
+            &WorkingDirs::default()
         ));
     }
 
