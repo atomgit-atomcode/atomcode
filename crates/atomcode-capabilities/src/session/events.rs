@@ -2071,6 +2071,12 @@ impl ConversationChange {
     pub fn visible_turns(&self) -> std::collections::BTreeSet<u64> {
         atomcode_kernel::session::visible_turns(&self.after)
     }
+
+    /// The conversation once the change is appended. Not always the one asked
+    /// for: what stands for the session, a memory or a summary, outlives it.
+    pub fn snapshot(&self) -> SessionSnapshot {
+        snapshot_of(&self.after)
+    }
 }
 
 /// Snapshot-format sidecars and their names beside an event log.
