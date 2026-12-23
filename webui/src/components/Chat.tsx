@@ -791,10 +791,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       setProvider(name);
     }
   }, []);
-  // 审批模式（build / accept_edits / bypass / plan）。进程级 runtime 状态，
-  // 由 /live snapshot + 'mode' 事件同步，切换调 postLiveMode（下一轮生效）。
-  // confirmedMode 是 daemon 已确认值。
-  const [modeState, setModeState] = useState(() => initModeState('build' as ApprovalMode));
+  // Only the untouched initial state may be replaced by the startup GET.
+  // A switch or live update creates a new state even if it returns to Build.
+  const [modeState, setModeState] = useState(() => initModeState('build'));
+  const initialModeState = useRef(modeState);
   const [showFilePicker, setShowFilePicker] = useState(false);
   const [attachments, setAttachments] = useState<DraftAttachment<ImageData>[]>([]);
   const pendingImages = useMemo(() => attachments.map(entry => entry.value), [attachments]);
@@ -1643,7 +1643,9 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     let cancelled = false;
     getApprovalMode()
       .then((current) => {
-        if (!cancelled) setModeState(initModeState(current));
+        if (!cancelled) {
+          setModeState(state => state === initialModeState.current ? initModeState(current) : state);
+        }
       })
       .catch(() => {});
     return () => { cancelled = true; };

@@ -55,6 +55,46 @@ const server=createServer(async(req,res)=>{
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const browser=await e2eLaunch({executablePath:process.env.CONTEXT_BROWSER??'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
 try{
+ // Hold the startup Build response until the Auto switch is pending or confirmed.
+ const waitForResponse = (gate, method) => Promise.race([
+  gate.promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(`Missing ${method} /approval_mode response`)), 30000).unref()),
+ ]);
+ for (const pending of [true, false]) {
+  mode='build'; chats.length=0;
+  const page=await browser.newPage();
+  await page.addInitScript(()=>localStorage.setItem('atomcode.lang','en'));
+  const startup=Promise.withResolvers(), change=Promise.withResolvers();
+  await page.route('**/approval_mode',async route=>{
+   const response=await route.fetch();
+   const gate=route.request().method()==='GET'?startup:change;
+   gate.resolve(async()=>{
+    const finished=page.waitForEvent('requestfinished',request=>request===route.request());
+    await route.fulfill({response});
+    await finished;
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+   });
+  });
+  await page.goto(`http://127.0.0.1:${server.address().port}/?sync=0&session=mode-fixture`);
+  await page.getByText('Mode answer',{exact:true}).waitFor();
+  const releaseStartup=await waitForResponse(startup,'GET');
+  const trigger=page.locator('.mode-selector-trigger');
+  await trigger.click();
+  await page.locator('.mode-item-bypass').click();
+  const confirm=await waitForResponse(change,'POST');
+  assert.equal(mode,'bypass');
+  if (!pending) await confirm();
+  await releaseStartup();
+  assert.equal(await trigger.isDisabled(),pending);
+  assert.equal(await trigger.locator('.model-selector-label').innerText(),'Auto');
+  if (pending) await confirm();
+  assert.equal(await trigger.locator('.model-selector-label').innerText(),'Auto');
+  await page.locator('.message-input').fill('First turn after switching');
+  await page.locator('.message-input').press('Enter');
+  await page.getByText('Turn reply 1',{exact:true}).waitFor();
+  assert.equal(chats[0].approval_mode,'bypass');
+  await page.close();
+ }
  for(const width of [1200,390]){
   bindings={plan:{},build:{}};mode='build';reject=false;chats.length=0;
   const page=await browser.newPage({viewport:{width,height:900}});
