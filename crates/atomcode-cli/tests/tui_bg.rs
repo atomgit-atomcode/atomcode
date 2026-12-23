@@ -1465,10 +1465,8 @@ async fn the_other_runtime_commands_work_after_a_history_session_is_resumed() {
     assert!(rig.term.text().contains(&project));
 
     rig.term.type_line("/queue slow queued context");
-    rig.until_screen("排好了").await;
-    // The typed request has no 'slow': only a delivered queue can hold it.
-    rig.term.type_line("inspect the queued context");
-    rig.until("the queued context reached the model", |rig| {
+    // Nothing is running, so the queued line is a turn of its own at once.
+    rig.until("the queued line reached the model", |rig| {
         rig.script.started.load(Ordering::SeqCst) == 1
     })
     .await;

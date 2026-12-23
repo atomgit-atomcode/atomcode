@@ -15068,8 +15068,25 @@ fn compute_runtime_undo(
             available,
         });
     };
+    // What was observed about the workspace for this input goes back with it:
+    // left behind, it would describe an input that is no longer there, and the
+    // log could not say the change as the turn taken back (`live_can_say`). Any
+    // other reminder that rode in ahead of the prompt stays.
+    let opening = messages[..index]
+        .iter()
+        .rposition(|message| !message.synthetic)
+        .map_or(0, |last| last + 1);
+    let mut truncated = messages[..opening].to_vec();
+    truncated.extend(
+        messages[opening..index]
+            .iter()
+            .filter(|message| {
+                !atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
+            })
+            .cloned(),
+    );
     Ok(RuntimeUndoPlan {
-        truncated: messages[..index].to_vec(),
+        truncated,
         restored_prompt: messages[index].text.clone(),
         target_n: target,
         prompts_before: available,
@@ -26460,6 +26477,25 @@ type = "openai"
         assert_eq!(undo.snapshot.messages.len(), 3);
         assert_eq!(undo.snapshot.turn_counter, 9);
         assert_eq!(undo.snapshot.request_counter, 12);
+    }
+
+    #[test]
+    fn an_undo_takes_back_what_was_observed_for_its_input_and_no_other_reminder() {
+        let observed = |turn| {
+            let status = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty;
+            Message::synthetic_user(status.reminder(turn).unwrap())
+        };
+        let messages = [
+            observed(1),
+            Message::user("first"),
+            Message::assistant("answer", Vec::new()),
+            Message::synthetic_user("another reminder"),
+            observed(2),
+            Message::user("second"),
+        ];
+        let undone = |nth| compute_runtime_undo(&messages, nth).unwrap().truncated;
+        assert_eq!(undone(Some(2)), messages[..4]);
+        assert!(undone(Some(1)).is_empty());
     }
 
     #[tokio::test]
