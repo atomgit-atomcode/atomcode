@@ -7867,6 +7867,67 @@ impl Host {
             .saturating_sub(u16::from(self.prompt_header(&pane, moment).is_some()))
     }
 
+    /// Keep the first visible block in view when wrapping or pane height changes.
+    /// A zero offset follows incoming output and must stay at the bottom.
+    pub(crate) fn reanchor_after_resize(&self, old: (u16, u16), new: (u16, u16)) {
+        let mut m = self.moment.write().expect("moment poisoned");
+        if m.scroll.0 == 0 {
+            return;
+        }
+        let Some(before) = self.block_view(old, &m) else {
+            return;
+        };
+        let after = self.stream_room(new, &m);
+        if before.rect.is_empty() || after.is_empty() {
+            return;
+        }
+        let distance = before.scroll.saturating_add(usize::from(before.rect.h));
+        let caps = crate::block::ShapeCaps::of(&m.caps).with_diff_wrap(!m.clip_diff);
+        let target = {
+            let stream = self.stream.read().expect("stream poisoned");
+            let pres = self.presentation.read().expect("presentation poisoned");
+            let measure = |width, budget| {
+                self.row_index_window(
+                    &crate::block::RenderCtx { width, caps },
+                    stream.slots(),
+                    &pres,
+                    m.activity,
+                    budget,
+                    true,
+                )
+            };
+            let index = measure(before.rect.w, distance);
+            let depth = distance.min(index.total);
+            if depth == 0 {
+                return;
+            }
+            let (slot, _, _) = index.jump_to(depth - 1);
+            let Some(row) = index.rows[slot] else { return };
+            let offset = index.skip_from[slot] - depth;
+            drop(index);
+
+            // With paged history a narrower pane can need more than one page
+            // to reach the old block. Only extend the measured suffix as needed.
+            let mut budget = self
+                .history_layout_budget(m.scroll.0, after.h as usize)
+                .max(1);
+            loop {
+                let index = measure(after.w, budget);
+                if index.loaded_start <= slot {
+                    let Some(next) = index.rows[slot] else { return };
+                    // Approximate progress inside wrapped prose. A separating
+                    // blank belongs to the preceding block, after its last row.
+                    let within = (offset * next.rows + row.rows / 2) / row.rows;
+                    break index.skip_from[slot].saturating_sub(within);
+                }
+                budget = budget.saturating_mul(2);
+            }
+        };
+        let (total, tail) = self.stream_height_in(after, &m);
+        let rows = usize::from(self.stream_rows(new, &m));
+        m.scroll.0 = (target + tail).min(total).saturating_sub(rows);
+    }
+
     /// The box the conversation gets on a screen of `size`.
     ///
     /// **The only place a stream's size is worked out**, and it is a `Rect`
@@ -12356,6 +12417,42 @@ mod tests {
             (head as u16) < y,
             "it moved up to make room, rather than holding at row {y}:\n{shown}"
         );
+    }
+
+    #[test]
+    fn resize_keeps_the_same_message_in_paged_history() {
+        let h = host();
+        h.set_history_layout_rows(Some(40));
+        for i in 0..60 {
+            h.absorb(&SessionEvent::AssistantMessage {
+                turn: 1,
+                round: i,
+                text: format!("MSG{i:02} {}", "abcdef ".repeat(40)),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+                meta: None,
+            });
+        }
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos(90);
+        let visible = |size| stream_rows(&h, size).join("\n");
+        let wide = (120, 24);
+        let narrow = (48, 24);
+        let tall = (48, 36);
+        let initial = visible(wide);
+        let marker = initial
+            .split_whitespace()
+            .find(|word| word.starts_with("MSG"))
+            .unwrap();
+        for (from, to) in [(wide, narrow), (narrow, tall), (tall, wide)] {
+            h.reanchor_after_resize(from, to);
+            let text = visible(to);
+            assert!(text.contains(marker), "lost {marker}: {text}");
+        }
+        h.moment.write().unwrap().scroll = crate::moment::ScrollPos::BOTTOM;
+        h.reanchor_after_resize(wide, narrow);
+        assert_eq!(h.moment.read().unwrap().scroll.0, 0);
+        assert!(visible(narrow).contains("MSG59"));
     }
 
     /// The screen row the call's own header is drawn on.

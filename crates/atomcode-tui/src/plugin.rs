@@ -2821,7 +2821,12 @@ impl UserInterface for Tui {
                     self.pour_bg_question();
                 }
                 was_ready = ready;
-                painted_size = self.surface.size();
+                // Resize events may arrive before the terminal reports its new size.
+                let size = self.surface.size();
+                if size != painted_size {
+                    self.host.reanchor_after_resize(painted_size, size);
+                    painted_size = size;
+                }
                 last_menu_hover = None;
                 let (approval, composer) = self.paint(painted_size);
                 frame += 1;
