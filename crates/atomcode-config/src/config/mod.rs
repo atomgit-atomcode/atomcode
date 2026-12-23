@@ -180,7 +180,9 @@ impl Default for TodoToolConfig {
 #[serde(default)]
 pub struct AtomGitToolConfig {
     pub enabled: bool,
-    /// Offer AtomGit schemas through builtin_search; false restores eager loading.
+    /// Offer the schemas of AtomGit and the other low-frequency built-ins
+    /// (scheduled tasks, `debug`, patch files) through builtin_search; false
+    /// restores eager loading. Kept under its first name for saved configs.
     pub tool_search: bool,
 }
 

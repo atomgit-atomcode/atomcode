@@ -1,6 +1,7 @@
-//! Request-only MCP and AtomGit schema selection. The admitted tool catalog and native
-//! execution/approval path remain authoritative. Selection is derived from the
-//! caller's paired search results, so it needs no session state or disk format.
+//! Request-only schema selection for MCP tools and the low-frequency built-ins.
+//! The admitted tool catalog and native execution/approval path remain
+//! authoritative. Selection is derived from the caller's paired search results,
+//! so it needs no session state or disk format.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use atomcode_config::config::McpToolSearchMode;
 use atomcode_harness::events::{AgentRequest, ModelRequest, ModelResponse, RequestError};
-use atomcode_harness::seams::{LlmSvc, ToolsSvc};
+use atomcode_harness::seams::{LlmSvc, McpSvc, ToolsSvc};
 use atomcode_kernel::message::{Message, Role};
 use atomcode_kernel::tool::{Tool, ToolContext, ToolDef, ToolResult};
 use atomcode_plexus::{Context, Next, Waterfall};
@@ -32,11 +33,71 @@ impl Catalog {
     fn contains(self, name: &str) -> bool {
         match self {
             Self::Mcp => is_mcp(name),
-            Self::Builtin => matches!(
-                name,
-                "atomgit_repo" | "atomgit_issue" | "atomgit_pr" | "atomgit_api"
-            ),
+            Self::Builtin => OnDemand::of(name).is_some(),
         }
+    }
+}
+
+/// Built-ins used in few sessions, whose schemas are sent only once searched for.
+/// A tool the model must reach for unprompted (history recall, review, file work)
+/// does not belong here: a weak model does not search for what it cannot see.
+struct OnDemand {
+    /// What the discovery tool says these are for.
+    purpose: &'static str,
+    tools: &'static [&'static str],
+    /// Extra words that find the group. Descriptions are English only, and a
+    /// query often repeats the person's own words.
+    keywords: &'static [&'static str],
+    /// The tools are steps of one job (an update needs the revision a list
+    /// returns), so naming one loads them all.
+    together: bool,
+}
+
+const ON_DEMAND: &[OnDemand] = &[
+    OnDemand {
+        purpose: "AtomGit repositories, issues, pull requests and REST API",
+        tools: &["atomgit_repo", "atomgit_issue", "atomgit_pr", "atomgit_api"],
+        keywords: &[],
+        together: false,
+    },
+    OnDemand {
+        purpose: "scheduled tasks that run daily, weekly, hourly or at an interval",
+        tools: &[
+            "schedule_create",
+            "schedule_list",
+            "schedule_update",
+            "schedule_delete",
+        ],
+        keywords: &[
+            "cron",
+            "recurring",
+            "automation",
+            "定时",
+            "计划任务",
+            "自动化",
+            "每天",
+            "每周",
+            "每小时",
+        ],
+        together: true,
+    },
+    OnDemand {
+        purpose: "debugger with breakpoints, stepping, stack and variables",
+        tools: &["debug"],
+        keywords: &["debugger", "breakpoint", "lldb", "调试", "断点", "单步"],
+        together: false,
+    },
+    OnDemand {
+        purpose: "importing and applying patch/diff files",
+        tools: &["import_patch", "apply_patch"],
+        keywords: &["diff", "补丁"],
+        together: true,
+    },
+];
+
+impl OnDemand {
+    fn of(name: &str) -> Option<&'static Self> {
+        ON_DEMAND.iter().find(|group| group.tools.contains(&name))
     }
 }
 const DEFAULT_MATCHES: usize = 8;
@@ -111,7 +172,18 @@ fn search_in(tools: &[ToolDef], args: SearchArgs, budget: usize, catalog: Catalo
             .query
             .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
             .map(str::to_lowercase)
-            .filter(|name| catalog.contains(name))
+            // `debug` is also an ordinary word: "debug the atomgit issue" names
+            // no tool. It still ranks first as a keyword.
+            .filter(|name| name.contains('_'))
+            .filter_map(|name| {
+                let group = OnDemand::of(&name)?;
+                Some(if group.together {
+                    group.tools.iter().map(|tool| tool.to_string()).collect()
+                } else {
+                    vec![name]
+                })
+            })
+            .flatten()
             .collect::<BTreeSet<_>>(),
         Catalog::Mcp => BTreeSet::new(),
     };
@@ -127,12 +199,18 @@ fn search_in(tools: &[ToolDef], args: SearchArgs, budget: usize, catalog: Catalo
         .filter_map(|tool| {
             let name = tool.name.to_lowercase();
             let description = tool.description.to_lowercase();
+            let keywords = match catalog {
+                Catalog::Builtin => OnDemand::of(&tool.name).map_or(&[][..], |g| g.keywords),
+                Catalog::Mcp => &[],
+            };
             let score = terms
                 .iter()
                 .map(|term| {
                     if name == *term {
                         100
-                    } else if name.contains(term) {
+                    } else if name.contains(term)
+                        || keywords.iter().any(|keyword| term.contains(keyword))
+                    {
                         10
                     } else if is_content_term(term) && description.contains(term) {
                         1
@@ -183,19 +261,26 @@ fn search_in(tools: &[ToolDef], args: SearchArgs, budget: usize, catalog: Catalo
         "best_score": best_score,
         "next_offset": (next < total).then_some(next),
         "schema_budget_bytes": budget,
-        "instruction": "Only loaded_tools will have full schemas in the next model request. Call those tools by their original names with their declared arguments. Each successful search replaces the previous selection."
+        "instruction": match catalog {
+            Catalog::Mcp => "Only loaded_tools will have full schemas in the next model request. Call those tools by their original names with their declared arguments. Each successful search replaces the previous selection.",
+            Catalog::Builtin => "loaded_tools will have full schemas from the next model request on. Call those tools by their original names with their declared arguments. Tools loaded by earlier searches stay loaded while the schema budget allows.",
+        }
     })
 }
 
-/// Only the latest successful result paired with a real search call selects
-/// schemas. User text and results of another tool cannot manufacture selection.
+/// Only successful results paired with a real search call select schemas. User
+/// text and results of another tool cannot manufacture selection.
+///
+/// An MCP search replaces the selection before it: those catalogs are large. The
+/// built-in one is small, so its selections add up — a session that debugs and
+/// then schedules keeps both. Most recent first, which is who keeps the budget.
 #[cfg(test)]
 fn selected_names(messages: &[Message]) -> BTreeSet<String> {
-    selected_in(messages, Catalog::Mcp)
+    selected_in(messages, Catalog::Mcp).into_iter().collect()
 }
-fn selected_in(messages: &[Message], catalog: Catalog) -> BTreeSet<String> {
+fn selected_in(messages: &[Message], catalog: Catalog) -> Vec<String> {
     let mut calls = HashSet::new();
-    let mut selected = BTreeSet::new();
+    let mut selected: Vec<String> = Vec::new();
     for message in messages {
         if message.role == Role::Assistant {
             calls.extend(
@@ -213,12 +298,17 @@ fn selected_in(messages: &[Message], catalog: Catalog) -> BTreeSet<String> {
                 .is_some_and(|id| calls.remove(id))
         {
             if let Ok(selection) = serde_json::from_str::<Selection>(&message.text) {
-                selected = selection
+                let mut latest = selection
                     .loaded_tools
                     .into_iter()
                     .filter(|name| catalog.contains(name))
                     .take(MAX_MATCHES)
-                    .collect();
+                    .collect::<Vec<_>>();
+                if let Catalog::Builtin = catalog {
+                    selected.retain(|name| !latest.contains(name));
+                    latest.append(&mut selected);
+                }
+                selected = latest;
             }
         }
     }
@@ -294,13 +384,20 @@ fn project_in(request: &mut ModelRequest, mode: McpToolSearchMode, window: u32, 
     }
     if let Catalog::Builtin = catalog {
         // Derived from this request's admitted catalog; never advertise denied tools.
-        let names = request
-            .tools
+        let names = ON_DEMAND
             .iter()
-            .filter(|t| catalog.contains(&t.name))
-            .map(|t| t.name.as_str())
+            .filter_map(|group| {
+                let admitted = group
+                    .tools
+                    .iter()
+                    .copied()
+                    .filter(|name| request.tools.iter().any(|t| t.name == *name))
+                    .collect::<Vec<_>>();
+                (!admitted.is_empty())
+                    .then(|| format!("{} ({})", group.purpose, admitted.join(", ")))
+            })
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("; ");
         if let Some(discovery) = request
             .tools
             .iter_mut()
@@ -315,22 +412,22 @@ fn project_in(request: &mut ModelRequest, mode: McpToolSearchMode, window: u32, 
             }
         }
     }
-    let selected = selected_in(&request.messages, catalog);
     let mut remaining = budget;
-    let mut retained_tools = 0;
-    request.tools.retain(|tool| {
-        if !catalog.contains(&tool.name) {
-            return true;
-        }
+    let mut retained = HashSet::new();
+    for name in selected_in(&request.messages, catalog) {
+        let Some(tool) = request.tools.iter().find(|tool| tool.name == name) else {
+            continue;
+        };
         let bytes = schema_bytes(tool);
-        if selected.contains(&tool.name) && bytes <= remaining {
+        if bytes <= remaining {
             remaining -= bytes;
-            retained_tools += 1;
-            true
-        } else {
-            false
+            retained.insert(name);
         }
-    });
+    }
+    let retained_tools = retained.len();
+    request
+        .tools
+        .retain(|tool| !catalog.contains(&tool.name) || retained.contains(&tool.name));
     log_projection_result(
         request,
         catalog,
@@ -339,6 +436,13 @@ fn project_in(request: &mut ModelRequest, mode: McpToolSearchMode, window: u32, 
         retained_tools,
         budget - remaining,
     );
+}
+
+/// With no MCP server at all there is nothing `mcp_search` could find.
+fn drop_idle_mcp_search(request: &mut ModelRequest, servers_configured: bool) {
+    if !servers_configured && !request.tools.iter().any(|tool| is_mcp(&tool.name)) {
+        request.tools.retain(|tool| tool.name != SEARCH);
+    }
 }
 
 struct SearchTool(Catalog);
@@ -350,7 +454,7 @@ impl Tool for SearchTool {
     }
     fn description(&self) -> &str {
         if let Catalog::Builtin = self.0 {
-            return "Find and load AtomGit tools for repositories, issues, pull requests and REST API operations. Search by keywords or exact tool name; empty query lists available tools. Full schemas load for the NEXT request, replacing the previous selection. Search again if schemas are absent after compaction. Does not execute tools.";
+            return "Find and load built-in tools whose schemas are left out of this request. They are installed: when a request needs one, search here first instead of saying it is unavailable or working around it. Search by keywords or exact tool name; empty query lists them. Full schemas load for the NEXT request. Search again if schemas are absent after compaction. Does not execute tools.";
         }
         "Find and load MCP tools by keywords in server/tool names or descriptions. Search before using an external capability whose schema is absent. Empty query browses the catalog; offset pages results. Returns eight matches by default; limit can request up to 32. Full schemas load within the schema byte budget for the NEXT request, replacing the previous selection. Does not execute tools."
     }
@@ -421,6 +525,15 @@ impl Waterfall<AgentRequest> for ProjectSchemas {
             .service::<LlmSvc>()
             .map(|model| model.context_window())
             .unwrap_or(0);
+        if let Catalog::Mcp = self.catalog {
+            // A server still connecting, or one that failed, is a reason to keep
+            // the door: its tools may be in the next request.
+            let configured = match ctx.service::<McpSvc>() {
+                Some(registry) => !registry.server_statuses().await.is_empty(),
+                None => false,
+            };
+            drop_idle_mcp_search(req, configured);
+        }
         project_in(req, self.mode, window, self.catalog);
         next.run(req).await
     }
@@ -473,7 +586,7 @@ impl atomcode_plexus::Plugin for BuiltinSearchPlugin {
             return Ok(());
         }
         // Host tools precede this row. Do not add an empty discovery door to
-        // embeddings, feature-disabled builds or agents with no admitted AtomGit tools.
+        // embeddings, feature-disabled builds or agents with no admitted on-demand tools.
         let tools = ctx
             .service::<ToolsSvc>()
             .ok_or("builtin discovery requires tools")?;
@@ -932,6 +1045,114 @@ mod tests {
             50_000,
         );
         assert_eq!(mcp["total_matches"], 2);
+    }
+
+    fn builtins() -> Vec<ToolDef> {
+        let mut tools = ON_DEMAND
+            .iter()
+            .flat_map(|group| group.tools)
+            .map(|name| ToolDef {
+                name: name.to_string(),
+                description: "x".into(),
+                parameters: json!({"type":"object","properties":{}}),
+            })
+            .collect::<Vec<_>>();
+        tools.push(ToolDef {
+            name: Catalog::Builtin.search_name().into(),
+            description: SearchTool(Catalog::Builtin).description().into(),
+            parameters: SearchTool(Catalog::Builtin).parameters_schema(),
+        });
+        tools
+    }
+    fn found(query: &str) -> Vec<String> {
+        let result = search_in(
+            &builtins(),
+            SearchArgs {
+                query: query.into(),
+                ..Default::default()
+            },
+            50_000,
+            Catalog::Builtin,
+        );
+        let mut names: Vec<String> =
+            serde_json::from_value(result["loaded_tools"].clone()).unwrap();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn on_demand_builtins_are_found_in_the_persons_words() {
+        let schedule = [
+            "schedule_create",
+            "schedule_delete",
+            "schedule_list",
+            "schedule_update",
+        ];
+        for query in ["定时任务", "创建每天运行的任务", "cron", "schedule"] {
+            assert_eq!(found(query), schedule, "{query}");
+        }
+        for query in ["断点调试", "breakpoint", "debug"] {
+            assert_eq!(found(query), ["debug"], "{query}");
+        }
+        for query in ["应用补丁", "patch"] {
+            assert_eq!(found(query), ["apply_patch", "import_patch"], "{query}");
+        }
+    }
+
+    #[test]
+    fn naming_one_step_of_a_job_loads_the_steps_it_depends_on() {
+        assert_eq!(found("apply_patch"), ["apply_patch", "import_patch"]);
+        assert_eq!(found("schedule_update").len(), 4);
+        assert_eq!(found("atomgit_pr"), ["atomgit_pr"]);
+    }
+
+    #[test]
+    fn a_tool_name_that_is_an_ordinary_word_does_not_hide_the_other_matches() {
+        let names = found("debug atomgit issue");
+        assert!(names.contains(&"debug".into()), "{names:?}");
+        assert!(names.contains(&"atomgit_issue".into()), "{names:?}");
+    }
+
+    #[test]
+    fn builtin_selections_add_up_and_the_latest_keeps_the_budget() {
+        let builtin = Catalog::Builtin;
+        let select =
+            |id: &str, name: &str| pair(id, builtin.search_name(), json!({"loaded_tools":[name]}));
+        let mut messages = select("a", "debug");
+        messages.extend(select("b", "schedule_list"));
+        let offered = |tools: Vec<ToolDef>, window| {
+            let mut req = request(tools, messages.clone());
+            project_in(&mut req, McpToolSearchMode::On, window, builtin);
+            req.tools
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|name| builtin.contains(name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(builtins(), 128_000), ["schedule_list", "debug"]);
+        // Room for one: `debug` comes first in the catalog, `schedule_list` was
+        // asked for last.
+        let large = vec![
+            tool("debug", 300),
+            tool("schedule_list", 300),
+            builtins().pop().unwrap(),
+        ];
+        assert_eq!(offered(large, 1_400), ["schedule_list"]);
+    }
+
+    #[test]
+    fn mcp_search_is_offered_only_when_there_is_a_server_to_search() {
+        let offered = |tools: Vec<ToolDef>, configured| {
+            let mut req = request(tools, vec![]);
+            drop_idle_mcp_search(&mut req, configured);
+            req.tools.iter().any(|tool| tool.name == SEARCH)
+        };
+        assert!(!offered(vec![discovery(), tool("bash", 0)], false));
+        assert!(
+            offered(vec![discovery()], true),
+            "a server still connecting keeps the door open"
+        );
+        assert!(offered(vec![discovery(), tool("mcp__a__b", 0)], false));
     }
 
     #[test]

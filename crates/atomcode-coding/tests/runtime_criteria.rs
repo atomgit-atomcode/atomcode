@@ -8649,25 +8649,28 @@ async fn dap_debugging_is_default_on_and_obeys_disable_and_model_only_tool_closu
         )]
         .into(),
     };
-    assert!(offered_tools(|_| {})
+    // Offered on demand: its name is in the discovery tool's directory, its
+    // schema in the request only once searched for.
+    let debuggable = |tools: Vec<atomcode_kernel::tool::ToolDef>| {
+        assert!(!tools.iter().any(|tool| tool.name == "debug"));
+        tools
+            .iter()
+            .any(|tool| tool.name == "builtin_search" && tool.description.contains("(debug)"))
+    };
+    assert!(debuggable(offered_tools(|_| {}).await));
+    assert!(!debuggable(
+        offered_tools(|s| s.agent.dap.enabled = false).await
+    ));
+    assert!(debuggable(
+        offered_tools(|s| s.agent.dap = configured()).await
+    ));
+    assert!(!debuggable(
+        offered_tools(|s| {
+            s.agent.dap = configured();
+            s.prepare.tools = false;
+        })
         .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| s.agent.dap.enabled = false)
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(offered_tools(|s| s.agent.dap = configured())
-        .await
-        .iter()
-        .any(|tool| tool.name == "debug"));
-    assert!(!offered_tools(|s| {
-        s.agent.dap = configured();
-        s.prepare.tools = false;
-    })
-    .await
-    .iter()
-    .any(|tool| tool.name == "debug"));
+    ));
 }
 
 // This test needs real OS process I/O and process reaping; virtual-clock

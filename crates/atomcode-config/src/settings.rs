@@ -247,9 +247,9 @@ pub static SETTINGS: &[SettingSpec] = &[
     bool_setting(
         "tools.atomgit.tool_search",
         &["tools", "atomgit", "tool_search"],
-        "AtomGit tool schema search",
-        "AtomGit 工具 schema 按需加载",
-        &["lazy", "schema", "builtin_search"],
+        "On-demand built-in tool schemas",
+        "内置低频工具按需加载",
+        &["lazy", "schema", "builtin_search", "atomgit"],
         ApplyPolicy::CapabilityReprepare,
     ),
     bool_setting(

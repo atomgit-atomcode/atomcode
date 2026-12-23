@@ -632,7 +632,7 @@ pub fn describe_config_file_for(
          `claude-code` | `grok` | `opencode`, `model`, `permission`, `timeout_secs`, `enabled`), add \
          an external CLI as a delegate. Grok and OpenCode support only `read-only`.\n\
          - `[tools.todo]` `enabled`, and `eager` = `auto` | `preferred` | `always`.\n\
-         - `[tools.atomgit]` `tool_search` (default true): discover AtomGit schemas via `builtin_search`; false sends them eagerly.\n\
+         - `[tools.atomgit]` `tool_search` (default true): discover the schemas of AtomGit and other low-frequency built-ins (scheduled tasks, `debug`, patch files) via `builtin_search`; false sends them all eagerly.\n\
          - `[tools.mcp]` `tool_search`: `on` (default), `auto`, or `off`; \
          lazily expose large MCP schemas through `mcp_search`, without changing approvals.\n\
          - `[tools.search]` `respect_gitignore`, `include_hidden`, `follow_symlinks`, `timeout_secs`, `max_entries`: Glob/Grep discovery defaults; per-project search.toml under the product settings directory overrides individual keys; permissions still apply.\n\
