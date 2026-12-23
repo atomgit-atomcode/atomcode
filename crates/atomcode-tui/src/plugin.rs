@@ -10289,7 +10289,13 @@ impl Tui {
             Action::DeleteWord => {
                 let caret = m.caret;
                 let from = crate::text::step_word(&m.input, caret, false);
-                m.input.replace_range(from..caret, "");
+                // With the caret inside an `[Image #N]`, the whole marker goes:
+                // stopping at the caret would leave its `7]` tail as text.
+                let to = crate::attach::marker_spans(&m.input)
+                    .into_iter()
+                    .find(|s| s.start < caret && caret < s.end)
+                    .map_or(caret, |s| s.end);
+                m.input.replace_range(from..to, "");
                 m.caret = from;
             }
             Action::CaretWordLeft => {
@@ -19927,6 +19933,25 @@ mod skills_menu_tests {
         type_line(&host, "请修复，页面");
         host.moment.write().unwrap().caret = "请修复，".len();
         assert_eq!(hit(KeyCode::Char('w'), ctrl).0, "请修复页面");
+    }
+
+    #[test]
+    fn deleting_a_word_takes_an_image_marker_whole_from_anywhere_in_it() {
+        let (host, tui) = screen();
+        let (before, marker, after) = ("看 ", "[Image #7]", " 这里");
+        for inside in 1..=marker.len() {
+            type_line(&host, &format!("{before}{marker}{after}"));
+            host.moment.write().unwrap().caret = before.len() + inside;
+            tui.act(Action::DeleteWord, &tui.client);
+            let m = host.moment.read().unwrap();
+            assert_eq!(m.input, format!("{before}{after}"), "{inside} bytes in");
+            assert_eq!(m.caret, before.len());
+        }
+        // In front of the marker, the word before it goes and the marker stays.
+        type_line(&host, &format!("{before}{marker}"));
+        host.moment.write().unwrap().caret = before.len();
+        tui.act(Action::DeleteWord, &tui.client);
+        assert_eq!(host.moment.read().unwrap().input, marker);
     }
 
     #[test]
