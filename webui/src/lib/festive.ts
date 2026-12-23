@@ -9,6 +9,15 @@ const WINDOWS: { season: Season; from: number; to: number }[] = [
   { season: 'spring', from: 20270201, to: 20270221 },
 ];
 
+/**
+ * The decoration asked for by name in the address, `?festive=newyear` or
+ * `?festive=spring`, to look at it out of season. The terminal's is `--festive`.
+ */
+export function previewSeason(search: string): Season | null {
+  const name = new URLSearchParams(search).get('festive');
+  return WINDOWS.find((w) => w.season === name)?.season ?? null;
+}
+
 /** The decoration for this local day, first and last day both included. */
 export function seasonOn(date: Date): Season | null {
   const day = date.getFullYear() * 10000 + (date.getMonth() + 1) * 100 + date.getDate();

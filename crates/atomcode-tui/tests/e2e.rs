@@ -8982,6 +8982,20 @@ async fn a_failed_summary_is_not_reported_as_nothing_to_compact() {
     task.abort();
 }
 
+/// `--festive` reaches the welcome as the `ui` row's `festive`, out of season.
+#[tokio::test]
+async fn a_holiday_decoration_can_be_previewed_by_name() {
+    let greeting = atomcode_tui::festive::greeting(atomcode_tui::festive::Season::Spring);
+    let dir = scratch("festive-preview");
+    let tall = "[[patch]]\nid = \"surface\"\nconfig = { width = 100, height = 45 }\n\
+                [[patch]]\nid = \"ui\"\nconfig = { festive = \"spring\" }\n";
+    let s = start(tree(&dir, &replay(r#"{ text = "ok" }"#), &[tall])).await;
+    let task = s.open().await;
+    until(&s, &greeting).await;
+    task.abort();
+    let _ = task.await;
+}
+
 /// One Escape stops a `/compact` run between turns — there is no turn to stop,
 /// and leaving the session is refused while it runs, so without this there is no
 /// way out of a summary that hangs. The last prompt was not running: it stays out

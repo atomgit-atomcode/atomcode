@@ -3,7 +3,7 @@
 // when the page opens and then stands still, takes no clicks, and is hidden by
 // CSS where the window is too short to spare the room.
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { seasonOn, type Season } from '../lib/festive';
+import { previewSeason, seasonOn, type Season } from '../lib/festive';
 import { useSettings } from '../settings';
 
 const W = 420;
@@ -190,8 +190,11 @@ function Picture({ season, word }: { season: Season; word: string }) {
 
 export function FestiveBanner() {
   const { festive, lang, t } = useSettings();
-  const [season] = useState(() => seasonOn(new Date()));
-  if (!festive || !season) return null;
+  const [preview] = useState(() => previewSeason(location.search));
+  const [today] = useState(() => seasonOn(new Date()));
+  // One asked for by name is shown whatever the date and the setting say.
+  const season = preview ?? (festive ? today : null);
+  if (!season) return null;
   return (
     <div class="landing-festive">
       <Picture season={season} word={lang === 'zh' ? '福' : ''} />

@@ -159,7 +159,8 @@ plexus_service!(MigrationSvc => dyn crate::migration::Migration, "tui-migration"
 /// tick, and each of those is a moment the screen is painted from.
 struct Clock {
     started: std::time::Instant,
-    unix_ms: Option<u64>,
+    /// Unix milliseconds by the machine's own clock.
+    wall: fn() -> Option<u64>,
 }
 
 impl Clock {
@@ -168,10 +169,12 @@ impl Clock {
     fn start() -> Self {
         Self {
             started: std::time::Instant::now(),
-            unix_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            wall: || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            },
         }
     }
 
@@ -186,9 +189,10 @@ impl Clock {
 
     fn stamp(&self, moment: &mut crate::moment::Moment) {
         moment.now = self.reading();
-        moment.unix_ms = self
-            .unix_ms
-            .map(|at| at.saturating_add(moment.now.as_millis()));
+        // Read each time, never a start plus `now`: the monotonic clock may stand
+        // still while the machine sleeps, and a screen left open overnight would
+        // go on showing yesterday.
+        moment.unix_ms = (self.wall)();
     }
 }
 
@@ -1707,6 +1711,9 @@ struct Row {
     scrollbar: crate::moment::ScrollbarMode,
     #[serde(default = "default_diff_wrap")]
     wrap_diff: bool,
+    /// A holiday decoration to show whatever the date, for looking at it.
+    #[serde(default)]
+    festive: Option<crate::festive::Season>,
 }
 
 fn default_diff_wrap() -> bool {
@@ -1717,6 +1724,7 @@ impl Default for Row {
         Self {
             scrollbar: Default::default(),
             wrap_diff: true,
+            festive: None,
         }
     }
 }
@@ -13753,6 +13761,10 @@ impl Plugin for TuiUiPlugin {
         let (host, tui) = assemble(surface);
         host.moment.write().expect("moment poisoned").scrollbar_mode = row.scrollbar;
         host.moment.write().expect("moment poisoned").clip_diff = !row.wrap_diff;
+        host.moment
+            .write()
+            .expect("moment poisoned")
+            .festive_preview = row.festive;
         let _ = ctx
             .provide::<ModulesSvc>(host.modules.clone())
             .map_err(|e| e.to_string())?;
@@ -13942,6 +13954,29 @@ impl Plugin for HeadlessSurfacePlugin {
             .provide::<SurfaceSvc>(Headless::new(row.width, row.height))
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The machine slept: the monotonic clock barely moved, the date did.
+    #[test]
+    fn the_date_is_right_after_the_machine_has_slept() {
+        static WALL: AtomicU64 = AtomicU64::new(1_000);
+        const NIGHT: u64 = 8 * 60 * 60 * 1000;
+        let clock = super::Clock {
+            started: std::time::Instant::now(),
+            wall: || Some(WALL.load(Ordering::Relaxed)),
+        };
+        let mut moment = crate::moment::Moment::default();
+        clock.stamp(&mut moment);
+        assert_eq!(moment.unix_ms, Some(1_000));
+        WALL.fetch_add(NIGHT, Ordering::Relaxed);
+        clock.stamp(&mut moment);
+        assert_eq!(moment.unix_ms, Some(1_000 + NIGHT));
+        assert!(moment.now.as_millis() < NIGHT, "the screen's own count");
     }
 }
 

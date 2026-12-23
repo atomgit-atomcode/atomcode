@@ -2541,6 +2541,11 @@ mod tests {
         assert!(!shows(&m, 40));
         m.settle_festive();
         assert!(m.festive_since.is_none(), "nothing left to animate");
+
+        // Asked for by name: neither the date nor the setting hides it.
+        m.unix_ms = Some(ordinary);
+        m.festive_preview = Some(crate::festive::Season::Spring);
+        assert!(shows(&m, 40));
     }
 
     /// The Usage page draws what the account service counted, and says when it

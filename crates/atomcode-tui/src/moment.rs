@@ -602,10 +602,14 @@ pub struct Moment {
     /// When the Usage page came up with the holiday decoration on it, for the
     /// decoration's one-time animation ([`Moment::settle_festive`]).
     pub festive_since: Option<Timestamp>,
+    /// The decoration asked for by name for this launch (`--festive`), to look
+    /// at it out of season. It is up whatever the date and the setting say.
+    pub festive_preview: Option<crate::festive::Season>,
     /// Injected wall time, for anything that needs a real interval (a
     /// countdown). Still injected: tests set it, `render` never reads a clock.
     pub now: Timestamp,
-    /// Unix milliseconds anchored by the host clock; absent in synthetic hosts.
+    /// Unix milliseconds, read by the host with each `now`; absent in synthetic
+    /// hosts.
     pub unix_ms: Option<u64>,
     /// Local fallback for records without a committed wall-clock timestamp.
     pub turn_started: Option<Timestamp>,
@@ -1274,8 +1278,12 @@ impl Moment {
     }
 
     /// The holiday decoration in force now (`crate::festive`): its dates, unless
-    /// `ui.festive` is off. A host with no wall clock has none.
+    /// `ui.festive` is off. A host with no wall clock has none. One asked for by
+    /// name ([`Moment::festive_preview`]) wins over both.
     pub fn season(&self) -> Option<crate::festive::Season> {
+        if self.festive_preview.is_some() {
+            return self.festive_preview;
+        }
         let on = self
             .settings
             .rows()

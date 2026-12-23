@@ -25,7 +25,10 @@ use crate::i18n::{t, Msg};
 use crate::theme::{self, Role};
 use crate::width;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Named in the `ui` row's `festive`, and by `--festive`, as `newyear` and
+/// `spring`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Season {
     /// 元旦: fireworks.
     NewYear,

@@ -491,6 +491,7 @@ pub fn options_with_separate_value() -> &'static [&'static str] {
         "--prompt-file",
         "--output-format",
         "--theme",
+        "--festive",
         "--image",
     ]
 }

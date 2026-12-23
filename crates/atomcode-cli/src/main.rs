@@ -763,6 +763,12 @@ struct Cli {
     #[arg(long, value_name = "THEME")]
     pub theme: Option<String>,
 
+    /// On the row-assembled screen: show this holiday decoration now, whatever
+    /// the date and `[ui] festive` say. For looking at it out of season; the
+    /// welcome block needs a terminal at least 30 rows tall.
+    #[arg(long, value_name = "HOLIDAY", value_parser = ["newyear", "spring"])]
+    pub festive: Option<String>,
+
     /// Print what the terminal says its colours are and what every colour role
     /// of the row-assembled screen resolves to on it, then exit. For a screen
     /// that is hard to read: it says whether the terminal answered at all.
@@ -3191,6 +3197,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                     mouse: config.ui.mouse && !cli.no_mouse,
                     scrollbar: format!("{:?}", config.ui.scrollbar).to_lowercase(),
                     wrap_diff: config.ui.wrap_diff,
+                    festive: cli.festive.clone(),
                     ..Default::default()
                 };
                 tracing::info!(
@@ -6109,6 +6116,15 @@ mod tests {
             super::Cli::try_parse_from(["atomcode", "--no-review", "-p", "fix it"]).unwrap();
         assert!(headless.no_review);
         assert!(!headless.no_tools);
+    }
+
+    #[test]
+    fn a_holiday_is_previewed_by_a_name_it_has() {
+        for name in ["newyear", "spring"] {
+            let cli = Cli::try_parse_from(["atomcode", "--festive", name]).unwrap();
+            assert_eq!(cli.festive.as_deref(), Some(name));
+        }
+        assert!(Cli::try_parse_from(["atomcode", "--festive", "christmas"]).is_err());
     }
 
     #[test]
