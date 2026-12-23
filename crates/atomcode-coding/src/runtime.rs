@@ -7612,20 +7612,6 @@ fn spawn_runtime_owner_with_optional_agent(
                         to,
                         done,
                     }) => {
-                        // A prompt is looked up in the snapshot that came with
-                        // it; whether that still stands is `ApplyUndo`'s check.
-                        let turn = match to {
-                            UndoTo::Turn(turn) => turn,
-                            UndoTo::Prompt(snapshot, nth) => {
-                                let events = resources
-                                    .as_ref()
-                                    .and_then(|runtime| session_events(runtime).ok())
-                                    .unwrap_or_default();
-                                let _ =
-                                    done.send(undo_snapshot_to_prompt(&snapshot, &events, nth));
-                                continue;
-                            }
-                        };
                         if request_generation != generation
                             || expected_revision != conversation_revision
                             || active_turn.is_some()
@@ -7639,8 +7625,44 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                             continue;
                         };
-                        let events = session_events(runtime);
-                        let _ = done.send(events.and_then(|events| undo_to_turn_in_log(&events, turn)));
+                        let target = match session_events(runtime) {
+                            Ok(events) => match to {
+                                UndoTo::Turn(turn) => undo_to_turn_in_log(&events, turn),
+                                UndoTo::Prompt(snapshot, nth) => {
+                                    undo_snapshot_to_prompt(&snapshot, &events, nth)
+                                }
+                            },
+                            // Nothing has changed yet, so a read that failed once
+                            // is only refused. A session that is no longer whole
+                            // stops the runtime, as it does in `ApplyUndo`.
+                            Err(error) => {
+                                if let Some(health) = native_session_health_error(runtime).await {
+                                    let message = format!(
+                                        "the session log could not be read for an undo; runtime stopped: {error}; canonical native session health check failed: {health}"
+                                    );
+                                    persistence_failure = Some(message.clone());
+                                    let _ = send_agent_command(&agent, AgentCommand::Shutdown);
+                                    agent = None;
+                                    agent_available = false;
+                                    controls.state.store(
+                                        runtime_phase_state(generation, RuntimePhase::Failed),
+                                        Ordering::Release,
+                                    );
+                                    let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(
+                                        AgentEvent::Error {
+                                            message,
+                                            http_status: None,
+                                            code: None,
+                                            retryable: None,
+                                            retry_after_secs: None,
+                                            ends_turn: false,
+                                        },
+                                    ));
+                                }
+                                Err(error)
+                            }
+                        };
+                        let _ = done.send(target);
                     }
                     // The two controllers live as locals of this loop, which is
                     // why this is a message rather than a field somebody reads:
@@ -15081,19 +15103,56 @@ fn reachable_points(runtime: &RuntimeResources, points: Vec<RewindPoint>) -> Vec
         .collect()
 }
 
-/// Whether `text`, ahead of a prompt, was put there for that prompt alone: what
-/// was observed about the workspace, or a skill it invoked or was matched to.
-fn given_for_one_input(text: &str, events: &[atomcode_harness::session::LoggedEvent]) -> bool {
-    use atomcode_harness::session::{InjectionOrigin, SessionEvent};
-    atomcode_capabilities::worktree_status::is_start_reminder(text)
-        || atomcode_capabilities::skills::auto_load::is_context(text)
-        || events.iter().any(|logged| {
-            matches!(&logged.event, SessionEvent::Injected {
-                text: injected,
-                origin: InjectionOrigin::Skill { .. },
-                ..
-            } if injected == text)
+/// Which of the messages from `opening` up to the `nth` prompt (from 0) were
+/// put there for that prompt alone: what was observed about the workspace, or a
+/// skill it invoked or was matched to.
+///
+/// A skill's text is any text, so what says it is one is the event the message
+/// was made from, not another event that happens to read the same.
+fn given_for_one_input(
+    opening: &[Message],
+    events: &[atomcode_harness::session::LoggedEvent],
+    nth: usize,
+) -> Vec<bool> {
+    use atomcode_harness::session::{derive_traced, InjectionOrigin, SessionEvent};
+    let traced = derive_traced(events);
+    let prompt = traced
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            t.message.role == atomcode_kernel::message::Role::User && !t.message.synthetic
         })
+        .nth(nth)
+        .map(|(index, _)| index);
+    // The same stretch of the log's own projection, message for message.
+    let sources = prompt
+        .and_then(|prompt| prompt.checked_sub(opening.len()).map(|from| from..prompt))
+        .map(|stretch| &traced[stretch]);
+    let is_skill = |index: usize, message: &Message| {
+        let Some(traced) = sources.map(|sources| &sources[index]) else {
+            return false;
+        };
+        traced.message.text == message.text
+            && events.iter().any(|logged| {
+                logged.seq == traced.source.seq()
+                    && matches!(
+                        logged.event,
+                        SessionEvent::Injected {
+                            origin: InjectionOrigin::Skill { .. },
+                            ..
+                        }
+                    )
+            })
+    };
+    opening
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            atomcode_capabilities::worktree_status::is_start_reminder(&message.text)
+                || atomcode_capabilities::skills::auto_load::is_context(&message.text)
+                || is_skill(index, message)
+        })
+        .collect()
 }
 
 fn compute_runtime_undo(
@@ -15130,12 +15189,14 @@ fn compute_runtime_undo(
         .iter()
         .rposition(|message| !message.synthetic)
         .map_or(0, |last| last + 1);
+    let given = given_for_one_input(&messages[opening..index], events, target - 1);
     let mut truncated = messages[..opening].to_vec();
     truncated.extend(
         messages[opening..index]
             .iter()
-            .filter(|message| !given_for_one_input(&message.text, events))
-            .cloned(),
+            .zip(given)
+            .filter(|(_, given)| !given)
+            .map(|(message, _)| message.clone()),
     );
     Ok(RuntimeUndoPlan {
         truncated,
@@ -26531,41 +26592,100 @@ type = "openai"
         assert_eq!(undo.snapshot.request_counter, 12);
     }
 
+    /// A log of turns, each what was injected ahead of its prompt and the prompt.
+    fn log_of(
+        turns: &[(&[(&str, atomcode_harness::session::InjectionOrigin)], &str)],
+    ) -> Vec<atomcode_harness::session::LoggedEvent> {
+        use atomcode_harness::session::{LoggedEvent, SessionEvent};
+        let mut events = Vec::new();
+        for (turn, (injected, prompt)) in (1..).zip(turns) {
+            events.push(SessionEvent::TurnStart { turn });
+            for (text, origin) in *injected {
+                events.push(SessionEvent::Injected {
+                    turn,
+                    text: text.to_string(),
+                    origin: origin.clone(),
+                });
+            }
+            events.push(SessionEvent::UserMessage {
+                turn,
+                text: prompt.to_string(),
+                images: Vec::new(),
+            });
+        }
+        (1..)
+            .zip(events)
+            .map(|(seq, event)| LoggedEvent { seq, at: 1, event })
+            .collect()
+    }
+
+    /// The texts left by an undo to before the `nth` prompt of `log`.
+    fn left_by_undo(log: &[atomcode_harness::session::LoggedEvent], nth: usize) -> Vec<String> {
+        let snapshot = atomcode_capabilities::session::events::snapshot_of(log);
+        let undone = undo_snapshot_to_prompt(&snapshot, log, Some(nth)).unwrap();
+        let messages = undone.snapshot.messages.into_iter();
+        messages.map(|message| message.text).collect()
+    }
+
     #[test]
-    fn an_undo_takes_back_what_was_observed_for_its_input_and_no_other_reminder() {
-        let observed = |turn| {
-            let status = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty;
-            Message::synthetic_user(status.reminder(turn).unwrap())
+    fn an_undo_takes_back_what_was_given_for_its_input_and_no_other_reminder() {
+        use atomcode_harness::session::InjectionOrigin::{Reminder, Skill};
+        let observed = atomcode_capabilities::worktree_status::WorktreeStatus::Dirty
+            .reminder(1)
+            .unwrap();
+        let matched = atomcode_capabilities::skills::auto_load::context("debugging", "body");
+        let invoked = Skill { name: "x".into() };
+        let log = log_of(&[
+            (&[(&observed, Reminder)], "first"),
+            (
+                &[
+                    ("another reminder", Reminder),
+                    (&observed, Reminder),
+                    ("the skill's body", invoked),
+                    (&matched, Reminder),
+                ],
+                "second",
+            ),
+        ]);
+        assert_eq!(
+            left_by_undo(&log, 2),
+            [&observed, "first", "another reminder"]
+        );
+        assert!(left_by_undo(&log, 1).is_empty());
+    }
+
+    /// What a message is, its own event says: neither a skill of the same words
+    /// that still stands nor one already taken back makes a reminder a skill.
+    #[test]
+    fn a_reminder_that_reads_like_a_skill_elsewhere_in_the_log_stays() {
+        use atomcode_harness::session::{
+            InjectionOrigin::{Reminder, Skill},
+            LoggedEvent, RewindScope, SessionEvent,
         };
-        let messages = [
-            observed(1),
-            Message::user("first"),
-            Message::assistant("answer", Vec::new()),
-            Message::synthetic_user("another reminder"),
-            observed(2),
-            Message::synthetic_user("the skill's body"),
-            Message::synthetic_user(atomcode_capabilities::skills::auto_load::context(
-                "debugging",
-                "body",
-            )),
-            Message::user("second"),
-        ];
-        let log = [atomcode_harness::session::LoggedEvent {
-            seq: 1,
+        let skill = || ("same words", Skill { name: "x".into() });
+        let log = log_of(&[
+            (&[skill()], "first"),
+            (&[("same words", Reminder), skill()], "second"),
+        ]);
+        assert_eq!(left_by_undo(&log, 2), ["same words", "first", "same words"]);
+
+        let mut log = log_of(&[(&[skill()], "first")]);
+        let next = log.len() as u64 + 1;
+        log.push(LoggedEvent {
+            seq: next,
             at: 1,
-            event: atomcode_harness::session::SessionEvent::Injected {
-                turn: 2,
-                text: "the skill's body".into(),
-                origin: atomcode_harness::session::InjectionOrigin::Skill { name: "x".into() },
+            event: SessionEvent::Rewound {
+                turn: 1,
+                to: 1,
+                scope: RewindScope::Conversation,
             },
-        }];
-        let undone = |nth| {
-            compute_runtime_undo(&messages, &log, nth)
-                .unwrap()
-                .truncated
-        };
-        assert_eq!(undone(Some(2)), messages[..4]);
-        assert!(undone(Some(1)).is_empty());
+        });
+        for (seq, mut logged) in (next + 1..).zip(log_of(&[(&[("same words", Reminder)], "again")]))
+        {
+            logged.seq = seq;
+            log.push(logged);
+        }
+        assert_eq!(left_by_undo(&log, 1), ["same words"]);
     }
 
     #[tokio::test]
