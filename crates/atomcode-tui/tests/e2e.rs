@@ -11191,12 +11191,17 @@ async fn the_wheel_as_arrows_scrolls_in_a_tmux_with_its_mouse_off() {
     let s = start(tree(&dir, &replay(&sixty_lines()), &[])).await;
     s.term.set_mouse(false);
     let task = s.open().await;
+    // The start says how to turn it on, whole on an 80-column screen: under the
+    // welcome, and on the one-line tip row.
+    let how = "运行 tmux set -g mouse on 后重启 AtomCode";
+    until(&s, how).await;
+    assert_eq!(s.screen().matches(how).count(), 2, "{}", s.screen());
     s.term.type_line("REMEMBERED-PROMPT");
     until(&s, "LINE-60").await;
     s.quiet().await;
     // Taking it is refused, so this really is the tmux case.
     s.term.press(KeyPress::ctrl('g'));
-    until(&s, "tmux mouse=off").await;
+    until(&s, how).await;
     assert!(!s.term.mouse());
     let recalled = |s: &Session| part_text(s, "input").contains("REMEMBERED-PROMPT");
 

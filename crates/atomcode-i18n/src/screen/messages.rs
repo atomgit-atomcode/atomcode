@@ -1777,6 +1777,8 @@ pub enum Msg<'a> {
     MouseHandedBackArrowScrollAtStart,
     /// The terminal reports no mouse (HarmonyOS): what works instead, at start.
     MouseUnreportedAtStart,
+    /// tmux has its mouse off, at start and on ctrl-g. The command comes before
+    /// the reason: the tip row is one line and cuts at its end.
     MouseDisabledByTmux,
     /// ctrl-g on a terminal that reports no mouse.
     MouseUnreported,

@@ -1163,7 +1163,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RawTop => "── atomcode · the whole conversation ──".into(),
         Msg::RawBottom => "── the whole conversation, above: select, scroll and search it with the terminal · any key returns to atomcode ──".into(),
         Msg::MouseHandedBack => "mouse handed back · ctrl+g take it · /raw select across screens · wheel scroll · ↑↓/ctrl+p/n history · ctrl+t open · ctrl+o thinking".into(),
-        Msg::MouseDisabledByTmux => "tmux mouse=off · application mouse stays off · enable mouse in tmux and restart to use application scrolling".into(),
+        Msg::MouseDisabledByTmux => "tmux mouse is off · run tmux set -g mouse on, then restart AtomCode · otherwise scrolling may recall old input".into(),
         Msg::MouseHandedBackArrowScrollAtStart => "↑/↓ scroll · Ctrl+P / Ctrl+N history · Ctrl+R search\nTerminal keeps mouse for selection · Ctrl+G take mouse".into(),
         Msg::MouseUnreportedAtStart => "Input history: Ctrl+P previous · Ctrl+N next · Ctrl+R search\n/keys for all shortcuts · terminal keeps mouse; drag to select".into(),
         Msg::MouseUnreported => "this terminal reports no mouse, so it keeps it · drag to select · wheel scroll · Ctrl+P/N input history".into(),
