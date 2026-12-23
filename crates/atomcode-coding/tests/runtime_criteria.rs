@@ -3565,6 +3565,7 @@ fn last_offered(recorder: &Recorder) -> Vec<String> {
 }
 
 #[tokio::test]
+#[serial_test::serial(engine)]
 async fn an_unused_dsh_host_does_not_appear_in_operations() {
     let env = env();
     let recorder = Arc::new(Recorder::default());
