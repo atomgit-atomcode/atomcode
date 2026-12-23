@@ -1017,6 +1017,10 @@ pub(crate) enum LiveWireEvent {
     ContextCompacting {
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utilization: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         diagnostic: Option<String>,
     },
     #[serde(rename = "context_summary")]
@@ -1279,6 +1283,22 @@ struct NativeLiveWireProjector {
 }
 
 impl NativeLiveWireProjector {
+    fn project_observation(
+        &mut self,
+        observation: crate::live_hub::LiveObservation,
+    ) -> Option<LiveWireEvent> {
+        let mut wire = self.project(observation.event)?;
+        if let LiveWireEvent::ContextCompacting {
+            active: true,
+            elapsed_ms,
+            ..
+        } = &mut wire
+        {
+            *elapsed_ms = Some(observation.observed_at.elapsed().as_millis() as u64);
+        }
+        Some(wire)
+    }
+
     fn project(&mut self, event: crate::live_hub::LiveViewEvent) -> Option<LiveWireEvent> {
         use atomcode_capabilities::tools::{
             request_user_input::REQUEST_USER_INPUT_KIND, ApprovalRequest, APPROVAL_KIND,
@@ -1289,9 +1309,18 @@ impl NativeLiveWireProjector {
         // Runtime owns compaction lifecycle and normalizes the raw kernel
         // events before drivers see them. Read its actual production seam.
         match &event {
-            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { .. }) => {
+            crate::live_hub::LiveViewEvent::Runtime(Runtime::CompactionStarted { trigger }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: true,
+                    elapsed_ms: None,
+                    utilization: match trigger {
+                        atomcode_kernel::message::CompactTrigger::Auto { utilization }
+                            if *utilization > 0.0 =>
+                        {
+                            Some(*utilization)
+                        }
+                        _ => None,
+                    },
                     diagnostic: None,
                 })
             }
@@ -1301,6 +1330,8 @@ impl NativeLiveWireProjector {
                 if let Some(message) = outcome.diagnostic_message() {
                     return Some(LiveWireEvent::ContextCompacting {
                         active: false,
+                        elapsed_ms: None,
+                        utilization: None,
                         diagnostic: Some(message),
                     });
                 }
@@ -1319,6 +1350,8 @@ impl NativeLiveWireProjector {
                 }
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
                 });
             }
@@ -1327,6 +1360,8 @@ impl NativeLiveWireProjector {
             }) => {
                 return Some(LiveWireEvent::ContextCompacting {
                     active: false,
+                    elapsed_ms: None,
+                    utilization: None,
                     diagnostic: None,
                 })
             }
@@ -2156,7 +2191,7 @@ pub(crate) async fn live_stream(
         }
     }
     for observation in join.replay {
-        if let Some(mut wire) = projector.project(observation.event) {
+        if let Some(mut wire) = projector.project_observation(observation) {
             if let LiveWireEvent::ReasoningEffort { transition, .. } = &mut wire {
                 *transition = None;
             }
@@ -2169,7 +2204,7 @@ pub(crate) async fn live_stream(
         loop {
             match rx.recv().await {
                 Ok(observation) if observation.binding_id == binding_id => {
-                    if let Some(w) = projector.project(observation.event) {
+                    if let Some(w) = projector.project_observation(observation) {
                         let scoped = (projector.session_id.clone(), w);
                         if tx.send(scoped).is_err() {
                             break;
@@ -4171,7 +4206,9 @@ mod tests {
                 },
             ))
             .unwrap();
-        assert_eq!(serde_json::to_value(start).unwrap()["active"], true);
+        let wire = serde_json::to_value(start).unwrap();
+        assert_eq!(wire["active"], true);
+        assert!((wire["utilization"].as_f64().unwrap() - 0.9).abs() < 0.001);
         let done = projector
             .project(crate::live_hub::LiveViewEvent::Runtime(
                 CodingRuntimeEvent::CompactionFinished {

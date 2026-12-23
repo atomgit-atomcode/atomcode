@@ -109,6 +109,8 @@ pub enum LiveViewEvent {
 
 #[derive(Clone, Debug)]
 pub struct LiveObservation {
+    /// Monotonic time the hub first saw this event, preserved across joins.
+    pub observed_at: tokio::time::Instant,
     pub binding_id: u64,
     pub generation: u64,
     pub cursor: u64,
@@ -379,6 +381,8 @@ fn retain_session_requests(state: &mut HubState) {
         LiveViewEvent::Runtime(CodingRuntimeEvent::Request(request)) => {
             state.pending_requests.contains_key(&request.id)
         }
+        // A prompt may arrive while a manual compaction still owns the log.
+        LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. }) => true,
         // The queue outlives the turn it waited for (issue #1909): the message
         // that opens the next turn leaves the rest waiting, and a tab that
         // joins then must still see and act on them. Only the latest list is
@@ -689,6 +693,7 @@ impl LiveViewHub {
             // where to reconnect; a new subscriber gets only the new baseline.
             state.next_cursor += 1;
             let _ = self.events.send(LiveObservation {
+                observed_at: tokio::time::Instant::now(),
                 binding_id: previous.id,
                 generation: previous.generation,
                 cursor: state.next_cursor,
@@ -2078,7 +2083,25 @@ impl LiveViewHub {
             }
             _ => {}
         }
-        let mut replay = state.turn_active;
+        // Manual compression can run between turns. Keep its progress for
+        // late joiners without inventing a turn or making it stoppable as one.
+        let starting = matches!(&event, CodingRuntimeEvent::CompactionStarted { .. });
+        if starting
+            || matches!(
+                &event,
+                CodingRuntimeEvent::CompactionFinished { .. }
+                    | CodingRuntimeEvent::TurnFinished(_)
+                    | CodingRuntimeEvent::RuntimeStopped(_)
+            )
+        {
+            state.replay.retain(|observation| {
+                !matches!(
+                    observation.event,
+                    LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+                )
+            });
+        }
+        let mut replay = state.turn_active || starting;
         if matches!(&event, CodingRuntimeEvent::QueueChanged { .. }) {
             // Only the latest list matters to a tab that reconnects, and it must
             // reach one that reconnects between two queued turns.
@@ -2647,6 +2670,7 @@ impl LiveViewHub {
         };
         state.next_cursor += 1;
         let observation = LiveObservation {
+            observed_at: tokio::time::Instant::now(),
             binding_id: binding.identity.id,
             generation: binding.identity.generation,
             cursor: state.next_cursor,
@@ -5019,6 +5043,43 @@ mod tests {
                 if matches!(&observation.event, LiveViewEvent::InputAccepted { input, .. }
                     if input.text == "typed in tui")
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn idle_compaction_replays_until_finished_without_starting_a_turn() {
+        use atomcode_coding::runtime::{CompactionCompletion, CompactionOutcome};
+        let hub = LiveViewHub::new();
+        let (control, _) = control();
+        let binding = hub
+            .bind("session-1", PathBuf::from("/one"), snapshot("old"), control)
+            .unwrap();
+        let trigger = atomcode_kernel::message::CompactTrigger::Manual { focus: None };
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionStarted {
+                trigger: trigger.clone(),
+            },
+        )
+        .unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(98)).await;
+        let join = hub.join().unwrap();
+        assert_eq!(join.replay.len(), 1);
+        assert!(matches!(
+            join.replay[0].event,
+            LiveViewEvent::Runtime(CodingRuntimeEvent::CompactionStarted { .. })
+        ));
+        assert_eq!(join.replay[0].observed_at.elapsed().as_secs(), 98);
+        assert!(!hub.turn_in_progress());
+        hub.publish_unsequenced(
+            &binding,
+            CodingRuntimeEvent::CompactionFinished {
+                completion: CompactionCompletion::Completed(CompactionOutcome::from_kernel(
+                    trigger, 1, 0, 100, 100, false, None,
+                )),
+            },
+        )
+        .unwrap();
+        assert!(hub.join().unwrap().replay.is_empty());
     }
 
     #[test]

@@ -83,7 +83,7 @@ export async function failure(r: Response): Promise<ApiCallError> {
 }
 
 export type SSEEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'turn_started' }
@@ -1335,7 +1335,7 @@ export interface LiveLoopProgress {
 }
 
 export type LiveWireEvent =
-  | { type: 'context_compacting'; active: boolean; diagnostic?: string }
+  | { type: 'context_compacting'; active: boolean; diagnostic?: string; elapsed_ms?: number; utilization?: number }
   | { type: 'context_summary'; count: number; record: boolean }
   | (TodoSnapshot & { type: 'snapshot'; history_seed?: SessionMessage[]; history_older?: DisplayHistoryCursor; summary_count?: number; messages: SessionMessage[]; session_id: string; project_hash: string; provider: string; model?: string | null; mode: ApprovalMode; goal?: LiveGoalProgress | null; loop_progress?: LiveLoopProgress | null })
   | ({ type: 'goal_changed' } & LiveGoalProgress)

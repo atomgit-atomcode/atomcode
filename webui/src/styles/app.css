@@ -1140,6 +1140,29 @@ body {
   .todo-progress-item.in_progress .todo-progress-ring { animation: none; }
 }
 
+.conversation-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.conversation-activity::before {
+  content: '';
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--app-brand);
+}
+.conversation-activity [role="status"] {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: auto;
+}
+
 /* Centered responsive input column (input box + cwd breadcrumb below it; see --app-content-max-width). */
 .input-wrap {
   width: 100%;
