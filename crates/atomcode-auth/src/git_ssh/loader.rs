@@ -25,6 +25,7 @@ pub(super) fn ssh_add() -> Result<PathBuf> {
 // No public API accepts an executable: only the fixed system OpenSSH binary
 // receives the secret. No output, prompt text or secret is forwarded to callers.
 pub(super) fn load(key: &Path, lifetime: Option<u32>, passphrase: &str) -> Result<()> {
+    super::agent::verify(None)?;
     load_at(&ssh_add()?, key, lifetime, passphrase, None)
 }
 
@@ -104,6 +105,8 @@ impl Handshake {
     }
 }
 
+/// The load itself. Whom the key goes to is the caller's to have checked
+/// ([`super::agent::verify`]).
 fn load_at(
     program: &Path,
     key: &Path,
@@ -111,7 +114,6 @@ fn load_at(
     passphrase: &str,
     socket: Option<&Path>,
 ) -> Result<()> {
-    super::agent::verify(socket)?;
     let pty = native_pty_system()
         .openpty(PtySize {
             rows: 24,

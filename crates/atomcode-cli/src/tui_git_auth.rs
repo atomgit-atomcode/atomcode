@@ -383,7 +383,7 @@ impl CommandSet for GitAuthCommands {
                     if stopping.load(Ordering::Acquire) { anyhow::bail!("已取消"); }
                     match verb.as_str() {
                         "remember" => {
-                            atomcode_auth::git_ssh::remember_cancellable(&root, &path.unwrap(), lifetime, secret.unwrap(), || stopping.load(Ordering::Acquire))?;
+                            atomcode_auth::git_ssh::remember_cancellable(&root, &path.unwrap(), lifetime, secret.unwrap(), || stopping.load(Ordering::Acquire)).map_err(crate::git_auth_cmd::in_words)?;
                             Ok("口令已存入系统凭据库，密钥已加载；后续启动会尝试自动加载。".into())
                         }
                         "unlock" => {

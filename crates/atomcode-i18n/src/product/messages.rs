@@ -2738,6 +2738,8 @@ pub enum Msg<'a> {
     },
     /// The screen loads registered keys behind itself; said only on failure.
     GitAuthAutoLoadFailed,
+    /// Registering a key needs an agent the system can identify.
+    GitAuthAgentUnidentified,
     GitAuthForgotten,
     GitAuthPassphrasePrompt,
     /// Shown when `git-auth remember` is driven through a pipe instead of a

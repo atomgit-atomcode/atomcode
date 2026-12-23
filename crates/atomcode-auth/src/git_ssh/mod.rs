@@ -17,6 +17,8 @@ use std::{
 use vault::{SystemVault, Vault};
 use zeroize::Zeroizing;
 
+pub use agent::AgentUnidentified;
+
 pub const WORKER_COMMAND: &str = "__ssh-key-worker";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
