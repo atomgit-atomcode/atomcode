@@ -174,8 +174,12 @@ impl Waterfall<AgentRequest> for RateLimit {
                 Err(error) if error.is_rate_limited() && waits < self.max_waits => {
                     // A real `Retry-After` is authoritative; a guess is only a
                     // fallback. Waiting less than the server asked for is how a
-                    // client gets its limit extended.
-                    let wait = error.retry_after.unwrap_or(self.fallback);
+                    // client gets its limit extended. Zero names no time at
+                    // all, and would burn every wait at once.
+                    let wait = error
+                        .retry_after
+                        .filter(|wait| !wait.is_zero())
+                        .unwrap_or(self.fallback);
                     if wait > self.max_wait {
                         // The window resets further out than this turn should
                         // block for. Hand it back rather than hang.

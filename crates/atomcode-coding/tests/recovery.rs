@@ -357,6 +357,22 @@ async fn a_real_retry_after_is_honoured_over_any_guess() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_zero_retry_after_waits_the_fallback() {
+    let dir = scratch("retry-after-zero");
+    let row = "[[patch]]\nid = \"llm-rate-limit\"\nconfig = { max_waits = 3, max_wait_secs = 120, fallback_secs = 4 }";
+    let app = start(tree(&dir, &[row])).await;
+    let began = tokio::time::Instant::now();
+    let run = run_with(&app, 1, rate_limited(Some(0))).await;
+
+    assert_eq!(run.stop, StopReason::Stopped);
+    assert!(
+        began.elapsed() >= Duration::from_secs(4),
+        "retried after {:?}",
+        began.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn a_window_that_resets_too_far_out_hands_the_turn_back() {
     let dir = scratch("429-long");

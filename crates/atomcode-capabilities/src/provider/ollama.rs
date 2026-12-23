@@ -380,8 +380,7 @@ async fn open_stream(
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
                         && attempt < policy.max_attempts
                     {
-                        let wait = retry::parse_retry_after(resp.headers())
-                            .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                        let wait = retry::open_retry_wait(resp.headers(), attempt, policy);
                         tokio::time::sleep(wait).await;
                         attempt += 1;
                         continue;

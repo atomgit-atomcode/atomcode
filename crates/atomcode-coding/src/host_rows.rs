@@ -5007,6 +5007,54 @@ mod goal_rate_limit_classification_tests {
             assert_eq!(error.retryable, !partial);
         }
     }
+    /// A server that answers every request with `Retry-After: 0`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_zero_retry_after_spaces_its_retries_out() {
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::empty(),
+        );
+        let ctx = app.context();
+        let _rate = ctx.on_waterfall::<AgentRequest>(
+            Arc::new(RateLimitCoding {
+                ctx: ctx.clone(),
+                hook: crate::rate_limit::RateLimitHook::new("https://example.test/v1".into()),
+            }),
+            true,
+        );
+        let mut request = ModelRequest {
+            messages: vec![],
+            tools: vec![],
+            options: Default::default(),
+            turn: 1,
+            round: 1,
+            answering_a_nudge: false,
+            omitted_reasoning_rounds: Vec::new(),
+            empty_bad_requests: 0,
+            images: Default::default(),
+        };
+        let sent = std::sync::Mutex::new(Vec::new());
+        let error = ctx
+            .waterfall::<AgentRequest, _>(&mut request, |_| {
+                sent.lock().unwrap().push(tokio::time::Instant::now());
+                Box::pin(async {
+                    Err(RequestError {
+                        retryable: true,
+                        http_status: Some(429),
+                        retry_after: Some(std::time::Duration::ZERO),
+                        ..RequestError::message("limited")
+                    })
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(error.rate_limit_pause.is_some());
+        let sent = sent.into_inner().unwrap();
+        let gaps: Vec<_> = sent.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(gaps.len(), MAX_RATE_LIMIT_WAITS as usize);
+        assert!(gaps[0] >= std::time::Duration::from_secs(1), "{gaps:?}");
+        assert!(gaps.windows(2).all(|w| w[0] < w[1]), "{gaps:?}");
+    }
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn coding_rate_limits_share_the_attempt_and_wait_allowance() {
         use std::time::Duration;
