@@ -38,6 +38,8 @@ export interface SkillInfo {
 export interface ApprovalModeResponse {
   ok: boolean;
   mode: ApprovalMode;
+  /** Running sessions that keep their previous mode until the next message. */
+  running_unchanged?: string[];
 }
 
 export type ChatEvent =
@@ -55,6 +57,7 @@ export type ChatEvent =
   | { type: 'artifact_end'; id: string }
   | { type: 'permission_request'; session_id: string; approval_id?: string; tool_name: string; reason: string; call_id: string; arguments: string }
   | ({ type: 'user_input_request'; session_id: string; request_id: number } & UserInputPayload)
+  | { type: 'permission_resolved'; call_id: string; approval_id: string }
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'warning'; message: string }
   | { type: 'persistence_warning'; message: string }
@@ -345,6 +348,8 @@ export interface ChatStreamCallbacks {
   onMode?: (mode: ApprovalMode) => void;
   onText: (content: string) => void;
   onUserInputRequest?: (request: { sessionId: string; requestId: number; payload: UserInputPayload }) => void;
+  /** The request is settled: answered here, withdrawn, or let through by Auto. */
+  onPermissionResolved?: (callId: string, approvalId: string) => void;
   onUserInputResolved?: (requestId: number) => void;
   onReasoning?: (content: string) => void;
   onToolBatch: (calls: Array<{ id: string; name: string; args: string }>) => void;

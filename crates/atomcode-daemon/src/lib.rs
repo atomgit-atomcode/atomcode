@@ -579,6 +579,9 @@ struct ActiveChatOperation {
     owner: ChatOwner,
     finished: CancellationToken,
     runtime: watch::Sender<Option<atomcode_coding::CodingRuntimeHandle>>,
+    /// The approval mode chosen while the turn runs; `None` until somebody
+    /// changes the one it was started with.
+    mode: Arc<watch::Sender<Option<crate::approval_mode::ApprovalMode>>>,
     session_id: Option<String>,
     aliases: Vec<String>,
     cancellation: CancellationToken,
@@ -683,6 +686,7 @@ impl ActiveChatRegistry {
                 owner,
                 finished: CancellationToken::new(),
                 runtime: watch::channel(None).0,
+                mode: Arc::new(watch::channel(None).0),
                 session_id: session_id.map(str::to_string),
                 aliases,
                 cancellation: cancellation.clone(),
@@ -740,6 +744,63 @@ impl ActiveChatRegistry {
         }
         operation.runtime.send_replace(Some(handle));
         true
+    }
+
+    /// The mode changes [`Self::set_running_mode`] makes to one operation.
+    async fn mode_changes(
+        &self,
+        operation_id: &str,
+    ) -> watch::Receiver<Option<crate::approval_mode::ApprovalMode>> {
+        match self.inner.read().await.operations.get(operation_id) {
+            Some(operation) => operation.mode.subscribe(),
+            // Never changes: nobody can address an operation that is gone.
+            None => watch::channel(None).1,
+        }
+    }
+
+    /// Switch the mode of the turn a session is running, from its next approval
+    /// on. A session with no turn has nothing to switch, which is not an error.
+    ///
+    /// A turn whose runtime is still starting takes the mode when it is up (see
+    /// `run_chat_turn_v2`).
+    async fn set_running_mode(
+        &self,
+        session: &str,
+        mode: crate::approval_mode::ApprovalMode,
+    ) -> Result<(), atomcode_coding::RuntimeError> {
+        let (handle, chosen) = {
+            let index = self.inner.read().await;
+            let Some(operation) = index
+                .aliases
+                .get(session)
+                .and_then(|id| index.operations.get(id))
+                .filter(|op| op.owner == ChatOwner::Turn && !op.stopped)
+            else {
+                return Ok(());
+            };
+            let Some(handle) = operation.runtime.borrow().clone() else {
+                // Under the index lock, so `bind_runtime` cannot slip between
+                // the check and this: the turn reads it once it is bound.
+                operation.mode.send_replace(Some(mode));
+                return Ok(());
+            };
+            (handle, operation.mode.clone())
+        };
+        // Whoever answers approvals must never be more permissive than the
+        // runtime: it hears of a stricter mode first, and of Auto last.
+        let auto = mode == crate::approval_mode::ApprovalMode::Auto;
+        let before = (!auto).then(|| chosen.send_replace(Some(mode)));
+        let result = handle.set_mode(live_api::native_runtime_mode(mode)).await;
+        match (&result, before) {
+            (Ok(()), _) if auto => {
+                chosen.send_replace(Some(mode));
+            }
+            (Err(_), Some(before)) => {
+                chosen.send_replace(before);
+            }
+            _ => {}
+        }
+        result
     }
 
     async fn plugin_command_target(
@@ -6977,6 +7038,10 @@ async fn process_chat_request(
             // as `pending_approvals`, and what a phone announces.
             if matches!(chat_event, ChatEvent::PermissionRequest { .. }) {
                 pending_permissions.mark_requested(&perm_session_key);
+            }
+            // Withdrawn, or answered by a switch to Auto: nobody is waited for.
+            if matches!(chat_event, ChatEvent::PermissionResolved { .. }) {
+                pending_permissions.mark_resolved(&perm_session_key);
             }
             if matches!(chat_event, ChatEvent::Done { .. }) {
                 terminal_sent.store(true, std::sync::atomic::Ordering::Release);
@@ -13880,6 +13945,181 @@ done
             );
         }
         main_task.await.expect("provider task");
+    }
+
+    /// A model that asks for `rm -rf` in its first `rounds` answers, then stops.
+    async fn spawn_removing_model(rounds: usize) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move |Json(body): Json<serde_json::Value>| {
+            let asked = asked.clone();
+            async move {
+                // Naming the session is a request of its own, without tools.
+                let round = if body["tools"].is_array() {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                } else {
+                    usize::MAX
+                };
+                let (delta, finish) = if round < rounds {
+                    let command = format!("mkdir -p d{round} && rm -rf d{round}");
+                    (
+                        serde_json::json!({"tool_calls": [{"index": 0, "id": format!("call-{round}"),
+                            "type": "function", "function": {"name": "bash",
+                            "arguments": serde_json::json!({"command": command}).to_string()}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (serde_json::json!({"content": "done"}), "stop")
+                };
+                let chunk =
+                    serde_json::json!({"choices": [{"delta": delta, "finish_reason": finish}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), task)
+    }
+
+    /// Runs a turn of three removals, switching its mode when it first asks (and,
+    /// with `at_start`, before its runtime exists). Returns what the client saw:
+    /// requests, resolutions, results.
+    async fn turn_switched_midway(
+        started: crate::approval_mode::ApprovalMode,
+        at_start: Option<crate::approval_mode::ApprovalMode>,
+        on_first_request: Option<crate::approval_mode::ApprovalMode>,
+        on_first_result: Option<crate::approval_mode::ApprovalMode>,
+    ) -> Vec<String> {
+        let home = ScopedChatHome::new();
+        let (url, model) = spawn_removing_model(3).await;
+        let mut config = Config::with_default_provider("main");
+        config
+            .providers
+            .insert("main".into(), test_provider("deepseek-v4-flash", url));
+        config.save(&Config::default_path()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+
+        let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let active_chats = ActiveChatRegistry::default();
+        let admission = active_chats.admit(None, Some("turn")).await.unwrap();
+        let operation_id = admission.operation_id.clone();
+        if let Some(mode) = at_start {
+            active_chats.set_running_mode("turn", mode).await.unwrap();
+        }
+        let routes = permission_bridge::PermissionResponders::new();
+        let turn = process_chat_request(
+            ChatRequest {
+                isolated_workspace: None,
+                reasoning_effort: None,
+                message: "clean up".into(),
+                working_dir: Some(project.path().to_path_buf()),
+                provider: Some("main".into()),
+                session_id: None,
+                request_id: Some("turn".into()),
+                images: Vec::new(),
+                approval_mode: Some(started),
+                interactive_user_input: None,
+            },
+            event_tx,
+            admission.cancellation,
+            admission.operation_id,
+            active_chats.clone(),
+            chat_test_telemetry(&home),
+            routes.clone(),
+            permission_bridge::UserInputResponders::new(),
+            true,
+            false,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let client = async {
+            let mut seen = Vec::new();
+            let (mut on_first_request, mut on_first_result) = (on_first_request, on_first_result);
+            while let Some(event) = events.recv().await {
+                match event {
+                    ChatEvent::PermissionRequest {
+                        session_id,
+                        approval_id,
+                        call_id,
+                        ..
+                    } => {
+                        seen.push(format!("ask {call_id}"));
+                        if let Some(mode) = on_first_request.take() {
+                            assert_eq!(routes.outstanding_count(), 1);
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        } else {
+                            assert!(routes.deliver(
+                                &session_id,
+                                permission_bridge::ChatPermission {
+                                    call_id: Some(call_id),
+                                    approval_id,
+                                    ..atomcode_capabilities::tools::PermissionDecision::AllowOnce
+                                        .into()
+                                }
+                            ));
+                        }
+                    }
+                    ChatEvent::PermissionResolved { call_id, .. } => {
+                        seen.push(format!("resolved {call_id}"));
+                        assert_eq!(routes.outstanding_count(), 0);
+                    }
+                    ChatEvent::ToolCallResult { id, success, .. } => {
+                        seen.push(format!("ran {id} {success}"));
+                        if let Some(mode) = on_first_result.take() {
+                            active_chats.set_running_mode("turn", mode).await.unwrap();
+                        }
+                    }
+                    ChatEvent::Error { message } => panic!("turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            seen
+        };
+        let (result, seen) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            futures::future::join(turn, client),
+        )
+        .await
+        .expect("the turn ends");
+        result.unwrap();
+        active_chats.complete(&operation_id).await;
+        model.abort();
+        seen
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn switching_to_auto_answers_the_open_approval_and_asks_no_more() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, None, Some(Auto), None).await,
+            [
+                "ask call-0",
+                "resolved call-0",
+                "ran call-0 true",
+                "ran call-1 true",
+                "ran call-2 true"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_mode_chosen_while_the_turn_starts_is_the_one_it_runs_under() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        assert_eq!(
+            turn_switched_midway(Build, Some(Auto), None, None).await,
+            ["ran call-0 true", "ran call-1 true", "ran call-2 true"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn leaving_auto_midway_asks_again() {
+        use crate::approval_mode::ApprovalMode::{Auto, Build};
+        let seen = turn_switched_midway(Auto, None, None, Some(Build)).await;
+        assert_eq!(seen[0], "ran call-0 true");
+        assert!(seen.contains(&"ask call-2".to_string()), "{seen:?}");
+        assert_eq!(seen.last().unwrap(), "ran call-2 true");
     }
 
     #[tokio::test(flavor = "current_thread")]

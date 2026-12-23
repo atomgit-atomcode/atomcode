@@ -1492,3 +1492,18 @@ function testReloadReusesIdForMultiSegmentReasoning() {
   assert.deepEqual(reasoning, ['先查文件。再检查结果。']);
 }
 testReloadReusesIdForMultiSegmentReasoning();
+
+function testPermissionResolvedElsewhereIsPutAway() {
+  const requested = chatReducer(startAssistantState(), {
+    type: 'PERMISSION_REQUEST', id: 'call', approvalId: 'token', sessionId: 'session',
+    toolName: 'bash', reason: 'Approve', args: '{}', isDestructive: true,
+  });
+  const status = (state: typeof requested) => state.messages[0].permissionRequest?.status;
+  assert.equal(status(chatReducer(requested, { type: 'PERMISSION_RESOLVED', id: 'call', approvalId: 'older' })), 'pending');
+  const resolved = chatReducer(requested, { type: 'PERMISSION_RESOLVED', id: 'call', approvalId: 'token' });
+  assert.equal(status(resolved), 'resolved');
+  // Neither the tool's result nor a click that lost the race brings back a card or an "expired" note.
+  assert.equal(status(chatReducer(resolved, { type: 'TOOL_RESULT', id: 'call', name: 'bash', output: '', success: true, durationMs: 0 })), 'resolved');
+  assert.equal(status(chatReducer(resolved, { type: 'PERMISSION_RESPONSE_RESULT', id: 'call', approvalId: 'token', success: false, expired: true })), 'resolved');
+}
+testPermissionResolvedElsewhereIsPutAway();

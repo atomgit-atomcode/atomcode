@@ -1446,6 +1446,18 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
       return { ...state, messages: msgs };
     }
 
+    case 'PERMISSION_RESOLVED': {
+      const msgs = [...state.messages];
+      const index = lastAssistantIndex(msgs);
+      if (index >= 0) {
+        msgs[index] = updatePermissionBlock(msgs[index], action.id, (request) =>
+          request.approvalId === action.approvalId && (request.status === 'pending' || request.status === 'submitting')
+            ? { ...request, status: 'resolved', error: undefined }
+            : request);
+      }
+      return { ...state, messages: msgs };
+    }
+
     case 'PERMISSION_RESPONSE_RESULT': {
       const msgs = [...state.messages];
       const last = msgs[msgs.length - 1];
@@ -1457,7 +1469,7 @@ function chatReducerInner(state: ChatState, action: ChatAction): ChatState {
           if (action.success) {
             return { ...request, status: request.decision === 'deny' ? 'denied' : 'allowed', error: undefined };
           }
-          if (request.status === 'expired') return request;
+          if (request.status === 'expired' || request.status === 'resolved') return request;
           return {
             ...request,
             status: action.expired ? 'expired' : 'pending',

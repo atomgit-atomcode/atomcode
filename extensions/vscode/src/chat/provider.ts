@@ -148,7 +148,7 @@ interface SessionRuntime {
   /// attach an old reasoning block to a different assistant message.
   reasoningRestores?: Array<{ index: number; content: string; anchor: string }>;
   eventBuffer: Array<{
-    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
+    type: 'userMessage' | 'text' | 'reasoning' | 'toolBatchStart' | 'toolStart' | 'toolProgress' | 'toolResult' | 'permissionRequest' | 'permissionResolved' | 'userInputRequest' | 'userInputResolved' | 'artifactStart' | 'artifactContent' | 'artifactEnd' | 'warning' | 'persistenceWarning' | 'rateLimited' | 'tokens';
     data: any;
   }>;
 }
@@ -1585,6 +1585,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         srt.eventBuffer.push({ type: 'permissionRequest', data: msg });
         this._postStreamEventIfReady(streamSessionId, { type: 'permissionRequest', ...msg });
       },
+      onPermissionResolved: (id, approvalId) => {
+        const srt = runtimeForStream();
+        if (!srt) return;
+        srt.eventBuffer.push({ type: 'permissionResolved', data: { id, approvalId } });
+        this._postStreamEventIfReady(streamSessionId, { type: 'permissionResolved', id, approvalId });
+      },
       onUserInputRequest: (request) => {
         const srt = runtimeForStream();
         if (!srt) return;
@@ -2637,13 +2643,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this._approvalModeState = next;
     this._broadcastMessage({ type: 'approvalMode', mode: next.displayMode, pending: true });
     try {
-      const resp = await this._client.setApprovalMode(mode);
+      const running = [...this._sessionRuntimes].filter(([, rt]) => rt.isGenerating).map(([id]) => id);
+      const resp = await this._client.setApprovalMode(mode, running);
       this._approvalModeState = completeApprovalModeSwitch(this._approvalModeState, resp.mode);
       this._broadcastMessage({
         type: 'approvalMode',
         mode: this._approvalModeState.displayMode,
         pending: false,
       });
+      if (resp.running_unchanged?.length) {
+        void vscode.window.showWarningMessage(
+          vscode.l10n.t('The running task keeps its previous mode. The new mode applies from the next message.'),
+        );
+      }
     } catch {
       this._approvalModeState = failApprovalModeSwitch(this._approvalModeState);
       this._broadcastMessage({
@@ -2801,6 +2813,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           break;
         case 'permissionRequest':
           post({ type: 'permissionRequest', ...evt.data });
+          break;
+        case 'permissionResolved':
+          post({ type: 'permissionResolved', ...evt.data });
           break;
         case 'userInputRequest':
           post({ type: 'userInputRequest', ...evt.data });

@@ -60,7 +60,7 @@ pub fn live_current_approval_mode() -> ApprovalMode {
     *LIVE_APPROVAL_MODE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
+pub(crate) fn native_runtime_mode(mode: ApprovalMode) -> atomcode_coding::RuntimeMode {
     match mode {
         ApprovalMode::Plan => atomcode_coding::RuntimeMode::Plan,
         ApprovalMode::Auto => atomcode_coding::RuntimeMode::Auto,
@@ -540,6 +540,35 @@ impl ChatRuntimeEvents {
         }
     }
 }
+/// Bring the runtime to the mode chosen for this turn since it was admitted.
+/// Returns the choice the runtime refused, whose turn goes on in `applied`.
+async fn adopt_chosen_mode(
+    handle: &atomcode_coding::CodingRuntimeHandle,
+    changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>,
+    applied: &mut ApprovalMode,
+) -> Option<ApprovalMode> {
+    loop {
+        let chosen = *changes.borrow_and_update();
+        let mode = chosen.filter(|mode| mode != applied)?;
+        if let Err(error) = handle.set_mode(native_runtime_mode(mode)).await {
+            tracing::warn!("running turn kept its approval mode: {error}");
+            return Some(mode);
+        }
+        *applied = mode;
+    }
+}
+
+/// Resolves once the running turn is switched to Auto.
+async fn switched_to_auto(changes: &mut tokio::sync::watch::Receiver<Option<ApprovalMode>>) {
+    if changes
+        .wait_for(|mode| *mode == Some(ApprovalMode::Auto))
+        .await
+        .is_err()
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Wait for a structured user-input answer. An interactive question waits for
 /// a human, so a configured `request_timeout` is honored as-is. `/chat` runs
 /// with `request_timeout = None`, though: waiting unbounded there would let an
@@ -728,6 +757,11 @@ pub(crate) async fn run_chat_turn_v2(
         text: user_text,
         images: user_images,
     };
+    // The mode can be switched while the runtime is starting. What was chosen
+    // before the bind is applied here; after it, `set_running_mode` does it.
+    let mut mode_changes = active_chats.mode_changes(&operation_id).await;
+    let mut applied_mode = approval_mode;
+    adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
     if let Err(error) = handle.submit(input).await {
         send_chat_runtime_error(&runtime_event_tx, format!("发送用户消息失败：{error}"));
         return;
@@ -736,6 +770,7 @@ pub(crate) async fn run_chat_turn_v2(
     active_chats
         .bind_runtime(&operation_id, &session_id, handle.clone())
         .await;
+    let refused_mode = adopt_chosen_mode(&handle, &mut mode_changes, &mut applied_mode).await;
 
     let mut events = ChatRuntimeEvents {
         source: events,
@@ -778,6 +813,10 @@ pub(crate) async fn run_chat_turn_v2(
                     continue;
                 };
                 let explicit = request.payload["requires_explicit_approval"] == true;
+                let approval_mode = mode_changes
+                    .borrow()
+                    .filter(|mode| Some(*mode) != refused_mode)
+                    .unwrap_or(applied_mode);
                 let responder = perm_rx.as_mut().filter(|_| explicit || crate::approval_mode_requires_responder(approval_mode));
                 if responder.is_some() {
                     permission_routes.pending_call(&session_id, Some(&approval.call_id));
@@ -812,6 +851,11 @@ pub(crate) async fn run_chat_turn_v2(
                             }
                             PermissionDecision::Deny.into()
                         } => answer,
+                        // Auto would not have asked this. What needs the
+                        // person's own word is still theirs to answer.
+                        _ = switched_to_auto(&mut mode_changes), if !explicit => {
+                            PermissionDecision::AllowOnce.into()
+                        }
                     },
                 };
                 permission_routes.pending_call(&session_id, None);
@@ -3067,6 +3111,10 @@ pub(crate) struct LiveModeReq {
     pub previous_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub running: bool,
+    /// Sessions of this client with a `/chat` turn in flight, to switch as well.
+    /// Named rather than implied: another window's turn is not this one's.
+    #[serde(default)]
+    pub running_sessions: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -3077,6 +3125,11 @@ pub(crate) struct ApprovalModeResp {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<atomcode_config::mode_models::ModeSelection>,
+    /// Those of `running_sessions` whose turn could not be switched and goes on
+    /// in the mode it had (Plan can be bound to another model, and the model of
+    /// a running turn cannot change).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub running_unchanged: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3097,6 +3150,7 @@ pub(crate) async fn approval_mode_get(
         mode: mode.unwrap_or_else(live_current_approval_mode),
         error: None,
         selection: None,
+        running_unchanged: Vec::new(),
     })
 }
 
@@ -3222,6 +3276,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
             mode: live_current_approval_mode(),
             error: Some(error),
             selection: None,
+            running_unchanged: Vec::new(),
         },
         Ok(selection) => match match scope.clone() {
             Some(session) => apply_session_mode(state, session, req.mode).await,
@@ -3239,11 +3294,19 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                     }
                     .ok()
                 };
+                let mut running_unchanged = Vec::new();
+                for session in req.running_sessions {
+                    if let Err(error) = state.active_chats.set_running_mode(&session, mode).await {
+                        tracing::warn!("running turn kept its approval mode: {error}");
+                        running_unchanged.push(session);
+                    }
+                }
                 ApprovalModeResp {
                     ok: true,
                     mode,
                     error: None,
                     selection,
+                    running_unchanged,
                 }
             }
             Err(error) => ApprovalModeResp {
@@ -3251,6 +3314,7 @@ async fn apply_mode_request(state: &AppState, req: LiveModeReq) -> ApprovalModeR
                 mode: live_current_approval_mode(),
                 error: Some(error),
                 selection: None,
+                running_unchanged: Vec::new(),
             },
         },
     }
