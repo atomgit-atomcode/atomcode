@@ -1386,6 +1386,18 @@ impl Moment {
                 .is_some_and(|running| running.kind == "goal" && running.recovering)
     }
 
+    /// The goal is being judged right now: between turns, with a request out.
+    /// Waiting to try again, or for quota, is not — nothing runs then, and the
+    /// tip row counts it down.
+    pub fn goal_evaluating(&self) -> bool {
+        self.goal_recovering()
+            && self.autonomy.as_ref().is_some_and(|running| {
+                running.goal_stage == Some(atomcode_host_api::GoalStage::Evaluating)
+                    && !running.waiting_for_quota
+                    && running.retry_in_secs.unwrap_or(0) == 0
+            })
+    }
+
     pub fn turn_in_flight(&self) -> bool {
         self.activity != Activity::Idle || self.pending_working || self.goal_recovering()
     }
