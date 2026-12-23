@@ -2736,6 +2736,8 @@ pub enum Msg<'a> {
     GitAuthLoaded {
         count: usize,
     },
+    /// The screen loads registered keys behind itself; said only on failure.
+    GitAuthAutoLoadFailed,
     GitAuthForgotten,
     GitAuthPassphrasePrompt,
     /// Shown when `git-auth remember` is driven through a pipe instead of a

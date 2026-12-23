@@ -2045,6 +2045,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
 
         Msg::GitAuthRemembered => "口令已保存到系统密钥环。密钥已在当前 agent 中按请求的生命周期加载；未来的宿主会尝试自动加载。".into(),
         Msg::GitAuthLoaded { count } => format!("已将 {count} 个已注册 SSH 密钥加载进现有 agent。").into(),
+        Msg::GitAuthAutoLoadFailed => "已登记的 SSH 密钥未能自动加载。请确认系统密钥环已解锁，再运行 /git-auth unlock 重试。".into(),
         Msg::GitAuthForgotten => "已移除保存的口令并停用自动加载。已加载的密钥在从各 agent 移除或生命周期到期前仍可使用；如需立即吊销，请在外部移除此身份。".into(),
         Msg::GitAuthPassphrasePrompt => "SSH 密钥口令（隐藏输入）：".into(),
         Msg::GitAuthRememberTerminalOnly => "请在外部终端中自行运行 remember；口令绝不通过参数或管道 stdin 接收".into(),

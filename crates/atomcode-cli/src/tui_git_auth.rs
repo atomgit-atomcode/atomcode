@@ -73,6 +73,7 @@ impl Plugin for GitAuthRow {
     }
     async fn apply(&self, ctx: &Context, _: &Value) -> Result<(), String> {
         let state = Arc::new(Mutex::new(State::default()));
+        load_registered(&self.user_dir, &state, ctx);
         let ending = state.clone();
         let _ = ctx.effect(move || {
             cancel(&ending, true);
@@ -85,6 +86,51 @@ impl Plugin for GitAuthRow {
             }))?;
         Ok(())
     }
+}
+/// Load the registered keys into the agent behind the screen, as this row's
+/// operation in progress: `/git-auth cancel` stops it, leaving stops it, and a
+/// second operation waits its turn. Only a failure is said.
+fn load_registered(root: &Path, state: &Shared, ctx: &Context) {
+    // One small file; with nothing registered there is nothing to start.
+    if matches!(atomcode_auth::git_ssh::registered_count(root), Ok(0)) {
+        return;
+    }
+    let mut held = state.lock().expect("git-auth state poisoned");
+    held.next += 1;
+    let id = held.next;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flight = Flight {
+        state: state.clone(),
+        id,
+    };
+    let (root, stopping, ctx) = (root.to_path_buf(), stop.clone(), ctx.clone());
+    let task = tokio::spawn(async move {
+        let cancelled = stopping.clone();
+        let loaded = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let _flight = flight;
+            atomcode_auth::git_ssh::unlock_registered_cancellable(
+                &root,
+                &std::env::current_exe()?,
+                || stopping.load(Ordering::Acquire),
+            )
+        })
+        .await;
+        // Whoever cancelled it has been told so already.
+        if matches!(loaded, Ok(Ok(_))) || cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        tracing::warn!("registered SSH keys were not loaded at startup");
+        if let Some(ui) = ctx.service::<UiSvc>() {
+            use atomcode_i18n::product::{t, Msg};
+            ui.say(&t(Msg::GitAuthAutoLoadFailed));
+        }
+    });
+    held.operation = Some(Operation {
+        id,
+        stop,
+        waiting: Arc::new(AtomicBool::new(false)),
+        abort: task.abort_handle(),
+    });
 }
 struct GitAuthCommands {
     root: PathBuf,
@@ -386,6 +432,34 @@ mod tests {
             candidates(temp.path()),
             vec![temp.path().join("id_ed25519")]
         );
+    }
+
+    /// Startup loading never holds the screen: mounting returns with it still
+    /// running, as an operation that can be cancelled and that clears itself.
+    #[tokio::test]
+    async fn registered_keys_load_as_an_operation_behind_the_screen() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = atomcode_plexus::App::new(
+            atomcode_plexus::PluginRegistry::new(),
+            atomcode_plexus::ConfigTree::from_layers(Vec::new()).unwrap(),
+        );
+        let ctx = app.context();
+        let state: Shared = Arc::default();
+        load_registered(temp.path(), &state, &ctx);
+        assert!(state.lock().unwrap().operation.is_none(), "nothing to load");
+
+        std::fs::create_dir(temp.path().join("auth")).unwrap();
+        std::fs::write(temp.path().join("auth/ssh-keys.json"), "not json").unwrap();
+        load_registered(temp.path(), &state, &ctx);
+        assert!(state.lock().unwrap().operation.is_some());
+        assert!(cancel(&state, false));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while state.lock().unwrap().operation.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the operation clears itself");
     }
 
     #[tokio::test]

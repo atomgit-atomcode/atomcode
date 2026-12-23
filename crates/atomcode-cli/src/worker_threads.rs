@@ -294,19 +294,10 @@ const MAX_WORKERS: usize = 1024;
 /// kind: a daemon does not divide the cores with the terminals, and vice
 /// versa.
 fn running_instances() -> Option<usize> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
-    let mut system = System::new();
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate};
     // First pass: the **names** only. That is what every process has, and it
     // is what the match is on.
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::new()
-            .without_cmd()
-            .without_cpu()
-            .without_memory()
-            .without_disk_usage(),
-    );
+    let mut system = process_names();
     let name = current_exe_name()?;
     // Second pass: the command lines, and only for the few processes whose
     // name is ours. Reading every command line on the machine is the expensive
@@ -341,6 +332,30 @@ fn running_instances() -> Option<usize> {
         })
         .count();
     (count > 0).then_some(count)
+}
+
+/// Every process on the machine, by name.
+///
+/// On Linux `sysinfo` keeps the `stat` file of every process *and thread* open
+/// for a later refresh, and this runs off the main thread: growing the file
+/// table of a process with more than one thread waits for an RCU grace period,
+/// 16-36 ms for each doubling. Holding some 330 files made a 3 ms scan take 70,
+/// on every launch. Nothing here refreshes often enough to want them kept.
+fn process_names() -> sysinfo::System {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    // Says `false` where there is no such limit to set, which is fine.
+    let _ = sysinfo::set_open_files_limit(0);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .without_cmd()
+            .without_cpu()
+            .without_memory()
+            .without_disk_usage(),
+    );
+    system
 }
 
 /// Whether a process counts as one of this product's instances.
@@ -487,6 +502,20 @@ mod tests {
         instances: Option<usize>,
     ) -> WorkerPlan {
         plan_for(explicit, cores, instances, Workload::Agent)
+    }
+
+    /// The files are what made the scan slow, and they are countable where the
+    /// time is not: see [`process_names`].
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_scan_keeps_no_file_open_per_process() {
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let before = open();
+        let system = process_names();
+        // Half, not none: tests sharing this process open files of their own.
+        let scanned = system.processes().len();
+        assert!(scanned > 0);
+        assert!(open().saturating_sub(before) <= scanned / 2);
     }
 
     #[test]

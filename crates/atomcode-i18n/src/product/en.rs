@@ -2167,6 +2167,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
 
         Msg::GitAuthRemembered => "Passphrase saved in the OS keyring. The key is loaded in the current agent with the requested lifetime; future hosts will attempt automatic loading.".into(),
         Msg::GitAuthLoaded { count } => format!("Loaded {count} registered SSH keys into the existing agent.").into(),
+        Msg::GitAuthAutoLoadFailed => "Registered SSH keys could not be loaded automatically. Check that the OS keyring is unlocked, then run /git-auth unlock to retry.".into(),
         Msg::GitAuthForgotten => "Saved passphrase removed and automatic loading disabled. Already-loaded keys remain usable until removed from each agent or their lifetime expires; remove this identity externally for immediate revocation.".into(),
         Msg::GitAuthPassphrasePrompt => "SSH key passphrase (hidden): ".into(),
         Msg::GitAuthRememberTerminalOnly => "Run remember yourself in an external terminal; passphrases are never accepted through arguments or piped stdin".into(),
