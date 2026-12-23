@@ -598,7 +598,7 @@ theme = "auto"
 #                                 # tree fills it, otherwise the conversation model. ADR 0015 warns
 #                                 # the summary model must not be *too* cheap — a bad summary makes
 #                                 # the main conversation carry wrong memory from then on.
-# Both are omitted by default and apply after the agent is rebuilt.
+# All three are omitted by default and apply after the agent is rebuilt.
 # stub_recent_budget only adjusts the retained span when compaction is triggered;
 # it does not trigger compaction earlier or cap total prompt tokens. The gentle
 # stub policy keeps the active user turn and exempts read_file results.
