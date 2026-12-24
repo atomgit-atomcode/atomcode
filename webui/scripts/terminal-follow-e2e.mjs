@@ -14,6 +14,8 @@ const history = id => [{role:'user',content:'Question'},{role:'assistant',conten
 let terminal = alpha.id;
 const running = new Set();
 const asked = [];
+const messaged = [];
+let acceptMessage = null; // held until called
 const clients = new Set(); // {res, id}
 const send = (client,event) => client.res.write(`data: ${JSON.stringify(event)}\n\n`);
 const server = createServer(async (req,res) => {
@@ -30,6 +32,17 @@ const server = createServer(async (req,res) => {
     // The stream often announces the move before the request is answered.
     await new Promise(resolve => setTimeout(resolve,300));
     return json({ok:true,session_id:id,forked_from:null,moved_from:from});
+  }
+  if(path === '/sessions' && req.method === 'POST') {
+    await body();
+    const made={...alpha,id:'s-delta',name:'Delta session',message_count:0};rows.push(made);
+    return json(made);
+  }
+  if(path === '/live/message') {
+    const {session_id:id} = await body();
+    messaged.push(id);
+    await new Promise(resolve => {acceptMessage=resolve;});
+    return json({accepted:true,generation:1,turn_id:1,disposition:'started',session_id:id});
   }
   if(path === '/live') {
     const wanted = url.searchParams.get('session_id');
@@ -95,16 +108,72 @@ try {
   assert.equal(terminal,charlie.id);
   await shows(two,charlie.id);
 
-  // While a task runs another session opens for reading, and can be continued:
-  // the task keeps its runtime.
+  // While a task runs another session still opens ready to type in: the task
+  // keeps its runtime, and is there to come back to.
   running.add(charlie.id);
   for(const client of clients) if(client.id === charlie.id) send(client,{type:'state',running:true});
   await two.locator('.btn-stop').first().waitFor({timeout:10000});
   await pick(two,alpha);
-  await two.getByRole('button',{name:'Continue this session',exact:true}).click();
   await shows(two,alpha.id);
   await two.locator('.message-input').waitFor({timeout:10000});
+  assert.equal(await two.locator('.session-browse-card').count(),0);
   assert.deepEqual(asked.splice(0),[[alpha.id,'when_free']]);
   assert.equal(terminal,alpha.id);
+  await pick(two,charlie);await shows(two,charlie.id);
+  await two.locator('.btn-stop').first().waitFor({timeout:10000});
+  assert.deepEqual(asked.splice(0),[[charlie.id,'when_free']]);
+
+  // A question only this page shows keeps it here: the other one is for reading.
+  const ask = event => {for(const client of clients) if(client.id === terminal) send(client,event);};
+  ask({type:'permission_request',tool_name:'bash',reason:'May I',call_id:'c1',arguments:'{"command":"pwd"}'});
+  await two.getByText('May I',{exact:true}).waitFor({timeout:10000});
+  await pick(two,bravo);
+  await two.locator('.session-browse-card').waitFor({timeout:10000});
+  assert.equal(await two.getByRole('button',{name:'Continue this session',exact:true}).count(),0);
+  assert.deepEqual(asked.splice(0),[]);
+  ask({type:'tool_result',id:'c1',name:'bash',output:'/fixture',success:true});
+  await two.getByRole('button',{name:'Continue this session',exact:true}).click();
+  await two.locator('.message-input').waitFor({timeout:10000});
+  assert.deepEqual(asked.splice(0),[[bravo.id,'when_free']]);
+
+  // Nor does it leave a message the runtime has not taken up yet.
+  await shows(two,bravo.id);
+  await two.locator('.message-input').fill('on its way');
+  await two.locator('.btn-send').click();
+  await two.locator('.btn-stop').first().waitFor({timeout:10000});
+  await pick(two,alpha);
+  await two.locator('.session-browse-card').waitFor({timeout:10000});
+  assert.equal(await two.getByRole('button',{name:'Continue this session',exact:true}).count(),0);
+  acceptMessage();
+  await two.getByRole('button',{name:'Continue this session',exact:true}).click();
+  await two.locator('.message-input').waitFor({timeout:10000});
+  assert.equal(await two.locator('.message-input').inputValue(),'','not handed back as a draft');
+  assert.deepEqual(asked.splice(0),[[alpha.id,'when_free']]);
+
+  // A task runs in one window: a second one talks to another session, or a new
+  // one, right away. Neither the terminal nor the first window moves.
+  running.delete(bravo.id);running.add(alpha.id);messaged.length=0;
+  ask({type:'state',running:true});
+  await two.locator('.btn-stop').first().waitFor({timeout:10000});
+  const three=await open();
+  await three.locator('.btn-stop').first().waitFor({timeout:10000});
+  const say = async (text,count) => {
+    await three.locator('.message-input').fill(text);
+    await three.locator('.btn-send').click();
+    for(let i=0;i<100 && messaged.length<count;i++) await three.waitForTimeout(50);
+    acceptMessage();
+  };
+  await pick(three,bravo);await shows(three,bravo.id);
+  await synced(three,false);
+  await say('in parallel',1);
+  await three.locator('.btn-stop').first().waitFor({timeout:10000});
+  await three.getByText('New chat',{exact:true}).first().click();
+  await shows(three,'s-delta');
+  await say('in a new one',2);
+  assert.deepEqual(messaged,[bravo.id,'s-delta']);
+  assert.deepEqual(asked.splice(0),[[bravo.id,null],['s-delta',null]]);
+  assert.equal(terminal,alpha.id);
+  await shows(two,alpha.id);await synced(two,true);
+  await two.locator('.btn-stop').first().waitFor({timeout:10000});
   console.log('The terminal follows the page that leads it, and only that one');
 } finally {await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}

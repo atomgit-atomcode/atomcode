@@ -99,9 +99,9 @@ export function App() {
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
   const browseAtEnd = useRef(false);
   const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
-  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false });
+  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false, mayLeaveRunning: false });
   const [newChatHeld, setNewChatHeld] = useState(false);
-  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean }) => {
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean }) => {
     runtimeState.current = state;
     if (!state.shared || !state.compacting) setNewChatHeld(false);
   }, []);
@@ -120,6 +120,8 @@ export function App() {
     executionActiveRef.current = active;
     setExecutionActive(active);
   }, []);
+  /** Whether leaving the bound session now would cost it something. */
+  const boundHolds = () => executionActiveRef.current && !runtimeState.current.mayLeaveRunning;
   // Bound runtime identity; history browsing never changes this value.
   const [sessionId, setSessionId] = useState<string | null>(null);
   const sessionIdentityRef = useRef(sessionId);
@@ -455,7 +457,7 @@ export function App() {
   }
 
   function handleSelectSession(session: SessionMetaWithProject) {
-    const disposition = sessionSelectionDisposition(sessionId, session.id, executionActiveRef.current,
+    const disposition = sessionSelectionDisposition(sessionId, session.id, boundHolds(),
       heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared,
         session.in_terminal === true && terminalFollow().leads()));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
@@ -870,7 +872,7 @@ export function App() {
             browseSession={browseSession}
             onExecutionState={reportExecution}
             onReturnToBound={() => setBrowseSession(null)}
-            onContinueBrowse={(leaveRunning) => { if ((leaveRunning || !executionActiveRef.current) && browseSession) activateSession(browseSession); }}
+            onContinueBrowse={() => { if (!boundHolds() && browseSession) activateSession(browseSession); }}
             browseActivity={browseActivity}
             onBrowseReadingEnd={reportReadingEnd}
             onRuntimeState={reportRuntime}

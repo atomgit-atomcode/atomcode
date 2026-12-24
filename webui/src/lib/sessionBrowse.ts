@@ -1,11 +1,12 @@
 import type { SessionActivity } from '../api';
 
-/** Navigation never transfers ownership of an executing conversation, nor
+/** Navigation never leaves a conversation that would lose something by it
+ *  (`holds`: a turn that cannot go on in the background, a question), nor
  *  takes a session another runtime (a TUI in another terminal) holds: that one
  *  can only be watched, or forked. Anything else opens ready to type in. */
-export function sessionSelectionDisposition(bound: string | null, selected: string, executing: boolean, held = false): 'return' | 'browse' | 'activate' {
+export function sessionSelectionDisposition(bound: string | null, selected: string, holds: boolean, held = false): 'return' | 'browse' | 'activate' {
   if (bound === selected) return 'return';
-  return executing || held ? 'browse' : 'activate';
+  return holds || held ? 'browse' : 'activate';
 }
 
 /** Whether a runtime this page cannot switch to holds the session. The daemon's
