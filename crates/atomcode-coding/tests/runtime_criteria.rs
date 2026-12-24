@@ -17,7 +17,7 @@ mod non_temp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use atomcode_capabilities::session::SessionManager;
+use atomcode_capabilities::session::{events::storage_id, SessionManager};
 use atomcode_coding::{
     CodingAgentConfig, CodingProviderFactory, CodingRuntime, CodingRuntimeEvent,
     CodingRuntimeStart, PrepareOptions, ProviderBuildError, RewindScope, RuntimeMode, SessionMode,
@@ -5687,7 +5687,7 @@ async fn a_member_with_an_occupied_log_is_rejected_before_it_can_run() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let member = format!("{id}~mapper");
+    let member = storage_id(&format!("{id}/mapper"));
     let lease = store.acquire_lease(&member).unwrap();
     turn(&mut runtime, "delegate a second").await;
     assert!(
@@ -5721,7 +5721,24 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let original = format!("{id}~mapper");
+    // A real lead already owns the old spelling. It must neither block the
+    // first delegation nor be mistaken for the stopped member on the second.
+    let literal = format!("{id}~mapper");
+    let literal_lease = store.acquire_lease(&literal).unwrap();
+    let mut meta = atomcode_capabilities::session::SessionMeta::new(
+        &literal,
+        project.display().to_string(),
+        0,
+    );
+    meta.owner = atomcode_capabilities::session::StorageOwner::Native;
+    store
+        .create_event_session(
+            &literal_lease,
+            &atomcode_kernel::session::SessionHeader::new(&literal),
+            &meta,
+        )
+        .unwrap();
+    let original = storage_id(&format!("{id}/mapper"));
     turn(&mut runtime, "delegate a second").await;
     stored_until(&store, &original, "first member finished", |events| {
         turns_ended(events) >= 1
@@ -5742,6 +5759,7 @@ async fn a_stopped_member_name_is_not_reused_or_appended() {
     stored_until(&store, &id, "rejected reuse of a stopped member name", |events| events.iter().any(|e|
         matches!(&e.event, atomcode_kernel::session::SessionEvent::ToolResultLogged { is_error: true, content, .. } if content.contains("choose another")))).await;
     assert_eq!(store.load_events(&original).unwrap(), old_events);
+    assert!(store.load_events(&literal).unwrap().is_empty());
     assert_eq!(store.children(&id).len(), 1);
     assert!(!in_use(&store, &original));
     runtime.handle.shutdown().await.unwrap();
@@ -5769,8 +5787,8 @@ async fn a_team_is_kept_and_comes_back_with_its_lead() {
         .await
         .unwrap();
     let id = runtime.session.clone().unwrap().id;
-    let scout = format!("{id}~scout");
-    let mapper = format!("{id}~mapper");
+    let scout = storage_id(&format!("{id}/scout"));
+    let mapper = storage_id(&format!("{id}/mapper"));
     // A member's report wakes the lead for a turn of its own, so what each
     // step did is read from the store rather than from which turn finished.
     turn(&mut runtime, "delegate a team").await;
@@ -10710,8 +10728,8 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
         .await
         .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
-    let scout = format!("{lead}~scout");
-    let mapper = format!("{lead}~mapper");
+    let scout = storage_id(&format!("{lead}/scout"));
+    let mapper = storage_id(&format!("{lead}/mapper"));
     use atomcode_kernel::session::SessionEvent;
     let count = |events: &[atomcode_kernel::session::LoggedEvent], kind: &str| {
         events.iter().filter(|e|matches!(&e.event,SessionEvent::ExtensionFact{event_type,..} if event_type==kind)).count()
@@ -10746,7 +10764,7 @@ async fn dsh_team_member_executes_a_private_tool_and_recovers_its_own_facts() {
             assert_eq!(command.run(agent, "").await.unwrap(), session);
             assert_eq!(
                 count(
-                    &manager.load_events(&format!("{lead}~{name}")).unwrap(),
+                    &manager.load_events(&storage_id(&session)).unwrap(),
                     "command/done"
                 ),
                 1
@@ -10825,7 +10843,7 @@ async fn dsh_member_followups_have_separate_approval_and_turn_terminals() {
     .unwrap();
     let lead = runtime.session.as_ref().unwrap().id.clone();
     let session = format!("{lead}/scout");
-    let disk = format!("{lead}~scout");
+    let disk = storage_id(&session);
     runtime
         .handle
         .submit("delegate a team".into())

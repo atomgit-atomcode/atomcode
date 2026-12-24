@@ -166,12 +166,76 @@ struct Line {
     image_count: Option<usize>,
 }
 
-/// The id a session is stored under. A team member's session id is
-/// `<lead>/<name>` (`docs/adr/0023` §5), and a path separator cannot be part of
-/// a file name; `~` never appears in a minted id or a member name, so the
-/// mapping cannot collide.
+/// Ordinary IDs are unchanged. A final dot is forbidden in a logical ID,
+/// but safe inside a filename (every path appends its own extension).
+/// For each tilde in the flattened ID, one bit says whether it was a slash
+/// (most significant first). At 128 bytes this costs at most 32 hex digits,
+/// leaving room for the extension and the atomic writer's temporary suffix.
 pub fn storage_id(session_id: &str) -> String {
-    session_id.replace('/', "~")
+    if !session_id.contains('/') {
+        return session_id.to_owned();
+    }
+    const { assert!(super::manager::MAX_SESSION_ID_BYTES <= u128::BITS as usize) };
+    let separators = session_id
+        .bytes()
+        .filter(|&b| matches!(b, b'~' | b'/'))
+        .fold(0u128, |bits, b| (bits << 1) | u128::from(b == b'/'));
+    format!("{}.{separators:x}.", session_id.replace('/', "~"))
+}
+
+/// Only for checking an existing log against its own header. Never use the
+/// ambiguous old spelling to select a log without checking its identity.
+pub(super) fn matches_storage_id(header: &SessionHeader, id: &str) -> bool {
+    if let Some((parent, _)) = header.id.rsplit_once('/') {
+        header.parent.as_deref() == Some(parent)
+            && (storage_id(&header.id) == id || header.id.replace('/', "~") == id)
+    } else {
+        !id.ends_with('.') && header.id == id
+    }
+}
+
+impl SessionManager {
+    /// Resolve a logical member ID. Continue an old log in place, with its
+    /// original lease and sidecars, only when both header and index agree.
+    pub fn resolve_storage_id(&self, session: &str) -> SessionResult<String> {
+        let key = storage_id(session);
+        let Some((parent, _)) = session.rsplit_once('/') else {
+            super::manager::validate_session_id(session)?;
+            if session.contains('~')
+                && self.has_event_index(session)?
+                && self.read_event_header(session)?.id != session
+            {
+                return Err(SessionStoreError::Corrupt {
+                    kind: "session events",
+                    message: format!("legacy member occupies {session:?}"),
+                });
+            }
+            return Ok(key);
+        };
+        let legacy = session.replace('/', "~");
+        let id = if self.has_event_index(&key)? {
+            &key
+        } else if self.has_event_index(&legacy)? {
+            &legacy
+        } else {
+            return Ok(key);
+        };
+        let header = self.read_event_header(id)?;
+        if id == &legacy && header.id != session && matches_storage_id(&header, id) {
+            // An unrelated lead or a different delegated session owns this name.
+            return Ok(key);
+        }
+        if header.id != session
+            || !matches_storage_id(&header, id)
+            || self.read_meta(id)?.parent.as_deref() != Some(parent)
+        {
+            return Err(SessionStoreError::Corrupt {
+                kind: "session events",
+                message: format!("stored identity does not match {session:?}"),
+            });
+        }
+        Ok(id.clone())
+    }
 }
 
 // Only presentation payloads are shortened. Sequence numbers and structural
@@ -251,9 +315,18 @@ impl SessionManager {
     /// Whether `id` is stored as an event log. The index is the commit point of
     /// such a session, so it is what decides.
     pub fn is_event_session(&self, id: &str) -> bool {
-        self.index_path(id)
-            .ok()
-            .is_some_and(|path| fs::symlink_metadata(path).is_ok())
+        self.has_event_index(id).unwrap_or(false)
+    }
+
+    // Only a missing index permits looking for a legacy key. An I/O error
+    // must not send a writer to a different log.
+    fn has_event_index(&self, id: &str) -> SessionResult<bool> {
+        let path = self.index_path(id)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(io_at(&path, error)),
+        }
     }
 
     /// `<id>.events`.
@@ -277,7 +350,11 @@ impl SessionManager {
     ) -> SessionResult<()> {
         self.validate_active_lease(lease)?;
         let id = lease.id();
-        if storage_id(&header.id) != id || meta.id != id {
+        if storage_id(&header.id) != id
+            || meta.id != id
+            || !matches_storage_id(header, id)
+            || (header.id.contains('/') && meta.parent != header.parent)
+        {
             return Err(SessionStoreError::Corrupt {
                 kind: "session events",
                 message: format!(
@@ -1134,7 +1211,7 @@ impl SessionManager {
                         supported: SESSION_FORMAT_VERSION,
                     });
                 }
-                if header.is_none() && storage_id(&found.id) == id {
+                if header.is_none() && matches_storage_id(&found, id) {
                     header = Some(found);
                     return Ok(None);
                 }
@@ -1236,7 +1313,7 @@ impl SessionManager {
                     message: format!("{}:{index}: {e}", path.display()),
                 })?;
             if let Some(found) = line.header {
-                if header.is_some() || !events.is_empty() || storage_id(&found.id) != id {
+                if header.is_some() || !events.is_empty() || !matches_storage_id(&found, id) {
                     return Err(SessionStoreError::Corrupt {
                         kind: "session events",
                         message: "invalid reference session header".into(),
@@ -4214,6 +4291,119 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn storage_ids_separate_members_from_literal_escapes_and_other_members() {
+        let ids = [
+            "a~b", "a/b", "a~1b", "a~b/c", "a/b~c", "a/b/c", "a~0b/c", "a%2Fb",
+        ];
+        let keys: std::collections::BTreeSet<_> = ids.map(storage_id).into_iter().collect();
+        assert_eq!(keys.len(), ids.len());
+        assert_eq!(storage_id("a~b"), "a~b");
+        let (_dir, manager) = store();
+        for key in keys {
+            assert!(manager.events_path(&key).is_ok());
+        }
+        assert!(manager.resolve_storage_id("a~b.1.").is_err());
+        assert!(manager.events_path("a~b.2.").is_err());
+        assert!(manager.events_path("a~../x.1.").is_err());
+    }
+
+    #[test]
+    fn a_maximum_length_member_with_literal_tildes_fits_the_atomic_writer() {
+        let (_dir, manager) = store();
+        let parent = "~".repeat(super::super::manager::MAX_SESSION_ID_BYTES - 2);
+        let mut header = SessionHeader::new(format!("{parent}/x"));
+        header.parent = Some(parent);
+        let id = storage_id(&header.id);
+        let mut index = meta(&id);
+        index.parent = header.parent.clone();
+        let lease = manager.acquire_lease(&id).unwrap();
+        manager
+            .create_event_session(&lease, &header, &index)
+            .unwrap();
+        assert_eq!(manager.resolve_storage_id(&header.id).unwrap(), id);
+    }
+
+    #[test]
+    fn a_literal_tilde_session_survives_member_creation_and_lead_deletion() {
+        let (_dir, manager) = store();
+        let lead = created(&manager, "a");
+        let literal = created(&manager, "a~b");
+        manager.append_events(&literal, &a_turn()).unwrap();
+        let original = manager.load_events("a~b").unwrap();
+        assert!(!original.is_empty());
+        let key = manager.resolve_storage_id("a/b").unwrap();
+        assert_ne!(key, literal.id());
+        let member = manager.acquire_lease(&key).unwrap();
+        let mut header = SessionHeader::new("a/b");
+        header.parent = Some("a".into());
+        let mut index = meta(&key);
+        index.parent = header.parent.clone();
+        manager
+            .create_event_session(&member, &header, &index)
+            .unwrap();
+        assert!(manager.load_events(&key).unwrap().is_empty());
+        drop((member, literal));
+        manager.delete(&lead).unwrap();
+        assert!(!manager.is_event_session(&key));
+        let literal = manager.acquire_lease("a~b").unwrap();
+        manager.open_for_resume(&literal).unwrap();
+        assert_eq!(manager.load_events("a~b").unwrap(), original);
+    }
+
+    #[test]
+    fn member_resolution_propagates_index_lookup_errors() {
+        let (_dir, manager) = store();
+        fs::write(manager.root(), b"not a directory").unwrap();
+        assert!(manager.resolve_storage_id("a/b").is_err());
+    }
+
+    #[test]
+    fn a_legacy_member_keeps_its_lease_and_requires_a_matching_index() {
+        let (_dir, manager) = store();
+        let mut header = SessionHeader::new("a~b/c");
+        header.parent = Some("a~b".into());
+        let mut index = meta("a~b~c");
+        index.parent = header.parent.clone();
+        let lease = manager.acquire_lease(&index.id).unwrap();
+        fs::write(
+            manager.events_path(&index.id).unwrap(),
+            header_line(&header).unwrap(),
+        )
+        .unwrap();
+        manager
+            .write_index_unlocked(&index, header.version)
+            .unwrap();
+        let key = manager.resolve_storage_id(&header.id).unwrap();
+        assert_eq!(key, index.id);
+        assert!(manager.acquire_lease(&key).is_err());
+        manager.append_events(&lease, &a_turn()).unwrap();
+        assert_eq!(manager.load_events(&key).unwrap().len(), 4);
+        assert!(manager.resolve_storage_id("a~b~c").is_err());
+        assert_eq!(
+            manager.resolve_storage_id("a/b/c").unwrap(),
+            storage_id("a/b/c")
+        );
+        index.parent = Some("other".into());
+        manager
+            .write_index_unlocked(&index, header.version)
+            .unwrap();
+        assert!(manager.resolve_storage_id(&header.id).is_err());
+        assert!(!manager.is_event_session(&storage_id(&header.id)));
+
+        // A committed new key wins even if the old index is damaged.
+        let new_key = storage_id(&header.id);
+        let new_lease = manager.acquire_lease(&new_key).unwrap();
+        let mut new_index = meta(&new_key);
+        new_index.parent = header.parent.clone();
+        manager
+            .create_event_session(&new_lease, &header, &new_index)
+            .unwrap();
+        assert_eq!(manager.resolve_storage_id(&header.id).unwrap(), new_key);
+        assert!(manager.load_events(&new_key).unwrap().is_empty());
+        assert_eq!(manager.load_events(&key).unwrap().len(), 4);
+    }
+
     /// A delegated agent's session is kept under its parent (`docs/adr/0024`
     /// §11): stored under an id a file can have, found through its parent,
     /// never listed, searched or opened on its own, and deleted with it.
@@ -4237,7 +4427,7 @@ mod tests {
             .unwrap();
 
         let child = storage_id("lead/scout");
-        assert_eq!(child, "lead~scout");
+        assert_eq!(child, "lead~scout.1.");
         let child_lease = manager.acquire_lease(&child).unwrap();
         let mut header = SessionHeader::new("lead/scout");
         header.parent = Some("lead".into());
@@ -4253,7 +4443,7 @@ mod tests {
 
         let ids = |metas: Vec<SessionMeta>| metas.into_iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(manager.list()), ["lead"]);
-        assert_eq!(ids(manager.children("lead")), ["lead~scout"]);
+        assert_eq!(ids(manager.children("lead")), ["lead~scout.1."]);
         assert_eq!(
             SessionManager::scan_catalog(dir.path())
                 .entries
