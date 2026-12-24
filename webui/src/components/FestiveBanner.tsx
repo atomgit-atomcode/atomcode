@@ -188,7 +188,7 @@ function Picture({ season, word }: { season: Season; word: string }) {
   return <canvas ref={ref} class="landing-festive-art" aria-hidden="true" />;
 }
 
-export function FestiveBanner() {
+export function FestiveBanner({ compact = false }: { compact?: boolean }) {
   const { festive, lang, t } = useSettings();
   const [preview] = useState(() => previewSeason(location.search));
   const [today] = useState(() => seasonOn(new Date()));
@@ -196,7 +196,7 @@ export function FestiveBanner() {
   const season = preview ?? (festive ? today : null);
   if (!season) return null;
   return (
-    <div class="landing-festive">
+    <div class={compact ? 'landing-festive festive-compact' : 'landing-festive'} data-preview={preview ?? undefined}>
       <Picture season={season} word={lang === 'zh' ? '福' : ''} />
       <span>{t(season === 'spring' ? 'festive.spring' : 'festive.newyear')}</span>
     </div>

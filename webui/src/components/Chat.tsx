@@ -5719,6 +5719,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   return withInteraction(
     <>
+      <FestiveBanner compact />
       {/* Message timeline */}
       <div class="messages-container" data-conversation-session={sessionId ?? ''} data-conversation-region="chat" ref={scrollRef} onScroll={onTimelineScroll}
         onWheel={interactWithTimeline}

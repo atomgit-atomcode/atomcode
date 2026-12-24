@@ -124,6 +124,12 @@ test('re-pair only with a complete link for this relay, dropping old session and
   const hash = `#relay=${credentials.route}&token=${credentials.token}`;
   const link = `${origin}/webui/?sync=1&session=old&token=discard${hash}`;
   assert.equal(relayPairingTarget(link, origin), '/webui/?sync=1' + hash);
+  for (const season of ['newyear', 'spring']) {
+    const preview = link.replace('session=old', 'festive=' + season);
+    assert.equal(relayPairingTarget(preview, origin), '/webui/?sync=1&festive=' + season + hash);
+    assert.equal(relayPairingTarget(preview.replace('sync=1&', ''), origin), '/webui/?festive=' + season + hash);
+  }
+  assert.equal(relayPairingTarget(link.replace('session=old', 'festive=unknown'), origin), '/webui/?sync=1' + hash);
   for (const bad of ['invalid', origin + '/webui/', origin + '/webui/#relay=wrong',
     link.replace('relay.example', 'other.example'), link.replace('/webui/', '/api/'),
     link.replace('https://', 'https://user@'), link + '&r=bad']) {

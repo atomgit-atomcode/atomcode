@@ -4097,8 +4097,35 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   max-width: 100%;
   aspect-ratio: 5 / 1;
 }
+/* A tall landing must remain scrollable from its first pixel. */
+.landing-inner:has(.landing-festive[data-preview]) {
+  align-self: safe center;
+}
+/* Keep the greeting outside the scroller so a synced conversation opens
+   at its latest message without scrolling the decoration out of view. */
+.festive-compact {
+  flex: none;
+  flex-direction: row;
+  justify-content: center;
+  gap: 10px;
+  padding: 4px 12px;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+.festive-compact .landing-festive-art {
+  width: min(160px, 35vw);
+  min-width: 0;
+}
 @media (max-height: 620px) {
-  .landing-festive { display: none; }
+  .landing-festive:not([data-preview]) { display: none; }
+  .landing-inner:has(.landing-festive[data-preview]) {
+    margin-bottom: 0;
+    gap: 12px;
+  }
+  .landing-festive[data-preview]:not(.festive-compact) .landing-festive-art { width: 200px; }
+}
+@media (max-height: 420px) {
+  .landing-festive[data-preview] .landing-festive-art { display: none; }
 }
 
 /* Brand: diamond logo + serif wordmark. */

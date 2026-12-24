@@ -458,7 +458,8 @@ impl Content for WelcomeBlock {
         let Some(first) = banner.first() else { return };
         let inset = first.spans[0].width();
         let width = first.width() - inset;
-        let art = crate::festive::rows(season, width, (&ctx.caps).into(), Some(elapsed));
+        let (phase, _) = crate::festive::welcome_frame(season, elapsed);
+        let art = crate::festive::rows(season, width, (&ctx.caps).into(), Some(phase));
         if art.len() > 1 && art.len() == banner.len() {
             for (row, frame) in banner.iter_mut().zip(art) {
                 row.spans.truncate(1);
@@ -624,8 +625,7 @@ impl Content for WelcomeBlock {
         let brand_w = width::str_width(brand);
         let right_w = width::str_width(&right_txt);
         let brand_style = Style::new().fg(Color::role(Role::Brand));
-        // Keep a pair of ornaments even with very short tips. The version
-        // and brand share the group's edges, not the terminal's edges.
+        // Keep the header aligned with the tips even on a wide terminal.
         let body_w = if two_columns {
             tips_col - PAD + tips_w
         } else {
@@ -660,7 +660,9 @@ impl Content for WelcomeBlock {
 
         if let Some(season) = self.season {
             centre_welcome(&mut rows, w, group_w, PAD);
-            let art = crate::festive::rows(season, group_w, (&ctx.caps).into(), None);
+            // Let the centred banner use the full inner width independently
+            // of the mascot and tips. The artwork fits up to three pairs.
+            let art = crate::festive::rows(season, content_w, (&ctx.caps).into(), None);
             if let Some(first) = art.first() {
                 let inset = w.saturating_sub(first.width()) / 2;
                 for mut line in art {
@@ -5063,6 +5065,27 @@ mod tests {
                     assert_eq!(a.width(), b.width() + 70);
                 }
             }
+            // With full graphics each additional pair takes 18 columns:
+            // an 8-cell burst + 1 gap, or a 6-cell lantern + 3 gap, per side.
+            let one_pair = match season {
+                crate::festive::Season::NewYear => 22,
+                crate::festive::Season::Spring => 18,
+            };
+            for (width, pairs) in [(52, 1), (70, 2), (100, 3), (230, 3)] {
+                let ctx = wctx(width, true);
+                let mut lines = block.lines(&ctx);
+                let expected = width::str_width(&greeting) + one_pair + 18 * (pairs - 1);
+                for elapsed in [0, 600, 1500, 2400] {
+                    block.animate_opening(&ctx, elapsed, &mut lines);
+                    let row = lines
+                        .iter()
+                        .find(|l| l.plain().contains(&greeting))
+                        .unwrap();
+                    let inset = row.spans[0].width();
+                    assert_eq!(row.width() - inset, expected);
+                    assert!((row.width() + inset).abs_diff(width as usize) <= 1);
+                }
+            }
             for width in [24, 40, 58, 90, 230] {
                 let lines = block.lines(&wctx(width, true));
                 assert!(lines.iter().all(|line| line.width() <= width as usize));
@@ -5098,6 +5121,9 @@ mod tests {
             assert_ne!(first, mid);
             assert_ne!(mid, settled);
             assert_eq!(frame_at(2400), settled);
+            assert_eq!(frame_at(4400), first);
+            assert_eq!(frame_at(8800), first);
+            assert_eq!(frame_at(13200), settled);
             let image = settled.iter().find_map(|line| line.image.as_ref()).unwrap();
             assert!(image.rect.x > 50);
             let title = settled

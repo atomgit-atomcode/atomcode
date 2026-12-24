@@ -1295,13 +1295,22 @@ impl Moment {
         crate::festive::season_at(self.unix_ms.filter(|_| on)?)
     }
 
+    /// Stop welcome playback at the first turn, including replayed history.
+    pub fn next_welcome_frame(&self) -> Option<std::time::Duration> {
+        let since = self.welcome_since?;
+        if self.turn_in_flight() || self.turn_started.is_some() || self.last_turn_stop.is_some() {
+            return None;
+        }
+        crate::festive::welcome_frame(self.season()?, self.now.0.saturating_sub(since.0)).1
+    }
+
     /// Start the panel's decoration when a page that has one comes up, and forget
     /// it when the panel leaves those pages. Read off what is on screen, once a
     /// frame, so every way onto a page is covered without being named.
     pub fn settle_festive(&mut self) {
-        self.welcome_since = self.welcome_since.filter(|since| {
-            crate::festive::next_frame(self.now.0.saturating_sub(since.0)).is_some()
-        });
+        if self.next_welcome_frame().is_none() {
+            self.welcome_since = None;
+        }
         let up = self
             .settings_panel
             .as_ref()
@@ -1667,6 +1676,26 @@ impl<'a> Viewport<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_timer_stops_at_the_first_turn_or_after_three_passes() {
+        let mut m = Moment {
+            festive_preview: Some(crate::festive::Season::NewYear),
+            welcome_since: Some(Timestamp::millis(0)),
+            now: Timestamp::millis(4500),
+            ..Moment::default()
+        };
+        m.settle_festive();
+        assert!(m.next_welcome_frame().is_some());
+        m.pending_working = true;
+        m.settle_festive();
+        m.pending_working = false;
+        assert!(m.welcome_since.is_none());
+        m.welcome_since = Some(Timestamp::millis(0));
+        m.now = Timestamp::millis(11200);
+        m.settle_festive();
+        assert!(m.welcome_since.is_none());
+    }
 
     /// A stop gesture (Escape / Ctrl+C) and a steering Submit all ask
     /// `turn_in_flight`, and a turn is in flight the instant it is armed — before

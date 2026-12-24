@@ -8040,6 +8040,56 @@ pub async fn launch_webui_with_port(
     sync: bool,
     open_browser: bool,
 ) -> WebuiLaunch {
+    launch_webui_page(
+        host,
+        requested_port,
+        WebuiPage::new(sync, None),
+        open_browser,
+    )
+    .await
+}
+
+/// Per-link display options, independent of the reusable server and its credentials.
+#[derive(Clone, Copy)]
+pub struct WebuiPage {
+    sync: bool,
+    festive: Option<&'static str>,
+}
+
+impl WebuiPage {
+    pub fn new(sync: bool, festive: Option<&str>) -> Self {
+        Self {
+            sync,
+            festive: match festive {
+                Some("newyear") => Some("newyear"),
+                Some("spring") => Some("spring"),
+                _ => None,
+            },
+        }
+    }
+
+    /// Append to a local token query or start a relay query before its fragment.
+    pub fn query_suffix(self, separator: char) -> String {
+        let mut suffix = String::new();
+        if self.sync {
+            suffix.push(separator);
+            suffix.push_str("sync=1");
+        }
+        if let Some(name) = self.festive {
+            suffix.push(if self.sync { '&' } else { separator });
+            suffix.push_str("festive=");
+            suffix.push_str(name);
+        }
+        suffix
+    }
+}
+
+pub async fn launch_webui_page(
+    host: &str,
+    requested_port: WebuiPort,
+    page: WebuiPage,
+    open_browser: bool,
+) -> WebuiLaunch {
     let port = requested_port.requested().unwrap_or(WEBUI_DEFAULT_PORT);
     // 1) 短临界区判定能否复用仍在运行的 server（std Mutex guard 不可跨 .await）。
     //    复用时连同其绑定地址一起取出：换绑需先 /webui stop。
@@ -8153,7 +8203,7 @@ pub async fn launch_webui_with_port(
     // - 回环（127.0.0.1/localhost/::1）或通配（0.0.0.0/::）绑定时，回环都在监听集合内，用 127.0.0.1；
     // - 绑定到具体非回环地址（如 Tailscale 100.x）时，socket 只监听那一个地址，127.0.0.1 不在
     //   监听集合内，用它打开会 ERR_CONNECTION_REFUSED。此时必须用真实绑定地址打开。
-    let sync_suffix = if sync { "&sync=1" } else { "" };
+    let page_suffix = page.query_suffix('&');
     let is_wildcard = bound_host == "0.0.0.0" || bound_host == "::";
     // 通配绑定（用户意在暴露到网络）时探测本机局域网 IP。
     let lan_ip = if is_wildcard {
@@ -8175,7 +8225,7 @@ pub async fn launch_webui_with_port(
         bound_host.clone()
     };
     let endpoint = format!("http://{}", webui_authority(&open_host, actual_port));
-    let local_url = format!("{endpoint}/?token={token}{sync_suffix}");
+    let local_url = format!("{endpoint}/?token={token}{page_suffix}");
     let mut msg = if !open_browser {
         format!("webui 已启动（未自动打开浏览器）：{local_url}")
     } else if atomcode_auth::oauth::open_browser(&local_url).is_ok() {
@@ -8196,7 +8246,7 @@ pub async fn launch_webui_with_port(
         if is_wildcard {
             // The LAN address is primary; retain loopback as a local fallback.
             msg.push_str(&format!(
-                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{sync_suffix}"
+                "\n本机备用：http://127.0.0.1:{actual_port}/?token={token}{page_suffix}"
             ));
             msg.push_str(
                 "\n⚠️ 主地址为局域网 IP，仅同一网络内的设备可访问；公网访问请用隧道（如 cloudflared / Tailscale）。无 TLS，凡能访问者凭 token 即可进入。",
@@ -8227,6 +8277,22 @@ fn webui_qr_url(host: &str, url: String) -> Option<String> {
 #[cfg(test)]
 mod webui_qr_tests {
     use super::*;
+
+    #[test]
+    fn festive_preview_survives_token_handoff_with_or_without_sync() {
+        for (sync, name, expected) in [
+            (true, Some("newyear"), "sync=1&festive=newyear"),
+            (false, Some("spring"), "festive=spring"),
+            (true, None, "sync=1"),
+            (false, Some("spring&sync=1"), ""),
+        ] {
+            let suffix = WebuiPage::new(sync, name).query_suffix('&');
+            assert_eq!(
+                strip_query_key(&format!("token=abc{suffix}"), "token"),
+                expected
+            );
+        }
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn configured_webui_port_reports_conflict_without_trying_another_port() {

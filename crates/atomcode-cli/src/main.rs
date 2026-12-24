@@ -2486,7 +2486,7 @@ async fn run(process_start: std::time::Instant) -> Result<i32> {
                 let launched = atomcode::webui_relay::launch(
                     &host,
                     port,
-                    false,
+                    atomcode_daemon::WebuiPage::new(false, cli.festive.as_deref()),
                     !no_open,
                     !local && host == "127.0.0.1",
                 )

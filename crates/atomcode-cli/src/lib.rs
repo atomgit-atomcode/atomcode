@@ -402,6 +402,7 @@ pub mod tui_front {
                 config_path: config_path.clone(),
             }),
             Arc::new(crate::tui_share::ShareRow {
+                festive: screen.festive.clone(),
                 config_path: config_path.clone(),
             }),
         ];

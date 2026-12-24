@@ -1,3 +1,5 @@
+import { previewSeason } from './festive.ts';
+
 /** Browser-only relay credentials. No URL query, cookies or localStorage. */
 export interface RelayCredentials { route: string; token: string }
 const STORAGE_KEY = 'atomcode.webuiRelay.v1';
@@ -70,8 +72,11 @@ export function relayPairingTarget(link: string, origin: string): string | null 
   if (url.origin !== origin || url.username || url.password || url.pathname !== '/webui/') return null;
   const pair = loadRelayCredentials(url.hash);
   if (!pair) return null;
-  const query = url.searchParams.get('sync') === '1' ? '?sync=1' : '';
-  return `/webui/${query}#relay=${pair.route}&token=${pair.token}`;
+  const query = new URLSearchParams();
+  if (url.searchParams.get('sync') === '1') query.set('sync', '1');
+  const festive = previewSeason(url.search);
+  if (festive) query.set('festive', festive);
+  return `/webui/${query.toString() ? '?' + query : ''}#relay=${pair.route}&token=${pair.token}`;
 }
 
 export const relayPage = typeof location !== 'undefined' && location.pathname.startsWith('/webui/');
