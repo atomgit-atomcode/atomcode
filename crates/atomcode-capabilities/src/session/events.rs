@@ -2803,11 +2803,22 @@ pub fn events_from_snapshot(snapshot: &SessionSnapshot, first_seq: SeqNo) -> Vec
         }
     }
 
-    // A turn that stored nothing (it failed before any message was kept) still
-    // consumed its id. Say so with a boundary, which is not model-visible.
-    if snapshot.turn_counter > turn {
+    // The last turn is over, whatever it holds. Left open, a prompt with no reply
+    // would be taken for one a dead process never answered and sent again when
+    // the session is next opened, and any other for a turn that was cut off. A
+    // turn that stored nothing (it failed before any message was kept) still
+    // consumed its id and ends the same way. The boundary is not model-visible.
+    let last = turn.max(snapshot.turn_counter);
+    if turn > 0 && last > turn {
         events.push(SessionEvent::TurnEnd {
-            turn: snapshot.turn_counter,
+            turn,
+            stop: atomcode_kernel::event::StopReason::Stopped,
+            error: None,
+        });
+    }
+    if last > 0 {
+        events.push(SessionEvent::TurnEnd {
+            turn: last,
             stop: atomcode_kernel::event::StopReason::Stopped,
             error: None,
         });
@@ -5525,6 +5536,81 @@ mod tests {
             other[1].text = "another first".into();
             let all = [skill.clone(), peer.clone(), last];
             assert_eq!(origins(&other, taken_back), all);
+        }
+    }
+
+    /// A turn committed again is over. After a compaction that kept the first
+    /// prompt and folded its reply away, an undo of the last turn leaves that
+    /// prompt at the end: opened again, it is not one that is still waiting,
+    /// and what is written back is not a turn that was cut off.
+    #[test]
+    fn a_prompt_left_by_an_undo_is_not_sent_again() {
+        for answered in [false, true] {
+            let (_dir, manager) = store();
+            let lease = created(&manager, "s1");
+            let said = |turn, text: &str| SessionEvent::UserMessage {
+                turn,
+                text: text.into(),
+                images: vec![],
+            };
+            let reply = |turn| SessionEvent::AssistantMessage {
+                turn,
+                round: 1,
+                text: "ok".into(),
+                reasoning: String::new(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                meta: None,
+            };
+            let end = |turn| SessionEvent::TurnEnd {
+                turn,
+                stop: atomcode_kernel::event::StopReason::Stopped,
+                error: None,
+            };
+            let log: Vec<LoggedEvent> = [
+                SessionEvent::TurnStart { turn: 1 },
+                said(1, "first"),
+                reply(1),
+                end(1),
+                SessionEvent::TurnStart { turn: 2 },
+                said(2, "second"),
+                SessionEvent::Compacted {
+                    turn: 2,
+                    through: 5,
+                    summary: "SUMMARY".into(),
+                    from: 2,
+                },
+                reply(2),
+                end(2),
+            ]
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| logged(seq, 0, event))
+            .collect();
+            manager.append_events(&lease, &log).unwrap();
+            let mut target = derive_messages_with_meta(&log);
+            target.truncate(2);
+            assert_eq!(target[1].text, "first");
+            if answered {
+                target.push(Message::assistant("another", vec![]));
+            }
+
+            let plan = manager
+                .plan_conversation_change("s1", &target, &[], 2)
+                .unwrap();
+            assert!(plan.change.len() > 1, "said as one fact: {:?}", plan.change);
+            manager.append_events(&lease, &plan.change).unwrap();
+            let after = manager.load_events("s1").unwrap();
+            let texts = |messages: &[Message]| -> Vec<String> {
+                messages.iter().map(|m| m.text.clone()).collect()
+            };
+            assert_eq!(texts(&derive_messages_with_meta(&after)), texts(&target));
+            assert_eq!(unterminated_turn(&after), None);
+
+            let (_, pending) = manager.open_for_resume(&lease).unwrap();
+            assert_eq!(pending, None);
+            assert_eq!(manager.recover_interrupted_turn(&lease).unwrap(), None);
+            assert_eq!(manager.load_events("s1").unwrap().len(), after.len());
         }
     }
 
