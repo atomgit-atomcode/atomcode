@@ -131,14 +131,65 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const fragment = '#relay=fixture-route-0001&token=fixture-token-0001';
   const link = origin + '/webui/?sync=1' + fragment;
+  // A paired refresh must not offer re-pairing while the first probe is pending.
+  const refresh = await browser.newPage({viewport:{width:1200,height:900}});
+  const reads = new Map();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await refresh.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    const count = (reads.get(path) || 0) + 1;
+    reads.set(path, count);
+    if (path === '/api/project') await gate;
+    if (count === 1 && ['/api/projects','/api/projects/fixture/sessions','/api/chat/active'].includes(path)) {
+      return route.fulfill({status:503,json:{}});
+    }
+    if (path === '/api/projects') return route.fulfill({json:[
+      {hash:'fixture', name:'Fixture', working_dir:'/fixture',session_count:1,created_at:0,last_updated:0},
+    ]});
+    return route.continue();
+  });
+  await refresh.goto(origin + '/webui/?session=' + id + fragment);
+  await refresh.locator('.auth-required[role=status]').waitFor({timeout:3000});
+  assert.equal(await refresh.locator('.relay-pair').count(), 0);
+  release();
+  await refresh.getByText('Images received',{exact:true}).waitFor({timeout:5000});
+  await refresh.locator('.sidebar-project-sessions .session-item').first().waitFor({timeout:5000});
+  await refresh.locator('.message-input').fill('draft');
+  await refresh.locator('.btn-send:enabled').waitFor({timeout:5000});
+  assert.equal(reads.get('/api/chat/active'), 2);
+  assert.equal(reads.get('/api/project'), 1);
+  assert.equal(await refresh.locator('.sidebar-project-retry,.chat-recovery-status,.btn-stop').count(), 0);
+  // Keep an older URL lookup in flight while the user explicitly picks the fixture.
+  let finishLookup;
+  const pendingLookup = new Promise(resolve => { finishLookup = resolve; });
+  await refresh.route('**/api/sessions/resolve/old', async route => {
+    await pendingLookup;
+    await route.fulfill({json:{...meta,id:'old',name:'Old session'}});
+  });
+  const started = refresh.waitForRequest('**/api/sessions/resolve/old');
+  await refresh.goto(origin + '/webui/?session=old');
+  await started;
+  await refresh.locator('.sidebar-project-sessions .session-item').first().click();
+  await refresh.getByText('Images received',{exact:true}).waitFor({timeout:5000});
+  const completed = refresh.waitForResponse('**/api/sessions/resolve/old');
+  finishLookup();
+  await (await completed).finished();
+  await refresh.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(new URL(refresh.url()).searchParams.get('session'), id.slice(0,8));
+  await refresh.close();
   let status = 503;
   await paired.route('**/api/project', route => status === 200
     ? route.continue() : route.fulfill({status, json:{}}));
   await paired.goto(link);
-  await paired.locator('.relay-pair').waitFor();
+  await paired.locator('.auth-required-card [role=status]').waitFor();
+  assert.equal(await paired.locator('.relay-pair').count(), 0);
   assert.equal(new URL(paired.url()).hash, '');
+  await paired.getByRole('button',{name:'Has the sharing link changed?'}).click();
+  await paired.locator('.relay-pair input').waitFor();
   await paired.reload();
-  await paired.locator('.relay-pair').waitFor();
+  await paired.locator('.auth-required-card [role=status]').waitFor();
+  assert.equal(await paired.locator('.relay-pair').count(), 0);
   assert.equal(await paired.locator('.message-input').count(), 0);
   status = 200;
   await paired.locator('.message-input').waitFor({timeout:12000});

@@ -1,4 +1,4 @@
-import { apiFetch, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
+import { apiFetch, startupRead, ApiStreamInterruptedError, hasRelayPairing, UNAUTHORIZED_EVENT } from './lib/transport.ts';
 
 // Task 12 — API client for atomcode webui
 
@@ -210,7 +210,7 @@ export async function stopChat(requestId: string): Promise<void> {
 }
 
 export async function getActiveChatSessions(): Promise<string[]> {
-  const resp = await apiFetch('/chat/active', { headers: authHeaders() });
+  const resp = await startupRead('/chat/active', { headers: authHeaders() });
   const body: unknown = await readJson(resp);
   if (!Array.isArray(body) || !body.every((entry) => typeof entry === 'string')) {
     throw new Error('active chats returned an invalid payload');
@@ -565,8 +565,8 @@ export async function sessionReferenceCandidates(q: string, cwd: string, signal?
   return readJson(resp);
 }
 
-export async function listSessions(): Promise<SessionMetaWithProject[]> {
-  const resp = await apiFetch('/sessions', { headers: authHeaders() });
+export async function listSessions(signal?: AbortSignal): Promise<SessionMetaWithProject[]> {
+  const resp = await startupRead('/sessions', { signal, headers: authHeaders() });
   return readJson(resp);
 }
 
@@ -576,7 +576,7 @@ export async function listSessions(): Promise<SessionMetaWithProject[]> {
 // The endpoint returns bare SessionMeta; every row is in `projectHash`, so we
 // stamp it back on for the client's project-scoped dedup/filter.
 export async function listProjectSessions(projectHash: string, signal?: AbortSignal): Promise<SessionMetaWithProject[]> {
-  const resp = await apiFetch(`/projects/${encodeURIComponent(projectHash)}/sessions`, {
+  const resp = await startupRead(`/projects/${encodeURIComponent(projectHash)}/sessions`, {
     signal,
     headers: authHeaders(),
   });
@@ -597,7 +597,7 @@ export async function searchSessions(q: string, includeUnavailable = false): Pro
 // URL-restore only has a short id from the address bar; the capped `/sessions`
 // can't locate an older session. Returns null when nothing matches.
 export async function resolveSession(id: string): Promise<SessionMetaWithProject | null> {
-  const resp = await apiFetch(`/sessions/resolve/${encodeURIComponent(id)}`, {
+  const resp = await startupRead(`/sessions/resolve/${encodeURIComponent(id)}`, {
     headers: authHeaders(),
   });
   if (resp.status === 404) return null;
@@ -830,8 +830,8 @@ export interface ProjectInfo {
   last_updated: number;
 }
 
-export async function getProjects(): Promise<ProjectInfo[]> {
-  const resp = await apiFetch('/projects', { headers: authHeaders() });
+export async function getProjects(signal?: AbortSignal): Promise<ProjectInfo[]> {
+  const resp = await startupRead('/projects', { signal, headers: authHeaders() });
   const body: unknown = await readJson(resp);
   if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
   return body as ProjectInfo[];
@@ -1247,7 +1247,7 @@ export async function getSession(
   recent = false,
 ): Promise<SessionDetail> {
   const query = before ? `?before=${encodeURIComponent(JSON.stringify(before))}` : recent ? '?recent=true' : '';
-  const resp = await apiFetch(`/projects/${projectHash}/sessions/${sessionId}${query}`, {
+  const resp = await startupRead(`/projects/${projectHash}/sessions/${sessionId}${query}`, {
     headers: authHeaders(),
     signal,
   });

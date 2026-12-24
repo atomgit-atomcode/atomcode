@@ -182,3 +182,27 @@ export async function relayRouteTag(): Promise<string | null> {
     return btoa(String.fromCharCode(...new Uint8Array(digest)));
   } catch { return null; }
 }
+
+// Retry only explicit startup reads. Never replay chat, stop, or a live stream.
+export function createStartupRead(fetchFn: typeof fetch, remote: boolean,
+  pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+  return async (path: string, init: Pick<RequestInit, 'headers' | 'signal'>): Promise<Response> => {
+    const read = () => fetchFn(path, { ...init, method: 'GET' });
+    if (!remote) return read();
+    for (const delay of [250, 750]) {
+      try {
+        const response = await read();
+        if (![502, 503, 504].includes(response.status)) return response;
+        void response.body?.cancel().catch(() => {});
+      } catch (error) {
+        if (!(error instanceof ApiTransportError)) throw error;
+      }
+      init.signal?.throwIfAborted();
+      await pause(delay);
+      init.signal?.throwIfAborted();
+    }
+    return read();
+  };
+}
+
+export const startupRead = createStartupRead(apiFetch, relayPage);

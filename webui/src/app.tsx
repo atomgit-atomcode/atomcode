@@ -17,6 +17,7 @@ import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
 import { SourceControl } from './components/SourceControl';
 import { PackageBrowser } from './components/PackageBrowser';
+import type { ProjectState } from './api';
 import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { getProject, getConfig, changeDir, resolveSession, createSession, getSession, getSessionActivity, postCommand, SessionMetaWithProject, type SessionActivity } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
@@ -66,7 +67,7 @@ let workbenchRequestSeq = 0;
 /** How often a browsed session's holder is asked what it is doing. */
 const BROWSE_ACTIVITY_POLL_MS = 3_000;
 
-export function App() {
+export function App({ initialProject }: { initialProject?: ProjectState } = {}) {
   const [workbenchOpen, setWorkbenchOpen] = useState(false);
   const [retainedWorkbenches,setRetainedWorkbenches] = useState<string[]>([]);
   const retainWorkbench = useCallback((id:string,retain:boolean) => {
@@ -136,12 +137,12 @@ export function App() {
   // 真实标题也要等回合落盘后自动命名）。其 id 与真实会话对齐后，列表刷新会用真实条目
   // 覆盖它（Sidebar 按 id 去重，真实条目优先），标题随之从「前 10 字」换成自动命名。
   const [optimisticSession, setOptimisticSession] = useState<SessionMetaWithProject | null>(null);
-  const [cwd, setCwd] = useState('');
+  const [cwd, setCwd] = useState(initialProject?.working_dir ?? '');
   // Physical session-bucket hash of the current project. The sidebar scopes its
   // list by this (see Sidebar `projectHash`), not by the `cwd` string, so a
   // session whose stored `working_dir` was restamped by the daemon's global
   // working_dir can't leak into the wrong project. Tracked alongside `cwd`.
-  const [projectHash, setProjectHash] = useState('');
+  const [projectHash, setProjectHash] = useState(initialProject?.project_hash ?? '');
   const [pending, setPending] = useState<any | null>(null);
   const [showCwd, setShowCwd] = useState(false);
   const [showAutomation, setShowAutomation] = useState(false);
@@ -336,7 +337,7 @@ export function App() {
       .catch(() => {
         /* 配置不可用时继续使用前端默认值 */
       });
-    getProject()
+    if (!initialProject) getProject()
       .then((p) => {
         if (cancelled) return;
         if (p.working_dir) setCwd((c) => c || p.working_dir);
@@ -376,7 +377,7 @@ export function App() {
     let cancelled = false;
     resolveSession(urlSid)
       .then((found) => {
-        if (cancelled || !found) return;
+        if (cancelled || urlSessionRef.current !== urlSid || !found) return;
         setSessionId(found.id);
         setActiveSession(found);
         if (found.working_dir) setCwd(found.working_dir);
@@ -420,9 +421,16 @@ export function App() {
     };
   }, [sessionId]);
 
+  // A delayed URL lookup (including a relay retry) must not undo explicit navigation.
+  function supersedeRestore() {
+    urlSessionRef.current = null;
+    setRestoring(false);
+  }
+
   // 在指定目录下创建一个新会话并切过去（落地、侧栏可见）。
   // 先重置画布回落地页给即时反馈，再异步建会话；失败则停在落地页。
   function openNewSession(targetCwd: string | undefined) {
+    supersedeRestore();
     setBrowseSession(null);
     setSessionId(null);
     setActiveSession(null);
@@ -470,6 +478,7 @@ export function App() {
   }
 
   function activateSession(session: SessionMetaWithProject) {
+    supersedeRestore();
     sessionIdentityRef.current = session.id;
     setBrowseSession(null);
     setOptimisticSession(null);
@@ -486,6 +495,7 @@ export function App() {
   // 切换工作目录：复用运行时已打开的会话；独立网页服务才另外创建会话。
   // 也是「切换项目」下拉选中另一个项目时的入口（真正切进去，而非只浏览）。
   function handlePickCwd(path: string, openedSessionId?: string) {
+    supersedeRestore();
     setSidebarOpen(false);
     setCwd(path);
     // A same-directory /cd can retain the current session. Keep its metadata

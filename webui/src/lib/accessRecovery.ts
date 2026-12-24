@@ -10,6 +10,7 @@ export function createAccessRecovery(options: {
 }) {
   const schedule = options.schedule ?? setTimeout;
   const cancel = options.cancel ?? clearTimeout;
+  let failures = 0;
   let disposed = false;
   let pending: Promise<void> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -23,7 +24,11 @@ export function createAccessRecovery(options: {
       try { result = await options.probe(); } catch { result = 'unavailable'; }
       if (disposed) return;
       options.onResult(result);
-      if (result !== 'allowed') timer = schedule(() => { timer = null; void check(); }, 5000);
+      if (result === 'allowed') failures = 0;
+      else {
+        const delay = result === 'denied' ? 5000 : Math.min(5000, 500 * 2 ** failures++);
+        timer = schedule(() => { timer = null; void check(); }, delay);
+      }
     })().finally(() => {
       pending = null;
       if (!disposed) options.onChecking?.(false);

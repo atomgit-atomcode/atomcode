@@ -423,6 +423,7 @@ export function Sidebar({
   const [workspaceAction, setWorkspaceAction] = useState<{ project: ProjectInfo; action: 'remove' | 'clear' } | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [pinning, setPinning] = useState(false);
+  const [catalogReady, setCatalogReady] = useState(false);
   const [projectCatalogFailed, setProjectCatalogFailed] = useState(false);
   const [viewMode, setViewMode] = useState<SidebarViewMode>(() =>
     loadSidebarViewMode(sidebarStorage()),
@@ -547,6 +548,13 @@ export function Sidebar({
   // Guards against out-of-order reloads and lazy bucket responses after a mode
   // switch. Workspace mode loads only expanded project buckets.
   const loadEpochRef = useRef(0);
+  const catalogAbort = useRef<AbortController | null>(null);
+  function invalidateCatalog() {
+    loadEpochRef.current += 1;
+    catalogAbort.current?.abort();
+    catalogAbort.current = null;
+  }
+  useEffect(() => invalidateCatalog, []);
   const projectRequestRef = useRef(new Map<string, number>());
   // 纯作用域切换（projectHash 变化）且目标 bucket 已加载过时，跳过整表重载：
   // 直接展开已有数据，避免每次点击其他项目的会话都清空列表重刷闪动。
@@ -575,7 +583,7 @@ export function Sidebar({
       return next;
     });
     try {
-      const list = await listProjectSessions(hash);
+      const list = await listProjectSessions(hash, catalogAbort.current?.signal);
       if (epoch !== loadEpochRef.current || projectRequestRef.current.get(hash) !== request) return;
       replaceProjectSessions(hash, list);
       setLoadedProjects((current) => new Set(current).add(hash));
@@ -606,7 +614,10 @@ export function Sidebar({
   }
 
   function loadSessions() {
-    const epoch = ++loadEpochRef.current;
+    invalidateCatalog();
+    const epoch = loadEpochRef.current;
+    const controller = new AbortController();
+    catalogAbort.current = controller;
     setLoading(true);
     setLoadingProjects(new Set());
     flatLoadedRef.current = false;
@@ -619,19 +630,19 @@ export function Sidebar({
           setFailedProjects(new Set());
           // 目标 bucket 不等 getProjects：立即开始加载，避免切换作用域后先出现
           // 空窗、再延迟出「加载中」的闪动；但保留该 promise，让本次 load 的
-          // 收尾等它落定，避免其迟到响应在失败清空列表后又回灌会话。
+          // 收尾等它落定。目录请求失败时仍保留已加载的会话。
           const target = projectHash ? loadProjectBucket(projectHash, epoch) : Promise.resolve();
           let nextProjects: ProjectInfo[];
           try {
-            nextProjects = await getProjects();
+            nextProjects = await getProjects(controller.signal);
           } catch (error) {
-            // getProjects 失败：先让在途的目标 bucket 落定（其写入随后会被下方
-            // .catch 清空），保证 load 结束时没有在途 bucket。
+            // Wait for the independent bucket read even when the catalog fails.
             await target.catch(() => {});
             throw error;
           }
           if (epoch !== loadEpochRef.current) return null;
           setProjects(nextProjects);
+          setCatalogReady(true);
           setProjectCatalogFailed(false);
           // 清理已不存在的项目 bucket，但不整表清空 —— 可见列表保持原样就地
           // 更新，避免重载/删除时整表刷新闪动。
@@ -659,7 +670,7 @@ export function Sidebar({
           ]);
           return null;
         })()
-      : listSessions();
+      : listSessions(controller.signal);
     load
       .then((list) => {
         if (epoch !== loadEpochRef.current) return; // superseded by a newer load
@@ -674,12 +685,12 @@ export function Sidebar({
       })
       .catch(() => {
         if (epoch !== loadEpochRef.current) return;
-        setSessions([]);
         if (viewMode === 'workspace') {
           // Catalog presentation facts outlive a failed refresh. In particular,
           // do not resurrect a hidden current workspace via its fallback row.
           setProjectCatalogFailed(true);
-          setLoadedProjects(new Set());
+        } else {
+          setSessions([]);
         }
       })
       .finally(() => {
@@ -708,7 +719,7 @@ export function Sidebar({
       loadedProjectsRef.current.has(projectHash)
     ) {
       // 使在途加载失效，避免旧响应覆盖已展开的 bucket。
-      loadEpochRef.current += 1;
+      invalidateCatalog();
       setLoading(false);
       return;
     }
@@ -855,7 +866,7 @@ export function Sidebar({
   useEffect(() => {
     if (viewMode === 'workspace') return;
     getProjects()
-      .then(next => { setProjects(next); setProjectCatalogFailed(false); })
+      .then(next => { setProjects(next); setCatalogReady(true); setProjectCatalogFailed(false); })
       .catch(() => setProjectCatalogFailed(true));
   }, [reloadKey, viewMode]);
 
@@ -935,7 +946,7 @@ export function Sidebar({
     // large history progressively slow. Invalidate any older in-flight list
     // response so it cannot resurrect the deleted row; normal reload triggers
     // still reconcile the complete list later.
-    loadEpochRef.current += 1;
+    invalidateCatalog();
     setLoading(false);
     setSessions((current) => current.filter((item) => item.id !== session.id));
     setSearchResults((current) => current.filter((item) => item.id !== session.id));
@@ -1457,7 +1468,10 @@ export function Sidebar({
     bucket.push(session);
     sessionsByProject.set(hash, bucket);
   }
-  const availableProjects = projectHash && !projects.some((project) => project.hash === projectHash)
+  // A missing catalog cannot tell us whether this workspace was hidden.
+  const fallbackHash = catalogReady && projectHash && !projects.some(project => project.hash === projectHash)
+    ? projectHash : null;
+  const availableProjects = fallbackHash && projectHash
     ? [{
         hash: projectHash,
         name: dirName(cwd || ''),
@@ -1757,7 +1771,8 @@ export function Sidebar({
                 >
                   <span class="sidebar-project-icon"><FolderIcon /></span>
                   <span class="sidebar-project-name">{project.name || dirName(project.working_dir)}</span>
-                  <span class="sidebar-project-count">({project.session_count})</span>
+                  <span class="sidebar-project-count">({project.hash === fallbackHash && !loadedProjects.has(project.hash)
+                    ? '…' : project.session_count})</span>
                 </button>
                 {project.pinned && <span class="sidebar-project-pinned" title={t('workspace.pinned')} aria-label={t('workspace.pinned')}>📌</span>}
                 <button

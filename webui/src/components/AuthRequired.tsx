@@ -13,18 +13,26 @@ import { useT } from '../settings';
  * for as long as that webui runs, so that is where this points.
  */
 export function AuthRequired({ recovering = false, checking = false, relayStatus, onRetry }: {
-  relayStatus?: 'missing' | 'denied' | 'waiting';
+  relayStatus?: 'checking' | 'missing' | 'denied' | 'waiting';
   recovering?: boolean; checking?: boolean; onRetry?: () => void;
 } = {}) {
   const t = useT();
+  const [replaceLink, setReplaceLink] = useState(false);
   const [invalid, setInvalid] = useState(false);
+  if (relayStatus === 'checking') {
+    return <div class="auth-required" role="status">{t('auth.recover.checking')}</div>;
+  }
   return (
     <div class="auth-required">
       <div class="auth-required-card">
         {relayStatus ? <>
           <h1>{t(relayStatus === 'waiting' ? 'auth.relay.waiting' : 'auth.relay.title')}</h1>
           <p role="status">{t(`auth.relay.${relayStatus}Body` as const)}</p>
-          <form class="relay-pair" onSubmit={event => {
+          {relayStatus === 'waiting' && !replaceLink
+            ? <button type="button" class="btn-auth-retry" onClick={() => setReplaceLink(true)}>
+                {t('auth.relay.changed')}
+              </button>
+            : <form class="relay-pair" onSubmit={event => {
             event.preventDefault();
             const input = event.currentTarget.querySelector('input')!;
             const target = relayPairingTarget(input.value, location.origin);
@@ -38,7 +46,7 @@ export function AuthRequired({ recovering = false, checking = false, relayStatus
               placeholder={t('auth.relay.link')} onInput={() => setInvalid(false)} />
             {invalid && <p role="alert">{t('auth.relay.invalid')}</p>}
             <button class="btn-auth-retry" type="submit">{t('auth.relay.pair')}</button>
-          </form>
+          </form>}
         </> : <>
         <h1>{t(recovering ? 'auth.recover.title' : 'auth.required.title')}</h1>
         <p>{t(recovering ? 'auth.recover.body' : 'auth.required.body')}</p>

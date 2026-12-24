@@ -1517,8 +1517,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           transitionChatRecovery({ type: 'active_check_failed' });
           if (!syncRef.current) setBusy(false);
           setQueued([]);
-          nextHint = t('chat.activeCheckFailed', { error: String(activeResult.reason) });
-          pushCommandNotice(nextHint);
+          // The persistent composer status already explains the pause.
           // Allow a later metadata/session refresh to retry discovery.
           loadedForRef.current = null;
         }
@@ -5193,7 +5192,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const canStop = (sync
     ? Boolean(stopSessionId)
     : true) &&
-    (busy || recoveryPolicy.allowStop || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
+    (busy || (recoveryPolicy.allowStop && chatRecovery !== 'checking') || Boolean(goalProgress?.recovery) || Boolean(loopProgress?.recovery));
   // A `/compact` between turns has no turn to stop, only itself: the live
   // runtime's when sharing, this window's own `/command` otherwise.
   const canStopCompaction = !canStop && (sync

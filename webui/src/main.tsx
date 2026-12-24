@@ -16,7 +16,7 @@ import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
 import { type WebuiAccess, probeWebuiAccess } from './lib/compat';
 import { createAccessRecovery } from './lib/accessRecovery';
-import { getToken } from './api';
+import { getToken, type ProjectState } from './api';
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 
@@ -30,11 +30,12 @@ import { useEffect, useRef, useState } from 'preact/hooks';
  * unmounting an already-open App: one failed relay request is not permanent
  * evidence of a missing link.
  */
-function Root({ initial }: { initial: WebuiAccess }) {
+function Root({ initial }: { initial: WebuiAccess | 'checking' }) {
   // Initial project/session loads only run on mount. Wait out a relay outage
   // before starting them, but keep an already running app and its draft.
   const initially = initial === 'allowed' || (!relayPage && initial === 'unavailable');
   const [access, setAccess] = useState(initial);
+  const project = useRef<ProjectState>();
   const [ok, setOk] = useState(initially);
   const [mounted, setMounted] = useState(initially);
   const [checking, setChecking] = useState(false);
@@ -42,7 +43,13 @@ function Root({ initial }: { initial: WebuiAccess }) {
   useEffect(() => {
     if (relayPage && !hasRelayPairing()) return;
     const recovery = createAccessRecovery({
-      probe: () => probeWebuiAccess(apiFetch, getToken(), relayPage ? 12000 : 3000),
+      probe: () => probeWebuiAccess(apiFetch, getToken(), relayPage ? 6000 : 3000,
+        relayPage && !project.current ? value => {
+          if (value && typeof value === 'object' && 'working_dir' in value && typeof value.working_dir === 'string'
+              && 'project_hash' in value && typeof value.project_hash === 'string') {
+            project.current = value as ProjectState;
+          }
+        } : undefined),
       onChecking: setChecking,
       onResult: (result) => {
         setAccess(result);
@@ -71,10 +78,10 @@ function Root({ initial }: { initial: WebuiAccess }) {
   return <>
     {/* Preserve drafts, subscriptions and scroll intent during access recovery.
         Protected requests still require the existing server-side credentials. */}
-    {mounted && <div style={{ display: 'contents', visibility: ok ? 'visible' : 'hidden' }} aria-hidden={!ok}><App /></div>}
+    {mounted && <div style={{ display: 'contents', visibility: ok ? 'visible' : 'hidden' }} aria-hidden={!ok}><App initialProject={project.current} /></div>}
     {!ok && <div class="auth-required-overlay"><AuthRequired
       recovering={mounted}
-      relayStatus={relayPage ? (!hasRelayPairing() ? 'missing' : access === 'unavailable' ? 'waiting' : 'denied') : undefined}
+      relayStatus={relayPage ? (!hasRelayPairing() ? 'missing' : access === 'checking' ? 'checking' : access === 'unavailable' ? 'waiting' : 'denied') : undefined}
       checking={checking}
       onRetry={() => { void recoveryRef.current?.check(); }}
     /></div>}
@@ -132,7 +139,7 @@ function NoticeStack() {
 // Start the longer relay probe once, inside Root. Don't leave a blank page
 // while a sleeping host or a slow network is being checked.
 const bootstrap = relayPage
-  ? Promise.resolve<WebuiAccess>(hasRelayPairing() ? 'unavailable' : 'denied')
+  ? Promise.resolve<WebuiAccess | 'checking'>(hasRelayPairing() ? 'checking' : 'denied')
   : probeWebuiAccess(apiFetch, getToken());
 void bootstrap.then((initial) => {
   render(

@@ -4823,7 +4823,7 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
   line-height: 1.5;
 }
 .chat-recovery-status {
-  color: var(--app-error-foreground, currentColor);
+  text-align: center;
 }
 
 .effort-selector .model-selector-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
