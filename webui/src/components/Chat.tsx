@@ -1,3 +1,4 @@
+import { hasRelayPairing, ApiTransportError, ApiStreamInterruptedError } from '../lib/transport';
 import {connectConversationStop, watchConversationStop} from '../lib/dshShortcuts';
 import { type CommandOverlay, ComposerOverlays, LiveTurnTail, SessionTurnTail, SessionToolCard, SessionInputDock, useDshBrowserCatalog, notifyChatRuntimeChanged } from './DshCardCatalog';
 import { draftAttachments, editComposerDraft, emptyComposerDraft, sessionAttachmentIds, type DraftAttachment, type ComposerDraft } from '../lib/composerDraft';
@@ -12,7 +13,7 @@ import { LiveGoalBar } from './LiveGoalBar';
 import { GitBranch } from './GitBranch';
 import { HooksDialog } from './HooksDialog';
 import { TaskSpecifications } from './TaskSpecifications';
-import { ApiCallError, RelayOfflineError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
+import { ApiCallError, RelayRejectedError, getTurnRecap, importPatchFile, postLiveGoalAction, postLiveGoalStart, taskSpecs, transcribeRecording, voiceCapabilities, type MenuPrompt, answerMenuPrompt, openPluginCommandMenu, closePluginCommandMenu, listPluginCommands, callDshBrowserCommand, runPluginCommand, type PluginCommand } from '../api';
 import { createPortal } from 'preact/compat';
 import { Fragment, type ComponentChildren } from 'preact';
 import { hasChatErrorNotice, processSummary, turnProcesses, type TurnProcess } from '../lib/turnProcess';
@@ -273,6 +274,14 @@ function messageFullText(m: Message): string {
 /** Whether a message contains any tool segments. */
 function messageHasTools(m: Message): boolean {
   return m.parts.some((p) => p.kind === 'tool');
+}
+
+// A disconnected relay does not change which runtime owns the conversation.
+function relayUnavailable(error: unknown): boolean {
+  return hasRelayPairing() && (error === undefined || error instanceof ApiTransportError || error instanceof ApiStreamInterruptedError
+    || (error instanceof ApiCallError
+      ? [401, 403, 408, 429].includes(error.status) || error.status >= 500
+      : error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')));
 }
 
 /** Max attached images per message. */
@@ -862,6 +871,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Retain this across reconnects so an already rendered conversation stays put.
   const [liveSnapshotReady, setLiveSnapshotReady] = useState(false);
   useEffect(() => { if (!sync) { setGoalProgress(null); setLoopProgress(null); } }, [sync]);
+  // A late switch reply must not revive a stream after explicit detach.
+  const syncEpoch = useRef(0);
   const syncRef = useRef(sync);
   syncRef.current = sync;
   useLayoutEffect(() => {
@@ -1048,6 +1059,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // 已为哪个 sessionId 触发过历史加载（或它是本 Chat 自建的会话）。用于避免
   // project_hash 迟到（刷新后由 App 异步回填）导致的重复加载 / 覆盖当前对话。
   const loadedForRef = useRef<string | null>(null);
+  // If a switch receipt is lost, only a matching snapshot can release the
+  // existing history and detached-chat checks for that switch.
+  const relaySwitchRef = useRef<{ id: string; resolve: (accepted: boolean) => void } | null>(null);
+  function finishRelaySwitch(id?: string) {
+    const pending = relaySwitchRef.current;
+    relaySwitchRef.current = null;
+    pending?.resolve(pending.id === id);
+  }
   const switchReadyRef = useRef<{ id: string; generation: number; ready: Promise<boolean> } | null>(null);
   const historyAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => { historyAbortRef.current?.abort(); serverHistoryRequest.current?.abort(); }, []);
@@ -1248,6 +1267,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         cacheSession(messageCacheRef.current, prevId, messagesRef.current.slice(residentStart(messagesRef.current, limits.resident, limits.residentBytes)).filter(message => !message.archiveKey));
       }
 
+      finishRelaySwitch();
       historyAbortRef.current?.abort();
       activeIdRef.current = sessionId;
       todoTitlesRef.current.clear();
@@ -1329,9 +1349,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (sync && sessionId) {
         if (!carried) setSessionSwitchNotice(t('sync.switching'));
         const observedBeforeSwitch = liveSessionObservationRef.current;
+        const epoch = syncEpoch.current;
         const ready = postLiveSwitchSession(sessionId)
           .then((result) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            if (epoch !== syncEpoch.current) return !syncRef.current;
             // Another atomcode held it, so the runtime opened a copy: follow it
             // there and say so — the original is untouched where it is open.
             if (result.ok && result.forkedFrom && result.sessionId) {
@@ -1385,6 +1407,17 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           })
           .catch((error) => {
             if (sessionGenerationRef.current !== switchGeneration) return false;
+            if (epoch !== syncEpoch.current) return !syncRef.current;
+            if (relayUnavailable(error)) {
+              // The switch may have succeeded before its reply was lost.
+              // Reconcile via the target's live snapshot, never repeat the POST.
+              setSessionSwitchNotice(null);
+              setRelayWaiting(true);
+              return new Promise<boolean>(resolve => {
+                relaySwitchRef.current = { id: sessionId, resolve };
+                startLiveStream();
+              });
+            }
             stopLiveStream();
             setCompacting(false);
             setSync(false);
@@ -1669,6 +1702,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   // Abort the live (/live) stream + cancel any pending reconnect timer if the
   // component unmounts while sync is on.
   useEffect(() => () => {
+    syncEpoch.current++;
+    finishRelaySwitch();
     liveAbortRef.current?.abort();
     if (reconnectTimerRef.current !== null) clearTimeout(reconnectTimerRef.current);
   }, []);
@@ -1851,7 +1886,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       if (Date.now() - startedAt >= 30000) attempt = 0;
       // Waiting for a sleeping host must not exhaust the ordinary failure
       // budget. Only reconnect the read-only subscription, never a submission.
-      const offline = error instanceof RelayOfflineError;
+      const offline = relayUnavailable(error);
       if (offline) {
         setRelayWaiting(true);
         attempt = 0;
@@ -1888,8 +1923,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           // Abort alone does not retract a callback already queued by the old
           // reader. Controller identity is the live-stream generation fence.
           if (liveAbortRef.current === controller && !controller.signal.aborted) {
-            offlineAttempts = 0;
-            setRelayWaiting(false);
+            if (event.type === 'snapshot') {
+              finishRelaySwitch(event.session_id);
+              offlineAttempts = 0;
+              setRelayWaiting(false);
+            }
             onLiveEvent(event);
           }
         },
@@ -1906,7 +1944,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     run();
   }
 
-  function stopLiveStream() {
+  function stopLiveStream(detaching = false) {
+    syncEpoch.current++;
+    // Manual detach still needs the standalone history and active-chat checks.
+    finishRelaySwitch(detaching ? activeIdRef.current ?? undefined : undefined);
     setRelayWaiting(false);
     liveAbortRef.current?.abort();
     liveAbortRef.current = null;
@@ -1940,7 +1981,20 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         startLiveStream();
       }
     }, 15000);
-    return () => clearInterval(id);
+    const resume = () => {
+      if (!hasRelayPairing() || !liveAbortRef.current) return;
+      if (reconnectTimerRef.current !== null || Date.now() - lastLiveActivityRef.current > 45000) {
+        startLiveStream();
+      }
+    };
+    const visible = () => { if (document.visibilityState === 'visible') resume(); };
+    window.addEventListener('online', resume);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener('online', resume);
+      document.removeEventListener('visibilitychange', visible);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sync]);
 
@@ -2565,8 +2619,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         // 重新开启同步：先让已绑定的 Coding Runtime 恢复当前会话，再读取 live hub 快照。
         const sid = activeIdRef.current;
         if (sid) {
+          const epoch = syncEpoch.current;
+          const generation = sessionGenerationRef.current;
+          const current = () => epoch === syncEpoch.current && generation === sessionGenerationRef.current;
           postLiveSwitchSession(sid)
             .then((result) => {
+              if (!current()) return;
               if (!result.ok) {
                 if (result.activeTurn) {
                   setSync(false);
@@ -2585,6 +2643,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
               startLiveStream();
             })
             .catch((error) => {
+              if (!current()) return;
+              if (relayUnavailable(error)) {
+                setRelayWaiting(true);
+                startLiveStream();
+                return;
+              }
               setSync(false);
               setSessionSwitchNotice(t('sync.switchFailed', { error: String(error) }));
               reportFailure(t('sync.switchFailed', { error: String(error) }));
@@ -2593,7 +2657,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           startLiveStream();
         }
       } else {
-        stopLiveStream();
+        stopLiveStream(true);
       }
       return next;
     });
@@ -2714,8 +2778,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         showOversizedDraft(text, images);
         return;
       }
-      if (error instanceof RelayOfflineError) {
-        restoreRelayDraft(text, images);
+      if (error instanceof RelayRejectedError) {
+        restoreRelayDraft(text, images, error);
         return;
       }
       if (restoreRejectedImage(error, text, images)) return;
@@ -2756,8 +2820,12 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     return true;
   }
 
-  function restoreRelayDraft(text: string, images: ImageData[]) {
+  function restoreRelayDraft(text: string, images: ImageData[], error: RelayRejectedError) {
     restoreDraft(text, images);
+    if (error.code === 'daemon_busy') {
+      setAttachError(t('sync.relayBusy'));
+      return;
+    }
     setAttachError(t('sync.relayNotSent'));
     // A half-open SSE subscription can look connected after a laptop wakes.
     // Reuse the existing reconnect loop, including its generation fence.
@@ -3715,8 +3783,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           showOversizedDraft(text, images);
           return false;
         }
-        if (error instanceof RelayOfflineError) {
-          restoreRelayDraft(text, images);
+        if (error instanceof RelayRejectedError) {
+          restoreRelayDraft(text, images, error);
           return false;
         }
         if (restoreRejectedImage(error, text, images)) return false;
@@ -3813,13 +3881,13 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
         controller.signal.aborted,
       );
       const aborted = err instanceof Error && err.name === 'AbortError';
-      if (stillCurrent && !started && err instanceof RelayOfflineError) {
+      if (stillCurrent && !started && err instanceof RelayRejectedError) {
         setMessages(prev => prev.filter(message => message.chatRequestId !== requestId));
         setBusy(false);
         notificationTurnActiveRef.current = false;
         turnStartedAtRef.current = null;
         returnQueued();
-        restoreRelayDraft(text, images);
+        restoreRelayDraft(text, images, err);
         return false;
       }
       if (stillCurrent && err instanceof ApiCallError && err.status === 413) {
@@ -3888,6 +3956,10 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const text = input.trim();
     const images = pendingImages;
     if (!text && images.length === 0) return;
+    if (sync && relayWaiting) {
+      setAttachError(t('sync.relayNotSent'));
+      return;
+    }
 
     const parsed = parseSlashCommand(text);
     if (images.length > 0 && parsed?.name === 'goal') {
@@ -4049,7 +4121,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   useEffect(() => {
     if (
       busy ||
-      compacting || queued.length === 0 ||
+      relayWaiting || compacting || queued.length === 0 ||
       modeState.pendingMode ||
       !chatRecoveryPolicy(chatRecoveryRef.current).allowQueueDrain
     ) return;
@@ -4058,7 +4130,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     void deliver(next.text, next.images ?? [], next.approvalMode);
     // deliver 为组件内函数声明，闭包始终取最新渲染值；仅以 busy/queued 触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busy, compacting, queued, modeState.pendingMode, chatRecovery]);
+  }, [busy, relayWaiting, compacting, queued, modeState.pendingMode, chatRecovery]);
 
   function handleKeyDown(e: KeyboardEvent) {
     // Safari/WebKit and a few desktop IMEs can report keyCode=229 while

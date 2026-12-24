@@ -163,7 +163,7 @@ try {
 
   // Only the explicit relay rejection proves a message never reached
   // AtomCode. Cover both live submit and standalone chat without real secrets.
-  for (const sync of [true, false]) {
+  for (const [sync, code] of [[true,'daemon_offline'],[false,'daemon_offline'],[true,'daemon_busy'],[false,'daemon_busy']]) {
     const remote=await browser.newPage();
     remote.on('pageerror',error=>errors.push(error.message));
     await remote.addInitScript(()=>{localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
@@ -172,7 +172,7 @@ try {
     await remote.route('**'+endpoint,async route=>{
       submissions.push(route.request().postDataJSON());
       if(submissions.length===1) {
-        await route.fulfill({status:503,json:{error:{code:'daemon_offline',message:'offline'}}});
+        await route.fulfill({status:503,json:{error:{code,message:'not forwarded'}}});
       } else if(sync) {
         await route.fulfill({json:{accepted:true}});
       } else {
@@ -191,6 +191,7 @@ try {
     await remote.locator('.input-thumb').waitFor();
     await box.press('Enter');
     await remote.getByRole('alert').filter({hasText:'Message not delivered'}).waitFor();
+    if(code === 'daemon_busy') await remote.getByText(/Relay busy/).waitFor();
     if(sync) await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
     assert.equal(await box.inputValue(),'keep this draft');
     assert.equal(await remote.locator('.input-thumb').count(),1);
@@ -203,7 +204,7 @@ try {
     assert.equal(submissions[1].message,'keep this draft');
     await remote.close();
   }
-  console.log('PASS: relay offline draft restoration and manual resend');
+  console.log('PASS: relay offline and busy draft restoration and manual resend');
   assert.deepEqual(errors,[]);
   console.log('PASS: image previews, large clipboard upload, localized 413, rejected vision input and draft retry');
 } finally {

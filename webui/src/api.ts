@@ -73,8 +73,8 @@ export async function failure(r: Response): Promise<ApiCallError> {
       // Only the relay's pre-forward rejection proves a POST never reached
       // the daemon. Generic 503s and interrupted responses remain ambiguous.
       if (r.status === 503 && hasRelayPairing() && e.error && typeof e.error === 'object'
-          && 'code' in e.error && e.error.code === 'daemon_offline') {
-        return new RelayOfflineError();
+          && 'code' in e.error && (e.error.code === 'daemon_offline' || e.error.code === 'daemon_busy')) {
+        return new RelayRejectedError(e.error.code);
       }
       if (typeof e.error === 'string') said = e.error;
       if (typeof e.code === 'string') code = e.code;
@@ -989,9 +989,10 @@ export class ApiCallError extends Error {
   }
 }
 
-export class RelayOfflineError extends ApiCallError {
-  constructor() {
-    super('Relay tunnel offline. Check the host or reopen the latest pairing link. / 中继隧道离线，请检查主机或重新打开最新配对链接。', 503, 'daemon_offline');
+export class RelayRejectedError extends ApiCallError {
+  constructor(code: 'daemon_offline' | 'daemon_busy') {
+    super(code === 'daemon_busy' ? 'Relay request limit reached. / 中继请求已达并发上限。'
+      : 'Relay tunnel offline. Check the host or reopen the latest pairing link. / 中继隧道离线，请检查主机或重新打开最新配对链接。', 503, code);
   }
 }
 

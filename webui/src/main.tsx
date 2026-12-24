@@ -43,7 +43,7 @@ function Root({ initial }: { initial: WebuiAccess }) {
   useEffect(() => {
     if (relayPage && !hasRelayPairing()) return;
     const recovery = createAccessRecovery({
-      probe: () => probeWebuiAccess(apiFetch, getToken()),
+      probe: () => probeWebuiAccess(apiFetch, getToken(), relayPage ? 12000 : 3000),
       onChecking: setChecking,
       onResult: (result) => {
         setAccess(result);
@@ -130,7 +130,12 @@ function NoticeStack() {
   );
 }
 
-void probeWebuiAccess(apiFetch, getToken()).then((initial) => {
+// Start the longer relay probe once, inside Root. Don't leave a blank page
+// while a sleeping host or a slow network is being checked.
+const bootstrap = relayPage
+  ? Promise.resolve<WebuiAccess>(hasRelayPairing() ? 'unavailable' : 'denied')
+  : probeWebuiAccess(apiFetch, getToken());
+void bootstrap.then((initial) => {
   render(
     <SettingsProvider>
       <NoticeStack />

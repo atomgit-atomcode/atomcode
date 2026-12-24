@@ -68,13 +68,12 @@ export function dismissCompatNotice(): void {
  */
 export type WebuiAccess = 'allowed' | 'denied' | 'unavailable';
 
-export async function probeWebuiAccess(fetchFn: typeof fetch = fetch, token = ''): Promise<WebuiAccess> {
+export async function probeWebuiAccess(fetchFn: typeof fetch = fetch, token = '', timeoutMs = 3000): Promise<WebuiAccess> {
   const headers: Record<string, string> = { 'X-AtomCode-Client': 'webui' };
   if (token) headers.Authorization = 'Bearer ' + token;
-  // The app waits on this before it draws anything, so it must not hang: a
-  // daemon that is slow to answer gets the app, which reports for itself.
+  // Local bootstrap blocks rendering. A remote probe runs behind the recovery UI.
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetchFn('/project', { headers, signal: controller.signal });
     if (resp.status === 401 || resp.status === 403) return 'denied';

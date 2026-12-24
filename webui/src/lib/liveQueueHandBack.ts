@@ -47,7 +47,10 @@ export class OwnQueued {
    *  or on a session switch while still listed as waiting. */
   private carried = new Set<string>();
 
-  constructor(private storage?: StorageLike) {
+  private readonly storage?: StorageLike;
+
+  constructor(storage?: StorageLike) {
+    this.storage = storage;
     try {
       const saved: unknown = JSON.parse(storage?.getItem(STORAGE_KEY) ?? '[]');
       if (!Array.isArray(saved)) return;

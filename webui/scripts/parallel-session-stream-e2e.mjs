@@ -17,7 +17,7 @@ let opened = [];
 const emit = (id, event) => {for(const client of streams.get(id)) client.write(`data: ${JSON.stringify(event)}\n\n`);};
 const server = createServer(async (req,res) => {
   const url = new URL(req.url,'http://localhost');
-  const path = url.pathname;
+  const path = url.pathname.replace(/^\/(api|webui)\//, '/');
   const json = value => {res.setHeader('Content-Type','application/json');res.end(JSON.stringify(value));};
   const body = async () => {let text='';for await(const chunk of req) text+=chunk;return JSON.parse(text);};
   if(path === '/live/switch_session') return json({ok:true,session_id:(await body()).session_id,forked_from:null,moved_from:null});
@@ -73,5 +73,74 @@ try {
     await page.getByText(`Reply in ${session.id}`,{exact:true}).waitFor({timeout:5000});
     assert.deepEqual(opened,[session.id],'one new stream, on the session now shown');
   }
+  await page.close();
+
+  // A lost switch reply and a prolonged gateway outage must never silently
+  // detach the terminal or send the draft down the standalone /chat route.
+  const remote = await browser.newPage({viewport:{width:1200,height:900}});
+  remote.setDefaultTimeout(10000);
+  await remote.addInitScript(() => {localStorage.setItem('atomcode.sidebar.view.v1','flat');localStorage.setItem('atomcode.lang','en');localStorage.setItem('atomcode.onboarding.done','1');});
+  const sent = [];
+  remote.on('request', req => {
+    if (['/api/chat','/api/live/message'].includes(new URL(req.url()).pathname)) sent.push(new URL(req.url()).pathname);
+  });
+  await remote.goto(`http://127.0.0.1:${server.address().port}/webui/?sync=1&session=parallel-terminal#relay=fixture-route-0001&token=fixture-token-0001`);
+  await remote.getByText(`History of ${terminal.id}`,{exact:true}).waitFor();
+  let switches = 0, failures = 0;
+  await remote.route('**/api/live/switch_session', route => {
+    switches++;
+    return route.fulfill({status:502, body:'Bad gateway'});
+  });
+  await remote.route('**/api/live?*', route => {
+    if (failures >= 8) return route.continue();
+    failures++;
+    return route.fulfill({status:502, body:'Bad gateway'});
+  });
+  await remote.locator('.session-item-main').filter({hasText:beside.name}).click();
+  await remote.getByText(/Reconnecting to the relay/).waitFor();
+  const input = remote.locator('.message-input');
+  await input.fill('keep me');
+  await input.press('Enter');
+  // A browser online event should interrupt a pending backoff immediately.
+  for(let i=0; i<80 && failures < 8; i++) {
+    await remote.evaluate(() => window.dispatchEvent(new Event('online')));
+    await remote.waitForTimeout(100);
+  }
+  assert.equal(failures,8);
+  assert.equal(new URL(remote.url()).searchParams.get('sync'),'1');
+  await remote.evaluate(() => window.dispatchEvent(new Event('online')));
+  await remote.getByText(`History of ${beside.id}`,{exact:true}).waitFor();
+  await remote.getByText(/Reconnecting to the relay/).waitFor({state:'hidden'});
+  assert.equal(await input.inputValue(),'keep me');
+  assert.deepEqual(sent,[]);
+  assert.equal(switches,1);
+  await remote.locator('.btn-send').click();
+  await remote.getByText(`Reply in ${beside.id}`,{exact:true}).waitFor();
+  assert.deepEqual(sent,['/api/live/message']);
+  console.log('PASS: relay session switch, repeated 502s, online recovery and manual send');
+
+  // Explicitly detach before a late switch response arrives.
+  await remote.unroute('**/api/live/switch_session');
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await remote.route('**/api/live/switch_session', async route => {
+    await held;
+    await route.fulfill({status:502,body:'Bad gateway'});
+  });
+  const switching = remote.waitForRequest('**/api/live/switch_session');
+  await remote.locator('.session-item-main').filter({hasText:terminal.name}).click();
+  await switching;
+  await remote.locator('.btn-sync.active').click();
+  await remote.waitForFunction(() => !new URL(location.href).searchParams.has('sync'));
+  opened = [];
+  const finished = remote.waitForResponse('**/api/live/switch_session');
+  release();
+  await finished;
+  await remote.getByText(`History of ${terminal.id}`,{exact:true}).waitFor();
+  await remote.waitForTimeout(500);
+  assert.deepEqual(opened,[]);
+  assert.equal(await remote.locator('.btn-sync').getAttribute('aria-pressed'),'false');
+  assert.equal(await remote.getByText(/Reconnecting to the relay/).count(),0);
+  console.log('PASS: late switch failure does not undo explicit detach');
   console.log('A conversation opened beside the terminal shows its replies without a refresh');
 } finally {await browser.close();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
