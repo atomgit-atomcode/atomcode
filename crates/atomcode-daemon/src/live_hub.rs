@@ -2027,6 +2027,21 @@ impl LiveViewHub {
         }
         state.last_runtime_sequence = sequence.or(state.last_runtime_sequence);
 
+        if let CodingRuntimeEvent::TurnInput(input) = event {
+            // The same sequenced input reaches already connected browsers and
+            // those attaching after the first tool has started.
+            state.turn_active = true;
+            self.publish_view_locked(
+                &mut state,
+                LiveViewEvent::InputAccepted {
+                    input,
+                    client_input_id: None,
+                    turn_id: None,
+                },
+                true,
+            );
+            return Ok(());
+        }
         if let CodingRuntimeEvent::ModeChanged { mode } = &event {
             state.mode = *mode;
         }
@@ -5788,8 +5803,8 @@ mod tests {
         hub.detach(&binding).unwrap();
     }
 
-    /// The other side of the same rule: an idle runtime keeps a finished turn's
-    /// input in its live view, and attaching then must not replay it as a prompt.
+    /// Even if a stale input survives in a sampled view, an idle runtime
+    /// must never replay it as a new prompt.
     #[test]
     fn an_idle_attach_does_not_replay_a_finished_prompt() {
         let hub = LiveViewHub::new();

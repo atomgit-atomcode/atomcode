@@ -8379,16 +8379,24 @@ async fn skill_images_share_one_user_turn_and_use_normal_vision_preprocessing() 
                 )
                 .await
                 .unwrap();
+            let mut displayed = Vec::new();
             loop {
                 let event =
                     tokio::time::timeout(std::time::Duration::from_secs(10), runtime.events.recv())
                         .await
                         .unwrap()
                         .unwrap();
-                if matches!(event.event, CodingRuntimeEvent::TurnFinished(_)) {
-                    break;
+                match event.event {
+                    CodingRuntimeEvent::TurnInput(input) => displayed.push(input),
+                    CodingRuntimeEvent::TurnFinished(_) => break,
+                    _ => {}
                 }
             }
+            assert_eq!(displayed.len(), 1);
+            assert!(displayed[0].text.contains("picture-probe"));
+            assert!(!displayed[0].text.contains("VISION_DESCRIPTION_PROBE"));
+            assert!(!displayed[0].text.contains("SKILL_CONTEXT_PROBE"));
+            assert_eq!(displayed[0].images.len(), 1);
             let request = recorder.last_turn_request();
             let user = request
                 .iter()

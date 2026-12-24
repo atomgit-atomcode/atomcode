@@ -93,9 +93,8 @@ impl RuntimeLiveView {
 
     /// Remember the input that opened a turn.
     ///
-    /// Called from the submit path the moment a receipt says the send opened a
-    /// turn. A steer keeps the turn's original input: the prompt the person is
-    /// waiting on is the one that started the work, not the aside they added.
+    /// A submit receipt or a catalog command identifies the opening input.
+    /// Steering a running turn keeps that original prompt.
     pub(super) fn record_turn_input(&mut self, input: UserInput) {
         self.pending_input = Some(input);
     }
@@ -169,6 +168,10 @@ impl RuntimeLiveView {
             }
         } else if envelope.generation != self.generation {
             self.valid = false;
+        } else if let CodingRuntimeEvent::TurnInput(input) = &envelope.event {
+            // Attach seeds this before replaying events, just like a regular
+            // submit. Keep its sequence, but never replay the input twice.
+            self.record_turn_input(input.clone());
         } else {
             if let CodingRuntimeEvent::ModeChanged { mode } = &envelope.event {
                 self.mode = *mode;
@@ -240,6 +243,7 @@ impl RuntimeLiveView {
                     CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
                 );
                 if completed {
+                    self.pending_input = None;
                     self.pending.retain(|_, event| matches!(&event.event, CodingRuntimeEvent::Request(request) if super::request_outlives_turn(&request.kind, &request.payload)));
                 }
                 self.events = self.pending.values().cloned().collect();
@@ -431,6 +435,7 @@ mod tests {
     #[test]
     fn completion_rebases_without_losing_a_pending_goal_question() {
         let mut view = view();
+        view.record_turn_input(UserInput::from("previous question"));
         view.observe(
             &event(
                 1,
@@ -469,6 +474,7 @@ mod tests {
             ),
             None,
         );
+        assert!(view.pending_input.is_none());
         assert_eq!(view.events.len(), 1);
         assert!(
             matches!(&view.events[0].event, CodingRuntimeEvent::Request(request) if request.id == 7)

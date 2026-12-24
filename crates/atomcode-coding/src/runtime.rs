@@ -128,6 +128,9 @@ pub struct ReasoningEffortTransition {
 pub enum CodingRuntimeEvent {
     /// A kernel observation that is not owned as a runtime terminal/request.
     Agent(AgentEvent),
+    /// Display input opening a user turn. Only commands without a driver
+    /// echo need this on the public stream; ordinary submits seed the view.
+    TurnInput(UserInput),
     /// Structured Team Agent lifecycle projection. Drivers consume this typed
     /// event instead of parsing tool output or progress strings.
     Team {
@@ -1508,6 +1511,20 @@ impl RuntimeEventEmitter {
         self.publish_queue();
     }
 
+    /// Connected drivers already echo the submit under its own receipt.
+    /// Order the late-join copy with turn events, even for a message the
+    /// queue dispatched itself after its original caller returned.
+    fn seed_turn_input(&self, generation: u64, input: UserInput) {
+        if let Some(tagged) = &self.tagged {
+            let _ = tagged.send(GenerationTaggedRuntimeEvent {
+                view_only: true,
+                view_seed: None,
+                generation,
+                event: CodingRuntimeEvent::TurnInput(input),
+            });
+        }
+    }
+
     fn carry_live_view(&self, generation: u64) {
         if let Some(tagged) = &self.tagged {
             let _ = tagged.send(GenerationTaggedRuntimeEvent {
@@ -2817,7 +2834,6 @@ impl CodingRuntimeHandle {
         receipt: atomcode_kernel::event::CommandId,
         input: UserInput,
     ) -> Result<SubmitReceipt, RuntimeError> {
-        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Enqueue {
@@ -2827,15 +2843,7 @@ impl CodingRuntimeHandle {
                 done,
             })
             .map_err(|_| RuntimeError::Unavailable)?;
-        let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
-        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
-            // As `deliver_at_generation`: a view attaching mid-turn is told
-            // which prompt started it.
-            if let Some(view) = self.live_view.lock().expect("live view poisoned").as_mut() {
-                view.record_turn_input(echo);
-            }
-        }
-        result
+        result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
     /// 引导 or remove one queued message. `Ok(false)` when it is not queued any
@@ -2882,9 +2890,6 @@ impl CodingRuntimeHandle {
         extra_context: Option<String>,
     ) -> Result<SubmitReceipt, RuntimeError> {
         let mut timing = atomcode_harness::diagnostics::PhaseTiming::start("runtime_deliver");
-        // Kept for the live view: whoever attaches mid-turn must be told which
-        // prompt started the work, and the command below consumes the original.
-        let echo = input.clone();
         let (done, result) = oneshot::channel();
         self.tx
             .send(CodingRuntimeControl::Submit {
@@ -2901,12 +2906,6 @@ impl CodingRuntimeHandle {
             .map_err(|_| RuntimeError::Unavailable)?;
         let result = result.await.map_err(|_| RuntimeError::Unavailable)?;
         timing.returned();
-        if matches!(&result, Ok(SubmitReceipt::Started { .. })) {
-            let mut view = self.live_view.lock().expect("live view poisoned");
-            if let Some(view) = view.as_mut() {
-                view.record_turn_input(echo);
-            }
-        }
         result
     }
 
@@ -4533,7 +4532,11 @@ impl CodingRuntime {
                         Some(tagged) => {
                             if tagged.view_only {
                                 if let Some(view) = task_handle.live_view.lock().expect("live view poisoned").as_mut() {
-                                    if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
+                                    if let CodingRuntimeEvent::TurnInput(input) = tagged.event {
+                                        if view.generation == tagged.generation {
+                                            view.record_turn_input(input);
+                                        }
+                                    } else if matches!(&tagged.event, CodingRuntimeEvent::SessionChanged(_)) {
                                         let sequence = view.sequence;
                                         view.observe(&SequencedRuntimeEvent { generation: tagged.generation, sequence: sequence.unwrap_or(0), event: tagged.event }, tagged.view_seed);
                                         view.sequence = sequence;
@@ -5632,6 +5635,9 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut next_turn_id = 0u64;
         let mut conversation_revision = 0u64;
         let mut active_turn = None;
+        // Log turn awaiting an opener the driver did not submit. The runtime's
+        // turn id can span several log turns and is not interchangeable with it.
+        let mut unsubmitted_turn = None;
         let mut turn_model_before_selection: Option<(u64, u64, RunningModelIdentity)> = None;
         let mut mode_model_return: Option<crate::mode_models::SavedModeModel> = None;
         // Keep each request kind until its correlated response is delivered.
@@ -7213,6 +7219,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         let original_steer_input = (matches!(receipt, SubmitReceipt::Steered { .. })
                             && held_turn.is_none())
                             .then(|| input.clone());
+                        // Capture the person's words and original images before
+                        // local context and vision rewrite them. Never show a
+                        // peer report as input or replace the opener on a steer.
+                        let opening_input = (matches!(receipt, SubmitReceipt::Started { .. })
+                            && from.is_none()).then(|| input.clone());
                         // Local context is what the driver queued to ride the person's
                         // next turn. A note is not that turn: spending the queue on a
                         // message nobody typed would hand it to the wrong request.
@@ -7352,6 +7363,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             if let Some(extra) = recovery_context { context.push_str("\n\n"); context.push_str(&extra); }
                             target.send_contextual(input.text, atomcode_harness::agent::MessageOrigin::User,
                                 input.images, driver_receipt, (context, origin));
+                            if let Some(display) = opening_input {
+                                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(display));
+                            }
                             kernel_turn_open = true;
                             let _ = done.send(Ok(receipt));
                             continue;
@@ -7396,6 +7410,9 @@ fn spawn_runtime_owner_with_optional_agent(
                             None => command,
                         };
                         if send_agent_command(&agent, command) {
+                            if let Some(input) = opening_input {
+                                runtime_event_tx.seed_turn_input(generation, input);
+                            }
                             if !internal_display_receipt {
                                 if let Some(id) = driver_receipt {
                                     runtime_event_tx.receipt_sent(id);
@@ -11568,6 +11585,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 ));
                             }
                             AgentEvent::TurnComplete { reason, provider_failure, .. } => {
+                                unsubmitted_turn = None;
                                 if let Some(failure) = provider_failure {
                                     main_failure_retryable = Some(transient_provider_failure(Some(failure.retryable), failure.http_status, failure.code.as_deref(), failure.retry_after_secs));
                                     main_retry_after_secs = failure.retry_after_secs;
@@ -12074,7 +12092,17 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::Agent(event));
                             }
-                            AgentEvent::TurnStarted { .. } => {
+                            AgentEvent::Fact(fact) if matches!(fact.event, atomcode_kernel::session::SessionEvent::UserMessage { .. }) => {
+                                // Regular submissions already echo the original input
+                                // (before vision and local-context preprocessing).
+                                if let atomcode_kernel::session::SessionEvent::UserMessage { turn, text, images } = fact.event {
+                                    if unsubmitted_turn == Some(turn) {
+                                        unsubmitted_turn = None;
+                                        let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnInput(UserInput { text, images }));
+                                    }
+                                }
+                            }
+                            AgentEvent::TurnStarted { turn } => {
                                 // Team reports may open an authorized kernel turn
                                 // without a user submit. Supersede the old quota wait,
                                 // but keep the loop and the same logical iteration.
@@ -12106,6 +12134,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 // turn to account for — without an
                                 // `active_turn`, a cancel reads it as idle,
                                 // answers `Ok` and never reaches the kernel.
+                                unsubmitted_turn = turn.filter(|_| active_turn.is_none());
                                 if active_turn.is_none() {
                                     next_turn_id = next_turn_id.wrapping_add(1);
                                     active_turn = Some(next_turn_id);

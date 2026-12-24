@@ -873,8 +873,9 @@ struct CompactionTailPatch {
 }
 
 #[derive(serde::Serialize)]
-struct AskTimeoutPatch {
+struct HandlePatch {
     ask_timeout_secs: u64,
+    opening_inputs: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -907,24 +908,21 @@ pub fn names_sessions_with_a_model(cfg: &crate::CodingAgentConfig) -> bool {
 }
 
 pub fn config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
-    config_rows_with_effort(cfg, false)
+    config_rows_for(cfg, false)
 }
 
 pub(crate) fn runtime_config_rows(cfg: &crate::CodingAgentConfig) -> Result<Layer, String> {
-    config_rows_with_effort(cfg, true)
+    config_rows_for(cfg, true)
 }
 
-fn config_rows_with_effort(
-    cfg: &crate::CodingAgentConfig,
-    provider_effort: bool,
-) -> Result<Layer, String> {
+fn config_rows_for(cfg: &crate::CodingAgentConfig, runtime: bool) -> Result<Layer, String> {
     use atomcode_capabilities::tools::CredentialShellPolicy;
 
     let search = cfg
         .tool_search
         .with_project_file(&cfg.dirs.project(&cfg.working_dir).join("search.toml"))
         .map_err(|e| e.to_string())?;
-    let mut out = model_rows(cfg, provider_effort)?
+    let mut out = model_rows(cfg, runtime)?
         .patch(
             "tool-code-review",
             serde_json::json!({"auto_review": cfg.auto_review}),
@@ -1089,8 +1087,9 @@ fn config_rows_with_effort(
         // How long a question to the person waits. `0` parks until answered.
         .patch(
             "ui-handle",
-            AskTimeoutPatch {
+            HandlePatch {
                 ask_timeout_secs: cfg.request_timeout.map(|d| d.as_secs().max(1)).unwrap_or(0),
+                opening_inputs: runtime,
             },
         )
         .map_err(|e| e.to_string())?;

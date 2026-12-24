@@ -2145,6 +2145,7 @@ impl UserInterface for HandleFrontEnd {
 pub struct Wire {
     pub commands: mpsc::UnboundedSender<AgentCommand>,
     pub events: mpsc::UnboundedSender<AgentEvent>,
+    opening_inputs: bool,
     command_rx: mpsc::UnboundedReceiver<AgentCommand>,
     event_rx: mpsc::UnboundedReceiver<AgentEvent>,
 }
@@ -2155,6 +2156,7 @@ pub fn wire() -> Wire {
     Wire {
         commands,
         events,
+        opening_inputs: false,
         command_rx,
         event_rx,
     }
@@ -2222,6 +2224,7 @@ fn attach(
     let Wire {
         commands,
         events,
+        opening_inputs,
         command_rx,
         event_rx,
     } = wire;
@@ -2265,10 +2268,19 @@ fn attach(
         if committed.session != session_id {
             return;
         }
-        let projected = fold
-            .lock()
-            .expect("projector poisoned")
-            .project_at(committed.seq, &committed.event);
+        let mut projector = fold.lock().expect("projector poisoned");
+        // A catalog command can put a message directly in this agent's
+        // inbox. A driver sharing the turn needs the actual opening input
+        // in order, ahead of the first response, even when it didn't send it.
+        // Steers already have their own projection. Never echo injections.
+        if opening_inputs
+            && !projector.stepped_this_turn
+            && matches!(committed.event, SessionEvent::UserMessage { .. })
+        {
+            let _ = out.send(AgentEvent::Fact(Box::new(committed.clone())));
+        }
+        let projected = projector.project_at(committed.seq, &committed.event);
+        drop(projector);
         for event in projected {
             let _ = out.send(event);
         }
@@ -2329,6 +2341,9 @@ fn attach(
 
 #[derive(Debug, Deserialize)]
 struct HandleRow {
+    /// Subscribe to just the user fact opening each turn on this handle.
+    #[serde(default)]
+    opening_inputs: bool,
     /// How long a question waits before it is treated as unanswered. A driver
     /// that has gone away must not hold a turn open forever.
     #[serde(default = "default_ask_timeout")]
@@ -2342,6 +2357,7 @@ fn default_ask_timeout() -> u64 {
 impl Default for HandleRow {
     fn default() -> Self {
         Self {
+            opening_inputs: false,
             ask_timeout_secs: default_ask_timeout(),
         }
     }
@@ -2469,7 +2485,8 @@ async fn mount_handle(ctx: &Context, config: &Value, approvals: bool) -> Result<
         serde_json::from_value(config.clone()).map_err(|e| format!("bad config: {e}"))?
     };
 
-    let wire = wire();
+    let mut wire = wire();
+    wire.opening_inputs = row.opening_inputs;
     let asker = Arc::new(Asker::new(
         ctx.clone(),
         wire.events.clone(),
