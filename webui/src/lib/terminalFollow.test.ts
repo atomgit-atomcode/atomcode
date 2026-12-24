@@ -51,3 +51,71 @@ test('without a channel a window speaks for itself', () => {
   a.set(true);
   assert.equal(a.leads(), true);
 });
+
+test('a late lock release cannot remove a newer subscription from the same tab', () => {
+  const channel = browser();
+  const releases = new Map<string, () => void>();
+  const locks = {
+    request(name: string, _options: LockOptions, granted: () => void) {
+      releases.set(name, granted);
+      return Promise.resolve();
+    },
+  } as unknown as LockManager;
+  const a = createTerminalFollow('a', channel(), locks);
+  const peer = channel();
+  a.set(true);
+  const first = 'atomcode-terminal-follow:b:1';
+  const second = 'atomcode-terminal-follow:b:2';
+  peer.postMessage({from: 'b', follows: true, lock: first});
+  peer.postMessage({from: 'b', follows: true, lock: second});
+  releases.get(first)!();
+  assert.equal(a.leads(), false);
+  releases.get(second)!();
+  assert.equal(a.leads(), true);
+});
+
+test('a cached page stays silent until restored', () => {
+  const channel = browser();
+  const a = createTerminalFollow('a', channel());
+  a.set(true);
+  a.leave();
+  const b = createTerminalFollow('b', channel());
+  b.set(true);
+  assert.equal(b.leads(), true);
+  a.comeBack();
+  assert.equal(b.leads(), false);
+  assert.equal(a.leads(), false);
+});
+
+test('leaving before a lock is granted never announces a stale subscription', () => {
+  const channel = browser();
+  let grant!: () => void;
+  const locks = {
+    request(_name: string, granted: () => void) {
+      grant = granted;
+      return Promise.resolve();
+    },
+  } as unknown as LockManager;
+  const a = createTerminalFollow('a', channel(), locks);
+  a.set(true);
+  const b = createTerminalFollow('b', channel());
+  b.set(true);
+  a.leave();
+  grant();
+  assert.equal(b.leads(), true);
+});
+
+test('when locks are denied, announcements still protect the other window', async () => {
+  const channel = browser();
+  const locks = {
+    request: () => Promise.reject(new Error('denied')),
+  } as unknown as LockManager;
+  const a = createTerminalFollow('a', channel(), locks);
+  const b = createTerminalFollow('b', channel());
+  b.set(true);
+  a.set(true);
+  await Promise.resolve();
+  assert.equal(b.leads(), false);
+  a.leave();
+  assert.equal(b.leads(), true);
+});

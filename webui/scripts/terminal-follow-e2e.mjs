@@ -83,6 +83,23 @@ try {
 
   const one=await open();
   await synced(one,true);
+  // A renderer crash skips pagehide. Wait until the two tabs are actually
+  // watching each other, then verify the survivor can navigate on its own.
+  if (browser.browserType().name() === 'chromium') {
+    const peer = await open();
+    await synced(peer,true);
+    const watching = count => one.waitForFunction(async expected => {
+      const {pending} = await navigator.locks.query();
+      return pending.filter(lock => lock.name.startsWith('atomcode-terminal-follow:')).length === expected;
+    }, count, {timeout:10000});
+    await watching(2);
+    const client = await context.newCDPSession(peer);
+    const crashed = peer.waitForEvent('crash', {timeout:10000});
+    void client.send('Page.crash').catch(() => {});
+    await crashed;
+    await watching(0);
+    await peer.close();
+  }
   await pick(one,bravo);await shows(one,bravo.id);
   assert.deepEqual(asked.splice(0),[[bravo.id,'when_free']]);
   assert.equal(terminal,bravo.id,'one window: the terminal follows');
@@ -119,7 +136,16 @@ try {
   assert.equal(await two.locator('.session-browse-card').count(),0);
   assert.deepEqual(asked.splice(0),[[alpha.id,'when_free']]);
   assert.equal(terminal,alpha.id);
-  await pick(two,charlie);await shows(two,charlie.id);
+  // History and the stop button can appear before the replacement SSE stream.
+  // Sending approval to the old stream loses it when the page reconnects.
+  await Promise.all([
+    two.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === '/live' && url.searchParams.get('session_id') === charlie.id;
+    }, {timeout:10000}),
+    pick(two,charlie),
+  ]);
+  await shows(two,charlie.id);
   await two.locator('.btn-stop').first().waitFor({timeout:10000});
   assert.deepEqual(asked.splice(0),[[charlie.id,'when_free']]);
 
