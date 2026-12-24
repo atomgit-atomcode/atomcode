@@ -28,6 +28,7 @@ For whoever edits this file; this block is never shown.
 
 ### Changes
 
+- **Read PDFs directly**: `read_file` extracts text from PDFs with page markers and pages it as usual, with no converter to install. Pages without reliable text, such as scans, are listed by number, and the model is told not to rely on their figures and to confirm with you first; encrypted, corrupt, or timed-out files report the reason. Parsing runs in a separate process, so a malformed file cannot end your session.
 - **The wheel works in tmux without any setup**: with tmux's mouse off, AtomCode now takes the mouse while its pane is the only one showing in the window (or is zoomed), so the wheel scrolls the conversation instead of recalling old input. Beside other panes the mouse is still left to the terminal, so text there can be selected by dragging. It switches by itself when panes are split or closed or tmux's mouse setting changes, with no restart. `Ctrl+G`, `--no-mouse` and `[ui] mouse = false` work as before.
 
 ## v5.3.1 (2026-12-24)
