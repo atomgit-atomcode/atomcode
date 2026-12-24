@@ -2788,6 +2788,11 @@ fn render_notifications_section(cfg: &NotificationConfig) -> String {
 
 fn render_network_section(cfg: &NetworkConfig) -> String {
     let mut out = String::new();
+    if let Some(retries) = cfg.upstream_retry_max_attempts {
+        out.push_str("\n# Retries after the first model request; 0 sends it once.\n");
+        out.push_str("[network]\n");
+        out.push_str(&format!("upstream_retry_max_attempts = {retries}\n"));
+    }
     out.push_str("\n# Network proxy policy shared by all outbound HTTP clients.\n");
     out.push_str("# Modes:\n");
     out.push_str(
@@ -4482,6 +4487,35 @@ model = "missing-type"
         assert!(rendered.contains("enabled = true"));
         assert!(rendered.contains("min_duration_secs = 8"));
         assert!(rendered.contains("background_only = true"));
+    }
+
+    #[test]
+    fn a_rewritten_file_keeps_the_upstream_retry_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // `0` is a choice of its own (one attempt only), not the absent default.
+        for (line, expected) in [
+            ("upstream_retry_max_attempts = 3\n", Some(3)),
+            ("upstream_retry_max_attempts = 0\n", Some(0)),
+            ("", None),
+        ] {
+            std::fs::write(&path, format!("[network]\n{line}")).unwrap();
+            let store = crate::ConfigStore::new(path.clone());
+            for mode in [
+                crate::proxy::ProxyMode::NoProxy,
+                crate::proxy::ProxyMode::FollowSystem,
+            ] {
+                store
+                    .update(|config| {
+                        config.network.proxy.mode = mode;
+                        Ok(())
+                    })
+                    .unwrap();
+                let network = Config::load(&path).unwrap().network;
+                assert_eq!(network.upstream_retry_max_attempts, expected);
+                assert_eq!(network.proxy.mode, mode);
+            }
+        }
     }
 
     #[test]
