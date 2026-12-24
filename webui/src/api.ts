@@ -1588,6 +1588,9 @@ export async function postLiveSwitchSession(
   sessionId?: string;
   /** The session asked for, when another atomcode held it and a copy was opened. */
   forkedFrom?: string;
+  /** The session whose runtime moved: only its stream announces the switch.
+   *  Absent when the session opened on a runtime of its own. */
+  movedFrom?: string;
 }> {
   const resp = await apiFetch('/live/switch_session', {
     method: 'POST',
@@ -1600,6 +1603,7 @@ export async function postLiveSwitchSession(
     error?: string;
     session_id?: string | null;
     forked_from?: string | null;
+    moved_from?: string | null;
   };
   return {
     ok: body.ok === true,
@@ -1608,6 +1612,7 @@ export async function postLiveSwitchSession(
     error: body.error,
     ...(body.session_id ? { sessionId: body.session_id } : {}),
     ...(body.forked_from ? { forkedFrom: body.forked_from } : {}),
+    ...(body.moved_from ? { movedFrom: body.moved_from } : {}),
   };
 }
 

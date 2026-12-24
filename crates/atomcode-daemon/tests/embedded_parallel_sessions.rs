@@ -289,6 +289,9 @@ api_key = "test"
         .unwrap();
     assert_eq!(switched["ok"], true, "{switched}");
     assert_eq!(switched["session_id"], third.as_str());
+    // No runtime moved, so no stream will announce it: the page must open the
+    // new session's stream itself.
+    assert_eq!(switched["moved_from"], serde_json::Value::Null);
     let terminal = || {
         atomcode_daemon::native_live::embedded_binding()
             .expect("the terminal is still sharing")
@@ -307,6 +310,7 @@ api_key = "test"
         .unwrap();
     assert_eq!(back["ok"], true, "{back}");
     assert_eq!(back["session_id"], "embedded-session");
+    assert_eq!(back["moved_from"], serde_json::Value::Null);
 
     // A session in one of the terminal's background slots is the terminal's
     // too: switching to it brings it to the terminal's front, as before —
@@ -327,6 +331,7 @@ api_key = "test"
         .unwrap();
     assert_eq!(slot["ok"], true, "{slot}");
     assert_eq!(slot["session_id"], "background-slot");
+    assert_eq!(slot["moved_from"], "embedded-session");
     assert_eq!(*owner.switched_to.lock().unwrap(), ["background-slot"]);
 
     // Serving the other conversations moved the registry's "current" session,
@@ -454,6 +459,20 @@ api_key = "test"
     })
     .await;
     assert_eq!(health().await["active_live"], 2);
+    let delete = |session: String| {
+        let request = client.delete(format!(
+            "http://{addr}/projects/{bucket}/sessions/{session}"
+        ));
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            (status, response.json::<serde_json::Value>().await.unwrap())
+        }
+    };
+    // One that is working is not deleted from under its turn.
+    let (status, busy_delete) = delete(second.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{busy_delete}");
+    assert_eq!(busy_delete["code"], "SESSION_BUSY", "{busy_delete}");
     // Stopping one stops that one: the other is still waiting on the model.
     let stopped: serde_json::Value = client
         .post(format!("http://{addr}/live/stop"))
@@ -470,12 +489,28 @@ api_key = "test"
         async move { health.await["active_live"] == 1 }
     })
     .await;
+    // An idle one beside the terminal is held only by this daemon's own runtime:
+    // deleting it works, also while another conversation is running.
+    let (status, deleted) = delete(fresh.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{deleted}");
+    assert!(atomcode_daemon::native_live::binding_in(&fresh).is_none());
+    assert_eq!(terminal(), "embedded-session");
+    assert_eq!(health().await["active_live"], 1);
     model.release.send(true).unwrap();
     eventually("the other conversation finishes its turn", || {
         let health = health();
         async move { health.await["active_live"] == 0 }
     })
     .await;
+
+    // So does one that has run. Requests to the model a turn leaves behind (its
+    // name, say) hold the session until they are answered, hence the wait.
+    eventually("a conversation that has run is deleted", || {
+        let deleted = delete(second.clone());
+        async move { deleted.await.0 == reqwest::StatusCode::OK }
+    })
+    .await;
+    assert_eq!(terminal(), "embedded-session");
 
     // A session another atomcode holds is opened as a copy, as switching to
     // one always did, instead of failing with "already in use".

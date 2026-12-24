@@ -1322,8 +1322,8 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
       // 切到一个有 id 的会话 → 进入「加载中」，先抑制落地页（避免闪屏）；
       // 无 id（新建）则不加载、直接落地。
       setLoading(sessionId != null && !cached);
-      // sync 模式：本端在侧栏切到另一个（已存在）会话时，通知后端广播会话切换，
-      // 使同进程 sync 模式的 TUI 跟随加载该会话历史。
+      // sync 模式：本端在侧栏切到另一个（已存在）会话时，请后端打开它。TUI 只在
+      // 目标是它自己持有的会话时跟随；其他会话在旁边另起运行时，TUI 不动。
       // 不会回环：远端 session_switched 事件的 handler 会先把 activeIdRef 设为该 id，
       // 故由广播回流引起的 sessionId 变化进不来这个分支（条件已不成立），不会再次广播。
       if (sync && sessionId) {
@@ -1342,6 +1342,14 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
             }
             if (result.ok) {
               if (!carried) setSessionSwitchNotice(null);
+              // The stream open here announces the switch only if its own
+              // session's runtime moved. Otherwise it stays with the session
+              // left behind, and nothing said here would ever show (#1905).
+              const streaming = liveSessionIdRef.current;
+              if (streaming !== sessionId && (!result.movedFrom || result.movedFrom !== streaming)) {
+                setLiveQueue([]);
+                startLiveStream();
+              }
               return true;
             }
             if (result.activeTurn && liveSessionObservationRef.current > observedBeforeSwitch

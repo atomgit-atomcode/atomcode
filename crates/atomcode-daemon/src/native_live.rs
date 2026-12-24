@@ -524,6 +524,16 @@ fn bound_hub(session: &str) -> Option<Arc<LiveViewHub>> {
     })
 }
 
+/// The binding of the runtime this process runs `session` on, if it does: the
+/// terminal's, or one the WebUI opened beside it. [`binding`] answers for the
+/// unscoped session only.
+pub fn binding_in(session: &str) -> Option<LiveBinding> {
+    bound_hub(session)
+        .and_then(|hub| hub.binding().ok())
+        .or_else(|| binding().ok())
+        .filter(|binding| binding.session_id == session)
+}
+
 /// Whether switching a page to `session` opens that very conversation although
 /// a runtime holds it: the runtime is this process's own. A lease only says
 /// "held", which a page would otherwise read as "open in another terminal".

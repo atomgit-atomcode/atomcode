@@ -3032,8 +3032,13 @@ pub(crate) struct LiveSwitchSessionReq {
     pub session_id: String,
 }
 
-/// POST /live/switch_session — webui 切到「已存在」的会话时广播会话切换，
-/// 让同进程 sync 模式的 TUI 跟随加载该会话（含历史）。
+/// POST /live/switch_session — webui 切到「已存在」的会话。
+///
+/// 内嵌 TUI 只共享它自己持有的会话（前台或后台槽位）：切到这些会话时 TUI
+/// 跟随；切到其他会话则在旁边另起运行时，TUI 不动。
+///
+/// `moved_from` 是被导航的运行时原来所在的会话：只有订阅着它的事件流会收到
+/// `session_switched`。为空表示没有运行时被导航，页面须自行改订目标会话的流。
 ///
 /// 目标会话在当前 live binding 的 project bucket 内精确定位，并在
 /// legacy 收敛后将同一 lease 交给 CodingRuntime。无绑定 runtime 时明确
@@ -3051,6 +3056,7 @@ pub(crate) async fn live_switch_session_endpoint(
                 "ok": true,
                 "session_id": session_id,
                 "forked_from": forked_from,
+                "moved_from": null,
             }),
             Err(error) => serde_json::json!({
                 "ok": false,
@@ -3059,8 +3065,12 @@ pub(crate) async fn live_switch_session_endpoint(
             }),
         });
     }
+    let before = crate::native_live::binding()
+        .ok()
+        .map(|binding| binding.session_id);
     match crate::native_live::resume_or_fork_session(req.session_id).await {
         Ok(resumed) => {
+            let moved_from = before.filter(|id| resumed.changed.session_id.as_ref() != Some(id));
             crate::update_project_state(
                 &mut *state.project.write().await,
                 &resumed.changed.working_dir,
@@ -3071,6 +3081,7 @@ pub(crate) async fn live_switch_session_endpoint(
                 "ok": true,
                 "session_id": resumed.changed.session_id,
                 "forked_from": resumed.forked_from,
+                "moved_from": moved_from,
             }))
         }
         Err(error) => {

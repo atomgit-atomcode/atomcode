@@ -60,7 +60,7 @@ const server = createServer(async (req, res) => {
     switches++;
     let body=''; for await(const chunk of req)body+=chunk;
     if(switchRejection && JSON.parse(body).session_id!==id) return json(switchRejection);
-    return json({ok:true});
+    return json({ok:true,moved_from:id});
   }
   if (path === '/projects/fixture/sessions/' + other.id && pagedBrowse && new URL(req.url,'http://localhost').searchParams.has('before')) {
     if (failOlder) {failOlder=false; res.statusCode=503; return json({error:'temporary history failure'});}

@@ -4691,13 +4691,11 @@ async fn delete_session(
         }
         // A displayed session can still be the runtime's idle binding, which
         // keeps its lease for the whole binding lifetime. Do not bypass that
-        // lease: ask the single runtime owner to transition to a fresh staged
-        // session first. Its active turn fails closed as SESSION_BUSY; a lease held
+        // lease: ask the runtime that holds **this** session — the terminal's,
+        // or one opened beside it — to transition to a fresh staged session
+        // first. Its active turn fails closed as SESSION_BUSY; a lease held
         // by anyone else (another atomcode, a /chat run here) as SESSION_IN_USE.
-        let current_binding = match crate::native_live::binding()
-            .ok()
-            .filter(|binding| binding.session_id == id)
-        {
+        let current_binding = match crate::native_live::binding_in(&id) {
             Some(binding) => {
                 let sessions_root = NativeSessionManager::sessions_root(
                     &atomcode_coding::config::product_dirs_from_env(),
