@@ -3756,6 +3756,9 @@ impl FileTotals {
                 line
             }
         };
+        if width > 2 {
+            line.spans.insert(0, Span::raw("  "));
+        }
         if line.width() > width {
             line = line.truncate(width);
         }
@@ -4175,7 +4178,12 @@ impl Content for TurnEndBlock {
         // apart by its outcome glyph and the dim of its cost. The mark and the
         // figures ride at the margin the way the rule's caption did, minus the
         // rule — nearer `✻ Crunched for …` than `───── ✓ Done ─────`.
-        let mut out = vec![Line::styled(width::take_width(&caption, w as usize), style)];
+        // The transcript already separates this block from the reply above.
+        let mut out = Vec::new();
+        if let Some(changes) = changes {
+            out.extend([changes, Line::empty()]);
+        }
+        out.push(Line::styled(width::take_width(&caption, w as usize), style));
         // The cause hangs directly under the line that names the outcome, the
         // way a tool's result hangs under its call (`⎿`), in the ordinary ink:
         // the outcome above is the one thing in alarm colour. A paragraph of red
@@ -4191,7 +4199,6 @@ impl Content for TurnEndBlock {
         for line in under {
             out.extend(wrapped(&line, w, muted(), "  "));
         }
-        out.extend(changes);
         out
     }
 }
@@ -4652,6 +4659,36 @@ mod tests {
             quiet[0].spans[0].style, done[0].spans[0].style,
             "the same quiet ink as a clean finish, not the warning colour"
         );
+    }
+
+    #[test]
+    fn file_totals_precede_the_outcome_with_one_blank_line() {
+        let mut block = TurnEndBlock {
+            stop: StopReason::Stopped,
+            error: None,
+            stats: TurnStats::default(),
+            done_index: 0,
+            open_items: 0,
+            ended_at: None,
+        };
+        let ctx = RenderCtx::bare(100);
+        let outcome = block.lines(&ctx);
+        assert_eq!(outcome.len(), 1);
+        block.stats.files = Some(FileTotals::Measured {
+            count: 202,
+            added: 7193,
+            removed: 924,
+            binary: 0,
+        });
+        let lines = block.lines(&ctx);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].plain().starts_with("  "));
+        assert!(lines[0].plain().ends_with("+7193 -924"));
+        assert!(lines[1].plain().is_empty());
+        assert_eq!(lines[2].plain(), outcome[0].plain());
+        assert!(block.lines(&RenderCtx::bare(10))[0].width() <= 10);
+        block.stop = StopReason::Cancelled;
+        assert_eq!(block.lines(&ctx).len(), 1);
     }
 
     #[test]
