@@ -139,6 +139,14 @@ fn point(point: atomcode_host_api::RewindPoint) -> Point {
     Point {
         turn: point.turn,
         prompt: point.prompt,
+        file_totals: point.file_totals.map(|t| {
+            atomcode_capabilities::session::rewind::RewindTotals {
+                count: t.count,
+                additions: t.additions,
+                deletions: t.deletions,
+                binary: t.binary,
+            }
+        }),
         changes: point
             .changes
             .into_iter()

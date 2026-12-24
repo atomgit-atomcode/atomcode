@@ -70,7 +70,8 @@ pub struct Point {
     pub turn: u64,
     /// 开这一回合的那句话,列表要的短版本。
     pub prompt: String,
-    /// 这一回合记录到的文件改动。只有保留了代码快照时，空列表才表示没有代码改动。
+    /// 账本省略逐文件明细时仍保留总数，空列表不能单独判断是否有改动。
+    pub file_totals: Option<atomcode_capabilities::session::rewind::RewindTotals>,
     pub changes: Vec<Change>,
     /// 工作区能不能退回到它之前。
     pub code: bool,
@@ -79,6 +80,9 @@ pub struct Point {
 impl Point {
     /// 这一回合一共加了多少行、删了多少行。
     pub fn totals(&self) -> (u64, u64) {
+        if let Some(totals) = self.file_totals {
+            return (totals.additions, totals.deletions);
+        }
         self.changes.iter().fold((0, 0), |(plus, minus), change| {
             (plus + change.additions, minus + change.deletions)
         })
@@ -177,7 +181,7 @@ impl RewindView {
         if !point.code {
             return Some(t(Msg::RewindPanelTurnNoCheckpoint).into_owned());
         }
-        if point.changes.is_empty() {
+        if point.changes.is_empty() && point.file_totals.is_none() {
             return Some(t(Msg::RewindPanelTurnNoFiles).into_owned());
         }
         None
@@ -404,12 +408,14 @@ mod tests {
                 Point {
                     turn: 1,
                     prompt: "写个解析器".into(),
+                    file_totals: None,
                     changes: vec![changed("rewind.rs", 484, 12)],
                     code: true,
                 },
                 Point {
                     turn: 2,
                     prompt: "再加一个测试".into(),
+                    file_totals: None,
                     changes: Vec::new(),
                     code: false,
                 },
@@ -548,6 +554,7 @@ mod tests {
             vec![Point {
                 turn: 1,
                 prompt: "写个解析器".into(),
+                file_totals: None,
                 changes: vec![changed("rewind.rs", 484, 0)],
                 code: true,
             }],

@@ -430,6 +430,7 @@ pub enum Msg<'a> {
     /// The last row of the list: where the session is now, and the way out for
     /// someone who opened the panel and changed their mind.
     RewindPanelCurrent,
+    RewindPanelDetailsOmitted,
     RewindPanelNoCodeChanges,
     RewindPanelFiles {
         files: usize,

@@ -9977,6 +9977,7 @@ fn two_turns() -> atomcode_tui::rewind::RewindView {
             Point {
                 turn: 1,
                 prompt: "写个解析器".into(),
+                file_totals: None,
                 changes: vec![Change {
                     path: "parser.rs".into(),
                     additions: 484,
@@ -9987,12 +9988,46 @@ fn two_turns() -> atomcode_tui::rewind::RewindView {
             Point {
                 turn: 2,
                 prompt: "再加一个测试".into(),
+                file_totals: None,
                 changes: Vec::new(),
                 code: true,
             },
         ],
         None,
     )
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn rewind_offers_both_scopes_when_only_file_totals_fit() {
+    let dir = scratch("rewind-summary");
+    let mut point = two_turns().points()[0].clone();
+    point.changes.clear();
+    point.file_totals = Some(atomcode_capabilities::session::rewind::RewindTotals {
+        count: 75000,
+        additions: 484,
+        deletions: 12,
+        binary: 3,
+    });
+    let port = FakeRewind::new(
+        atomcode_tui::rewind::RewindView::new(vec![point], None),
+        None,
+    );
+    let s = start_with_rewind(tree(&dir, &replay(r#"{ text = "ok" }"#), &[]), port.clone()).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.type_line("/rewind");
+    until(&s, "已省略文件明细").await;
+    assert!(s.screen().contains("75000 个文件 +484 -12"));
+    s.term.press(KeyPress::plain(Key::Up));
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "把什么一起带回去").await;
+    s.term.press(KeyPress::plain(Key::Enter));
+    until(&s, "已还原 3 个文件").await;
+    assert_eq!(port.did.lock().unwrap().as_slice(), ["1 Both"]);
+    task.abort();
+    let _ = task.await;
 }
 
 /// **Esc twice pulls the rewind panel up.** The gesture a person reaches for

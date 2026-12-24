@@ -1237,21 +1237,27 @@ pub struct ModelChoice {
     pub about: String,
 }
 
+/// Counts retained when a rewind point no longer has individual file rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindTotals {
+    pub count: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: usize,
+}
+
 /// A turn a rewind can go back to.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewindPoint {
     pub turn: u64,
     /// The person's message that opened it, shortened for a list.
     pub prompt: String,
-    /// What it changed in the workspace, one entry per file.
-    ///
-    /// The files themselves and not a count: a screen offering the turn has to
-    /// answer "is this the one?", and `rewind.rs +484` answers it while
-    /// `3 files` does not. The count is `changes.len()`, so carrying both would
-    /// be two truths about one thing. [`ChangedFile`] is the same type `/diff`
-    /// hands back — one contract, one notion of "a file a turn touched".
+    /// One entry per file when details are available.
     #[serde(default)]
     pub changes: Vec<ChangedFile>,
+    /// Replaces (never supplements) the rows when the ledger omitted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_totals: Option<RewindTotals>,
     /// Whether the workspace can be put back to before it.
     #[serde(default)]
     pub code: bool,
@@ -1864,6 +1870,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rewind_totals_are_optional_on_existing_wire_replies() {
+        let mut json = serde_json::json!({"turn":1,"prompt":"build","changes":[],"code":true});
+        let old: RewindPoint = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.file_totals.is_none());
+        assert_eq!(serde_json::to_value(old).unwrap(), json);
+        json["file_totals"] =
+            serde_json::json!({"count":75000,"additions":8,"deletions":3,"binary":2});
+        let compact: RewindPoint = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(compact.file_totals.unwrap().count, 75000);
+        assert_eq!(serde_json::to_value(compact).unwrap(), json);
+    }
+
+    #[test]
     fn session_list_hints_are_optional_on_existing_wire_replies() {
         let old = serde_json::json!({"Sessions":{"sessions":[]}});
         let reply: HostReply = serde_json::from_value(old.clone()).unwrap();
@@ -2265,6 +2284,7 @@ mod tests {
                 points: vec![RewindPoint {
                     turn: 2,
                     prompt: "fix the parser".into(),
+                    file_totals: None,
                     changes: vec![ChangedFile {
                         path: "src/parser.rs".into(),
                         added: 12,

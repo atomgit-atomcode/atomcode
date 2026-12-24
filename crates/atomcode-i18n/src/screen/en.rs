@@ -310,6 +310,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  nothing to go back to yet".into(),
         Msg::RewindPanelStopWaiting => "stop watching".into(),
         Msg::RewindPanelCurrent => "(current)".into(),
+        Msg::RewindPanelDetailsOmitted => "file details omitted".into(),
         Msg::RewindPanelNoCodeChanges => "no code changes".into(),
         Msg::RewindPanelFiles { files } => format!("{files} files").into(),
         Msg::RewindPanelTurnNoCheckpoint => "No code checkpoint was kept for this turn.".into(),

@@ -2640,10 +2640,14 @@ impl HostControl for RuntimeControl {
                         .map(|point| atomcode_host_api::RewindPoint {
                             turn: point.turn_id,
                             prompt: point.prompt_preview,
-                            // The ledger already carries a line count per file;
-                            // it used to be thrown away here and counted, which
-                            // left a screen able to say "3 files" and nothing
-                            // about which.
+                            file_totals: point.file_totals.map(|t| {
+                                atomcode_host_api::RewindTotals {
+                                    count: t.count,
+                                    additions: t.additions,
+                                    deletions: t.deletions,
+                                    binary: t.binary,
+                                }
+                            }),
                             changes: point
                                 .files
                                 .into_iter()

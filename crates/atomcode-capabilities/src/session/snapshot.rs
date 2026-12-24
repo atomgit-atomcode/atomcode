@@ -841,6 +841,31 @@ impl SnapshotHook {
         }
     }
 
+    // A refused size check has not written anything. Retry only that case;
+    // the caller restores both old points and pins on any persistence failure.
+    fn save_completed_ledger(&self, ledger: &mut RewindLedger) -> super::SessionResult<()> {
+        let save = |ledger: &RewindLedger| match &self.lease {
+            Some(lease) => self.mgr.save_rewind_ledger_with_lease(lease, ledger),
+            None => self.mgr.save_rewind_ledger(&self.session_id, ledger),
+        };
+        match save(ledger) {
+            Err(SessionStoreError::TooLarge {
+                kind: "rewind ledger",
+                limit,
+                ..
+            }) => {
+                ledger
+                    .fit_file_details(limit)
+                    .map_err(|error| SessionStoreError::Corrupt {
+                        kind: "rewind ledger",
+                        message: error.to_string(),
+                    })?;
+                save(ledger)
+            }
+            result => result,
+        }
+    }
+
     fn replace_rewind_points_locked(
         &self,
         rewind: &mut RewindState,
@@ -1359,6 +1384,7 @@ impl LifecycleHooks for SnapshotHook {
                     prompt_preview: pending.prompt_preview,
                     before_tree,
                     after_tree,
+                    file_totals: None,
                     files,
                 })
             }
@@ -1539,14 +1565,12 @@ impl LifecycleHooks for SnapshotHook {
                     }
                 }
             }
-            let ledger = RewindLedger {
+            let mut ledger = RewindLedger {
                 version: LEDGER_VERSION,
-                points: rewind.points.clone(),
+                points: std::mem::take(&mut rewind.points),
             };
-            let saved = match &self.lease {
-                Some(lease) => self.mgr.save_rewind_ledger_with_lease(lease, &ledger),
-                None => self.mgr.save_rewind_ledger(&self.session_id, &ledger),
-            };
+            let saved = self.save_completed_ledger(&mut ledger);
+            rewind.points = ledger.points;
             if let Err(error) = saved {
                 if let Some(checkpoint) = rewind.checkpoint.as_ref().filter(|_| has_workspace) {
                     if let Ok(missing) = checkpoint.retain_points_report(&previous_points) {
@@ -1888,6 +1912,98 @@ mod tests {
         );
     }
 
+    fn build_outputs(count: usize) -> Vec<FileChangeSummary> {
+        (0..count)
+            .map(|i| FileChangeSummary {
+                path: format!("target/debug/incremental/测试/{i:06}-sample.o"),
+                additions: u64::from(i % 2 == 0),
+                deletions: 0,
+                binary: i % 2 != 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn oversized_single_turn_keeps_older_details_and_round_trips() {
+        let id = "huge-turn";
+        let (hook, manager, _root) = hook(id);
+        let mut old = rewind_point(1, 1);
+        old.files = build_outputs(3);
+        let mut large = rewind_point(2, 2);
+        large.files = build_outputs(75000);
+        let mut ledger = RewindLedger {
+            version: LEDGER_VERSION,
+            points: vec![old.clone(), large],
+        };
+        assert!(matches!(
+            manager.save_rewind_ledger(id, &ledger),
+            Err(SessionStoreError::TooLarge { .. })
+        ));
+        hook.save_completed_ledger(&mut ledger).unwrap();
+        assert_eq!(manager.load_rewind_ledger(id).unwrap(), ledger);
+        assert_eq!(ledger.points[0], old);
+        assert!(ledger.points[1].files.is_empty());
+        let totals = ledger.points[1].file_totals.unwrap();
+        assert_eq!(
+            (totals.count, totals.binary, totals.additions),
+            (75000, 37500, 37500)
+        );
+        assert_eq!(ledger.points[1].before_tree, old.before_tree);
+        assert_eq!(ledger.points[1].after_tree, old.after_tree);
+        ledger.points[1].files = build_outputs(1);
+        assert!(ledger.validate().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn cumulative_ledger_keeps_newest_details_and_restores_from_summarized_trees() {
+        let id = "cumulative-rewind";
+        let (hook, manager, _root, worktree, dirs) = workspace_hook(id);
+        let lease = manager.acquire_lease(id).unwrap();
+        let mut meta = SessionMeta::new(id, worktree.to_str().unwrap(), now_ms());
+        meta.owner = StorageOwner::Native;
+        manager
+            .create_event_session(
+                &lease,
+                &atomcode_kernel::session::SessionHeader::new(id),
+                &meta,
+            )
+            .unwrap();
+        let hook = hook.with_lease(lease);
+        finish_workspace_turn(&hook, &worktree, 1).await;
+        finish_workspace_turn(&hook, &worktree, 2).await;
+        // Inflate only display rows; both workspace trees are real.
+        {
+            let mut state = hook.rewind.lock().unwrap();
+            for point in &mut state.points {
+                point.files = build_outputs(25000);
+            }
+        }
+        finish_workspace_turn(&hook, &worktree, 3).await;
+        assert_eq!(hook.persistence_status.take_auxiliary_warning(), None);
+        let points = hook.rewind_points();
+        assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].file_totals.unwrap().count, 25000);
+        assert_eq!(points[1].files.len(), 25000);
+        assert_eq!(points[2].files[0].path, "tracked.txt");
+        drop(hook);
+        let hook = SnapshotHook::new(manager.clone(), id, worktree.to_str().unwrap(), &dirs)
+            .with_lease(manager.acquire_lease(id).unwrap());
+        assert_eq!(hook.rewind_points(), points);
+        let receipt = hook.begin_rewind(&points[0], true, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "first baseline\n"
+        );
+        hook.compensate_rewind(receipt).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked.txt")).unwrap(),
+            "after 3\n"
+        );
+        assert_eq!(manager.load_rewind_ledger(id).unwrap().points, points);
+    }
+
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn failed_full_ledger_save_keeps_evicted_points_and_does_not_publish_a_new_point() {
         let id = "failed-ledger-save";
@@ -2108,6 +2224,7 @@ mod tests {
             prompt_preview: format!("prompt {prompt_number}"),
             before_tree: Some("a".repeat(40)),
             after_tree: Some("b".repeat(40)),
+            file_totals: None,
             files: Vec::new(),
         }
     }

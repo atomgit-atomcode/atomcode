@@ -287,6 +287,7 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RewindPanelNoPoints => "  还没有能回到的回合".into(),
         Msg::RewindPanelStopWaiting => "不看了".into(),
         Msg::RewindPanelCurrent => "（当前）".into(),
+        Msg::RewindPanelDetailsOmitted => "已省略文件明细".into(),
         Msg::RewindPanelNoCodeChanges => "没有代码改动".into(),
         Msg::RewindPanelFiles { files } => format!("{files} 个文件").into(),
         Msg::RewindPanelTurnNoCheckpoint => "本轮未保留代码回退点。".into(),
