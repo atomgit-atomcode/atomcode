@@ -2233,7 +2233,13 @@ pub(crate) async fn live_stream(
     let mut rx = join.receiver;
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
+            // Gone with the page, not with the session's next event: an idle
+            // session has none, and would count as watched ever after.
+            let observed = tokio::select! {
+                _ = tx.closed() => break,
+                observed = rx.recv() => observed,
+            };
+            match observed {
                 Ok(observation) if observation.binding_id == binding_id => {
                     if let Some(w) = projector.project_observation(observation) {
                         let scoped = (projector.session_id.clone(), w);

@@ -818,6 +818,18 @@ impl LiveViewHub {
         self.events.receiver_count() > 0
     }
 
+    /// Whether its turn stands still until the person answers: an approval or a
+    /// question. One the turn went on without does not count.
+    pub fn waits_for_answer(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_requests.values().any(|request| {
+            !atomcode_capabilities::tools::request_user_input::is_continued_question(
+                &request.kind,
+                &request.payload,
+            )
+        })
+    }
+
     /// Whether stopping this hub's runtime would cut something short: a turn,
     /// or a goal or loop that is only between two of them.
     pub fn work_in_progress(&self) -> bool {
@@ -3915,6 +3927,7 @@ mod tests {
         assert_eq!(hub.pending_count_of_kind("approval"), 2);
         assert_eq!(hub.pending_count_of_kind("other"), 1);
         assert_eq!(hub.pending_count_of_kind("absent"), 0);
+        assert!(hub.waits_for_answer());
 
         hub.state
             .lock()
@@ -3922,6 +3935,23 @@ mod tests {
             .pending_requests
             .clear();
         assert_eq!(hub.pending_count_of_kind("approval"), 0);
+        assert!(!hub.waits_for_answer());
+
+        // A question the turn went on without holds nothing up.
+        hub.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending_requests
+            .insert(
+                4,
+                PendingRequest {
+                    approval_id: None,
+                    kind: atomcode_capabilities::tools::request_user_input::REQUEST_USER_INPUT_KIND
+                        .into(),
+                    payload: serde_json::json!({ "goal_question_pending": true }),
+                },
+            );
+        assert!(!hub.waits_for_answer());
     }
 
     #[tokio::test]

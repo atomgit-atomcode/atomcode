@@ -548,6 +548,12 @@ pub fn opens_in_place(session: &str) -> bool {
     }
 }
 
+/// Whether `session` runs in this process and waits for an answer. Its log says
+/// so for a question, but never for an approval.
+pub fn waits_for_answer(session: &str) -> bool {
+    bound_hub(session).is_some_and(|hub| hub.waits_for_answer())
+}
+
 /// The working directory of the session `session`, when it has one.
 ///
 /// A request that names a session is about **that** session, so it is served
@@ -1095,7 +1101,8 @@ async fn resume(session_id: String, fork_on_busy: bool) -> Result<Resumed, HubEr
 /// `Ok(None)` leaves the terminal where it is and the caller to its usual path:
 /// there is no terminal, it holds the session already, or — unless the person
 /// asked for exactly this (`now`) — the session is somebody else's view or is
-/// working on a runtime beside the terminal, which moving it would disturb.
+/// working on a runtime beside the terminal, which moving it would disturb, or
+/// the terminal cannot leave its own: a question on its screen stays there.
 ///
 /// A session the WebUI runs beside the terminal is handed over: that runtime is
 /// stopped first, or its lease would make the terminal open a copy. The headless
@@ -1138,7 +1145,10 @@ pub async fn move_terminal_to(session: String, now: bool) -> Result<Option<Resum
                 }
             }
         }
-        resume_or_fork_session(session).await.map(Some)
+        match resume_or_fork_session(session).await {
+            Err(HubError::ActiveTurn) if !now => Ok(None),
+            resumed => resumed.map(Some),
+        }
     })
     .await
     .map_err(|error| HubError::RuntimeRejected(format!("session navigation failed: {error}")))?

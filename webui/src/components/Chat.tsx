@@ -152,6 +152,7 @@ import {
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
 import { terminalFollow } from '../lib/terminalFollow';
+import { leavesRunning } from '../lib/sessionBrowse';
 import {
   acknowledgeLiveSteers,
   isSteerPending,
@@ -335,8 +336,9 @@ interface ChatProps {
   onBrowseReadingEnd?: (atEnd: boolean) => void;
   /** Whether this page shares the live runtime, and whether that runtime still
    *  owes the bound session work between turns (a goal, a loop, a queue).
-   *  `mayLeaveRunning`: its running turn goes on without this page. */
-  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean }) => void;
+   *  `mayLeaveRunning`: its running turn goes on without this page.
+   *  `terminalAsks`: it is on the terminal's screen with a question. */
+  onRuntimeState?: (state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean; terminalAsks: boolean }) => void;
   /** Set while a runtime this page cannot switch to (a TUI in another terminal) holds the browsed session. */
   browseActivity?: SessionActivity | null;
   onForkBrowse?: () => void;
@@ -5728,12 +5730,16 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
   const pendingWork = compacting || Boolean(goalProgress?.active) || Boolean(loopProgress?.active)
     || (sync ? liveQueue : queued).length > 0;
   // With a terminal embedded the turn keeps its runtime when this page moves on.
-  // Anything only this page would lose holds it: a question, a queue, a goal, or
-  // a message not yet taken up (leaving hands that back as a draft).
-  const mayLeaveRunning = sync && terminalView !== null && busy && !hasBlockingInteraction && !pendingWork
-    && pendingSteers.length === 0;
-  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning }); },
-    [sync, pendingWork, compacting, mayLeaveRunning, onRuntimeState]);
+  // So does a question the runtime asked: it is shown again on coming back.
+  // Anything only this page would lose holds it: another card, a queue, a goal,
+  // or a message not yet taken up (leaving hands that back as a draft).
+  const runtimeAsks = hasBlockingInteraction && (blockingInteraction === livePermissionCard
+    || (blockingInteraction === userInputCard && userInputReq?.response_transport === 'live'));
+  const mayLeaveRunning = sync && terminalView !== null && busy && (!hasBlockingInteraction || runtimeAsks)
+    && !pendingWork && pendingSteers.length === 0;
+  const terminalAsks = hasBlockingInteraction && terminalView === 'here';
+  useLayoutEffect(() => { onRuntimeState?.({ shared: sync, pendingWork, compacting, mayLeaveRunning, terminalAsks }); },
+    [sync, pendingWork, compacting, mayLeaveRunning, terminalAsks, onRuntimeState]);
 
   // 落地页快捷提示胶囊：点击把文本填入输入框并聚焦（不自动发送，便于二次编辑）。
   const quickChips: { label: string; insert: string }[] = [
@@ -5758,10 +5764,11 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
     const target = activeSession?.name || sessionId || '';
     // Held by another runtime: only a copy can be continued here.
     const held = browseActivity ?? null;
+    const mayContinue = leavesRunning({ mayLeaveRunning, terminalAsks }, browseSession.in_terminal === true);
     const description = held === 'running' ? t('browse.heldRunning')
       : held === 'waiting' ? t('browse.heldWaiting')
       : held === 'open' ? t('browse.heldOpen')
-      : t(mayLeaveRunning ? 'browse.leaveRunning' : busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
+      : t(mayContinue ? hasBlockingInteraction ? 'browse.leaveAsking' : 'browse.leaveRunning' : busy || hasBlockingInteraction ? 'browse.background' : compacting ? 'browse.compacting' : 'browse.ready', { name: target });
     return withInteraction(<>
       <SessionBrowse key={`${browseSession.project_hash}/${browseSession.id}`} session={browseSession}
         live={held === 'running' || held === 'waiting'} onReadingEnd={onBrowseReadingEnd}
@@ -5781,7 +5788,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
           <div class="session-browse-actions">
             <button class="session-browse-return" onClick={onReturnToBound}>{t(executing ? 'browse.returnRunning' : 'browse.returnCurrent')}</button>
             {!executing && held && <button class="session-browse-continue" disabled={browseForking} onClick={onForkBrowse}>{t('browse.forkContinue')}</button>}
-            {(!executing || mayLeaveRunning) && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
+            {(!executing || mayContinue) && !held && <button class="session-browse-continue" onClick={onContinueBrowse}>{t('browse.continue')}</button>}
           </div>
         </div>
       </div>

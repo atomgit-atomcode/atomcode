@@ -1,7 +1,7 @@
 import type { SessionActivity } from '../api';
 
 /** Navigation never leaves a conversation that would lose something by it
- *  (`holds`: a turn that cannot go on in the background, a question), nor
+ *  (`holds`: a turn that cannot go on in the background, a queue), nor
  *  takes a session another runtime (a TUI in another terminal) holds: that one
  *  can only be watched, or forked. Anything else opens ready to type in. */
 export function sessionSelectionDisposition(bound: string | null, selected: string, holds: boolean, held = false): 'return' | 'browse' | 'activate' {
@@ -10,13 +10,20 @@ export function sessionSelectionDisposition(bound: string | null, selected: stri
 }
 
 /** Whether a runtime this page cannot switch to holds the session. The daemon's
- *  own idle runtime is no obstacle to a `shared` (live) page: the switch joins
- *  it. A standalone page sends over `/chat`, which that runtime's lease refuses.
+ *  own runtime is no obstacle to a `shared` (live) page, whatever it is doing:
+ *  the switch joins it, and a question left there can be answered. A standalone page sends over `/chat`, which that runtime's lease refuses.
  *  `reachable`: the embedded terminal holds it and follows this page, so the
  *  switch brings it to the terminal's front, running or not. */
 export function heldElsewhere(activity: SessionActivity | null | undefined, opensInPlace: boolean | undefined, shared: boolean, reachable = false): boolean {
   if (activity == null || reachable) return false;
-  return !(shared && opensInPlace === true && activity === 'open');
+  return !(shared && opensInPlace === true);
+}
+
+/** Whether the bound session's running turn can be left for the other one. A
+ *  terminal with a question on its screen stays there, so what it holds itself
+ *  (`inTerminal`) cannot be opened meanwhile; anything else opens beside it. */
+export function leavesRunning(bound: { mayLeaveRunning: boolean; terminalAsks: boolean }, inTerminal: boolean): boolean {
+  return bound.mayLeaveRunning && !(bound.terminalAsks && inTerminal);
 }
 
 /** The bound session must have been idle this long before a watched one takes

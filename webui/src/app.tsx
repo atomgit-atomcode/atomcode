@@ -4,7 +4,7 @@ import { DshCardCatalog } from './components/DshCardCatalog';
 // VSCode design system: timeline messages, violet brand, floating input.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, sessionSelectionDisposition } from './lib/sessionBrowse';
+import { AUTO_CONTINUE_SETTLE_MS, createBrowseRefresh, heldElsewhere, leavesRunning, sessionSelectionDisposition } from './lib/sessionBrowse';
 import { terminalFollow } from './lib/terminalFollow';
 import { Chat } from './components/Chat';
 import { TeamMembers } from './components/TeamMembers';
@@ -99,9 +99,9 @@ export function App() {
   const [browseActivity, setBrowseActivity] = useState<SessionActivity | null>(null);
   const browseAtEnd = useRef(false);
   const reportReadingEnd = useCallback((atEnd: boolean) => { browseAtEnd.current = atEnd; }, []);
-  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false, mayLeaveRunning: false });
+  const runtimeState = useRef({ shared: false, pendingWork: false, compacting: false, mayLeaveRunning: false, terminalAsks: false });
   const [newChatHeld, setNewChatHeld] = useState(false);
-  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean }) => {
+  const reportRuntime = useCallback((state: { shared: boolean; pendingWork: boolean; compacting: boolean; mayLeaveRunning: boolean; terminalAsks: boolean }) => {
     runtimeState.current = state;
     if (!state.shared || !state.compacting) setNewChatHeld(false);
   }, []);
@@ -120,8 +120,9 @@ export function App() {
     executionActiveRef.current = active;
     setExecutionActive(active);
   }, []);
-  /** Whether leaving the bound session now would cost it something. */
-  const boundHolds = () => executionActiveRef.current && !runtimeState.current.mayLeaveRunning;
+  /** Whether the bound session keeps this page from opening `target` now. */
+  const boundHolds = (target: SessionMetaWithProject) => executionActiveRef.current
+    && !leavesRunning(runtimeState.current, target.in_terminal === true);
   // Bound runtime identity; history browsing never changes this value.
   const [sessionId, setSessionId] = useState<string | null>(null);
   const sessionIdentityRef = useRef(sessionId);
@@ -457,7 +458,7 @@ export function App() {
   }
 
   function handleSelectSession(session: SessionMetaWithProject) {
-    const disposition = sessionSelectionDisposition(sessionId, session.id, boundHolds(),
+    const disposition = sessionSelectionDisposition(sessionId, session.id, boundHolds(session),
       heldElsewhere(session.activity, session.opens_in_place, runtimeState.current.shared,
         session.in_terminal === true && terminalFollow().leads()));
     if (disposition === 'return') { setBrowseSession(null); setSidebarOpen(false); return; }
@@ -872,7 +873,7 @@ export function App() {
             browseSession={browseSession}
             onExecutionState={reportExecution}
             onReturnToBound={() => setBrowseSession(null)}
-            onContinueBrowse={() => { if (!boundHolds() && browseSession) activateSession(browseSession); }}
+            onContinueBrowse={() => { if (browseSession && !boundHolds(browseSession)) activateSession(browseSession); }}
             browseActivity={browseActivity}
             onBrowseReadingEnd={reportReadingEnd}
             onRuntimeState={reportRuntime}

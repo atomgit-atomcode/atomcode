@@ -39,6 +39,8 @@ impl LiveRuntimeControl for IdleControl {
 /// background slot. Remembers where it was asked to switch.
 struct Terminal {
     switched_to: std::sync::Mutex<Vec<String>>,
+    /// A question is on its screen, which it does not leave.
+    asking: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -50,6 +52,9 @@ impl EmbeddedSessions for Terminal {
         false
     }
     async fn switch(&self, _expected: String, session: String) -> Result<Resumed, HubError> {
+        if self.asking.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(HubError::ActiveTurn);
+        }
         self.switched_to.lock().unwrap().push(session.clone());
         Ok(Resumed {
             changed: atomcode_coding::SessionChanged {
@@ -317,6 +322,7 @@ api_key = "test"
     // opening it beside would collide with the lease the slot holds.
     let owner: Arc<Terminal> = Arc::new(Terminal {
         switched_to: Default::default(),
+        asking: Default::default(),
     });
     let weak: std::sync::Weak<dyn EmbeddedSessions> = Arc::downgrade(&owner) as _;
     atomcode_daemon::native_live::register_embedded_sessions(weak);
@@ -369,6 +375,52 @@ api_key = "test"
     assert_eq!(followed["session_id"], idle.as_str());
     assert_eq!(followed["moved_from"], "embedded-session");
     assert_eq!(moves(), [idle]);
+
+    // With a question on its screen the terminal stays, and the page goes on
+    // beside it; asking for the terminal itself says why it does not come.
+    let asked = client
+        .post(format!("http://{addr}/sessions"))
+        .json(&serde_json::json!({ "working_dir": project }))
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asking = |now| owner.asking.store(now, std::sync::atomic::Ordering::SeqCst);
+    asking(true);
+    let alone = switch(asked.clone(), "when_free").await;
+    assert_eq!(alone["ok"], true, "{alone}");
+    assert_eq!(alone["session_id"], asked.as_str());
+    assert_eq!(alone["forked_from"], serde_json::Value::Null);
+    assert_eq!(alone["moved_from"], serde_json::Value::Null);
+    assert!(atomcode_daemon::native_live::binding_in(&asked).is_some());
+    let refused = switch(asked.clone(), "now").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["active_turn"], true);
+    // Back to the terminal's own session, to answer: joined where it is.
+    let back = switch("embedded-session".into(), "when_free").await;
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["session_id"], "embedded-session");
+    assert!(moves().is_empty(), "the terminal stayed put");
+    asking(false);
+    // Answered, it follows again — also to the session a page just looked at and
+    // left: an idle one has no event that would tell the stream nobody reads it.
+    let left = client
+        .get(format!("http://{addr}/live?session_id={asked}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first_sse_event(left).await["terminal"], "beside");
+    eventually("the terminal follows to a session left by its page", || {
+        let followed = switch(asked.clone(), "when_free");
+        async move { followed.await["moved_from"] == "embedded-session" }
+    })
+    .await;
+    assert_eq!(moves(), [asked]);
 
     // Another window watches this one: navigating there joins it and leaves the
     // terminal alone; only asking for it in the terminal hands it over.

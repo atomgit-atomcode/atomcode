@@ -2438,9 +2438,26 @@ fn session_activity(
     bucket: &NativeSessionManager,
     id: &str,
 ) -> Option<atomcode_capabilities::session::SessionActivity> {
-    bucket.activity(id).unwrap_or_else(|error| {
+    held_activity(bucket, id).unwrap_or_else(|error| {
         tracing::debug!(session = id, %error, "session activity probe failed");
         None
+    })
+}
+
+/// What the log says, and for a session of this process also what its runtime
+/// knows: a turn held up by an approval reads as merely running in the log.
+fn held_activity(
+    bucket: &NativeSessionManager,
+    id: &str,
+) -> atomcode_capabilities::session::SessionResult<
+    Option<atomcode_capabilities::session::SessionActivity>,
+> {
+    use atomcode_capabilities::session::SessionActivity;
+    Ok(match bucket.activity(id)? {
+        Some(SessionActivity::Running) if native_live::waits_for_answer(id) => {
+            Some(SessionActivity::Waiting)
+        }
+        activity => activity,
     })
 }
 
@@ -3337,7 +3354,7 @@ async fn get_session_activity(Path((hash, id)): Path<(String, String)>) -> impl 
         NativeSessionManager::sessions_root(&atomcode_coding::config::product_dirs_from_env());
     match run_session_catalog_io(move || {
         let bucket = NativeSessionManager::with_root(root.join(&hash));
-        let activity = bucket.activity(&id).map_err(std::io::Error::other)?;
+        let activity = held_activity(&bucket, &id).map_err(std::io::Error::other)?;
         let opens_in_place = activity.is_some() && native_live::opens_in_place(&id);
         let in_terminal = activity.is_some() && native_live::terminal_holds(&id);
         Ok((activity, opens_in_place, in_terminal))

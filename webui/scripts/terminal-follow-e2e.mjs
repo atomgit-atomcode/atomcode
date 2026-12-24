@@ -13,6 +13,7 @@ const [alpha,bravo,charlie] = rows;
 const history = id => [{role:'user',content:'Question'},{role:'assistant',content:`History of ${id}`}];
 let terminal = alpha.id;
 const running = new Set();
+const questions = new Map(); // session id → its unanswered request, which its runtime keeps
 const asked = [];
 const messaged = [];
 let acceptMessage = null; // held until called
@@ -26,7 +27,7 @@ const server = createServer(async (req,res) => {
     const {session_id:id,follow} = await body();
     asked.push([id,follow ?? null]);
     const from = terminal;
-    if(!follow || id === from) return json({ok:true,session_id:id,forked_from:null,moved_from:null});
+    if(!follow || id === from || questions.has(from)) return json({ok:true,session_id:id,forked_from:null,moved_from:null});
     terminal = id;
     for(const client of clients) if(client.id === from) {client.id=id;send(client,{type:'session_switched',session_id:id});send(client,{type:'state',running:false});}
     // The stream often announces the move before the request is answered.
@@ -35,7 +36,8 @@ const server = createServer(async (req,res) => {
   }
   if(path === '/sessions' && req.method === 'POST') {
     await body();
-    const made={...alpha,id:'s-delta',name:'Delta session',message_count:0};rows.push(made);
+    const name=rows.length === 3 ? 'Delta' : 'Echo';
+    const made={...alpha,id:`s-${name.toLowerCase()}`,name:`${name} session`,message_count:0};rows.push(made);
     return json(made);
   }
   if(path === '/live/message') {
@@ -51,6 +53,7 @@ const server = createServer(async (req,res) => {
     const client={res,id};clients.add(client);req.on('close',()=>clients.delete(client));
     send(client,{type:'snapshot',session_id:id,session_name:id,project_hash:'fixture',working_dir:'/fixture',provider:'fixture',model:'fixture',mode:'build',messages:history(id),terminal:id===terminal?'here':'beside'});
     send(client,{type:'state',running:running.has(id)});
+    if(questions.has(id)) send(client,questions.get(id));
     return;
   }
   const row = id => rows.find(item => item.id === id) ?? alpha;
@@ -62,7 +65,7 @@ const server = createServer(async (req,res) => {
   if(path.endsWith('/activity')) return json({activity:null,opens_in_place:false,in_terminal:false});
   if(path.startsWith('/projects/fixture/sessions/')) {const id=path.split('/').pop();return json({...row(id),messages:history(id)});}
   if(path === '/live/mode') return json({mode:'build'});
-  if(path === '/sessions' || path === '/projects/fixture/sessions') return json(rows);
+  if(path === '/sessions' || path === '/projects/fixture/sessions') return json(rows.map(row => questions.has(row.id) ? {...row,activity:'waiting',opens_in_place:true,in_terminal:row.id === terminal} : row));
   if(path === '/projects' || path === '/skills' || path === '/chat/active') return json([]);
   try {
     const file=resolve(root,path === '/' ? 'index.html' : '.'+path);
@@ -149,21 +152,45 @@ try {
   await two.locator('.btn-stop').first().waitFor({timeout:10000});
   assert.deepEqual(asked.splice(0),[[charlie.id,'when_free']]);
 
-  // A question only this page shows keeps it here: the other one is for reading.
+  // A question keeps the terminal where it is, not the page: that goes on alone,
+  // and finds the question again when it comes back.
   const ask = event => {for(const client of clients) if(client.id === terminal) send(client,event);};
-  ask({type:'permission_request',tool_name:'bash',reason:'May I',call_id:'c1',arguments:'{"command":"pwd"}'});
-  await two.getByText('May I',{exact:true}).waitFor({timeout:10000});
-  await pick(two,bravo);
-  await two.locator('.session-browse-card').waitFor({timeout:10000});
-  assert.equal(await two.getByRole('button',{name:'Continue this session',exact:true}).count(),0);
-  assert.deepEqual(asked.splice(0),[]);
-  ask({type:'tool_result',id:'c1',name:'bash',output:'/fixture',success:true});
-  await two.getByRole('button',{name:'Continue this session',exact:true}).click();
+  const question={type:'permission_request',tool_name:'bash',reason:'May I',call_id:'c1',approval_id:'a1',arguments:'{"command":"pwd"}'};
+  questions.set(charlie.id,question);ask(question);
+  const mayI = () => two.getByText('May I',{exact:true});
+  await mayI().waitFor({timeout:10000});
+  await pick(two,bravo);await shows(two,bravo.id);
   await two.locator('.message-input').waitFor({timeout:10000});
+  assert.equal(await two.locator('.session-browse-card').count(),0);
+  await mayI().waitFor({state:'detached',timeout:10000});
+  await synced(two,false);
   assert.deepEqual(asked.splice(0),[[bravo.id,'when_free']]);
+  assert.equal(terminal,charlie.id,'the terminal stays with its question');
+  await two.reload();await shows(two,bravo.id); // the list now says it waits
+  await two.getByText('Waiting',{exact:false}).first().waitFor({timeout:10000});
+  await pick(two,charlie);await shows(two,charlie.id);
+  await mayI().waitFor({timeout:10000});
+  assert.equal(await two.locator('.session-browse-card').count(),0);
+  asked.length=0;
+  // A new conversation can be started meanwhile, too.
+  await two.getByText('New chat',{exact:true}).first().click();
+  await shows(two,'s-delta');
+  await two.locator('.message-input').waitFor({timeout:10000});
+  assert.equal(terminal,charlie.id);
+  await pick(two,charlie);await shows(two,charlie.id);
+  await mayI().waitFor({timeout:10000});
+  questions.clear();
+  ask({type:'tool_result',id:'c1',name:'bash',output:'/fixture',success:true});
+  await mayI().waitFor({state:'detached',timeout:10000});
+  await synced(two,true);
+  asked.length=0;
+  await pick(two,bravo);
+  await two.locator('.message-input').waitFor({timeout:10000});
 
-  // Nor does it leave a message the runtime has not taken up yet.
+  // It does not leave a message the runtime has not taken up yet.
   await shows(two,bravo.id);
+  assert.deepEqual(asked.splice(0),[[bravo.id,'when_free']]);
+  assert.equal(terminal,bravo.id,'answered: the terminal follows again');
   await two.locator('.message-input').fill('on its way');
   await two.locator('.btn-send').click();
   await two.locator('.btn-stop').first().waitFor({timeout:10000});
@@ -194,10 +221,10 @@ try {
   await say('in parallel',1);
   await three.locator('.btn-stop').first().waitFor({timeout:10000});
   await three.getByText('New chat',{exact:true}).first().click();
-  await shows(three,'s-delta');
+  await shows(three,'s-echo');
   await say('in a new one',2);
-  assert.deepEqual(messaged,[bravo.id,'s-delta']);
-  assert.deepEqual(asked.splice(0),[[bravo.id,null],['s-delta',null]]);
+  assert.deepEqual(messaged,[bravo.id,'s-echo']);
+  assert.deepEqual(asked.splice(0),[[bravo.id,null],['s-echo',null]]);
   assert.equal(terminal,alpha.id);
   await shows(two,alpha.id);await synced(two,true);
   await two.locator('.btn-stop').first().waitFor({timeout:10000});
