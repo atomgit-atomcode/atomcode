@@ -658,7 +658,7 @@ impl atomcode_tui::command::CommandSet for ShareCommands {
         use atomcode_tui::command::Outcome;
         let args = args.trim();
         match name {
-            "desktop" => Outcome::Said(open_desktop()),
+            "desktop" => Outcome::Said(open_desktop().await),
             "sync" if args == "off" => match detach() {
                 Ok(true) => Outcome::Said(tr(SMsg::ShareStopped).into_owned()),
                 Ok(false) => Outcome::Said(tr(SMsg::ShareWasNotOn).into_owned()),
@@ -837,8 +837,30 @@ fn webui_options(
     })
 }
 
+#[cfg(target_env = "ohos")]
+async fn open_desktop() -> String {
+    use crate::desktop::ohos::{launch, Launch};
+    match launch().await {
+        Launch::Opened(path) => tr(SMsg::DesktopOpening {
+            name: "AtomCode",
+            path,
+        })
+        .into_owned(),
+        Launch::Failed(error) => tr(SMsg::DesktopLaunchFailed {
+            path: "AtomCode",
+            error: &error,
+        })
+        .into_owned(),
+        Launch::Missing => tr(SMsg::DesktopNotInstalled {
+            url: crate::desktop::download_url(),
+        })
+        .into_owned(),
+    }
+}
+
 /// 打开桌面端,或说它没装、去哪儿下载。
-fn open_desktop() -> String {
+#[cfg(not(target_env = "ohos"))]
+async fn open_desktop() -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(std::path::PathBuf::from)

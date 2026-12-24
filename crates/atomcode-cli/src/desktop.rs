@@ -8,6 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_env = "ohos", test))]
+pub(crate) mod ohos;
+
 /// Releases page for the desktop app (old "Air" + new "Desktop" builds).
 /// Follows the deployment profile; see `atomcode_config::endpoints`.
 pub fn download_url() -> &'static str {
