@@ -5,6 +5,9 @@
 //! it. Two implementations ship — a real terminal and a headless recorder —
 //! and every test above this line runs against the second one, with no tty.
 
+#[cfg(target_os = "macos")]
+#[path = "clipboard_mac.rs"]
+mod clipboard_mac;
 #[path = "link_pointer.rs"]
 mod link_pointer;
 
@@ -397,12 +400,17 @@ pub trait Surface: Send + Sync {
     /// none — enough to tell "a new picture arrived" from "the same one is
     /// still there", without encoding it the way [`clipboard_image`] does.
     ///
-    /// Still a read of the pixels, so the caller spaces its looks
+    /// May require a read of the pixels, so the caller spaces its looks
     /// (`crate::clip_hint::LOOK_EVERY`) rather than asking every frame.
     ///
     /// [`clipboard_image`]: Surface::clipboard_image
     fn clipboard_image_mark(&self) -> Option<u64> {
         None
+    }
+
+    /// A failed check gives no evidence that a previously seen image is gone.
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive()
     }
 
     /// The recorder behind this surface, when it is one. How a test reaches the
@@ -461,6 +469,7 @@ pub struct Headless {
     clipboard_text: Mutex<Option<String>>,
     /// Whether the scripted clipboard plays an owner that does not answer.
     clipboard_unresponsive: std::sync::atomic::AtomicBool,
+    mac_clipboard: std::sync::atomic::AtomicBool,
     /// What the window would have been called. `None` until something names it.
     title: Mutex<Option<String>>,
     /// A weak handle back to the `Arc` this lives in, so a consumer holding
@@ -502,6 +511,7 @@ impl Headless {
             clipboard: Mutex::new(None),
             clipboard_text: Mutex::new(None),
             clipboard_unresponsive: std::sync::atomic::AtomicBool::new(false),
+            mac_clipboard: std::sync::atomic::AtomicBool::new(false),
             title: Mutex::new(None),
             me: Mutex::new(None),
             grab: std::sync::atomic::AtomicBool::new(true),
@@ -518,6 +528,12 @@ impl Headless {
     /// What the window is called, for a criterion about the title.
     pub fn title(&self) -> Option<String> {
         self.title.lock().expect("headless poisoned").clone()
+    }
+
+    /// Model a Mac terminal that keeps Cmd+V for itself. Set before launch.
+    pub fn use_mac_clipboard(&self) {
+        self.mac_clipboard
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Put an image on the scripted clipboard — a screenshot, for a test.
@@ -709,6 +725,16 @@ impl Headless {
 }
 
 impl Surface for Headless {
+    fn caps(&self) -> crate::caps::Caps {
+        let mut caps = crate::caps::Caps::default();
+        if self
+            .mac_clipboard
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            caps.paste_image = crate::caps::PasteImage::Mac;
+        }
+        caps
+    }
     fn describe(&self) -> String {
         "headless (frames kept in memory)".into()
     }
@@ -883,6 +909,8 @@ pub struct Terminal {
     // until this terminal is dropped rather than losing the selection on return.
     #[cfg(target_os = "linux")]
     clipboard: Mutex<Option<system_clipboard::Clipboard>>,
+    #[cfg(target_os = "macos")]
+    image_marks: clipboard_mac::ImageMarks,
     /// Whether `/raw` has stepped out onto the terminal's own screen
     /// ([`Surface::show_transcript`]): while it has, nothing is written.
     away: std::sync::atomic::AtomicBool,
@@ -1372,6 +1400,8 @@ impl Terminal {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            image_marks: Default::default(),
             away: std::sync::atomic::AtomicBool::new(false),
             stderr,
             margin,
@@ -1826,7 +1856,7 @@ fn give_back_stderr(_held: &StderrHeld) {}
 /// evenly spread 128-byte windows of it. Sampling throughout tells apart two
 /// same-sized screenshots whose top and bottom chrome match, and keeps a look
 /// at a 4K picture to a couple of KB of hashing. `atomcode-tuix`'s, kept.
-#[cfg(any(not(windows), test))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn pixel_fingerprint(width: usize, height: usize, bytes: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     const SAMPLES: usize = 16;
@@ -2007,6 +2037,7 @@ const CLIPBOARD_STALL_PAUSE: std::time::Duration = std::time::Duration::from_sec
 
 /// When a clipboard read last ran out of time, for [`CLIPBOARD_STALL_PAUSE`].
 #[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
 struct StallGate(Mutex<Option<std::time::Instant>>);
 
 #[cfg(any(target_os = "macos", test))]
@@ -2204,6 +2235,7 @@ pub fn run_clipboard_helper_if_requested() -> bool {
         return false;
     };
     let result = match kind.as_str() {
+        "image-mark" => clipboard_mac::serve().ok(),
         "image" => clipboard_diagnostic("native_image", native_clipboard_rgba)
             .or_else(clipboard_rgba_direct)
             .and_then(|(width, height, rgba)| {
@@ -3081,6 +3113,10 @@ impl Surface for Terminal {
         }
         clipboard_diagnostic("paste_image", read_clipboard_image)
     }
+    #[cfg(target_os = "macos")]
+    fn clipboard_mark_unavailable(&self) -> bool {
+        self.clipboard_unresponsive() || self.image_marks.unavailable()
+    }
     fn clipboard_image_mark(&self) -> Option<u64> {
         if self.remote_clipboard() {
             return None;
@@ -3090,7 +3126,11 @@ impl Surface for Terminal {
             {
                 windows_clipboard_image_mark()
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                self.image_marks.read()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let (width, height, rgba) = clipboard_rgba()?;
                 Some(pixel_fingerprint(width, height, &rgba))
@@ -3636,6 +3676,8 @@ mod tests {
             link_hover: Mutex::new(link_pointer::LinkHover::default()),
             #[cfg(target_os = "linux")]
             clipboard: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            image_marks: Default::default(),
             away: std::sync::atomic::AtomicBool::new(away),
             stderr: None,
             margin: 0,

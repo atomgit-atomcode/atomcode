@@ -1585,12 +1585,13 @@ impl Moment {
     /// offer does not have to know what raises it: it is the tip row's line, the
     /// same one a notice rides, one row above the composer.
     pub fn clipboard_caption(&self) -> Option<String> {
-        if !self.clipboard_hint {
+        if !self.clipboard_hint || self.secret.is_some() {
             return None;
         }
         Some(
             t(match self.caps.paste_image {
                 crate::caps::PasteImage::CtrlV => Msg::InputClipboardImage,
+                crate::caps::PasteImage::Mac => Msg::InputClipboardImageMac,
                 crate::caps::PasteImage::CtrlAltVOrCommand => Msg::InputClipboardImageAltOrCommand,
             })
             .into_owned(),

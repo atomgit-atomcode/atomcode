@@ -2562,25 +2562,101 @@ async fn a_picture_on_the_clipboard_is_offered_until_it_is_taken() {
     let _ = task.await;
 }
 
-/// The door most people use: `Cmd+V`, which the terminal swallows and delivers
-/// as a bracketed paste rather than as the `Ctrl+V` key. Nothing looks at the
-/// clipboard while it arrives — a paste is not a keystroke — so the look the
-/// *next* keystroke starts is the first to see that picture, and it has to
-/// recognize it as the one already on the line. The reported screen was the
-/// offer appearing after the paste, naming a picture already in the composer.
-///
-/// No focus event anywhere: the picture was copied with the terminal already in
-/// front, which is the case where no look has run at all before the paste.
+/// With a bitmap alone, Terminal.app and iTerm2 may send no bytes at all.
+/// Taking a screenshot while the terminal stays focused must still offer a key.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_mac_screenshot_with_no_input_event_offers_ctrl_v_without_attaching() {
+    let dir = scratch("silent-mac-paste");
+    let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
+    s.term.use_mac_clipboard();
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    // Let the initial look finish before the screenshot arrives.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    s.term.set_clipboard_image(screenshot("after"));
+    // No focus, key or empty bracketed paste.
+    until(&s, "剪贴板有图片").await;
+    let tip = part_text(&s, "tip");
+    assert!(tip.contains("Ctrl+V") && tip.contains("/paste"), "{tip}");
+    assert!(!part_text(&s, "input").contains("[Image"));
+    s.term.press(KeyPress::ctrl('v'));
+    until(&s, "[Image #1]").await;
+    assert!(!s.screen().contains("剪贴板有图片"), "{}", s.screen());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !s.screen().contains("剪贴板有图片"),
+        "same image offered twice"
+    );
+    s.term.focus(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.term.set_clipboard_image(screenshot("away"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !s.screen().contains("剪贴板有图片"),
+        "looked while unfocused"
+    );
+    s.term.focus(true);
+    until(&s, "剪贴板有图片").await;
+    until_gone(&s, "剪贴板有图片").await;
+    assert!(!part_text(&s, "input").contains("[Image #2]"));
+    task.abort();
+    let _ = task.await;
+}
+
+/// A terminal that forwards the key can attach directly, independently of
+/// both the terminal's own text paste and the existing Ctrl+V binding.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn forwarded_cmd_v_and_ctrl_v_keep_the_multiline_draft() {
+    use atomcode_tui::surface::Mods;
+    let dir = scratch("forwarded-cmd-v");
+    let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
+    let ui = s.ui.clone();
+    let ctx = s.app.clone();
+    let task = tokio::spawn(async move { ui.run(&ctx, None).await });
+    until(&s, "上手提示").await;
+    s.term.set_clipboard_image(screenshot("first"));
+    s.term.paste("first line");
+    s.term.press(KeyPress::ctrl('j'));
+    s.term.type_text("second line");
+    s.term.press(KeyPress::ctrl('v'));
+    until(&s, "[Image #1]").await;
+    s.term.set_clipboard_image(screenshot("second"));
+    s.term.press(KeyPress::new(
+        Key::Char('v'),
+        Mods {
+            cmd: true,
+            ..Mods::NONE
+        },
+    ));
+    until(&s, "[Image #2]").await;
+    let field = part_text(&s, "input");
+    let mut lines = field.lines();
+    assert!(lines.any(|line| line.contains("first line")), "{field}");
+    let second = lines
+        .find(|line| line.contains("second line"))
+        .expect("Ctrl+J kept both lines");
+    assert!(
+        second.contains("[Image #1]") && second.contains("[Image #2]"),
+        "{field}"
+    );
+    assert!(!field.contains("[Image #3]"), "{field}");
+    task.abort();
+    let _ = task.await;
+}
+
+/// Some terminals do deliver an empty bracketed paste. A later look must
+/// recognize the picture already pasted and not offer it again.
 #[tokio::test]
-async fn a_picture_pasted_with_cmd_v_is_not_offered_back_afterwards() {
+async fn a_picture_from_an_empty_bracketed_paste_is_not_offered_back_afterwards() {
     let dir = scratch("cmd-v-offer");
     let s = start(tree(&dir, &replay_vision(r#"{ text = "ok" }"#, true), &[])).await;
     let task = s.open().await;
     s.quiet().await;
     s.term.set_clipboard_image(screenshot("cmd-v"));
 
-    // An empty bracketed paste is what a screenshot arrives as: the terminal
-    // has no text to hand over, and the picture is recovered from the clipboard.
     s.term.paste("");
     s.quiet().await;
     assert!(s.screen().contains("[Image #1]"), "{}", s.screen());

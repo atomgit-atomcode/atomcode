@@ -481,6 +481,14 @@ Then just type what you want:
 > - `Alt+Enter` works at the byte level on most terminals, but **Windows Terminal binds it to "toggle full screen" by default** — remove that binding under Settings → Actions to free it up.
 > - Xshell does not support the Kitty protocol; in its keymap settings, map a free chord to send `ESC, Enter` (`\x1b\r`) to get the same effect, or paste multi-line text via the clipboard (bracketed paste is enabled).
 
+> **Pasting images on macOS**
+>
+> When running AtomCode locally, press **`Ctrl+V`** (`⌃V`) or type **`/paste`** and press Return. The input box shows `[Image #N]` when the image is attached.
+>
+> While the local terminal has focus, AtomCode periodically checks clipboard formats and the change counter to show a brief hint. This check never reads image data or attaches an image. It is disabled in tmux, SSH and browser terminals.
+>
+> If the clipboard holds only a screenshot, Terminal.app and iTerm2 may send nothing when you press `Cmd+V` (`⌘V`). AtomCode can still attach an image if the terminal forwards the shortcut or pastes a valid image file path.
+
 > **Pasting images on Windows:**
 > Windows Terminal and conhost bind `Ctrl+V` to their own `paste` action, which only forwards `CF_UNICODETEXT` from the clipboard — an image-only clipboard sends nothing, so the in-app `Ctrl+V` handler never fires. Three ways out:
 >
@@ -488,7 +496,7 @@ Then just type what you want:
 > 2. Use **`/paste`** — the slash command pulls the clipboard image and attaches it the same way. Works in every terminal, including Windows Terminal, PowerShell 7, conhost, and git bash.
 > 3. If you want `Ctrl+V` muscle memory: open Windows Terminal `settings.json` (`Ctrl+,` → "Open JSON file") and either delete the `{ "command": "paste", "keys": "ctrl+v" }` entry under `"actions"`, or rebind it to `ctrl+shift+v`. After a restart, `Ctrl+V` passes through to atomcode.
 >
-> When a new picture lands on the clipboard — a `Win+Shift+S` screenshot, say — the top-right of the input box says `Image in clipboard · ctrl+alt+v or /paste` for a few seconds (`· ctrl+v to paste` on macOS and Linux). Screenshots from the Snipping Tool and Qt-based tools (PixPin, Snipaste) are read too, including the `CF_DIBV5` format they use.
+> When a new picture lands on the clipboard — a `Win+Shift+S` screenshot, say — the top-right of the input box says `Image in clipboard · ctrl+alt+v or /paste` for a few seconds (`· ctrl+v to paste` on Linux). Screenshots from the Snipping Tool and Qt-based tools (PixPin, Snipaste) are read too, including the `CF_DIBV5` format they use.
 >
 > Git Bash (MinTTY) doesn't intercept `Ctrl+V`, so it works there out of the box.
 
@@ -569,7 +577,7 @@ Type `/` in the TUI to browse the full list with live completion; `/help` shows 
 | `/diff`            | Show git diff of current changes                                        |
 | `/undo`            | Undo a turn's file edits (`/undo` or `/undo N`)                         |
 | `/view <filepath>` | View file content in an overlay modal                                   |
-| `/paste`           | Attach an image from the clipboard (Windows fallback for Ctrl+V)        |
+| `/paste`           | Attach the clipboard image or paste text if there is no image           |
 | `/copy`            | Copy the last reply; `/copy code [N\|all]` copies a code block (in the classic screen `/copy` still copies a code block) |
 | `/cost`            | Show token usage for this session                                       |
 | `/context`         | Show the context budget breakdown                                       |

@@ -235,6 +235,7 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::InputAnswerKeys => "password · hidden · enter to send · esc to withhold".into(),
         Msg::InputHistoryNth { nth, total } => format!("history {nth}/{total}").into(),
         Msg::InputClipboardImage => "Image in clipboard · ctrl+v to paste".into(),
+        Msg::InputClipboardImageMac => "Image on clipboard · Ctrl+V or /paste to attach".into(),
         Msg::InputClipboardImageAltOrCommand => {
             "Image in clipboard · ctrl+alt+v or /paste".into()
         }

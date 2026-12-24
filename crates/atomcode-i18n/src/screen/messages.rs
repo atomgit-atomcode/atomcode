@@ -292,6 +292,8 @@ pub enum Msg<'a> {
     },
     /// A picture is on the clipboard, and `ctrl+v` takes it.
     InputClipboardImage,
+    /// A local Mac terminal may consume Cmd+V without sending any input.
+    InputClipboardImageMac,
     /// A picture is on the clipboard, on a terminal that keeps `ctrl+v` for its
     /// own text paste: `ctrl+alt+v` or `/paste` take it.
     InputClipboardImageAltOrCommand,
