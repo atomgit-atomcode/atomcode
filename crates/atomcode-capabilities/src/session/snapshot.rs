@@ -168,6 +168,7 @@ struct PendingRewindPoint {
     prompt_number: usize,
     prompt_preview: String,
     before_tree: Option<String>,
+    head: Arc<std::sync::OnceLock<String>>,
     capture: Option<PendingCapture>,
 }
 
@@ -1199,7 +1200,10 @@ impl LifecycleHooks for SnapshotHook {
         let capture_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());
+        let head = Arc::new(std::sync::OnceLock::new());
         let capture = capture_pin.clone().map(|pin| {
+            let head = head.clone();
+            let repo = checkpoint.clone();
             let cancel = cancel.clone();
             let span = tracing::Span::current();
             let job = tokio::task::spawn_blocking(move || {
@@ -1212,6 +1216,11 @@ impl LifecycleHooks for SnapshotHook {
                     Err(WorkspaceCheckpointError::CaptureCancelled) => Ok(None),
                     result => result.map_err(|error| error.to_string()),
                 };
+                if matches!(result, Ok(Some(_))) {
+                    if let Some(id) = repo.and_then(|repo| repo.turn_head(&budget)) {
+                        let _ = head.set(id);
+                    }
+                }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 span.in_scope(|| {
                     if let Err(error) = &result {
@@ -1261,6 +1270,7 @@ impl LifecycleHooks for SnapshotHook {
                 prompt_number,
                 prompt_preview,
                 before_tree: None,
+                head,
                 capture,
             });
         }
@@ -1346,6 +1356,7 @@ impl LifecycleHooks for SnapshotHook {
         let after_pin = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.capture_pin());
+        let mut imported = std::collections::BTreeSet::new();
         let completed_rewind = match pending {
             Some(pending) => {
                 let workspace = match (pending.before_tree, checkpoint) {
@@ -1359,7 +1370,10 @@ impl LifecycleHooks for SnapshotHook {
                                 return Ok(None);
                             };
                             let files = checkpoint.diff_with_budget(&before_tree, &after_tree, Some(&budget))?;
-                            Ok::<_, WorkspaceCheckpointError>(Some((before_tree, after_tree, files)))
+                            let synced = pending.head.get().filter(|_| !files.is_empty()).and_then(|id| {
+                                checkpoint.imported_paths(id, &before_tree, &after_tree, &budget)
+                            });
+                            Ok::<_, WorkspaceCheckpointError>(Some((before_tree, after_tree, files, synced)))
                         })
                         .await
                         .unwrap_or_else(|error| {
@@ -1376,7 +1390,10 @@ impl LifecycleHooks for SnapshotHook {
                     _ => None,
                 };
                 let (before_tree, after_tree, files) = workspace
-                    .map(|(before, after, files)| (Some(before), Some(after), files))
+                    .map(|(before, after, files, synced)| {
+                        imported = synced.unwrap_or_default();
+                        (Some(before), Some(after), files)
+                    })
                     .unwrap_or_else(|| (None, None, Vec::new()));
                 Some(RewindPoint {
                     turn_id,
@@ -1397,6 +1414,7 @@ impl LifecycleHooks for SnapshotHook {
                 let files = point
                     .files
                     .iter()
+                    .filter(|file| !imported.contains(&file.path))
                     .filter_map(|file| {
                         let path = std::path::Path::new(&file.path).strip_prefix(prefix).ok()?;
                         Some(super::FileChangeSummary {
@@ -1681,6 +1699,91 @@ mod tests {
                 std::fs::read(hook.mgr.events_path(&hook.session_id).unwrap()).unwrap(),
                 before,
                 "checkpoint retention must not rewrite or append conversation facts"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn turn_files_exclude_rebased_updates_but_rewind_keeps_them() {
+        let (hook, _manager, _root, work, _) = workspace_hook("turn-rebase");
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
+        git(&work, &["checkout", "-qb", "upstream"]);
+        std::fs::write(work.join("remote"), "other work\n").unwrap();
+        git(&work, &["add", "remote"]);
+        git(&work, &["commit", "-qm", "upstream"]);
+        git(&work, &["checkout", "-qb", "local", "HEAD^"]);
+        // The previous turn had already written tracked.txt.
+        let mut conversation = convo_with(1);
+        hook.turn_start(&mut conversation).await;
+        hook.wait_for_checkpoint().await.unwrap();
+        git(&work, &["commit", "-qam", "docs"]);
+        git(&work, &["rebase", "upstream"]);
+        std::fs::write(work.join("generated"), "rebuilt\n").unwrap();
+        git(&work, &["add", "generated"]);
+        git(&work, &["commit", "--amend", "--no-edit", "-q"]);
+        hook.turn_complete(
+            &conversation,
+            &StopReason::Stopped,
+            &TurnCtx {
+                turn_id: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(hook.rewind_points()[0].files.len(), 2);
+        let super::super::events::TurnFiles::Measured { files } = hook.take_turn_files(1) else {
+            panic!("expected a measured turn")
+        };
+        assert_eq!(
+            files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["generated"]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[serial_test::serial(atomcode_code_rewind_env)]
+    async fn turn_files_keep_local_edits_across_pull_and_merge() {
+        for integrate in [
+            &["pull", "--ff-only", ".", "upstream"][..],
+            &["merge", "--no-ff", "--no-edit", "upstream"][..],
+        ] {
+            let (hook, _manager, _root, work, _) = workspace_hook("turn-merge");
+            git(&work, &["config", "user.name", "Test"]);
+            git(&work, &["config", "user.email", "test@example.invalid"]);
+            git(&work, &["config", "commit.gpgsign", "false"]);
+            git(&work, &["checkout", "-qb", "upstream"]);
+            std::fs::write(work.join("remote"), "other work\n").unwrap();
+            std::fs::write(work.join("shared"), "imported\n").unwrap();
+            git(&work, &["add", "remote", "shared"]);
+            git(&work, &["commit", "-qm", "upstream"]);
+            git(&work, &["checkout", "-qb", "local", "HEAD^"]);
+            let mut conversation = convo_with(1);
+            hook.turn_start(&mut conversation).await;
+            hook.wait_for_checkpoint().await.unwrap();
+            git(&work, integrate);
+            std::fs::write(work.join("shared"), "local version\n").unwrap();
+            std::fs::write(work.join("tracked.txt"), "local commit\n").unwrap();
+            git(&work, &["commit", "-qam", "local"]);
+            hook.turn_complete(
+                &conversation,
+                &StopReason::Stopped,
+                &TurnCtx {
+                    turn_id: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let super::super::events::TurnFiles::Measured { files } = hook.take_turn_files(1)
+            else {
+                panic!("expected a measured turn")
+            };
+            assert_eq!(
+                files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+                ["shared", "tracked.txt"],
+                "{integrate:?}"
             );
         }
     }
@@ -2073,6 +2176,7 @@ mod tests {
             prompt_number: 1,
             prompt_preview: "hi".into(),
             before_tree: None,
+            head: Default::default(),
             capture: Some(capture),
         });
     }
