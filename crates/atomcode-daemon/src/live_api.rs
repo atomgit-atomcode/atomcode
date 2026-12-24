@@ -2288,6 +2288,10 @@ pub(crate) struct LiveQueueActionReq {
     pub client_input_id: String,
     /// `steer` (引导: hand it to the running turn now) or `remove`.
     pub action: String,
+    /// The session it is queued in. Without it, the one a request naming none
+    /// is about — the terminal's, when one is embedded.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 /// POST /live/queue/action — 引导 or remove one queued message (issue #1909).
@@ -2307,7 +2311,8 @@ pub(crate) async fn live_queue_action(
             }))
         }
     };
-    match crate::native_live::queued_action(req.client_input_id, action).await {
+    let session = parse_session_id(req.session_id);
+    match crate::native_live::queued_action(session.as_deref(), req.client_input_id, action).await {
         Ok(applied) => Json(serde_json::json!({ "applied": applied })),
         Err(error) => Json(serde_json::json!({
             "applied": false,

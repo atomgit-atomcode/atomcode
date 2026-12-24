@@ -473,6 +473,45 @@ api_key = "test"
     let (status, busy_delete) = delete(second.clone()).await;
     assert_eq!(status, reqwest::StatusCode::CONFLICT, "{busy_delete}");
     assert_eq!(busy_delete["code"], "SESSION_BUSY", "{busy_delete}");
+    // A message queued in one conversation is taken back from that one. The
+    // terminal's, which a request naming no session is about, never had it.
+    let queued: serde_json::Value = client
+        .post(format!("http://{addr}/live/message"))
+        .json(&serde_json::json!({
+            "message": "then this",
+            "session_id": second,
+            "client_input_id": "web-queued",
+            "queue": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queued["disposition"], "queued", "{queued}");
+    let remove = |session: Option<&String>| {
+        let request = client
+            .post(format!("http://{addr}/live/queue/action"))
+            .json(&serde_json::json!({
+                "client_input_id": "web-queued",
+                "action": "remove",
+                "session_id": session,
+            }));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(remove(None).await["applied"], false);
+    assert_eq!(remove(Some(&third)).await["applied"], false);
+    let removed = remove(Some(&second)).await;
+    assert_eq!(removed["applied"], true, "{removed}");
     // Stopping one stops that one: the other is still waiting on the model.
     let stopped: serde_json::Value = client
         .post(format!("http://{addr}/live/stop"))
@@ -494,6 +533,10 @@ api_key = "test"
     let (status, deleted) = delete(fresh.clone()).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{deleted}");
     assert!(atomcode_daemon::native_live::binding_in(&fresh).is_none());
+    // So does one that was just stopped, though the model has still not answered
+    // what its first prompt asked in the background (a name for it).
+    let (status, deleted) = delete(second.clone()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{deleted}");
     assert_eq!(terminal(), "embedded-session");
     assert_eq!(health().await["active_live"], 1);
     model.release.send(true).unwrap();
@@ -502,15 +545,6 @@ api_key = "test"
         async move { health.await["active_live"] == 0 }
     })
     .await;
-
-    // So does one that has run. Requests to the model a turn leaves behind (its
-    // name, say) hold the session until they are answered, hence the wait.
-    eventually("a conversation that has run is deleted", || {
-        let deleted = delete(second.clone());
-        async move { deleted.await.0 == reqwest::StatusCode::OK }
-    })
-    .await;
-    assert_eq!(terminal(), "embedded-session");
 
     // A session another atomcode holds is opened as a copy, as switching to
     // one always did, instead of failing with "already in use".

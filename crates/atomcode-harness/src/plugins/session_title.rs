@@ -23,6 +23,7 @@ use atomcode_plexus::{Context, Plugin};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::events::SessionEventCommitted;
 use crate::seams::{AgentsSvc, LlmUtilitySvc, ModelsSvc, SessionTitle, SessionTitleSvc};
@@ -394,6 +395,11 @@ impl Plugin for ModelTitlePlugin {
 /// gave one, or a resume brought one back) is left alone, and that is checked
 /// again just before committing, so a name typed while the model was thinking
 /// still wins.
+///
+/// The request ends with the tree: it holds the session's log and its agent, so
+/// one left running would keep a session that was closed or deleted held (and
+/// its store's lease with it) until the model answered. A session it leaves
+/// unnamed is named from its next prompt.
 pub struct TitleOnFirstPromptPlugin;
 
 #[async_trait]
@@ -412,6 +418,11 @@ impl Plugin for TitleOnFirstPromptPlugin {
         // One request in flight per session: steering in the first turn
         // commits a second user message before the first title is back.
         let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let withdrawn = CancellationToken::new();
+        let _ = ctx.effect({
+            let withdrawn = withdrawn.clone();
+            move || withdrawn.cancel()
+        });
         let _ = ctx
             .clone()
             .on_emit::<SessionEventCommitted>(move |committed: &Committed| {
@@ -441,8 +452,13 @@ impl Plugin for TitleOnFirstPromptPlugin {
                 let id = committed.session.clone();
                 let agent_ctx = agent.ctx().clone();
                 let request = crate::session::TitleRequest::FirstPrompt(committed.seq);
+                let withdrawn = withdrawn.clone();
                 tokio::spawn(async move {
-                    let title = titler.title(&log).await;
+                    let title = tokio::select! {
+                        biased;
+                        () = withdrawn.cancelled() => return,
+                        title = titler.title(&log) => title,
+                    };
                     done.lock().expect("titles poisoned").remove(&id);
                     let Some(title) = title else {
                         return;

@@ -1414,11 +1414,16 @@ export interface LiveQueuedItem {
 export async function postLiveQueueAction(
   clientInputId: string,
   action: 'steer' | 'remove',
+  sessionId?: string | null,
 ): Promise<boolean> {
   const resp = await apiFetch('/live/queue/action', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ client_input_id: clientInputId, action }),
+    body: JSON.stringify({
+      client_input_id: clientInputId,
+      action,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   const body = await readJson(resp) as { applied?: boolean; error?: string };
   if (body.error) throw new Error(body.error);

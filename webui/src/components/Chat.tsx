@@ -2726,7 +2726,7 @@ export function Chat({ browseSession, onReturnToBound, onContinueBrowse, onBrows
 
   async function actOnLiveQueued(id: string, action: 'steer' | 'remove') {
     try {
-      const applied = await postLiveQueueAction(id, action);
+      const applied = await postLiveQueueAction(id, action, liveSessionIdRef.current);
       if (applied && action === 'remove') {
         ownQueued.delete(id);
         setLiveQueue((items) => items.filter((item) => item.client_input_id !== id));

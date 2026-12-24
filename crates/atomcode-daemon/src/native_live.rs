@@ -596,12 +596,18 @@ pub async fn enqueue_confirmed_with_echo(
         .await
 }
 
-/// 引导 or remove one queued message in the current session's hub.
+/// 引导 or remove one queued message of the session it names, or of the one a
+/// request naming none is about — see [`dispatch_in_session`].
 pub async fn queued_action(
+    session: Option<&str>,
     client_input_id: String,
     action: atomcode_coding::QueuedAction,
 ) -> Result<bool, HubError> {
-    hub().queued_action(client_input_id, action).await
+    let hub = match session {
+        Some(session) => bound_hub(session).ok_or(HubError::Unbound)?,
+        None => hub(),
+    };
+    hub.queued_action(client_input_id, action).await
 }
 
 pub fn accept_local_input(input: UserInput) -> Result<(), HubError> {
