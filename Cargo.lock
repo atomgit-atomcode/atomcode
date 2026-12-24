@@ -614,6 +614,7 @@ dependencies = [
  "portable-pty",
  "qrcode",
  "reqwest",
+ "ring",
  "rust-embed",
  "serde",
  "serde_json",

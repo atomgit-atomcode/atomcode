@@ -2548,16 +2548,52 @@ pub struct HealthResponse {
     pub pending_approvals: usize,
 }
 
-fn executable_sha256() -> &'static str {
-    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HASH.get_or_init(|| {
-        use sha2::{Digest, Sha256};
+fn binary_sha256(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    use std::fmt::Write;
 
-        std::env::current_exe()
-            .and_then(std::fs::read)
-            .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
-            .unwrap_or_else(|_| "unknown".to_string())
+    // Use the same accelerated SHA-256 as plugin bundle verification. Debug
+    // executables in particular can be hundreds of megabytes.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => digest.update(&buffer[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in digest.finish().as_ref() {
+        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(hex)
+}
+
+async fn executable_sha256() -> &'static str {
+    static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    HASH.get_or_init(|| async {
+        tokio::task::spawn_blocking(|| {
+            std::env::current_exe()
+                .and_then(std::fs::File::open)
+                .and_then(binary_sha256)
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .unwrap_or_else(|_| "unknown".to_string())
     })
+    .await
+}
+
+#[test]
+fn binary_hash_matches_the_whole_file_across_read_boundaries() {
+    use sha2::{Digest, Sha256};
+
+    let bytes = vec![0x5a; 128 * 1024 + 1];
+    assert_eq!(
+        binary_sha256(bytes.as_slice()).unwrap(),
+        format!("{:x}", Sha256::digest(&bytes))
+    );
 }
 
 /// GET /health - Health check endpoint
@@ -2574,7 +2610,7 @@ async fn health(
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         service: "atomcode-daemon",
-        binary_hash: executable_sha256(),
+        binary_hash: executable_sha256().await,
         instance_id: state.daemon_instance_id.to_string(),
         capabilities: &["goal", "session_scoped_live"],
         active_chats: state.active_chats.operations_count().await,
@@ -9668,6 +9704,9 @@ async fn run_server_inner(opts: ServerOpts, standalone: bool) -> anyhow::Result<
         cue_providers: api_cue::CueProviders::default(),
     };
 
+    // IDE clients compare the very first /health response with their binary.
+    // Start hashing before serving and let early probes await the same result.
+    tokio::spawn(executable_sha256());
     let public = public_webui_router();
 
     // 受保护路由：所有数据/API 端点。默认下独立 daemon 与 IDE 守护进程同为
