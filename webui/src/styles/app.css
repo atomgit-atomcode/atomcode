@@ -4790,6 +4790,9 @@ body:has(.interaction-dock-card, .modal-overlay, .auth-required-overlay) .dsh-sh
 /* Access recovery covers the mounted app without discarding draft or layout. */
 .auth-required-overlay { position: fixed; inset: 0; z-index: 1000; overflow: auto; background: var(--app-primary-background, #fff); }
 .btn-auth-retry { min-height: 44px; padding: 8px 16px; border: 1px solid var(--app-input-border); border-radius: 8px; background: var(--app-input-background); color: inherit; cursor: pointer; }
+.relay-pair { margin: 16px 0 8px; }
+.relay-pair input { box-sizing: border-box; width: 100%; min-height: 44px; margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--app-input-border); border-radius: 8px; background: var(--app-input-background); color: inherit; font-size: 16px; }
+.relay-pair [role="alert"] { color: var(--app-error-foreground); }
 .btn-auth-retry:disabled { opacity: .6; cursor: wait; }
 
 /*

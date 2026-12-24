@@ -62,9 +62,26 @@ export function relayPairingSaved(
   } catch { return false; }
 }
 
-const relayPage = typeof location !== 'undefined' && location.pathname.startsWith('/webui/');
+// Accept a terminal link, never navigate to an arbitrary pasted URL or
+// carry over a session locator from the previous machine.
+export function relayPairingTarget(link: string, origin: string): string | null {
+  let url: URL;
+  try { url = new URL(link.trim()); } catch { return null; }
+  if (url.origin !== origin || url.username || url.password || url.pathname !== '/webui/') return null;
+  const pair = loadRelayCredentials(url.hash);
+  if (!pair) return null;
+  const query = url.searchParams.get('sync') === '1' ? '?sync=1' : '';
+  return `/webui/${query}#relay=${pair.route}&token=${pair.token}`;
+}
+
+export const relayPage = typeof location !== 'undefined' && location.pathname.startsWith('/webui/');
 let relay: RelayCredentials | null = null;
 if (relayPage) {
+  // A pasted URL differing only by its fragment does not restart the app.
+  // Reload so the new transport and all subscriptions use the same pairing.
+  window.addEventListener('hashchange', () => {
+    if (hasPairing(new URLSearchParams(location.hash.slice(1)))) location.reload();
+  });
   let storage: Storage | undefined;
   try { storage = sessionStorage; } catch { /* memory-only */ }
   relay = loadRelayCredentials(location.hash, storage);

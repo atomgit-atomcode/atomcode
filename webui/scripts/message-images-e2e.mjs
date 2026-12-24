@@ -123,6 +123,44 @@ try {
     assert.equal(submissions[2].body.message,'Describe this image');
     assert.equal(await page.locator('.input-thumb').count(),0);
   }
+  // Start with the host offline. A refresh must not mount an empty app or
+  // require a new link when the original pairing is still available.
+  const paired = await browser.newPage();
+  paired.on('pageerror', error => errors.push(error.message));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const fragment = '#relay=fixture-route-0001&token=fixture-token-0001';
+  const link = origin + '/webui/?sync=1' + fragment;
+  let status = 503;
+  await paired.route('**/api/project', route => status === 200
+    ? route.continue() : route.fulfill({status, json:{}}));
+  await paired.goto(link);
+  await paired.locator('.relay-pair').waitFor();
+  assert.equal(new URL(paired.url()).hash, '');
+  await paired.reload();
+  await paired.locator('.relay-pair').waitFor();
+  assert.equal(await paired.locator('.message-input').count(), 0);
+  status = 200;
+  await paired.locator('.message-input').waitFor({timeout:12000});
+  await paired.evaluate(() => sessionStorage.removeItem('atomcode.webuiRelay.v1'));
+  await paired.reload();
+  const field = paired.locator('.relay-pair input');
+  await field.fill(link.replace('127.0.0.1', 'example.com'));
+  await field.press('Enter');
+  await paired.locator('.relay-pair [role=alert]').waitFor();
+  await field.fill(link);
+  await field.press('Enter');
+  await paired.locator('.message-input').waitFor();
+  status = 401;
+  await paired.reload();
+  await field.waitFor();
+  status = 200;
+  await paired.evaluate(hash => { location.hash = hash; }, fragment.replace('0001', '0002'));
+  await paired.waitForFunction(() => JSON.parse(sessionStorage.getItem('atomcode.webuiRelay.v1')).route.endsWith('0002'));
+  await paired.locator('.message-input').waitFor();
+  assert.equal(new URL(paired.url()).hash, '');
+  await paired.close();
+  console.log('PASS: relay startup retry, lost pairing and same-tab link replacement');
+
   // Only the explicit relay rejection proves a message never reached
   // AtomCode. Cover both live submit and standalone chat without real secrets.
   for (const sync of [true, false]) {

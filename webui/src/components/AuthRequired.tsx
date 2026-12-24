@@ -1,3 +1,5 @@
+import { useState } from 'preact/hooks';
+import { relayPairingTarget } from '../lib/transport';
 import { useT } from '../settings';
 
 /**
@@ -9,17 +11,38 @@ import { useT } from '../settings';
  * The link is not single-use: the one `/webui` printed works in any browser
  * for as long as that webui runs, so that is where this points.
  */
-export function AuthRequired({ recovering = false, checking = false, onRetry }: {
+export function AuthRequired({ recovering = false, checking = false, relayStatus, onRetry }: {
+  relayStatus?: 'missing' | 'denied' | 'waiting';
   recovering?: boolean; checking?: boolean; onRetry?: () => void;
 } = {}) {
   const t = useT();
+  const [invalid, setInvalid] = useState(false);
   return (
     <div class="auth-required">
       <div class="auth-required-card">
+        {relayStatus ? <>
+          <h1>{t(relayStatus === 'waiting' ? 'auth.relay.waiting' : 'auth.relay.title')}</h1>
+          <p role="status">{t(`auth.relay.${relayStatus}Body` as const)}</p>
+          <form class="relay-pair" onSubmit={event => {
+            event.preventDefault();
+            const input = event.currentTarget.querySelector('input')!;
+            const target = relayPairingTarget(input.value, location.origin);
+            if (!target) { setInvalid(true); return; }
+            input.value = '';
+            history.replaceState(null, '', target);
+            location.reload();
+          }}>
+            <input type="password" autoComplete="off" required aria-label={t('auth.relay.link')}
+              placeholder={t('auth.relay.link')} onInput={() => setInvalid(false)} />
+            {invalid && <p role="alert">{t('auth.relay.invalid')}</p>}
+            <button class="btn-auth-retry" type="submit">{t('auth.relay.pair')}</button>
+          </form>
+        </> : <>
         <h1>{t(recovering ? 'auth.recover.title' : 'auth.required.title')}</h1>
         <p>{t(recovering ? 'auth.recover.body' : 'auth.required.body')}</p>
         <p class="auth-required-hint">{t('auth.required.hint')}</p>
-        {onRetry && <button class="btn-auth-retry" onClick={onRetry} disabled={checking}>
+        </>}
+        {onRetry && relayStatus !== 'missing' && <button class="btn-auth-retry" onClick={onRetry} disabled={checking}>
           {t(checking ? 'auth.recover.checking' : 'auth.recover.retry')}
         </button>}
       </div>

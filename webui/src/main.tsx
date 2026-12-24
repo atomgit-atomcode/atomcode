@@ -1,4 +1,4 @@
-import { apiFetch, hasRelayPairing } from './lib/transport';
+import { apiFetch, hasRelayPairing, relayPage } from './lib/transport';
 import { render } from 'preact';
 import { App } from './app';
 import { SettingsProvider } from './settings';
@@ -14,7 +14,7 @@ import './index.css';
 import { AuthRequired } from './components/AuthRequired';
 import { CompatNotice } from './components/CompatNotice';
 import { GatewayNotice } from './components/GatewayNotice';
-import { signedIn, probeWebuiAccess } from './lib/compat';
+import { type WebuiAccess, probeWebuiAccess } from './lib/compat';
 import { createAccessRecovery } from './lib/accessRecovery';
 import { getToken } from './api';
 
@@ -31,16 +31,22 @@ import { UNAUTHORIZED_EVENT } from './components/LoginButton';
  * unmounting an already-open App: one failed relay request is not permanent
  * evidence of a missing link.
  */
-function Root({ signedIn: initially }: { signedIn: boolean }) {
+function Root({ initial }: { initial: WebuiAccess }) {
+  // Initial project/session loads only run on mount. Wait out a relay outage
+  // before starting them, but keep an already running app and its draft.
+  const initially = initial === 'allowed' || (!relayPage && initial === 'unavailable');
+  const [access, setAccess] = useState(initial);
   const [ok, setOk] = useState(initially);
   const [mounted, setMounted] = useState(initially);
   const [checking, setChecking] = useState(false);
   const recoveryRef = useRef<ReturnType<typeof createAccessRecovery> | null>(null);
   useEffect(() => {
+    if (relayPage && !hasRelayPairing()) return;
     const recovery = createAccessRecovery({
       probe: () => probeWebuiAccess(apiFetch, getToken()),
       onChecking: setChecking,
       onResult: (result) => {
+        setAccess(result);
         if (result === 'allowed') { setMounted(true); setOk(true); }
         else if (result === 'denied') setOk(false);
         // An offline relay is not evidence that the browser lost authorization.
@@ -68,7 +74,8 @@ function Root({ signedIn: initially }: { signedIn: boolean }) {
         Protected requests still require the existing server-side credentials. */}
     {mounted && <div style={{ display: 'contents', visibility: ok ? 'visible' : 'hidden' }} aria-hidden={!ok}><App /></div>}
     {!ok && <div class="auth-required-overlay"><AuthRequired
-      recovering={mounted || hasRelayPairing()}
+      recovering={mounted}
+      relayStatus={relayPage ? (!hasRelayPairing() ? 'missing' : access === 'unavailable' ? 'waiting' : 'denied') : undefined}
       checking={checking}
       onRetry={() => { void recoveryRef.current?.check(); }}
     /></div>}
@@ -123,11 +130,11 @@ function NoticeStack() {
   );
 }
 
-void signedIn(apiFetch, getToken()).then((ok) => {
+void probeWebuiAccess(apiFetch, getToken()).then((initial) => {
   render(
     <SettingsProvider>
       <NoticeStack />
-      <Root signedIn={ok} />
+      <Root initial={initial} />
     </SettingsProvider>,
     document.getElementById('app')!,
   );

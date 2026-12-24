@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiTransportError, createApiFetch, loadRelayCredentials, relayRequest, relayPairingSaved } from './transport.ts';
+import { relayPairingTarget, ApiTransportError, createApiFetch, loadRelayCredentials, relayRequest, relayPairingSaved } from './transport.ts';
 const credentials = { route: 'route-01234567890123456789', token: 'webui-01234567890123456789' };
 
 test('relay HTTP and SSE preserve body/signal and separate both credentials', () => {
@@ -116,5 +116,17 @@ test('abort and HTTP errors retain their original semantics and never unlock a t
     const response = new Response('provider or server diagnostic', { status });
     const request = createApiFetch(false, null, async () => response);
     assert.equal(await request('/chat'), response);
+  }
+});
+
+test('re-pair only with a complete link for this relay, dropping old session and unrelated query', () => {
+  const origin = 'https://relay.example';
+  const hash = `#relay=${credentials.route}&token=${credentials.token}`;
+  const link = `${origin}/webui/?sync=1&session=old&token=discard${hash}`;
+  assert.equal(relayPairingTarget(link, origin), '/webui/?sync=1' + hash);
+  for (const bad of ['invalid', origin + '/webui/', origin + '/webui/#relay=wrong',
+    link.replace('relay.example', 'other.example'), link.replace('/webui/', '/api/'),
+    link.replace('https://', 'https://user@'), link + '&r=bad']) {
+    assert.equal(relayPairingTarget(bad, origin), null);
   }
 });
