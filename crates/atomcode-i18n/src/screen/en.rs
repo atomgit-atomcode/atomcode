@@ -1636,6 +1636,10 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::DesktopLaunchFailed { path, error } => {
             format!("{path} would not start: {error}").into()
         }
+        Msg::DesktopLaunchUnconfirmed { path, error, url } => format!(
+            "{path} would not start: {error}. If the desktop app is not installed, download it here: {url}"
+        )
+        .into(),
         Msg::DesktopNotInstalled { url } => {
             format!("The desktop app is not installed here — {url}").into()
         }

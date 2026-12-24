@@ -2497,6 +2497,12 @@ pub enum Msg<'a> {
         path: &'a str,
         error: &'a str,
     },
+    /// It did not start, and whether it is installed could not be told.
+    DesktopLaunchUnconfirmed {
+        path: &'a str,
+        error: &'a str,
+        url: &'a str,
+    },
     DesktopNotInstalled {
         url: &'a str,
     },

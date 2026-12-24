@@ -1,13 +1,46 @@
 //! Launch the installed HarmonyOS app through the exported ability. A HAP does
 //! not put an executable in any of the Linux desktop installation directories.
 
+use atomcode_i18n::screen::{t as tr, Msg};
+
 const BUNDLES: [&str; 2] = ["com.atomgit.atomcode.desktop", "com.atomgit.atomcode"];
+
+/// How long a cold start may take to show a process when `aa` said nothing.
+const START_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Launch {
     Opened(&'static str),
     Missing,
+    /// It is installed, or the reason has nothing to do with being installed.
     Failed(String),
+    /// It did not start, and it may be that it is not installed: `bm` answers
+    /// an unknown bundle and a refused query with the same general error.
+    Unconfirmed(String),
+}
+
+impl Launch {
+    /// What `/desktop` answers.
+    pub(crate) fn message(&self) -> String {
+        let url = super::download_url();
+        match self {
+            Launch::Opened(path) => tr(Msg::DesktopOpening {
+                name: "AtomCode",
+                path,
+            }),
+            Launch::Failed(error) => tr(Msg::DesktopLaunchFailed {
+                path: "AtomCode",
+                error,
+            }),
+            Launch::Unconfirmed(error) => tr(Msg::DesktopLaunchUnconfirmed {
+                path: "AtomCode",
+                error,
+                url,
+            }),
+            Launch::Missing => tr(Msg::DesktopNotInstalled { url }),
+        }
+        .into_owned()
+    }
 }
 
 #[cfg(target_env = "ohos")]
@@ -72,6 +105,13 @@ fn confirmed_missing(reply: &str) -> bool {
         || text.starts_with("error: bundle is not installed")
 }
 
+// `bm dump -n` heads the information of an installed bundle with its name.
+fn confirmed_installed(bundle: &str, reply: &str) -> bool {
+    reply
+        .lines()
+        .any(|line| line.trim().strip_suffix(':') == Some(bundle))
+}
+
 #[cfg(target_env = "ohos")]
 pub(crate) async fn launch() -> Launch {
     launch_with(run).await
@@ -82,42 +122,64 @@ async fn launch_with(run: impl AsyncFn(&str, &[&str]) -> Result<(bool, String), 
     for bundle in BUNDLES {
         let (ok, reply) = match run("/bin/aa", &start_args(bundle)).await {
             Ok(output) => output,
-            Err(error) => return Launch::Failed(error),
+            Err(error) => return Launch::Unconfirmed(error),
         };
         let result = classify(bundle, ok, &reply);
         // HarmonyOS 7 can suppress both success AND error text when aa is
-        // piped. Verify that the requested process is running before reporting
-        // "Opening". This is not a guarantee that its window has focus.
+        // piped, so silence is settled by looking at the bundle itself.
         let silent = ok && reply.trim().is_empty();
-        if silent {
-            for attempt in 0..4 {
-                if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-                match run("/bin/pidof", &[bundle]).await {
-                    Ok((true, pids))
-                        if pids
-                            .split_whitespace()
-                            .any(|v| v.parse::<u32>().is_ok_and(|n| n > 0)) =>
-                    {
-                        return Launch::Opened(bundle);
-                    }
-                    Err(_) => break,
-                    _ => {}
-                }
-            }
-        } else if matches!(result, Launch::Opened(_)) || !lookup_failed(&reply) {
+        if !silent && (matches!(result, Launch::Opened(_)) || !lookup_failed(&reply)) {
             return result;
         }
         // Query only the candidate, without listing other installed apps.
-        match run("/bin/bm", &["dump", "-n", bundle]).await {
-            Ok((_, info)) if confirmed_missing(&info) => {}
-            _ => {
-                failure.get_or_insert(result);
-            }
+        let info = match run("/bin/bm", &["dump", "-n", bundle]).await {
+            Ok((_, info)) => info,
+            Err(_) => String::new(),
+        };
+        if confirmed_missing(&info) {
+            continue;
         }
+        if silent && comes_up(bundle, &run).await {
+            return Launch::Opened(bundle);
+        }
+        // This one is here and was asked to start. Going on to the legacy
+        // bundle could open a second app beside it.
+        if confirmed_installed(bundle, &info) {
+            return result;
+        }
+        failure.get_or_insert(result);
     }
-    failure.unwrap_or(Launch::Missing)
+    match failure {
+        Some(Launch::Failed(error)) => Launch::Unconfirmed(error),
+        Some(other) => other,
+        None => Launch::Missing,
+    }
+}
+
+/// Whether the bundle has a process within [`START_WINDOW`]. This is not a
+/// guarantee that its window has focus.
+async fn comes_up(
+    bundle: &str,
+    run: &impl AsyncFn(&str, &[&str]) -> Result<(bool, String), String>,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + START_WINDOW;
+    loop {
+        match run("/bin/pidof", &[bundle]).await {
+            Ok((true, pids))
+                if pids
+                    .split_whitespace()
+                    .any(|v| v.parse::<u32>().is_ok_and(|n| n > 0)) =>
+            {
+                return true;
+            }
+            Err(_) => return false,
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 #[cfg(test)]
@@ -130,8 +192,11 @@ mod tests {
             if tool == "/bin/aa" {
                 return Ok((true, String::new()));
             }
+            assert_eq!(args.last(), Some(&BUNDLES[0]));
+            if tool == "/bin/bm" {
+                return Ok((true, String::new()));
+            }
             assert_eq!(tool, "/bin/pidof");
-            assert_eq!(args, [BUNDLES[0]]);
             Ok((true, "13894\n".into()))
         })
         .await;
@@ -141,7 +206,103 @@ mod tests {
             _ => Err("denied".into()),
         })
         .await;
+        assert!(matches!(outcome, Launch::Unconfirmed(_)));
+    }
+
+    /// Runs `launch_with` on a device where `aa` never answers and the new
+    /// bundle has a process only after `starts_after_ms`; `bm` answers `info`
+    /// for it and `legacy` for the old one. Returns the bundles started too.
+    async fn silent_device(
+        starts_after_ms: u64,
+        info: &str,
+        legacy: &str,
+    ) -> (Launch, Vec<String>) {
+        let started = std::cell::RefCell::new(vec![]);
+        let begun = tokio::time::Instant::now();
+        let outcome = launch_with(async |tool, args| {
+            let bundle = *args.last().unwrap();
+            Ok(match tool {
+                "/bin/aa" => {
+                    started.borrow_mut().push(bundle.to_string());
+                    (true, String::new())
+                }
+                "/bin/bm" if bundle == BUNDLES[0] => (true, info.to_string()),
+                "/bin/bm" => (true, legacy.to_string()),
+                _ => {
+                    let up = bundle == BUNDLES[0]
+                        && begun.elapsed().as_millis() as u64 >= starts_after_ms;
+                    (up, if up { "42".into() } else { String::new() })
+                }
+            })
+        })
+        .await;
+        (outcome, started.into_inner())
+    }
+
+    const NEW_INSTALLED: &str = "com.atomgit.atomcode.desktop:\n{}";
+    const LEGACY_INSTALLED: &str = "com.atomgit.atomcode:\n{}";
+    const DUMP_FAILED: &str = "error: failed to get information and the parameters may be wrong.";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_silent_start_is_waited_for_and_opens_one_app() {
+        for info in [NEW_INSTALLED, DUMP_FAILED] {
+            let (outcome, started) = silent_device(2_500, info, LEGACY_INSTALLED).await;
+            assert_eq!(outcome, Launch::Opened(BUNDLES[0]));
+            assert_eq!(started, [BUNDLES[0]]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_installed_app_that_never_comes_up_does_not_open_the_legacy_one() {
+        let begun = tokio::time::Instant::now();
+        let (outcome, started) = silent_device(u64::MAX, NEW_INSTALLED, LEGACY_INSTALLED).await;
         assert!(matches!(outcome, Launch::Failed(_)));
+        assert_eq!(started, [BUNDLES[0]]);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(4));
+
+        // The same when aa names the reason: the bundle is there.
+        let outcome = launch_with(async |tool, args| {
+            assert_eq!(args.last(), Some(&BUNDLES[0]));
+            Ok(match tool {
+                "/bin/aa" => (true, "Error Code:10104001".into()),
+                _ => (true, NEW_INSTALLED.into()),
+            })
+        })
+        .await;
+        assert!(matches!(outcome, Launch::Failed(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bundle_known_to_be_missing_is_not_waited_for() {
+        let begun = tokio::time::Instant::now();
+        let missing = "error: bundle not found";
+        let (outcome, started) = silent_device(u64::MAX, missing, missing).await;
+        assert_eq!(outcome, Launch::Missing);
+        assert_eq!(started, BUNDLES);
+        assert!(begun.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    /// What stock `bm` says about a bundle that is not installed proves
+    /// nothing, so the person gets the reason and where to download it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_failure_still_says_where_to_download() {
+        for reply in ["", "Error Code:10104001"] {
+            let outcome = launch_with(async |tool, _| {
+                Ok(match tool {
+                    "/bin/aa" => (true, reply.into()),
+                    "/bin/bm" => (true, DUMP_FAILED.into()),
+                    _ => (false, String::new()),
+                })
+            })
+            .await;
+            assert!(matches!(outcome, Launch::Unconfirmed(_)), "{outcome:?}");
+            assert!(outcome.message().contains(crate::desktop::download_url()));
+        }
+        let url = crate::desktop::download_url();
+        assert!(Launch::Missing.message().contains(url));
+        // A locked screen is no reason to download anything.
+        let locked = Launch::Failed("the device screen is locked".into()).message();
+        assert!(locked.contains("locked") && !locked.contains(url));
     }
 
     #[tokio::test]
@@ -180,7 +341,7 @@ mod tests {
         .await;
         assert_eq!(outcome, Launch::Missing);
         let outcome = launch_with(async |_, _| Err("permission denied".into())).await;
-        assert!(matches!(outcome, Launch::Failed(_)));
+        assert!(matches!(outcome, Launch::Unconfirmed(_)));
     }
 
     #[test]
@@ -229,6 +390,9 @@ mod tests {
                 Launch::Failed(_)
             ));
         }
+        assert!(confirmed_installed(BUNDLES[0], NEW_INSTALLED));
+        assert!(!confirmed_installed(BUNDLES[1], NEW_INSTALLED));
+        assert!(!confirmed_installed(BUNDLES[0], DUMP_FAILED));
         assert!(!confirmed_missing("com.atomgit.atomcode.desktop:\n{}"));
         assert!(!confirmed_missing(
             "error: failed to get information and the parameters may be wrong."

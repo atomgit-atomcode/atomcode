@@ -1561,6 +1561,9 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ShareWasNotOn => "本来就没有在共享。".into(),
         Msg::DesktopOpening { name, path } => format!("正在打开 {name}({path})").into(),
         Msg::DesktopLaunchFailed { path, error } => format!("{path} 没能启动:{error}").into(),
+        Msg::DesktopLaunchUnconfirmed { path, error, url } => {
+            format!("{path} 没能启动:{error}。如果还没装桌面端,可从这里下载:{url}").into()
+        }
         Msg::DesktopNotInstalled { url } => format!("这台机器上没装桌面端——{url}").into(),
         Msg::CmdAboutSchedule => "排了哪些定时任务，各自下次什么时候跑".into(),
         Msg::CmdAboutOpenRouter => {

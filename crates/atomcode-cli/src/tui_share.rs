@@ -839,23 +839,7 @@ fn webui_options(
 
 #[cfg(target_env = "ohos")]
 async fn open_desktop() -> String {
-    use crate::desktop::ohos::{launch, Launch};
-    match launch().await {
-        Launch::Opened(path) => tr(SMsg::DesktopOpening {
-            name: "AtomCode",
-            path,
-        })
-        .into_owned(),
-        Launch::Failed(error) => tr(SMsg::DesktopLaunchFailed {
-            path: "AtomCode",
-            error: &error,
-        })
-        .into_owned(),
-        Launch::Missing => tr(SMsg::DesktopNotInstalled {
-            url: crate::desktop::download_url(),
-        })
-        .into_owned(),
-    }
+    crate::desktop::ohos::launch().await.message()
 }
 
 /// 打开桌面端,或说它没装、去哪儿下载。
